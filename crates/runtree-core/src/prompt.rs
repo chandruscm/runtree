@@ -2,15 +2,16 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runtree_protocol::{RuntreeConfig, ServiceScope, WorktreeInfo};
+use runtree_protocol::{RouteMode, RuntreeConfig, ServiceScope, WorktreeInfo};
 
 use crate::config::find_config_file;
 use crate::detector::detect_external_service;
 use crate::framework::check_service_binary_preflight_with_external;
-use crate::paths::find_user_config_file;
+use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
 use crate::process_probe::SystemProcessSnapshot;
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
-use crate::scaffolder::detect_starter_config;
+use crate::scaffolder::{detect_starter_config, discover_candidate_dirs};
+use crate::skill::render_operating_instructions;
 use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
 
@@ -26,26 +27,22 @@ struct RepoSetupHints {
 
 fn collect_candidate_dirs(repo_root: &Path) -> Vec<(String, PathBuf)> {
     let mut dirs = vec![(String::new(), repo_root.to_path_buf())];
-    for parent in ["apps", "services", "packages"] {
-        let container = repo_root.join(parent);
-        if let Ok(entries) = fs::read_dir(&container) {
-            let mut subdirs: Vec<_> = entries
-                .filter_map(Result::ok)
-                .filter(|e| e.path().is_dir())
-                .collect();
-            subdirs.sort_by_key(|e| e.file_name());
-            for entry in subdirs {
-                let name = entry.file_name().to_string_lossy().to_string();
-                dirs.push((format!("{parent}/{name}/"), entry.path()));
-            }
-        }
+    for (_, rel_dir, path) in discover_candidate_dirs(repo_root) {
+        dirs.push((format!("{rel_dir}/"), path));
     }
-    for top in [
-        "frontend", "backend", "web", "api", "client", "server", "worker", "app",
-    ] {
-        let p = repo_root.join(top);
-        if p.is_dir() {
-            dirs.push((format!("{top}/"), p));
+    // Also inspect `packages/*` for env/lockfile/migration hints
+    let packages_dir = repo_root.join("packages");
+    if let Ok(entries) = fs::read_dir(&packages_dir) {
+        let mut subdirs: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .collect();
+        subdirs.sort_by_key(|e| e.file_name());
+        for entry in subdirs {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                dirs.push((format!("packages/{name}/"), entry.path()));
+            }
         }
     }
     dirs
@@ -219,72 +216,76 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
     format!(
         r#"You are setting up **`runtree`** in this repository (`{repo_name}`).
 
+### ZERO-SOURCE-CHANGE CONTRACT (STRICT)
+The **only** repository file you may create or modify is **`runtree.yaml`** (at the repository root).
+
+**Do NOT modify:**
+- Application source code
+- Framework or bundler configuration (`vite.config.*`, `next.config.*`, `webpack.config.*`, etc.)
+- Package manifests or lockfiles (`package.json`, `pyproject.toml`, etc.)
+- Existing development scripts
+- Existing `.env*` files
+- `AGENTS.md`, `.agents/skills/...`, or `.gitignore` (unless the user explicitly asked for agent docs)
+
+Normal gitignored build artifacts, dependency installs, and explicitly configured `worktree:` hydration are permitted.
+
+**If an application behavior cannot be configured via `runtree.yaml`** (for example, a hardcoded dev origin/port literal inside source code with no env var override):
+1. Leave the application source file byte-for-byte untouched.
+2. Complete all supported configuration in `runtree.yaml`.
+3. Report the exact `file:line`, hardcoded value, feature impact, and suggested optional human-approved fix (or fixed `route.appPort` trade-off) in your final summary.
+Never silently modify application code to make verification pass.
+
 ### What `runtree` Is
-`runtree` is a zero-dependency single-binary CLI that runs multi-service dev stacks across parallel git worktrees and environments (`local`, `staging`, `production`) using built-in OS PTY split panes (runner + pre-sourced debug shell) and a built-in HTTP/WS/local-HTTPS reverse proxy (`*.localhost:1356`).
+`runtree` is a zero-dependency single-binary CLI that orchestrates multi-service development stacks across parallel git worktrees and environments using built-in OS PTY split panes, dynamic port allocation, and either a built-in HTTP/WS/TLS reverse proxy (`mode: proxy`) or direct app-served HTTP/HTTPS ports (`mode: direct`).
 
 ### Current Repo Snapshot
 - {cfg_status}
 - Package manager: `{pm}` · Monorepo: `{mono}` · Docker Compose: `{compose}`
 - Candidate services: `{services}`{extra_snapshot}
 
-### Phase 1 — Learn Schema & Inspect This Repo
-1. Run `runtree docs --section list` (read focused sections like `runtree docs --section routing` or `runtree docs --section tasks` to avoid truncation). For exact JSON Schema fields with minimal tokens, run `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact` (shallow properties without recursive `$defs`), or `runtree docs --schema <Def> --field <name> --compact` (single property, e.g. `runtree docs --schema ServiceConfig --field ready --compact`). Do NOT guess an unpublished `$schema` URL in `runtree.yaml` (omit `$schema` or generate one locally with `runtree docs --schema`).
-2. Inspect `package.json` (root & workspaces), `docker-compose.yml`, `.env.example`, `Procfile`, and frontend proxy configs (`vite.config.*`, `next.config.*`, etc.) to identify:
-   - All app services, **background workers / queues** (`bullmq`, `celery`, `sidekiq`), and separate WebSocket/collab servers.
-   - **Dev-mode migrations & seeds:** check whether the backend disables automatic migrations when `NODE_ENV=development` (common in NestJS/TypeORM, Prisma, Django, Rails, Alembic) and whether an empty per-worktree DB needs a seed task.
-   - **Health endpoints:** inspect what JSON or text `/health` (or `/api/health`) actually returns (e.g. `{{"status":"ok","info":{{"database":{{"status":"up"}}}}}}`).
-   - **Hardcoded `localhost:<port>` env vars:** search `.env.example` & config code for self-URL, auth, OAuth callback, and CORS vars (`APP_URL`, `NEXTAUTH_URL`, `BETTER_AUTH_URL`, `CORS_ORIGIN`, `FRONTEND_URL`, `CSRF_TRUSTED_ORIGINS`, `NEXT_PUBLIC_*`, `VITE_*`).
-   - **New-worktree prerequisites:** check for gitignored `.env` files, monorepo build/codegen steps (`prisma generate`, `packages/*/dist`), or install steps needed after `git worktree add`.
+### Phase 1 — Learn Schema & Inspect This Repository
+1. Query `runtree`'s offline docs on demand instead of guessing schema keys:
+   - `runtree docs --section list` and `runtree docs --section <name>` (`routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`).
+   - `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact`, or `runtree docs --schema <Def> --field <name> --compact`.
+   - Do NOT invent an unpublished `$schema` URL in `runtree.yaml`.
+2. Inspect the repository's actual stack, scripts, manifests, environment loading, domains/TLS, and external dependencies without forcing assumptions:
+   - Identify every runnable service, background worker, shared/external dependency (local DBs, SSH tunnels, remote staging services, Docker containers), and existing setup/sync scripts.
+   - Check how services bind ports and hosts (`PORT`, custom env vars, CLI flags, custom local domains, existing HTTPS certificates).
+   - Search config & env files for hardcoded self-URLs, CORS/auth/redirect URLs, JSON-encoded service URL maps, and hardcoded source literals.
+   - Check machine prerequisites (required tool versions, auth sessions, cert files, `/etc/hosts` entries) and what a fresh git worktree needs (`worktree.copy` / `worktree.postCreate`).
 
-### Phase 2 — Author `runtree.yaml` at Repo Root
-- **Routing & Zero-Source-Change Principle (IMPORTANT):** Do **NOT** edit `vite.config.*`, `next.config.*`, `webpack.config.*`, or app source code unless strictly unavoidable!
-  - Configure `routing: {{ enabled: true, tld: localhost, port: 1356 }}`.
-  - **Same-origin path routing:** If the frontend proxies `/api`, `/socket.io`, `/collab`, or `/ws` to the backend (especially with `changeOrigin: false` or a hardcoded `localhost:3000`), set `route: {{ paths: ["/api", "/socket.io", "/collab"], link: false }}` on the backend (with `ready: {{ http: "{{{{ internalUrl }}}}/api/health" }}`) and `route: true` on the frontend — eliminates proxy loops, CORS issues, and works over a single port in cloud sandboxes with automatic Vite `allowedHosts` bypass.
-  - **Direct loopback env templates:** Point server-side proxy targets at `{{{{ services.<api>.internalUrl }}}}` (`http://127.0.0.1:<port>`) instead of `{{{{ services.<api>.url }}}}` to avoid proxy loops.
-  - **Port injection:** `route.injectFlags` (default `true`) auto-injects port/host flags across 20+ frameworks & wrappers (`pnpm/npm/bun`, monorepo workspace filters like `pnpm --filter ./apps/client run dev` / `npm -w` / `yarn --cwd` / `bun --cwd`, `cross-env`, `dotenv`, `uv run`, `bundle exec`). Always check `effectiveCommand` & `runtimeNotes` in `--dry-run` to confirm flags were injected; if an app reads a non-standard port env var (`API_PORT`, `BACKEND_PORT`), set `route.portVar`; if it strictly ignores `$PORT` and CLI flags, set `route.appPort`.
-  - **Background workers:** Omit `route:` and wire `dependsOn:` + shared env (`envFiles` / `env`).
-- **Self-URLs, CORS, Shared Env & Secrets:**
-  - Put shared `.env` files and variables used across environments at top-level `envFiles:` / `env:` (precedence: `.env` files load first, then root `env:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`; explicit `env:` always wins over `.env`). To prevent frontend services from inheriting backend DB/Redis credentials set at env/root level, add `envExclude: [DATABASE_URL, REDIS_URL, POSTGRES_*]` on the frontend service.
-  - Override self-URL / auth / CORS env vars (`APP_URL`, `NEXTAUTH_URL`, `CORS_ORIGIN`, `FRONTEND_URL`, `NEXT_PUBLIC_*`, `VITE_*`) to `{{{{ url }}}}` or `{{{{ services.<web>.url }}}}` so parallel worktrees never cross-redirect or collide on cookies/CORS.
-  - **Never hardcode real secrets** in committed `runtree.yaml` — load from `envFiles: [.env]` or use `${{VAR:-dev-fallback}}` (note: `${{VAR:-fallback}}` consults loaded `envFiles` first, then `env:`, then host OS env). For remote environments like `staging`, guard against accidentally falling back to local `.env` by using `envFiles: [{{ path: ".env.staging", required: true }}]` and/or `${{VAR:?Set VAR in .env.staging}}`!
-- **Shared Infra, Per-Worktree Isolation & Worktree Hooks:**
-  - Mark databases/Redis/queues with `scope: shared` and `detect: {{ port: 5432, matchCwd: false }}` (do **NOT** put `docker` in `detect.process` — container port-forwarders like `com.docker.backend` / OrbStack / Colima on `detect.port` are accepted automatically, and `detect.process` strictly filters listeners on that port). If the repo's `docker-compose.yml` is production-only, use foreground `docker run --rm --name {{{{ project }}}}-postgres -p 5432:5432 -v {{{{ project }}}}_pgdata:...` with named volumes so data persists and `runtree stop` cleans up `--rm` containers automatically.
-  - **Readiness probes for DBs & caches:** For Redis/Memcached/NATS/SMTP, use built-in generic **`ready: {{ tcp: "127.0.0.1:6379", tcpSend: "PING\r\n", tcpExpect: "+PONG" }}`** (zero inline script needed!). For Postgres/MongoDB without host CLIs (`pg_isready`), set **`ready.dir`** (e.g. `dir: apps/server`) + **`ready.envFrom: server`** + `shell: node --input-type=module` so inline probes import project drivers cleanly with no `createRequire` path hacks.
-  - **Isolate per-worktree state across every datastore:**
-    - SQL DBs: per-worktree DB/schema via `{{{{ project }}}}_{{{{ worktree.dbSlug }}}}` (or isolated per-worktree containers via `ports: [db]`).
-    - Shared Redis: isolate per worktree via `redis://127.0.0.1:6379/{{{{ worktree.slot % 16 }}}}` (modulo 16 keeps DB index within `0..15`!) or `REDIS_PREFIX={{{{ worktree.dbSlug }}}}:` so queues/sessions never collide across branches. Note: Redis pub/sub channels (e.g. Socket.IO Redis adapter) are global across DB indexes, so use a key/channel prefix when full pub/sub isolation is supported.
-    - Local file uploads / SQLite: isolate paths with `{{{{ worktree.path }}}}` or `{{{{ worktree.dbSlug }}}}`.
-  - **Attach `beforeStart: [ensure-db, migrate]` (and post-boot `afterReady: [seed]` if seeding needs a running server) to the backend app service — NEVER to the `scope: shared` DB service** (reused/external DBs skip hooks!). Make every task **idempotent** so repeated `runtree start` runs always succeed, and clear them in remote environments via `serviceOverrides.<svc>.beforeStart: []` / `afterReady: []`.
-  - Configure `worktree:` hooks (executed automatically on first `runtree start` in any externally created worktree, via `runtree wt setup`, and on `runtree wt new`):
-    - `copy: [".env", "backend/.env"]` for small gitignored config/secret files (skips existing files unless `--force`).
-    - `postCreate:` for cache-backed dependency installs (`pnpm install --frozen-lockfile`, `uv sync --frozen`, `bun install --frozen-lockfile`) and codegen — **never copy or symlink `node_modules` or `.venv`** (modern package managers deduplicate via global hardlink stores while preserving per-worktree isolation). `runtree` automatically infers lockfile/config inputs (`pnpm-lock.yaml`, `.npmrc`, `uv.lock`, `package-lock.json`, `Cargo.lock`, etc.) and re-runs affected hooks on `runtree start` after `git pull` / `git merge` (even on `main`), plus injects non-interactive defaults (`--config.confirmModulesPurge=false` on `pnpm install`, `COREPACK_ENABLE_DOWNLOAD_PROMPT=0`, `npm_config_yes=true`, `PIP_NO_INPUT=1`). For custom codegen hooks (e.g. Prisma/OpenAPI), use `{{ command: "...", inputs: ["prisma/schema.prisma"] }}`.
-    - `preRemove: ["runtree run drop-db"]` (runs inside the worktree on `runtree wt rm`) and optional `postRemove:` (runs from `main` on `runtree wt gc` after external deletion, expanded with the deleted worktree's `{{{{ worktree.dbSlug }}}}`).
-- **Single-File Principle (`shell:` + Inline `command: |`) & Escaping:**
-  - **Keep all runtree config & helper logic inside `runtree.yaml` — do NOT create separate helper script files (`scripts/runtree/*.mjs`, etc.) unless strictly unavoidable!**
-  - For non-trivial DB init/ping/drop/check scripts (especially when host CLIs like `psql`/`pg_isready` aren't installed), use **`shell: node --input-type=module`** (or `node`, `python3`, `bash`) with a YAML multiline **`command: |`** block and **`interpolate: false`** directly inside `tasks:`, `ready:`, or `verify:` — `runtree` passes the script directly as argv with **zero shell quoting** and full access to resolved env vars (`process.env.DATABASE_URL`, `RUNTREE_*`, etc.).
-  - **Escaping rule:** ONLY escape literal `${{VAR}}` as `$${{VAR}}` when `interpolate: true` (default). Inside an **`interpolate: false`** block, write `${{VAR}}` directly — **do NOT write `$${{VAR}}`** (which leaves literal `$$`!).
-- **Deep Readiness & Post-Start `verify:` Smoke Checks (Optional but High-Value):**
-  - Where a health endpoint returns JSON, assert real dependency health via `ready.json` (e.g. `json: {{ status: "ok", "info.database.status": "up" }}` or matcher objects like `{{ "$exists": true }}`, `{{ "$nonEmpty": true }}`, `{{ "$ne": null }}`, `{{ "$contains": "..." }}`) or `ready.bodyContains`.
-  - Add a lightweight `verify:` block checking the main web URL (`status: 200`, `bodyNotContains: "Something went wrong"`) and a key API endpoint (supports `method`, `headers`, `body`, and `json` matchers) so `runtree start` catches empty schemas or broken routes automatically (instead of passing on an unmigrated `/api/health`). For Vite SPA frontends where `GET /` only serves static `index.html`, also verify the entry module (e.g. `/src/main.tsx` or `/src/main.jsx` returning `status: 200`) to catch broken imports or missing `node_modules` packages immediately.
-- **Links, Team Portability & Environments:**
-  - Add useful `links:` (API docs, DB links using **`query: {{ statusColor: "{{{{ env.color }}}}" }}`** — never append `?statusColor=...` directly, which breaks URLs that already have `?schema=public`). Native `app:` hints (e.g. `TablePlus`) fall back gracefully on Linux/macOS without that app and can be overridden per developer in `~/.runtree/config.yaml`.
-  - **Team Portability (IMPORTANT):** Committed `runtree.yaml` is shared by teammates across macOS, Linux, and WSL2. **Never** commit personal machine paths (`/Users/...`, `/home/...`, `/opt/homebrew/...`, `~/Library/...`), `proxy:` (Proxyman), personal `open:` overrides, or non-default `routing.tld` into `runtree.yaml` — those belong in `~/.runtree/config.yaml` (machine-wide) or gitignored `runtree.local.yaml`.
-  - Keep `worktree.postCreate:` clean and idempotent — it also powers Day-0 teammate onboarding on fresh clones via `runtree wt setup`.
-  - Define realistic `environments:` (`local` with `default: true`; `staging` with `confirm: true` omitting local DB/Redis — `dependsOn` prunes automatically).
+### Phase 2 — Author `runtree.yaml` (Single-File Principle)
+Choose only the `runtree.yaml` primitives that fit **this** repository:
+- **Routing (`proxy` vs `direct`):**
+  - **Built-in reverse proxy (`routing.mode: proxy`, default):** Best for `*.localhost` stacks; supports `route.paths` (same-origin `/api`, `/ws` prefix mounts bypassing dev proxies & CORS) and `{{{{ services.<id>.internalUrl }}}}` to avoid `508` loops.
+  - **Direct HTTP/HTTPS (`routing: {{ mode: direct, https: true, host: local.example.io }}` or per-service `route: {{ mode: direct, protocol: https, host: ..., path: /app }}`):** Best when the app already owns its domain, trusted TLS certs, cookies, or HMR host. Allocates dynamic ports, injects `$PORT` + framework `--port` flags without clobbering `vite.config.*` `server.host`, and exposes `{{{{ origin }}}}`, `{{{{ wsOrigin }}}}`, and `{{{{ url }}}}` (`origin + path`).
+  - Use `route.portVar` for non-standard port env vars, `route.appPort` only when an app strictly requires a fixed port (conflicts fail fast with `PORT_IN_USE`), and `ports:` for non-HTTP TCP services.
+- **Environment & JSON Overrides:**
+  - Precedence (lowest → highest): `.env` files (`envFiles:`, use `{{ path: "...", required: true }}` to fail fast) → root `env:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`. Use `envExclude:` to keep backend secrets out of frontend services.
+  - For JSON-encoded env vars (e.g. regional URL maps), use `envJson:` (define full JSON) or `envJsonPatch:` (RFC 7396 merge patch preserving existing keys from `envFiles`).
+  - Never hardcode real secrets or personal host paths (`/Users/...`, `/home/...`, `proxy:`, `open:`) in committed `runtree.yaml`.
+- **Shared/External Infra, Prerequisites, Tasks, Readiness & Verify:**
+  - Use `scope: shared` + `detect: {{ port: ..., matchCwd: false }}` for shared/external services (reused automatically and never killed on `runtree stop`; omit `docker` from `detect.process`).
+  - Declare repo-specific machine requirements under `prerequisites:` (`file`, `host`, `command`, `skipIfReused`, `hint`) so `runtree doctor --services` gives actionable onboarding errors.
+  - Keep any needed helper scripts inline inside `tasks:` / `ready:` / `verify:` using `shell:` (e.g. `node --input-type=module`, `python3`, `bash`) + `command: |` + `interpolate: false` (never create extra helper script files in the repo; do NOT double-escape `$${{` inside `interpolate: false`).
+  - Make `beforeStart` / `afterReady` tasks idempotent and attach them to app services (never to `scope: shared` services, which skip hooks when reused).
+  - Configure `worktree:` (`copy:` for small gitignored config/cert/env files, `postCreate:` for cache-backed dependency installs — never copy/symlink `node_modules` or `.venv`) and `verify:` smoke checks where valuable.
 
-### Phase 3 — Sync Agent Docs, Validate & Verify Live
-1. Run `runtree init --agents-only --force --yes` **after** finalizing `runtree.yaml` so `.agents/skills/runtree/SKILL.md` and `AGENTS.md` stay in sync.
-2. Run `runtree doctor --services --json` and `runtree start -e local --dry-run --compact --json` (and `-e staging --dry-run --allow-missing-env --compact --json` to verify `beforeStart: []` / `afterReady: []` without creating a temporary `.env.staging`). If running inside a sandbox that blocks `~/.runtree`, run unsandboxed or pass `--state-dir /tmp/runtree`.
-3. Run `runtree start -e local --json` and confirm `exit 0` (every service ready AND all `verify:` checks passed). Check `services[].note` in output — if a shared DB/Redis was reused from an external PID, its `command` was not executed, so verify that command is valid for clean machines (or test with `--no-reuse`). To verify the full fresh-DB path (`ensure-db` + `migrate` + `seed` + `verify:`), run `runtree run drop-db && runtree restart -e local --json` (full `restart` re-runs all hooks!), or test against a scratch DB with single-quoted `--set` (avoids zsh `?` globbing): `runtree run ensure-db --set 'DATABASE_URL=...'` (and clean up with `runtree run drop-db --set 'DATABASE_URL=...'`).
-4. Inspect `runtree status --routes --json`. On any failure, inspect `runtree logs <service> --plain --grep error`, fix, and re-run `runtree verify --json` or `runtree start -e local --json`.
+### Phase 3 — Validate & Verify Live
+1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets).
+2. Run `runtree start --json` and confirm `exit 0` (every service ready and `verify:` checks passing).
+3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
+4. Verify idempotency by re-running `runtree start --json` (or `runtree restart --json`).
+
+### Phase 4 — Repository Integrity Check
+Run `git status --short` and verify that **only `runtree.yaml`** was added or modified relative to your starting working tree (zero source edits, zero `.gitignore` edits, zero extra files unless explicitly requested by the user).
 
 ### Done Criteria
-- [ ] `runtree doctor --services --json` is healthy (no config errors, env/link warnings, or missing/broken binaries).
-- [ ] `runtree start -e local --json` exits `0` on a fresh per-worktree DB (migrations + seeds + `verify:` smoke checks all pass — not just HTTP 200 on `/api/health`).
-- [ ] Restarting (`runtree restart` or re-running `runtree start`) succeeds cleanly (all `beforeStart` tasks are idempotent).
-- [ ] `worktree:` hooks are configured for parallel worktrees (`copy` for gitignored `.env*`, `postCreate` for fast cache-backed installs without symlinking `node_modules`/`.venv`, and `preRemove`/`postRemove` for per-worktree DB cleanup if applicable).
-- [ ] Everything lives cleanly inside `runtree.yaml` — no extra helper script files or app source/bundler edits unless strictly unavoidable and documented.
-- [ ] `runtree.yaml`, `.agents/skills/runtree/SKILL.md`, and `AGENTS.md` are synced, free of hardcoded secrets or personal host paths, and ready to commit.
+- [ ] `git status --short` confirms ONLY `runtree.yaml` was added/modified (strict zero-source-change).
+- [ ] `runtree doctor --services --json` is healthy (`ok: true`, no config/portability/prerequisite failures).
+- [ ] `runtree start --json` exits `0` with live ports/URLs resolved (`runtree status -w current --compact --json` & `runtree url --json`).
+- [ ] Re-running `runtree start --json` is idempotent, and `worktree:` hydration is configured for parallel worktrees where needed.
+- [ ] Any hardcoded source-code limitations that cannot be expressed in `runtree.yaml` are clearly reported (file:line + impact) without modifying source files.
 "#,
         pm = summary.package_manager,
         mono = summary.is_monorepo,
@@ -420,9 +421,21 @@ pub fn build_onboard_prompt(
         preflight_lines.join("\n")
     };
 
-    let personal_cfg_status = match find_user_config_file() {
-        Some(p) => format!("Found `{}`", p.display()),
-        None => "None yet (optional — create `~/.runtree/config.yaml` for personal DB client / Proxyman prefs)".to_string(),
+    let personal_cfg_status = match (
+        find_user_config_file(),
+        find_project_user_config_file(repo_root),
+    ) {
+        (Some(u), Some(p)) => format!("Global `{}`, per-repo `{}`", u.display(), p.display()),
+        (Some(u), None) => format!("Global `{}`", u.display()),
+        (None, Some(p)) => format!("Per-repo `{}`", p.display()),
+        (None, None) => {
+            let proj_hint = project_user_config_path_hint(repo_root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.runtree/projects/<hash>/config.yaml".into());
+            format!(
+                "None yet (optional — `~/.runtree/config.yaml` for global prefs or `{proj_hint}` for per-repo overrides)"
+            )
+        }
     };
 
     let shared_summary = if shared_svcs.is_empty() {
@@ -436,58 +449,109 @@ pub fn build_onboard_prompt(
         app_svcs.join(", ")
     };
 
+    let uses_docker = config.services.values().any(|s| {
+        let lower = s.command.to_ascii_lowercase();
+        lower.contains("docker") || lower.contains("podman")
+    });
+    let uses_proxy = config.routing.enabled && config.routing.mode == RouteMode::Proxy;
+    let has_env_files = !config.env_files.is_empty()
+        || config.environments.values().any(|e| !e.env_files.is_empty())
+        || config.services.values().any(|s| !s.env_files.is_empty());
+
+    let notes_block = if config.notes.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = config.notes.iter().map(|n| format!("- {n}")).collect();
+        format!("\n### Project Notes\n{}\n", items.join("\n"))
+    };
+
+    let mut prereq_bullets = vec![
+        "   - Missing or broken runtime binaries: tell the user what is missing and ask before installing system-wide tools."
+            .to_string(),
+    ];
+    if !config.prerequisites.is_empty() {
+        prereq_bullets.push(
+            "   - Failing `prerequisites` checks: follow each check's `hint` (e.g. auth login, cert setup, or `/etc/hosts` entry)."
+                .to_string(),
+        );
+    }
+    if uses_docker {
+        prereq_bullets.push(
+            "   - `daemon_stopped` on Docker/Podman services: ask the user to start their container runtime (or note that native processes on the same port are reused automatically)."
+                .to_string(),
+        );
+    }
+    if uses_proxy {
+        prereq_bullets.push(format!(
+            "   - Port conflicts on the built-in proxy port (`{}`) or wildcard `*.localhost` DNS warnings: explain clearly and offer a personal override in `~/.runtree/config.yaml`.",
+            config.routing.effective_port()
+        ));
+    }
+
+    let env_phase = if has_env_files || !missing_templates.is_empty() {
+        "\n### Phase 2 — Initialize Missing Gitignored Env Files\n\
+         1. If any configured `envFiles` are missing and sibling `.env.example` / `.env.sample` templates exist, copy them (or run `runtree wt setup --from-example --json`, which never overwrites existing files).\n\
+         2. Populate local development values as needed and ask the user for any real credentials/secrets (never commit `.env` files).\n"
+    } else {
+        ""
+    };
+
+    let bootstrap_phase = if !config.worktree.post_create.is_empty() {
+        "\n### Phase 3 — Bootstrap Checkout (`runtree wt setup --json`)\n\
+         1. Run `runtree wt setup --json` so `worktree.postCreate` installs dependencies and prepares this checkout.\n\
+         2. If any step fails (e.g. toolchain version mismatch), resolve the local environment issue and re-run `runtree wt setup --json`.\n"
+    } else {
+        ""
+    };
+
     format!(
         r#"You are onboarding this developer's machine to run **`{project}`** locally using its existing **`runtree`** configuration.
 
 > **GOLDEN RULE — DO NOT EDIT COMMITTED CONFIG OR APP SOURCE:**
-> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, bundler configs (`vite.config.*`, `next.config.*`), or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences (Proxyman, preferred DB client like TablePlus/DBeaver/Postico, custom TLD/port) strictly in **`~/.runtree/config.yaml`** (machine-wide) or gitignored **`runtree.local.yaml`** (per-repo).
+> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, bundler configs (`vite.config.*`, `next.config.*`), or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences strictly in **`~/.runtree/config.yaml`** (machine-wide) or **`~/.runtree/projects/<hash>/config.yaml`** (per-repo, no `.gitignore` changes needed).
 
 ### Current Machine & Repo Snapshot
 - Platform: `{platform}` · Worktree: `{wt_slug}` (`isMain={is_main}`)
 - Committed config: `{cfg_display}` · Default env: `{default_env}`
 - Services (`{default_env}`): app `[{app_summary}]` · shared infra `[{shared_summary}]`
 - Bootstrap (`worktree.postCreate`): {post_create_line}
-- Local `.env` status: {env_template_line}
-- Global user config: {personal_cfg_status}
+- Local env files: {env_template_line}
+- Personal user config: {personal_cfg_status}
 - Live service preflight:
 {preflight_block}
-
+{notes_block}
 ### Phase 1 — Verify Prerequisites (`runtree doctor --services --json`)
 1. Run `runtree doctor --services --json` (run unsandboxed if `sandboxRestricted: true`).
-2. Check every prerequisite before booting services:
-   - Missing or broken runtime binaries (`node`, `pnpm`, `uv`, `bun`, `python3`, etc.): tell the user what's missing and ask before installing system-wide tools (e.g. via Homebrew / Volta / `uv`).
-   - `daemon_stopped` on Docker/Podman services: ask the user to start Docker Desktop / OrbStack / Colima (or note that native Postgres/Redis on the same port will be reused automatically!).
-   - Port conflicts on the built-in proxy port (`{proxy_port}`) or Linux `*.localhost` DNS warnings: explain clearly and offer a personal override in `~/.runtree/config.yaml` if needed.
-
-### Phase 2 — Initialize Missing Gitignored `.env` Files
-1. If any `envFiles` are missing and sibling `.env.example` / `.env.sample` templates exist, copy them (or run `runtree wt setup --from-example --json`, which never overwrites existing `.env` files).
-2. Inspect the copied `.env` file(s) for placeholder secrets (e.g. `APP_SECRET`, `JWT_SECRET`, `SESSION_SECRET`) and generate safe random local dev values where appropriate.
-3. Only ask the user for values that require real external accounts/API keys (never commit `.env` files).
-
-### Phase 3 — Bootstrap Checkout (`runtree wt setup --json`)
-1. Run `runtree wt setup --json` (or `runtree wt setup --from-example --json` if Phase 2 hasn't copied `.env` yet) so `worktree.postCreate` installs dependencies and builds workspace packages cleanly on this checkout.
-2. If any install/build step fails (e.g. Node version mismatch or Corepack shim issue), help resolve the local toolchain issue and re-run `runtree wt setup --json`.
-
-### Phase 4 — Start, Verify & Hand Off
-1. Run `runtree start -e {default_env} --json` and confirm `exit 0` (all services ready, migrations/seeds applied, and `verify:` smoke checks passing).
-2. On failure, inspect `runtree logs <service> --plain --grep error` and fix the local environment issue (without altering committed `runtree.yaml`).
-3. Run `runtree status --routes --json` and hand off to the user:
-   - The clickable local URL(s) (e.g. `http://{project}.{tld}:{proxy_port}`) and configured links (`runtree open`).
-   - Quick daily commands: `runtree` (interactive split-pane TUI), `runtree stop`, `runtree open`, and `runtree wt new <branch>` (for parallel worktrees).
-   - Optional personal setup offer: ask if they want to configure `~/.runtree/config.yaml` for a preferred DB client (e.g. `open: {{ schemes: {{ postgresql: DBeaver }} }}`) or intercepting proxy (Proxyman).
+2. Resolve any failing prerequisite before booting services:
+{prereq_bullets}
+{env_phase}{bootstrap_phase}
+### Final Phase — Start, Verify & Hand Off
+1. Run `runtree start -e {default_env} --json` and confirm `exit 0`.
+2. On failure, inspect `runtree logs <service> --plain --grep error` and fix the local machine issue (without altering committed `runtree.yaml` or app source).
+3. Run `runtree status -w current --compact --json` and `runtree url --json`, then hand off to the user:
+   - The live service URLs and quick commands: `runtree` (TUI), `runtree open`, `runtree url <service>`, `runtree stop`, and `runtree wt new <branch>`.
 
 ### Done Criteria
-- [ ] `runtree doctor --services --json` is healthy on this machine.
-- [ ] Missing local `.env` files are initialized (and remain gitignored).
-- [ ] `runtree start -e {default_env} --json` exits `0` and all `verify:` checks pass.
+- [ ] `runtree doctor --services --json` is healthy (`ok: true`) on this machine.
+- [ ] `runtree start -e {default_env} --json` exits `0`.
 - [ ] `git status` is clean — committed `runtree.yaml` and repo files were not modified.
 "#,
         project = config.project,
         cfg_display = config_path.display(),
         wt_slug = worktree.slug,
         is_main = worktree.is_main,
-        proxy_port = config.routing.effective_port(),
-        tld = config.routing.tld,
+        prereq_bullets = prereq_bullets.join("\n"),
+    )
+}
+
+/// Generates dynamic, strictly config-driven operating instructions (`runtree prompt operate`)
+/// so coding agents can learn how to operate a single-file `runtree.yaml` repo with zero
+/// extra `SKILL.md` or `AGENTS.md` files committed.
+pub fn build_operate_prompt(config: &RuntreeConfig, config_path: &Path) -> String {
+    let body = render_operating_instructions(config);
+    format!(
+        "{body}\n\n---\n_Generated dynamically from `{}` by `runtree prompt operate`._\n",
+        config_path.display()
     )
 }
 

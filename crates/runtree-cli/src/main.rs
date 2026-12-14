@@ -28,7 +28,9 @@ use runtree_core::framework::{
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
-use runtree_core::prompt::{build_debug_prompt, build_onboard_prompt, build_setup_prompt};
+use runtree_core::prompt::{
+    build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt,
+};
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
     resolve_deployment, resolve_task_with_overrides,
@@ -93,16 +95,17 @@ Interactive & Inspection:
   attach [SERVICE]       Focus service in TUI or direct raw PTY attach (--raw)
   shell [SERVICE]        Open interactive $SHELL in service dir        [alias: sh]
   open [LINK]            Open configured URL or native app link (interactive picker in TTY)
+  url [TARGET]           Print live resolved URL for a service/link (or list all)
   env [SERVICE]          Inspect resolved environment variables (secrets redacted)
 
 Setup & Worktrees:
-  init                   Interactive setup / teammate onboarding wizard (or AI prompt)
+  init                   Interactive setup / onboarding wizard (writes only runtree.yaml by default)
   wt                     Manage git worktrees: list, setup, new, rm, gc [alias: worktree]
-  doctor                 Verify git, daemon, proxy, portability, Docker, and service binaries
+  doctor                 Verify git, daemon, proxy, portability, prerequisites, and service binaries
 
 System & Agents:
   daemon                 Manage background daemon: status, stop, routes, tls
-  prompt [KIND]          Generate or copy AI coding agent prompts (setup | onboard | debug)
+  prompt [KIND]          Generate or copy AI prompts (setup | onboard | operate | debug)
   docs                   Offline reference (--section NAME) & JSON Schema (--schema)
   completion <SHELL>     Generate shell completions (bash, zsh, fish)
 
@@ -386,9 +389,9 @@ enum Commands {
         action: DaemonCommands,
     },
 
-    /// Generate ready-to-paste AI coding agent prompts (setup, onboard, or debug)
+    /// Generate ready-to-paste AI coding agent prompts (setup, onboard, operate, or debug)
     Prompt {
-        /// Prompt kind: setup | onboard | debug (default: setup)
+        /// Prompt kind: setup | onboard | operate | debug (default: setup)
         #[arg(default_value = "setup")]
         kind: String,
         /// Optional service ID focus for `debug`
@@ -3945,6 +3948,10 @@ async fn handle_prompt_cmd(
                 &loaded.config_path,
             )
         }
+        "operate" | "instructions" => {
+            let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
+            build_operate_prompt(&loaded.config, &loaded.config_path)
+        }
         "debug" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
             let wt = resolve_worktree(ctx, worktree_sel)?;
@@ -4013,7 +4020,9 @@ async fn handle_prompt_cmd(
         other => {
             return Err(RuntreeError::new(
                 "INVALID_PROMPT_KIND",
-                format!("Unknown prompt kind \"{other}\"; expected \"setup\", \"onboard\", or \"debug\""),
+                format!(
+                    "Unknown prompt kind \"{other}\"; expected \"setup\", \"onboard\", \"operate\", or \"debug\""
+                ),
                 ExitCode::InvalidArgs,
             ));
         }

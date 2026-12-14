@@ -1,12 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult};
+use runtree_protocol::{
+    ExitCode, RouteMode, RuntreeConfig, RuntreeError, RuntreeResult, ServiceConfig,
+    ServiceRouteConfig, ServiceScope,
+};
 
 use crate::resolver::get_default_env_name;
+use crate::worktree_state::fnv1a64_hex;
 
 const AGENTS_SECTION_START: &str = "<!-- runtree:start -->";
 const AGENTS_SECTION_END: &str = "<!-- runtree:end -->";
+const FINGERPRINT_PREFIX: &str = "<!-- runtree:fingerprint=";
+const FINGERPRINT_SUFFIX: &str = " -->";
 
 pub fn skill_file_path(repo_root: &Path) -> PathBuf {
     repo_root
@@ -20,9 +26,142 @@ pub fn agents_md_path(repo_root: &Path) -> PathBuf {
     repo_root.join("AGENTS.md")
 }
 
-/// Generates a project-tailored `.agents/skills/runtree/SKILL.md` for coding agents.
-pub fn render_agent_skill(config: &RuntreeConfig) -> String {
+fn effective_service_route_mode(config: &RuntreeConfig, svc: &ServiceConfig) -> Option<RouteMode> {
+    match svc.route.as_ref()? {
+        ServiceRouteConfig::Enabled(false) => None,
+        ServiceRouteConfig::Enabled(true) => {
+            if config.routing.mode == RouteMode::Direct || config.routing.enabled {
+                Some(config.routing.mode)
+            } else {
+                None
+            }
+        }
+        ServiceRouteConfig::Detailed(obj) => {
+            let m = obj.mode.unwrap_or(config.routing.mode);
+            if m == RouteMode::Direct || config.routing.enabled {
+                Some(m)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+struct SkillFeatures {
+    uses_proxy: bool,
+    uses_direct: bool,
+    direct_hosts: Vec<String>,
+    has_shared_or_detect: bool,
+    uses_docker: bool,
+    has_env_files: bool,
+    has_verify: bool,
+    has_tasks: bool,
+    has_prereqs: bool,
+    has_worktree_hooks: bool,
+}
+
+fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
+    let mut uses_proxy = false;
+    let mut uses_direct = false;
+    let mut direct_hosts = std::collections::BTreeSet::new();
+    for svc in config.services.values() {
+        match effective_service_route_mode(config, svc) {
+            Some(RouteMode::Proxy) => uses_proxy = true,
+            Some(RouteMode::Direct) => {
+                uses_direct = true;
+                if let Some(ServiceRouteConfig::Detailed(obj)) = svc.route.as_ref() {
+                    if let Some(ref h) = obj.host {
+                        direct_hosts.insert(h.clone());
+                    } else if let Some(ref gh) = config.routing.host {
+                        direct_hosts.insert(gh.clone());
+                    }
+                } else if let Some(ref gh) = config.routing.host {
+                    direct_hosts.insert(gh.clone());
+                }
+            }
+            None => {}
+        }
+    }
+    let has_shared_or_detect = config
+        .services
+        .values()
+        .any(|s| s.scope == ServiceScope::Shared || s.detect.is_some());
+    let uses_docker = config.services.values().any(|s| {
+        let lower = s.command.to_ascii_lowercase();
+        lower.contains("docker") || lower.contains("podman")
+    });
+    let has_env_files = !config.env_files.is_empty()
+        || config.environments.values().any(|e| !e.env_files.is_empty())
+        || config.services.values().any(|s| !s.env_files.is_empty());
+    let has_verify = !config.verify.is_empty()
+        || config.environments.values().any(|e| !e.verify.is_empty());
+    let has_tasks = !config.tasks.is_empty();
+    let has_prereqs = !config.prerequisites.is_empty();
+    let has_worktree_hooks = !config.worktree.copy.is_empty()
+        || !config.worktree.symlink.is_empty()
+        || !config.worktree.post_create.is_empty()
+        || !config.worktree.pre_remove.is_empty()
+        || !config.worktree.post_remove.is_empty();
+
+    SkillFeatures {
+        uses_proxy,
+        uses_direct,
+        direct_hosts: direct_hosts.into_iter().collect(),
+        has_shared_or_detect,
+        uses_docker,
+        has_env_files,
+        has_verify,
+        has_tasks,
+        has_prereqs,
+        has_worktree_hooks,
+    }
+}
+
+/// Computes a compact deterministic fingerprint over the operator-visible structure of `config`
+/// so `runtree doctor` detects actual config drift in generated agent docs.
+pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
+    let summary = serde_json::json!({
+        "project": config.project,
+        "notes": config.notes,
+        "routing": {
+            "enabled": config.routing.enabled,
+            "mode": config.routing.mode,
+            "host": config.routing.host,
+            "https": config.routing.https,
+            "tld": config.routing.tld,
+            "port": config.routing.effective_port(),
+        },
+        "services": config.services.iter().map(|(id, s)| (id, serde_json::json!({
+            "scope": s.scope,
+            "hasRoute": s.route.is_some(),
+            "hasPorts": s.ports.is_some(),
+            "hasDetect": s.detect.is_some(),
+            "dependsOn": s.depends_on,
+        }))).collect::<std::collections::BTreeMap<_, _>>(),
+        "tasks": config.tasks.keys().collect::<Vec<_>>(),
+        "prerequisites": config.prerequisites.keys().collect::<Vec<_>>(),
+        "verify": config.verify.keys().collect::<Vec<_>>(),
+        "worktree": {
+            "autoHydrate": config.worktree.auto_hydrate,
+            "copy": config.worktree.copy,
+            "postCreate": config.worktree.post_create.iter().map(|h| h.command()).collect::<Vec<_>>(),
+        },
+        "environments": config.environments.iter().map(|(k, e)| (k, serde_json::json!({
+            "default": e.default,
+            "confirm": e.confirm,
+            "services": e.services,
+            "verify": e.verify.keys().collect::<Vec<_>>(),
+        }))).collect::<std::collections::BTreeMap<_, _>>(),
+    });
+    fnv1a64_hex(&summary.to_string())
+}
+
+/// Renders strictly config-driven operating instructions for this repository (reused by both
+/// `runtree prompt operate` and optional `.agents/skills/runtree/SKILL.md`).
+pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     let default_env = get_default_env_name(config);
+    let feat = analyze_config_features(config);
+
     let env_list: Vec<String> = config
         .environments
         .iter()
@@ -51,10 +190,50 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
         })
         .collect();
 
-    let task_list: String = if config.tasks.is_empty() {
-        "No one-shot tasks configured yet (add under `tasks:` in `runtree.yaml`).".to_string()
+    let routing_summary = if feat.uses_proxy && feat.uses_direct {
+        format!(
+            "built-in OS PTY split panes, reverse-proxy routing (`*.{}:{}`), and direct HTTP/HTTPS service ports",
+            config.routing.tld,
+            config.routing.effective_port()
+        )
+    } else if feat.uses_proxy {
+        format!(
+            "built-in OS PTY split panes and a built-in HTTP/WS/TLS reverse proxy (`*.{}:{}`)",
+            config.routing.tld,
+            config.routing.effective_port()
+        )
+    } else if feat.uses_direct {
+        let host_note = if feat.direct_hosts.is_empty() {
+            "dynamic per-worktree HTTP/HTTPS ports".to_string()
+        } else {
+            format!(
+                "direct HTTP/HTTPS on `{}` with dynamic per-worktree ports",
+                feat.direct_hosts.join("`, `")
+            )
+        };
+        format!("built-in OS PTY split panes and {host_note}")
     } else {
-        config
+        "built-in OS PTY split panes and per-worktree port/env orchestration".to_string()
+    };
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(format!(
+        "# `runtree` Workflow for `{project}`\n\nThis repository uses **`runtree`** — a zero-dependency single-binary orchestrator with {routing_summary}.",
+        project = config.project
+    ));
+
+    if !config.notes.is_empty() {
+        let notes_md: Vec<String> = config.notes.iter().map(|n| format!("- {n}")).collect();
+        sections.push(format!("## Project Notes\n\n{}", notes_md.join("\n")));
+    }
+
+    sections.push(format!(
+        "## Configured Environments\n\n{}",
+        env_list.join("\n")
+    ));
+
+    if feat.has_tasks {
+        let task_lines: Vec<String> = config
             .tasks
             .iter()
             .map(|(id, t)| {
@@ -65,17 +244,88 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
                     .unwrap_or_default();
                 format!("- `runtree run {id}`{desc}")
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+            .collect();
+        sections.push(format!("## Configured Tasks\n\n{}", task_lines.join("\n")));
+    }
 
-    let wt_summary = {
+    if feat.has_prereqs {
+        let prereq_lines: Vec<String> = config
+            .prerequisites
+            .iter()
+            .map(|(id, p)| {
+                let desc = p
+                    .description
+                    .as_deref()
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                let hint = p
+                    .hint
+                    .as_deref()
+                    .map(|h| format!(" (fix: `{h}`)"))
+                    .unwrap_or_default();
+                format!("- `{id}`{desc}{hint}")
+            })
+            .collect();
+        sections.push(format!(
+            "## Prerequisites (`runtree doctor --services --json`)\n\n{}",
+            prereq_lines.join("\n")
+        ));
+    }
+
+    // First-Time Machine Onboarding (tailored strictly to this config)
+    let mut onboard_steps = Vec::new();
+    onboard_steps.push(
+        "1. Verify `runtree` is installed (`command -v runtree`; if missing, install via `brew install chandruscm/tap/runtree`)."
+            .to_string(),
+    );
+    let mut doctor_checks = vec!["service executables"];
+    if feat.has_prereqs {
+        doctor_checks.push("configured prerequisites");
+    }
+    if feat.uses_docker {
+        doctor_checks.push("Docker/Podman daemon reachability");
+    }
+    if feat.uses_proxy {
+        doctor_checks.push("reverse-proxy port availability");
+    }
+    if feat.has_env_files {
+        doctor_checks.push("missing env files/templates");
+    }
+    onboard_steps.push(format!(
+        "2. Run `runtree doctor --services --json` to verify {}.",
+        doctor_checks.join(", ")
+    ));
+    let mut next_num = 3;
+    if feat.has_env_files {
+        onboard_steps.push(format!(
+            "{next_num}. If required gitignored env files are missing and `.env.example` / `.env.sample` templates exist, initialize them via `runtree wt setup --from-example --json` (never overwrites existing files)."
+        ));
+        next_num += 1;
+    }
+    if feat.has_worktree_hooks {
+        onboard_steps.push(format!(
+            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start -e {default_env} --json` and inspect live URLs via `runtree status -w current --compact --json`."
+        ));
+        next_num += 1;
+    } else {
+        onboard_steps.push(format!(
+            "{next_num}. Start the stack with `runtree start -e {default_env} --json` and inspect live URLs via `runtree status -w current --compact --json`."
+        ));
+        next_num += 1;
+    }
+    onboard_steps.push(format!(
+        "{next_num}. **Do NOT edit committed `runtree.yaml` for personal preferences** — place machine-wide prefs in **`~/.runtree/config.yaml`** or per-repo overrides in **`~/.runtree/projects/<hash>/config.yaml`** (zero `.gitignore` changes required)."
+    ));
+    sections.push(format!(
+        "## First-Time Machine Onboarding (Fresh Clone)\n\nWhen helping a teammate or new machine run `{}` for the first time after `git clone`:\n{}",
+        config.project,
+        onboard_steps.join("\n")
+    ));
+
+    if feat.has_worktree_hooks {
         let mut parts = Vec::new();
         if !config.worktree.copy.is_empty() {
-            parts.push(format!(
-                "copies `[{}]`",
-                config.worktree.copy.join(", ")
-            ));
+            parts.push(format!("copies `[{}]`", config.worktree.copy.join(", ")));
         }
         if !config.worktree.post_create.is_empty() {
             parts.push(format!(
@@ -83,11 +333,11 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
                 config.worktree.post_create.len()
             ));
         }
-        if parts.is_empty() {
-            "Linked worktrees created by any coding agent or `git worktree add` are isolated automatically by `runtree start` (if `.worktreeinclude` exists, gitignored files are copied automatically).".to_string()
+        let wt_summary = if parts.is_empty() {
+            "Linked worktrees are isolated automatically by `runtree start`.".to_string()
         } else if config.worktree.auto_hydrate {
             format!(
-                "On first `runtree start` in any linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading `.env` files — and on every `runtree start` / full `runtree restart` (including `main`), checks lockfile/config hashes in `<2ms` and re-runs affected `postCreate` hooks after `git pull` / `git merge` (stamped out-of-tree under `~/.runtree/worktrees/`).",
+                "On first `runtree start` in any linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading env files — and checks lockfile/config hashes in `<2ms` on subsequent starts (stamped out-of-tree under `~/.runtree/worktrees/`).",
                 parts.join(" and ")
             )
         } else {
@@ -95,95 +345,133 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
                 "`worktree.autoHydrate` is disabled; run `runtree wt setup --json` in fresh linked worktrees (this {}).",
                 parts.join(" and ")
             )
-        }
-    };
+        };
+        sections.push(format!("## Worktree Hydration\n\n{wt_summary}"));
+    }
 
+    // Standard Agent Commands (strictly config-relevant)
+    let mut cmd_lines = vec![
+        "Global flags accepted everywhere: `-w <worktree>`, `-e <env>`, `--json`.".to_string(),
+        String::new(),
+        "- **Compact live status & URLs:** `runtree status -w current --compact --json` (or `--active --compact --json`)"
+            .to_string(),
+        "- **Print a live service/link URL:** `runtree url <service>` (or `runtree url --json`)"
+            .to_string(),
+        format!(
+            "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`"
+        ),
+        format!(
+            "- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --json` (add `--yes` for `confirm: true` environments)"
+        ),
+        "- **Read service logs (ANSI-stripped, secret-redacted):** `runtree logs <service> -n 200 --plain --grep error`"
+            .to_string(),
+        "- **Restart a service (or full deployment):** `runtree restart [service] --json`".to_string(),
+    ];
+    if feat.has_verify {
+        cmd_lines.push("- **Run post-start smoke verification:** `runtree verify --json`".to_string());
+    }
+    if feat.has_tasks {
+        cmd_lines.push("- **Run one-shot tasks:** `runtree run <task> --json`".to_string());
+    }
+    if feat.has_worktree_hooks || feat.has_env_files {
+        cmd_lines.push(
+            "- **Prepare a worktree without booting servers:** `runtree wt setup --json`".to_string(),
+        );
+    }
+    cmd_lines.push(if feat.has_shared_or_detect {
+        "- **Stop current worktree cleanly:** `runtree stop --json` (shared/external services remain alive)"
+            .to_string()
+    } else {
+        "- **Stop current worktree cleanly:** `runtree stop --json`".to_string()
+    });
+    cmd_lines.push(
+        "- **Clean up orphaned state after external worktree deletion:** `runtree wt gc --json`"
+            .to_string(),
+    );
+    cmd_lines.push("- **Diagnostics & preflight:** `runtree doctor --services --json`".to_string());
+    sections.push(format!(
+        "## Standard Agent Commands (Always Pass `--json`)\n\n{}",
+        cmd_lines.join("\n")
+    ));
+
+    // Key Rules (strictly config-relevant)
+    let mut rules = Vec::new();
+    if feat.has_shared_or_detect {
+        rules.push(
+            "Never manually kill `scope: shared` services or external processes (`origin: \"external\"`)."
+                .to_string(),
+        );
+    }
+    rules.push(
+        "Respect semantic exit codes: `0` ok (including `--dry-run`), `2` invalid config/missing required env, `3` not found/service not running, `4` needs `--yes`, `5` conflict (`DEPLOYMENT_BUSY` / `PORT_IN_USE`), `6` readiness timeout / verify failure, `7` service crashed early (inspect `details.recentLogs`) or task failed."
+            .to_string(),
+    );
+    rules.push(
+        "If a sandboxed terminal returns `SANDBOX_PERMISSION_DENIED` or `SANDBOX_GIT_BLOCKED`, re-run the `runtree` command unsandboxed (or pass `--state-dir /tmp/runtree`)."
+            .to_string(),
+    );
+    rules.push(
+        "Never commit personal host paths, `proxy:`, or personal `open:` settings into `runtree.yaml`; place personal overrides in `~/.runtree/config.yaml` (machine-wide) or `~/.runtree/projects/<hash>/config.yaml` (per-repo, no `.gitignore` edits)."
+            .to_string(),
+    );
+    if feat.uses_proxy {
+        rules.push(
+            "If adding a frontend dev proxy pointing at `$RUNTREE_URL_<SERVICE>`, enable `changeOrigin: true` (or use `{{ services.<api>.internalUrl }}` / `route.paths`) so the built-in proxy does not return `508 Loop Detected`."
+                .to_string(),
+        );
+    }
+    let numbered_rules: Vec<String> = rules
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. {r}", i + 1))
+        .collect();
+    sections.push(format!("## Key Rules\n\n{}", numbered_rules.join("\n")));
+
+    sections.join("\n\n")
+}
+
+/// Generates a project-tailored `.agents/skills/runtree/SKILL.md` for coding agents,
+/// wrapped with `<!-- runtree:start --> ... <!-- runtree:end -->` so custom user notes
+/// outside the markers are preserved across `runtree init --agents-only --force`.
+pub fn render_agent_skill(config: &RuntreeConfig) -> String {
+    let body = render_operating_instructions(config);
+    let fp = compute_skill_fingerprint(config);
     format!(
-        r#"---
-name: runtree
-description: Operate and onboard the `{project}` local stack across git worktrees and environments using the `runtree` CLI. Use whenever setting up a fresh clone, onboarding a new developer machine, starting, stopping, restarting, inspecting logs, running lifecycle tasks, preparing fresh worktrees, or debugging services in this repository.
----
-
-# `runtree` Workflow for `{project}`
-
-This repository uses **`runtree`** — a zero-dependency single-binary orchestrator with built-in OS PTY split panes and a built-in HTTP/WS/TLS reverse proxy (`*.{tld}:{port}`).
-
-## Configured Environments
-
-{envs}
-
-## Configured Tasks
-
-{tasks}
-
-## First-Time Machine Onboarding (Fresh Clone)
-
-When helping a teammate or new machine run `{project}` for the first time after `git clone`:
-1. Verify `runtree` is installed (`command -v runtree`; if missing, install via `brew install chandruscm/tap/runtree`).
-2. Run `runtree doctor --services --json` to check required runtimes, Docker daemon reachability, proxy port availability, and missing `.env` templates.
-3. If gitignored `.env` files are missing (with `.env.example` / `.env.sample` present), initialize them via `runtree wt setup --from-example --json` (never overwrites existing `.env`) and populate any required local dev secrets.
-4. Run `runtree wt setup --json` on `main` to execute `worktree.postCreate` installs/builds, then run `runtree start -e {default_env} --json` and share the live URLs from `runtree status --routes --json`.
-5. **Do NOT edit committed `runtree.yaml` for personal tools or preferences** — place personal intercepting proxy (Proxyman), DB client (`open.schemes` / `open.apps`), or custom TLD overrides in **`~/.runtree/config.yaml`** (machine-wide) or gitignored **`runtree.local.yaml`** (per-repo).
-
-## Worktree Hydration
-
-{wt_summary}
-
-## Standard Agent Commands (Always Pass `--json`)
-
-Global flags accepted everywhere: `-w <worktree>`, `-e <env>`, `--json`.
-
-- **Check status & proxy routes before starting:** `runtree status --routes --json`
-- **Bootstrap a fresh clone (`main`) or prepare a linked worktree without starting servers:** `runtree wt setup [--from-example] --json` (`runtree start` also auto-hydrates unhydrated linked worktrees automatically before loading `.env` files!)
-- **Preview resolved URLs, injected flags & env vars:** `runtree start -e {default_env} --dry-run --compact --json` (add `--allow-missing-env` to preview remote envs without local secrets)
-- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --json` (add `--yes` for `confirm: true` environments)
-- **Read service logs (clean, ANSI-stripped, secret-redacted):** `runtree logs <service> -n 200 --plain --grep error` (or `--json`)
-- **Run post-start smoke verification checks:** `runtree verify --json`
-- **Restart a single service after code edits:** `runtree restart <service> --json`
-- **Run one-shot tasks (migrations/seeds):** `runtree run <task> --json`
-- **Stop current worktree cleanly:** `runtree stop --json` (shared DB/Redis remain alive while other worktrees use them)
-- **Clean up orphaned state after external worktree deletion:** `runtree wt gc --json`
-- **Diagnostics & binary/Docker preflight:** `runtree doctor --services --json`
-
-## Version Control & Personal Preferences
-
-- **Commit to git:** `runtree.yaml` (or `.jsonc`/`.json`), `.agents/skills/runtree/SKILL.md`, and `AGENTS.md` so teammates and coding agents share the same portable stack definition.
-- **Personal machine-wide overrides (never committed):** `~/.runtree/config.yaml` (supports `proxy`, `routing`, and `open` DB-client/browser overrides across all repos).
-- **Per-repo local overrides (gitignored):** `runtree.local.yaml` / `.yml` / `.json` / `.jsonc` (auto-added to `.gitignore` by `runtree init`; overrides `~/.runtree/config.yaml`).
-
-## Key Rules
-
-1. Never manually kill `scope: shared` services or external processes (`origin: "external"`).
-2. Always respect exit codes: `0` ok (including `--dry-run`), `2` invalid config/missing required env, `4` needs `--yes`, `5` conflict (`DEPLOYMENT_BUSY`), `6` readiness timeout / verify failure, `7` service crashed early (inspect `details.recentLogs`) or task failed.
-3. If a sandboxed terminal returns `SANDBOX_PERMISSION_DENIED` or `SANDBOX_GIT_BLOCKED` (because `~/.runtree/daemon.sock`, loopback ports, or `<main>/.git/worktrees` are blocked), re-run the `runtree` command unsandboxed.
-4. Never commit personal paths (`/Users/...`, `/home/...`, `/opt/homebrew/...`), `proxy:`, or personal `open:` settings into `runtree.yaml`.
-5. If adding a frontend dev proxy pointing at `$RUNTREE_URL_<SERVICE>`, always enable `changeOrigin: true` so the built-in proxy does not return `508 Loop Detected`.
-6. After modifying `runtree.yaml` environments, tasks, or `worktree:` hooks, refresh this file with `runtree init --agents-only --force --yes`.
-"#,
+        "---\n\
+         name: runtree\n\
+         description: Operate and onboard the `{project}` local stack across git worktrees and environments using the `runtree` CLI. Use whenever setting up a fresh clone, onboarding a new developer machine, starting, stopping, restarting, inspecting logs, running lifecycle tasks, preparing fresh worktrees, or debugging services in this repository.\n\
+         ---\n\n\
+         {AGENTS_SECTION_START}\n\
+         {FINGERPRINT_PREFIX}{fp}{FINGERPRINT_SUFFIX}\n\
+         {body}\n\
+         {AGENTS_SECTION_END}\n",
         project = config.project,
-        tld = config.routing.tld,
-        port = config.routing.effective_port(),
-        envs = env_list.join("\n"),
-        tasks = task_list,
-        wt_summary = wt_summary,
-        default_env = default_env,
     )
 }
 
 /// Builds the idempotent marker-delimited `AGENTS.md` summary snippet.
 pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     let default_env = get_default_env_name(config);
+    let feat = analyze_config_features(config);
+    let onboard_line = if feat.has_env_files {
+        format!(
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+        )
+    } else {
+        format!(
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start --env {default_env} --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+        )
+    };
     format!(
         "{AGENTS_SECTION_START}\n\
          ## Local Dev Services (`runtree`)\n\n\
-         This repository uses `runtree` (built-in PTY panes + built-in reverse proxy) to run services per git worktree and environment.\n\
-         - First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing `.env` via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --json` (put personal prefs in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`; never edit committed `runtree.yaml`)\n\
-         - Inspect status & live URLs: `runtree status --json`\n\
-         - Prepare a fresh worktree (copy `.env` & install deps without booting servers): `runtree wt setup --json` (`runtree start` auto-hydrates linked worktrees automatically)\n\
+         This repository uses `runtree` to run services per git worktree and environment.\n\
+         {onboard_line}\n\
+         - Inspect compact status & live URLs: `runtree status -w current --compact --json` or `runtree url <service>`\n\
          - Start current worktree: `runtree start --env {default_env} --json`\n\
-         - Read service logs: `runtree logs <service> -n 120 --json`\n\
+         - Read service logs: `runtree logs <service> -n 120 --plain`\n\
          - Stop current worktree: `runtree stop --env {default_env} --json`\n\
-         - Full skill instructions: `.agents/skills/runtree/SKILL.md` (commit `runtree.yaml`, `AGENTS.md`, and `SKILL.md`; keep `runtree.local.*` gitignored)\n\
+         - Full operating guide: `.agents/skills/runtree/SKILL.md` (or run `runtree prompt operate`)\n\
          {AGENTS_SECTION_END}"
     )
 }
@@ -307,7 +595,31 @@ pub fn write_agent_docs(repo_root: &Path, config: &RuntreeConfig) -> RuntreeResu
     } else {
         None
     };
-    let skill_after = render_agent_skill(config);
+    let fresh_skill = render_agent_skill(config);
+    let skill_after = match skill_before.as_deref() {
+        Some(existing) => {
+            if let (Some(ex_start), Some(ex_end), Some(fr_start), Some(fr_end)) = (
+                existing.find(AGENTS_SECTION_START),
+                existing.find(AGENTS_SECTION_END),
+                fresh_skill.find(AGENTS_SECTION_START),
+                fresh_skill.find(AGENTS_SECTION_END),
+            ) {
+                if ex_end > ex_start && fr_end > fr_start {
+                    format!(
+                        "{}{}{}",
+                        &existing[..ex_start],
+                        &fresh_skill[fr_start..fr_end + AGENTS_SECTION_END.len()],
+                        &existing[ex_end + AGENTS_SECTION_END.len()..]
+                    )
+                } else {
+                    fresh_skill
+                }
+            } else {
+                fresh_skill
+            }
+        }
+        None => fresh_skill,
+    };
     let skill_diff = compute_file_diff(&skill_path, skill_before.as_deref(), &skill_after);
     let updated_skill = skill_diff.status != "unchanged";
     if updated_skill {
@@ -422,7 +734,17 @@ pub fn check_skill_sync(repo_root: &Path, config: &RuntreeConfig) -> SkillSyncSt
             missing.push(env_name.clone());
         }
     }
-    let in_sync = missing.is_empty() && content.contains(&config.project);
+    let fingerprint_matches = if let Some(start) = content.find(FINGERPRINT_PREFIX) {
+        let rest = &content[start + FINGERPRINT_PREFIX.len()..];
+        let existing_fp = rest
+            .split_once(FINGERPRINT_SUFFIX)
+            .map(|(fp, _)| fp.trim())
+            .unwrap_or("");
+        existing_fp == compute_skill_fingerprint(config)
+    } else {
+        true
+    };
+    let in_sync = missing.is_empty() && content.contains(&config.project) && fingerprint_matches;
     SkillSyncStatus {
         exists: true,
         path: path_str,

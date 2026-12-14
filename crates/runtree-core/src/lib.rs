@@ -1211,21 +1211,20 @@ environments:
         );
         assert!(setup.contains("Detected `Procfile`"), "setup={setup}");
 
-        // Critical setup guardrails & properly rendered template syntax (no doubled braces leaked)
+        // Strict zero-source-change contract, stack-agnostic guidance, & properly rendered template syntax
         for expected in [
-            "NODE_ENV=development",
+            "ZERO-SOURCE-CHANGE CONTRACT (STRICT)",
+            "The **only** repository file you may create or modify is **`runtree.yaml`**",
+            "Never silently modify application code to make verification pass",
+            "Phase 4 — Repository Integrity Check",
+            "git status --short",
+            "mode: direct",
+            "envJson:",
+            "envJsonPatch:",
+            "prerequisites:",
             "idempotent",
-            "NEVER to the `scope: shared` DB service",
-            "APP_URL",
-            "CORS_ORIGIN",
-            "redis://127.0.0.1:6379/{{ worktree.slot % 16 }}",
-            "pg_isready",
             "Single-File Principle",
-            "shell: node --input-type=module",
-            "beforeStart: []",
-            "$${VAR}",
             "interpolate: false",
-            "query: { statusColor: \"{{ env.color }}\" }",
             "verify:",
             "### Done Criteria",
         ] {
@@ -2149,7 +2148,7 @@ environments:
             "expected lockfile hint in setup prompt"
         );
         assert!(setup_prompt.contains("backend/.env"));
-        assert!(setup_prompt.contains("runtree wt setup"));
+        assert!(setup_prompt.contains("worktree.postCreate"));
     }
 
     #[test]
@@ -3085,5 +3084,95 @@ environments:
         assert_eq!(svc.allocated_ports.get("https"), Some(&4342));
         assert_eq!(svc.links[0].url, "https://local.example.io:4342/app");
         assert!(!resolver::contains_unallocated_port(&svc.links[0].url));
+    }
+
+    #[test]
+    fn manifest_discovery_and_config_driven_skill_preserve_custom_sections() {
+        use runtree_protocol::RuntreeConfig;
+
+        let dir = TempDir::new().unwrap();
+        // No root package.json; non-conventional dirs `webapp/`, `functions/`, `backend/`, plus non-runnable `shared_stuff_orig/`
+        for (name, pkg) in [
+            ("webapp", r#"{"name":"webapp","scripts":{"dev":"vite"}}"#),
+            ("functions", r#"{"name":"functions","scripts":{"start":"node index.js"}}"#),
+            ("backend", r#"{"name":"backend","scripts":{"start":"node server.js"}}"#),
+            ("shared_stuff_orig", r#"{"name":"shared-lib","scripts":{"test":"jest"}}"#),
+        ] {
+            let sub = dir.path().join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("package.json"), pkg).unwrap();
+        }
+
+        let (starter, _summary) = scaffolder::detect_starter_config(dir.path(), "condens");
+        assert!(starter.services.contains_key("webapp"));
+        assert!(starter.services.contains_key("functions"));
+        assert!(starter.services.contains_key("backend"));
+        assert!(
+            !starter.services.contains_key("shared_stuff_orig"),
+            "library dir without dev/start script must not be scaffolded as service"
+        );
+
+        // Config-driven skill omits Docker/proxy boilerplate on a direct-mode non-Docker config
+        let direct_yaml = r#"
+version: 1
+project: condens
+notes:
+  - "Authenticate with AWS SSO before starting."
+routing:
+  mode: direct
+  https: true
+  host: local.condens.io
+prerequisites:
+  cert:
+    file: "local_certificates/local.condens.io.pem"
+    hint: "Install trusted local cert"
+services:
+  webapp:
+    dir: webapp
+    command: "npm run dev"
+    route:
+      path: /app
+environments:
+  staging:
+    default: true
+    services: [webapp]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(direct_yaml).unwrap();
+        let skill_md = skill::render_agent_skill(&cfg);
+        assert!(skill_md.contains("direct HTTP/HTTPS on `local.condens.io`"));
+        assert!(skill_md.contains("Authenticate with AWS SSO before starting."));
+        assert!(skill_md.contains("runtree url"));
+        assert!(!skill_md.contains("Docker Desktop"), "should omit Docker boilerplate");
+        assert!(!skill_md.contains("*.localhost"), "should omit proxy *.localhost boilerplate");
+
+        // Writing SKILL.md preserves custom user content outside generated markers & detects fingerprint drift
+        let first = skill::write_agent_docs(dir.path(), &cfg).unwrap();
+        assert!(first.updated_skill);
+        let skill_path = dir.path().join(".agents/skills/runtree/SKILL.md");
+        let existing = fs::read_to_string(&skill_path).unwrap();
+        let customized = format!("{existing}\n## Team Custom Section\nKeep this custom note!\n");
+        fs::write(&skill_path, &customized).unwrap();
+
+        assert!(skill::check_skill_sync(dir.path(), &cfg).in_sync);
+
+        let mut updated_cfg = cfg.clone();
+        updated_cfg.notes.push("Use Node.js 24.".into());
+        assert!(
+            !skill::check_skill_sync(dir.path(), &updated_cfg).in_sync,
+            "fingerprint change must trigger sync warning"
+        );
+        let second = skill::write_agent_docs(dir.path(), &updated_cfg).unwrap();
+        assert!(second.updated_skill);
+        let after = fs::read_to_string(&skill_path).unwrap();
+        assert!(after.contains("Use Node.js 24."));
+        assert!(
+            after.contains("Keep this custom note!"),
+            "updating generated SKILL.md must preserve user text outside markers"
+        );
+
+        let operate = prompt::build_operate_prompt(&updated_cfg, &dir.path().join("runtree.yaml"));
+        assert!(operate.contains("Authenticate with AWS SSO before starting."));
+        assert!(operate.contains("runtree status -w current --compact --json"));
+        assert!(operate.contains("runtree url <service>"));
     }
 }

@@ -962,6 +962,9 @@ pub struct RuntreeConfig {
     pub version: u32,
     /// Short project slug used in routed hostnames and deployment identifiers.
     pub project: String,
+    /// Optional project-specific onboarding/operating notes surfaced by `runtree prompt operate`, `runtree prompt onboard`, and optional `SKILL.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Global routing settings (built-in reverse proxy or direct HTTP/HTTPS).
     #[serde(default)]
     pub routing: RoutingGlobalConfig,

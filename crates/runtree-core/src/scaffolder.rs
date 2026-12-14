@@ -1,7 +1,7 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use runtree_protocol::{
     DetectRuleConfig, EnvFileEntry, EnvironmentConfig, LinkTarget, LinkTargetObject,
@@ -121,8 +121,95 @@ fn detect_compose_infra(root: &Path) -> (bool, bool, bool) {
     (false, false, false)
 }
 
-/// Inspects a repository (monorepo workspaces, `apps/*`, `services/*`, Python/FastAPI,
-/// `docker-compose.yml`) to generate a realistic starter `RuntreeConfig`.
+const MANIFEST_FILENAMES: &[&str] = &[
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "Cargo.toml",
+    "go.mod",
+    "Gemfile",
+    "mix.exs",
+    "composer.json",
+];
+
+const IGNORED_TOP_LEVEL_DIRS: &[&str] = &[
+    "apps",
+    "services",
+    "packages",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "docs",
+    "scripts",
+    "test",
+    "tests",
+    "__tests__",
+    "fixtures",
+    "examples",
+    "coverage",
+    "tmp",
+];
+
+fn dir_has_project_manifest(dir: &Path) -> bool {
+    MANIFEST_FILENAMES.iter().any(|m| dir.join(m).is_file())
+}
+
+/// Discovers candidate service/package directories under `repo_root` by scanning monorepo
+/// containers (`apps/*`, `services/*`) and any non-hidden first-level directory containing
+/// a recognized project manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, etc.),
+/// avoiding hardcoded directory-name assumptions.
+pub fn discover_candidate_dirs(repo_root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut candidate_dirs: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut seen_rel: BTreeSet<String> = BTreeSet::new();
+
+    for container in ["apps", "services"] {
+        let dir = repo_root.join(container);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut subdirs: Vec<_> = entries
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_dir())
+                .collect();
+            subdirs.sort_by_key(|e| e.file_name());
+            for entry in subdirs {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let rel_dir = format!("{container}/{name}");
+                if seen_rel.insert(rel_dir.clone()) {
+                    candidate_dirs.push((name, rel_dir, entry.path()));
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        let mut top_subdirs: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .collect();
+        top_subdirs.sort_by_key(|e| e.file_name());
+        for entry in top_subdirs {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with('.') || IGNORED_TOP_LEVEL_DIRS.contains(&lower.as_str()) {
+                continue;
+            }
+            let sub_path = entry.path();
+            if dir_has_project_manifest(&sub_path) && seen_rel.insert(name.clone()) {
+                candidate_dirs.push((name.clone(), name, sub_path));
+            }
+        }
+    }
+
+    candidate_dirs
+}
+
+/// Inspects a repository (monorepo workspaces, `apps/*`, `services/*`, and top-level manifest
+/// directories) to generate a starter `RuntreeConfig`.
 pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeConfig, DetectedStackSummary) {
     let project = slugify(project_name);
     let pm = detect_package_manager(repo_root);
@@ -258,35 +345,10 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
         );
     }
 
-    // Scan monorepo subdirs (`apps/*`, `services/*`) AND common top-level service folders
+    // Scan monorepo subdirs (`apps/*`, `services/*`) AND first-level directories with manifests
     let mut frontend_assigned_root = false;
     let mut detected_service_dirs: Vec<String> = Vec::new();
-    let mut candidate_dirs: Vec<(String, String, std::path::PathBuf)> = Vec::new();
-
-    for container in ["apps", "services"] {
-        let dir = repo_root.join(container);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            let mut subdirs: Vec<_> = entries
-                .filter_map(Result::ok)
-                .filter(|e| e.path().is_dir())
-                .collect();
-            subdirs.sort_by_key(|e| e.file_name());
-            for entry in subdirs {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let rel_dir = format!("{container}/{name}");
-                candidate_dirs.push((name, rel_dir, entry.path()));
-            }
-        }
-    }
-
-    for top_dir in [
-        "frontend", "backend", "web", "api", "client", "server", "worker", "app",
-    ] {
-        let p = repo_root.join(top_dir);
-        if p.is_dir() {
-            candidate_dirs.push((top_dir.to_string(), top_dir.to_string(), p));
-        }
-    }
+    let candidate_dirs = discover_candidate_dirs(repo_root);
 
     for (name, rel_dir, sub_path) in candidate_dirs {
         let slug_id = slugify(&name);
@@ -533,6 +595,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
     let config = RuntreeConfig {
         version: 1,
         project: project.clone(),
+        notes: vec![],
         routing: RoutingGlobalConfig::default(),
         proxy: None,
         open: None,
