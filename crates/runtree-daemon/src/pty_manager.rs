@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use runtree_core::cloud::default_interactive_shell;
-use runtree_core::framework::{LaunchCommand, build_launch_command};
+use runtree_core::framework::{LaunchCommand, build_launch_command, build_launch_command_with_host};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
     CreateSplitRequest, ExitCode, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy, RouteInfo,
-    RpcPushEvent, RuntreeError, RuntreeResult, StartServiceRequest, StartServiceResponse,
-    StopServiceRequest, StopSignal,
+    RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, StartServiceRequest,
+    StartServiceResponse, StopServiceRequest, StopSignal,
 };
 
 use crate::proxy::ProxyManager;
@@ -316,8 +316,87 @@ impl PtyManager {
         self.panes.lock().expect("panes map lock").len()
     }
 
+    /// Checks whether a fixed port (`route.appPort`) is already held by another active runtree pane
+    /// or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`) conflict error.
+    fn check_fixed_port_available(
+        &self,
+        service_id: &str,
+        fixed_port: u16,
+    ) -> RuntreeResult<()> {
+        let conflicting_pane: Option<PaneInfo> = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.values().find_map(|p| {
+                let g = p.lock().ok()?;
+                if !g.info.running {
+                    return None;
+                }
+                let owns_port = g.info.route_port == Some(fixed_port)
+                    || g.info.allocated_ports.values().any(|&pt| pt == fixed_port);
+                if owns_port {
+                    Some(g.info.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(other) = conflicting_pane {
+            return Err(RuntreeError::new(
+                "PORT_IN_USE",
+                format!(
+                    "Fixed port {fixed_port} for service \"{service_id}\" is already in use by worktree \"{}\" service \"{}\" ({})",
+                    other.worktree_slug, other.service_id, other.env_name
+                ),
+                ExitCode::Conflict,
+            )
+            .with_detail("port", serde_json::json!(fixed_port))
+            .with_detail("service", serde_json::json!(service_id))
+            .with_detail("conflictWorktree", serde_json::json!(other.worktree_slug))
+            .with_detail("conflictService", serde_json::json!(other.service_id))
+            .with_detail("conflictEnv", serde_json::json!(other.env_name))
+            .with_hint(format!(
+                "Stop the conflicting stack (`runtree stop -w {} -e {}`) or omit `route.appPort` to auto-allocate distinct ports per worktree.",
+                other.worktree_slug, other.env_name
+            )));
+        }
+
+        if let Err(err) = std::net::TcpListener::bind(("127.0.0.1", fixed_port)) {
+            if err.kind() == std::io::ErrorKind::AddrInUse {
+                let snap = SystemProcessSnapshot::capture();
+                let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
+                let (owner_desc, ext_pid) = match ext {
+                    Some(l) => {
+                        let cmd = snap
+                            .processes
+                            .get(&l.pid)
+                            .map(|p| p.command.as_str())
+                            .unwrap_or(l.process_name.as_str());
+                        (format!("PID {} ({cmd})", l.pid), Some(l.pid))
+                    }
+                    None => ("another local process".to_string(), None),
+                };
+                let mut rerr = RuntreeError::new(
+                    "PORT_IN_USE",
+                    format!(
+                        "Fixed port {fixed_port} for service \"{service_id}\" is already in use by {owner_desc}"
+                    ),
+                    ExitCode::Conflict,
+                )
+                .with_detail("port", serde_json::json!(fixed_port))
+                .with_detail("service", serde_json::json!(service_id))
+                .with_hint(
+                    "Stop the conflicting process or omit `route.appPort` so runtree auto-allocates a free port.",
+                );
+                if let Some(pid) = ext_pid {
+                    rerr = rerr.with_detail("conflictPid", serde_json::json!(pid));
+                }
+                return Err(rerr);
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
-    /// and registers its built-in reverse-proxy route if configured.
+    /// and registers its built-in reverse-proxy route (for `mode: proxy`) or direct port tracking (for `mode: direct`).
     pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
         // Stop any existing panes for this (deployment_id, service_id) first so restarts are clean
         let existing_ids: Vec<String> = {
@@ -337,22 +416,29 @@ impl PtyManager {
             let _ = self.stop_and_remove_pane(&pid, false).await;
         }
 
-        // Allocate dynamic port & ensure built-in reverse proxy is listening if service is routed
+        // Allocate dynamic port & ensure built-in reverse proxy is listening ONLY when `mode: proxy`
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
+        let mut effective_bind_host: Option<String> = Some("127.0.0.1".to_string());
 
         if let Some(ref route_spec) = req.route {
-            self.proxy
-                .ensure_listening(&runtree_protocol::EnsureProxyRequest {
-                    https: route_spec.https,
-                    port: route_spec.proxy_port,
-                    bind: route_spec.proxy_bind.clone(),
-                    tld: route_spec.proxy_tld.clone(),
-                    cert_path: route_spec.cert_path.clone(),
-                    key_path: route_spec.key_path.clone(),
-                })
-                .await?;
+            if let Some(fixed_port) = route_spec.app_port {
+                self.check_fixed_port_available(&req.service_id, fixed_port)?;
+            }
+
+            if route_spec.mode == RouteMode::Proxy {
+                self.proxy
+                    .ensure_listening(&runtree_protocol::EnsureProxyRequest {
+                        https: route_spec.https,
+                        port: route_spec.proxy_port,
+                        bind: route_spec.proxy_bind.clone(),
+                        tld: route_spec.proxy_tld.clone(),
+                        cert_path: route_spec.cert_path.clone(),
+                        key_path: route_spec.key_path.clone(),
+                    })
+                    .await?;
+            }
 
             let target_port = match route_spec.app_port.or(route_spec.allocated_port) {
                 Some(fixed) => fixed,
@@ -361,9 +447,29 @@ impl PtyManager {
             allocated_port = Some(target_port);
 
             let port_var = route_spec.port_var.as_deref().unwrap_or("PORT");
-            let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
             svc_env.insert(port_var.to_string(), target_port.to_string());
-            svc_env.insert(host_var.to_string(), "127.0.0.1".to_string());
+
+            match route_spec.mode {
+                RouteMode::Proxy => {
+                    let bh = route_spec
+                        .bind_host
+                        .clone()
+                        .unwrap_or_else(|| "127.0.0.1".to_string());
+                    let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
+                    svc_env.insert(host_var.to_string(), bh.clone());
+                    effective_bind_host = Some(bh);
+                }
+                RouteMode::Direct => {
+                    // In direct mode, preserve existing app/Vite `server.host` unless `bindHost` or `hostVar` is explicitly configured.
+                    effective_bind_host = route_spec.bind_host.clone();
+                    if let Some(ref bh) = route_spec.bind_host {
+                        let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
+                        svc_env.insert(host_var.to_string(), bh.clone());
+                    } else if let Some(ref hv) = route_spec.host_var {
+                        svc_env.insert(hv.clone(), route_spec.hostname.clone());
+                    }
+                }
+            }
         }
 
         let splits = if req.splits.is_empty() {
@@ -399,11 +505,11 @@ impl PtyManager {
             let launch = if is_runner {
                 let raw_cmd = split.command.as_deref().unwrap_or(&req.command);
                 let inject = req.route.as_ref().map(|r| r.inject_flags).unwrap_or(false);
-                build_launch_command(
+                build_launch_command_with_host(
                     raw_cmd,
                     Some(std::path::Path::new(&split.cwd)),
                     allocated_port,
-                    "127.0.0.1",
+                    effective_bind_host.as_deref(),
                     inject,
                 )
             } else if let Some(ref custom_cmd) = split.command {
@@ -443,6 +549,7 @@ impl PtyManager {
                 req.stop_timeout_ms,
                 if is_runner { req.restart } else { RestartPolicy::Never },
                 if is_runner { req.max_restarts } else { 0 },
+                if is_runner { allocated_port } else { None },
                 if is_runner { req.allocated_ports.clone() } else { BTreeMap::new() },
                 cols,
                 rows,
@@ -456,8 +563,12 @@ impl PtyManager {
             spawned_panes.push(pane_info);
         }
 
+        // Track direct-route & named TCP ports so concurrent worktrees never collide before bind()
+        let mut tracked_ports: Vec<u16> = req.allocated_ports.values().copied().collect();
         if let (Some(route_spec), Some(target_port)) = (&req.route, allocated_port) {
-            if route_spec.paths.is_empty() {
+            if route_spec.mode == RouteMode::Direct {
+                tracked_ports.push(target_port);
+            } else if route_spec.paths.is_empty() {
                 let route = RouteInfo {
                     hostname: route_spec.hostname.clone(),
                     path_prefix: None,
@@ -501,7 +612,12 @@ impl PtyManager {
                     }
                 }
             }
-            let _ = self.events_tx.send(RpcPushEvent::RoutesChanged);
+            if route_spec.mode == RouteMode::Proxy {
+                let _ = self.events_tx.send(RpcPushEvent::RoutesChanged);
+            }
+        }
+        if !tracked_ports.is_empty() && !runner_pane_id.is_empty() {
+            self.proxy.register_direct_ports(&runner_pane_id, tracked_ports);
         }
 
         Ok(StartServiceResponse {
@@ -552,6 +668,7 @@ impl PtyManager {
             3_000,
             RestartPolicy::Never,
             0,
+            None,
             BTreeMap::new(),
             req.cols.max(40),
             req.rows.max(12),
@@ -581,6 +698,7 @@ impl PtyManager {
         stop_timeout_ms: u64,
         restart_policy: RestartPolicy,
         max_restarts: u32,
+        route_port: Option<u16>,
         allocated_ports: BTreeMap<String, u16>,
         cols: u16,
         rows: u16,
@@ -619,6 +737,7 @@ impl PtyManager {
             cols,
             rows,
             size_pct,
+            route_port,
             allocated_ports,
         };
 

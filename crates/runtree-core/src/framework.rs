@@ -543,7 +543,7 @@ fn has_flag(tokens: &[String], flags: &[&str]) -> bool {
 fn compute_framework_flags(
     tool: &str,
     port_str: &str,
-    bind_host: &str,
+    bind_host: Option<&str>,
     outer_tokens: &[String],
     inner_tokens: Option<&[String]>,
 ) -> Vec<String> {
@@ -564,9 +564,11 @@ fn compute_framework_flags(
             if !flag_present(&["--strictPort"]) {
                 added.push("--strictPort".into());
             }
-            if !host_already_set {
-                added.push("--host".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !host_already_set {
+                    added.push("--host".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "next" => {
@@ -574,9 +576,11 @@ fn compute_framework_flags(
                 added.push("-p".into());
                 added.push(port_str.to_string());
             }
-            if !host_already_set {
-                added.push("-H".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !host_already_set {
+                    added.push("-H".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "expo" => {
@@ -590,9 +594,11 @@ fn compute_framework_flags(
                 added.push("--port".into());
                 added.push(port_str.to_string());
             }
-            if !flag_present(&["--ip", "--host"]) {
-                added.push("--ip".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !flag_present(&["--ip", "--host"]) {
+                    added.push("--ip".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "rails" => {
@@ -600,15 +606,20 @@ fn compute_framework_flags(
                 added.push("-p".into());
                 added.push(port_str.to_string());
             }
-            if !flag_present(&["-b", "--binding"]) {
-                added.push("-b".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !flag_present(&["-b", "--binding"]) {
+                    added.push("-b".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "gunicorn" => {
             if !flag_present(&["-b", "--bind"]) {
                 added.push("-b".into());
-                added.push(format!("{bind_host}:{port_str}"));
+                match bind_host {
+                    Some(h) => added.push(format!("{h}:{port_str}")),
+                    None => added.push(format!(":{port_str}")),
+                }
             }
         }
         "django" => {
@@ -625,7 +636,10 @@ fn compute_framework_flags(
             let already_has_addr = has_addr_arg(outer_tokens)
                 || inner_tokens.map(has_addr_arg).unwrap_or(false);
             if !already_has_addr {
-                added.push(format!("{bind_host}:{port_str}"));
+                match bind_host {
+                    Some(h) => added.push(format!("{h}:{port_str}")),
+                    None => added.push(port_str.to_string()),
+                }
             }
         }
         "storybook" => {
@@ -633,9 +647,11 @@ fn compute_framework_flags(
                 added.push("-p".into());
                 added.push(port_str.to_string());
             }
-            if !host_already_set {
-                added.push("--host".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !host_already_set {
+                    added.push("--host".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "hugo" => {
@@ -643,17 +659,21 @@ fn compute_framework_flags(
                 added.push("--port".into());
                 added.push(port_str.to_string());
             }
-            if !flag_present(&["--bind"]) {
-                added.push("--bind".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !flag_present(&["--bind"]) {
+                    added.push("--bind".into());
+                    added.push(h.to_string());
+                }
             }
         }
         "artisan" => {
             if !port_already_set {
                 added.push(format!("--port={port_str}"));
             }
-            if !host_already_set {
-                added.push(format!("--host={bind_host}"));
+            if let Some(h) = bind_host {
+                if !host_already_set {
+                    added.push(format!("--host={h}"));
+                }
             }
         }
         "eleventy" => {
@@ -667,9 +687,11 @@ fn compute_framework_flags(
                 added.push("--port".into());
                 added.push(port_str.to_string());
             }
-            if !host_already_set {
-                added.push("--host".into());
-                added.push(bind_host.to_string());
+            if let Some(h) = bind_host {
+                if !host_already_set {
+                    added.push("--host".into());
+                    added.push(h.to_string());
+                }
             }
         }
         _ => {}
@@ -703,12 +725,13 @@ pub struct LaunchPlan {
 }
 
 /// Prepares the final launch command for a service, optionally inspecting `<cwd>/package.json`
-/// scripts and injecting `--port`/`--host` CLI flags for well-known dev frameworks when not already present.
-pub fn build_launch_plan(
+/// scripts and injecting `--port` (and optional `--host` when `bind_host` is `Some`) CLI flags
+/// for well-known dev frameworks when not already present.
+pub fn build_launch_plan_with_host(
     command: &str,
     cwd: Option<&Path>,
     allocated_port: Option<&str>,
-    bind_host: &str,
+    bind_host: Option<&str>,
     inject_flags: bool,
 ) -> LaunchPlan {
     if needs_shell_wrapper(command) {
@@ -785,7 +808,30 @@ pub fn build_launch_plan(
     }
 }
 
-/// Convenience wrapper for runtime launches where the allocated port is a concrete `u16`.
+/// Convenience wrapper for proxy-mode callers passing an explicit `bind_host`.
+pub fn build_launch_plan(
+    command: &str,
+    cwd: Option<&Path>,
+    allocated_port: Option<&str>,
+    bind_host: &str,
+    inject_flags: bool,
+) -> LaunchPlan {
+    build_launch_plan_with_host(command, cwd, allocated_port, Some(bind_host), inject_flags)
+}
+
+/// Runtime launch wrapper accepting optional `bind_host` (`None` in `route.mode: direct` injects port flags only).
+pub fn build_launch_command_with_host(
+    command: &str,
+    cwd: Option<&Path>,
+    allocated_port: Option<u16>,
+    bind_host: Option<&str>,
+    inject_flags: bool,
+) -> LaunchCommand {
+    let port_str = allocated_port.map(|p| p.to_string());
+    build_launch_plan_with_host(command, cwd, port_str.as_deref(), bind_host, inject_flags).launch
+}
+
+/// Convenience wrapper for runtime launches where `bind_host` is always set.
 pub fn build_launch_command(
     command: &str,
     cwd: Option<&Path>,
@@ -793,8 +839,7 @@ pub fn build_launch_command(
     bind_host: &str,
     inject_flags: bool,
 ) -> LaunchCommand {
-    let port_str = allocated_port.map(|p| p.to_string());
-    build_launch_plan(command, cwd, port_str.as_deref(), bind_host, inject_flags).launch
+    build_launch_command_with_host(command, cwd, allocated_port, Some(bind_host), inject_flags)
 }
 
 /// Computes the dry-run preview of `effectiveCommand`, `frameworkDetected`, and `injectedFlags`
@@ -804,17 +849,23 @@ pub fn preview_dry_run_command(
     cwd: &Path,
     route: Option<&ResolvedRouteSpec>,
 ) -> (String, Option<String>, Vec<String>) {
-    let (port_placeholder, inject) = match route {
+    let (port_placeholder, bind_host, inject) = match route {
         Some(r) => {
             let p = r
                 .app_port
                 .map(|ap| ap.to_string())
                 .unwrap_or_else(|| "<allocated-port>".to_string());
-            (Some(p), r.inject_flags && r.app_port.is_none())
+            (Some(p), r.bind_host.as_deref(), r.inject_flags && r.app_port.is_none())
         }
-        None => (None, false),
+        None => (None, None, false),
     };
-    let plan = build_launch_plan(command, Some(cwd), port_placeholder.as_deref(), "127.0.0.1", inject);
+    let plan = build_launch_plan_with_host(
+        command,
+        Some(cwd),
+        port_placeholder.as_deref(),
+        bind_host,
+        inject,
+    );
     (
         plan.launch.display_string(),
         plan.framework,

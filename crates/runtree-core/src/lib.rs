@@ -2702,4 +2702,152 @@ environments:
         let bundle_inputs = worktrees::infer_post_create_inputs("bundle install");
         assert!(bundle_inputs.contains(&"Gemfile.lock".to_string()));
     }
+
+    #[test]
+    fn direct_mode_routing_origins_flag_injection_and_no_local_ca() {
+        use runtree_protocol::{RouteMode, RuntreeConfig};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new().unwrap();
+        let yaml = r#"
+version: 1
+project: condens
+routing:
+  mode: direct
+  https: true
+  host: local.condens.io
+services:
+  backend:
+    command: "npm start"
+    route:
+      portVar: PORT
+  webapp:
+    command: "vite"
+    dependsOn: [backend]
+    route:
+      path: /app
+    env:
+      SELF_ORIGIN: "{{ origin }}"
+      SELF_WS: "{{ wsOrigin }}"
+      SELF_URL: "{{ url }}"
+      BACKEND_ORIGIN: "{{ services.backend.origin }}"
+      BACKEND_WS: "{{ services.backend.wsOrigin }}"
+      BACKEND_INTERNAL: "{{ services.backend.internalUrl }}"
+environments:
+  staging:
+    default: true
+    services: [backend, webapp]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some("develop".into()),
+            slug: "develop".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut live = BTreeMap::new();
+        live.insert("backend".into(), 4340);
+        live.insert("webapp".into(), 4342);
+        let opts = resolver::ResolveOptions {
+            allocated_ports: live,
+            ..Default::default()
+        };
+        let dep = resolver::resolve_deployment(&cfg, &wt, "staging", &wt.path, &opts).unwrap();
+        let web = dep.services.iter().find(|s| s.id == "webapp").unwrap();
+        let route = web.route.as_ref().unwrap();
+        assert_eq!(route.mode, RouteMode::Direct);
+        assert!(route.https);
+        assert_eq!(route.hostname, "local.condens.io");
+        assert_eq!(route.bind_host, None);
+        assert_eq!(route.origin, "https://local.condens.io:4342");
+        assert_eq!(route.ws_origin, "wss://local.condens.io:4342");
+        assert_eq!(route.url, "https://local.condens.io:4342/app");
+        assert_eq!(web.env.get("SELF_ORIGIN").unwrap(), "https://local.condens.io:4342");
+        assert_eq!(web.env.get("SELF_WS").unwrap(), "wss://local.condens.io:4342");
+        assert_eq!(web.env.get("SELF_URL").unwrap(), "https://local.condens.io:4342/app");
+        assert_eq!(web.env.get("BACKEND_ORIGIN").unwrap(), "https://local.condens.io:4340");
+        assert_eq!(web.env.get("BACKEND_WS").unwrap(), "wss://local.condens.io:4340");
+        assert_eq!(web.env.get("BACKEND_INTERNAL").unwrap(), "https://127.0.0.1:4340");
+        assert_eq!(web.env.get("RUNTREE_ORIGIN_WEBAPP").unwrap(), "https://local.condens.io:4342");
+        assert_eq!(web.env.get("RUNTREE_WS_ORIGIN_BACKEND").unwrap(), "wss://local.condens.io:4340");
+        assert!(
+            !web.env.contains_key("NODE_EXTRA_CA_CERTS"),
+            "direct-only HTTPS must not inject runtree proxy local CA"
+        );
+
+        // Framework flag injection in direct mode (bind_host = None): injects --port + --strictPort, NOT --host
+        let plan = framework::build_launch_plan_with_host(
+            "vite",
+            None,
+            Some("4342"),
+            None,
+            true,
+        );
+        let rendered_cmd = match &plan.launch {
+            framework::LaunchCommand::Direct(args) => args.join(" "),
+            framework::LaunchCommand::Shell(s) => s.clone(),
+        };
+        assert!(rendered_cmd.contains("--port 4342"), "cmd={rendered_cmd}");
+        assert!(rendered_cmd.contains("--strictPort"), "cmd={rendered_cmd}");
+        assert!(
+            !rendered_cmd.contains("--host"),
+            "direct mode without bindHost must not override vite server.host: {rendered_cmd}"
+        );
+
+        // Per-service direct mode works even when `routing.enabled: false`
+        let per_svc_yaml = r#"
+version: 1
+project: mixed
+routing:
+  enabled: false
+services:
+  api:
+    command: "node app.js"
+    route:
+      mode: direct
+      protocol: https
+      host: api.local.test
+environments:
+  local:
+    services: [api]
+"#;
+        let per_svc_cfg: RuntreeConfig = serde_yaml_ng::from_str(per_svc_yaml).unwrap();
+        per_svc_cfg.validate().unwrap();
+        let mut live2 = BTreeMap::new();
+        live2.insert("api".into(), 4500);
+        let dep2 = resolver::resolve_deployment(
+            &per_svc_cfg,
+            &wt,
+            "local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                allocated_ports: live2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let api_route = dep2.services[0].route.as_ref().unwrap();
+        assert_eq!(api_route.mode, RouteMode::Direct);
+        assert_eq!(api_route.url, "https://api.local.test:4500");
+
+        // Portability linter should NOT complain about custom `routing.tld` when `routing.mode: direct`
+        let raw_direct = serde_json::json!({
+            "version": 1,
+            "project": "condens",
+            "routing": { "mode": "direct", "tld": "custom", "host": "local.condens.io" },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        });
+        let warnings = config::lint_committed_config_portability(&raw_direct);
+        assert!(
+            !warnings.iter().any(|w| w.contains("routing.tld")),
+            "unexpected routing.tld warning in direct mode: {warnings:?}"
+        );
+    }
 }

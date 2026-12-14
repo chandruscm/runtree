@@ -49,6 +49,7 @@ struct ActiveListener {
 /// running inside `runtree-daemon`.
 pub struct ProxyManager {
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    direct_ports: Arc<RwLock<HashMap<String, Vec<u16>>>>,
     reserved_ports: Arc<RwLock<HashMap<u16, Instant>>>,
     listener: MutexState,
 }
@@ -59,6 +60,7 @@ impl ProxyManager {
     pub fn new() -> Self {
         Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
+            direct_ports: Arc::new(RwLock::new(HashMap::new())),
             reserved_ports: Arc::new(RwLock::new(HashMap::new())),
             listener: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -84,6 +86,10 @@ impl ProxyManager {
                 .flat_map(|v| v.iter().map(|r| r.target_port))
                 .collect()
         };
+        {
+            let dp = self.direct_ports.read().expect("direct_ports lock");
+            ports.extend(dp.values().flat_map(|v| v.iter().copied()));
+        }
         let mut res = self.reserved_ports.write().expect("reserved_ports lock");
         res.retain(|_, ts| now.duration_since(*ts) < PORT_RESERVATION_TTL);
         ports.extend(res.keys().copied());
@@ -101,6 +107,10 @@ impl ProxyManager {
                 .flat_map(|v| v.iter().map(|r| r.target_port))
                 .collect()
         };
+        {
+            let dp = self.direct_ports.read().expect("direct_ports lock");
+            in_use.extend(dp.values().flat_map(|v| v.iter().copied()));
+        }
         let mut res = self.reserved_ports.write().expect("reserved_ports lock");
         res.retain(|_, ts| now.duration_since(*ts) < PORT_RESERVATION_TTL);
         in_use.extend(res.keys().copied());
@@ -113,6 +123,22 @@ impl ProxyManager {
             allocated.push(port);
         }
         Ok(allocated)
+    }
+
+    /// Records active direct-route and named TCP ports owned by `pane_id` so concurrent worktrees
+    /// never receive colliding ports even before the child process finishes calling `bind()`.
+    pub fn register_direct_ports(&self, pane_id: &str, ports: Vec<u16>) {
+        if ports.is_empty() {
+            return;
+        }
+        {
+            let mut res = self.reserved_ports.write().expect("reserved_ports lock");
+            for p in &ports {
+                res.remove(p);
+            }
+        }
+        let mut dp = self.direct_ports.write().expect("direct_ports lock");
+        dp.insert(pane_id.to_string(), ports);
     }
 
     pub fn allocate_port(&self) -> RuntreeResult<u16> {
@@ -136,11 +162,17 @@ impl ProxyManager {
     }
 
     pub fn remove_route_by_pane(&self, pane_id: &str) {
-        let mut guard = self.routes.write().expect("routes lock");
-        for bucket in guard.values_mut() {
-            bucket.retain(|r| r.pane_id.as_deref() != Some(pane_id));
+        {
+            let mut guard = self.routes.write().expect("routes lock");
+            for bucket in guard.values_mut() {
+                bucket.retain(|r| r.pane_id.as_deref() != Some(pane_id));
+            }
+            guard.retain(|_, bucket| !bucket.is_empty());
         }
-        guard.retain(|_, bucket| !bucket.is_empty());
+        {
+            let mut dp = self.direct_ports.write().expect("direct_ports lock");
+            dp.remove(pane_id);
+        }
     }
 
     pub fn remove_route_by_service(&self, repo_root: &str, worktree_slug: &str, env_name: &str, service_id: &str) {

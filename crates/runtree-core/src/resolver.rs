@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 use runtree_protocol::{
     EnvFileEntry, ExitCode, LinkTarget, OpenPreferencesConfig, ResolvedDeployment,
     ResolvedDetectRule, ResolvedLink, ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService,
-    ResolvedSplit, ResolvedTask, ResolvedVerifyCheck, RuntreeConfig, RuntreeError, RuntreeResult,
-    ServiceConfig, ServiceRouteConfig, ServiceScope, VerifyCheckConfig, WorktreeInfo,
-    parse_duration_ms,
+    ResolvedSplit, ResolvedTask, ResolvedVerifyCheck, RouteMode, RouteProtocol, RuntreeConfig,
+    RuntreeError, RuntreeResult, ServiceConfig, ServiceRouteConfig, ServiceScope,
+    VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::cloud::detect_runtime_environment;
@@ -24,6 +24,13 @@ static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TEMPLATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid template regex"));
+
+pub const ALLOCATED_PORT_PLACEHOLDER: &str = "<allocated-port>";
+
+/// Returns `true` if `value` still contains an unresolved dynamic port placeholder (`<allocated-port>`).
+pub fn contains_unallocated_port(value: &str) -> bool {
+    value.contains(ALLOCATED_PORT_PLACEHOLDER)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
@@ -119,7 +126,31 @@ fn normalize_route_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
-/// Computes the deterministic routed hostname & full URL for a service.
+fn normalize_single_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        None
+    } else {
+        Some(without_trailing.to_string())
+    }
+}
+
+fn http_origin_to_ws(origin: &str) -> String {
+    if let Some(rest) = origin.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        origin.to_string()
+    }
+}
+
+/// Computes the deterministic routed hostname, origin, wsOrigin & full URL for a service
+/// (supporting both built-in `proxy` mode and direct app-served HTTP/HTTPS `direct` mode).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_route_spec(
     config: &RuntreeConfig,
@@ -131,24 +162,97 @@ pub fn compute_route_spec(
     is_default_fallback: bool,
     public_origin: Option<&str>,
 ) -> Option<ResolvedRouteSpec> {
+    let (
+        explicit_mode,
+        protocol,
+        direct_host,
+        entry_path,
+        explicit_bind_host,
+        subdomain,
+        explicit_name,
+        paths,
+        inject_flags,
+        port_var,
+        host_var,
+        app_port,
+        link,
+    ) = match service_route {
+        ServiceRouteConfig::Enabled(false) => return None,
+        ServiceRouteConfig::Enabled(true) => (
+            None, None, None, None, None, None, None, vec![], true, None, None, None, true,
+        ),
+        ServiceRouteConfig::Detailed(obj) => (
+            obj.mode,
+            obj.protocol,
+            obj.host.clone(),
+            obj.path.as_deref().and_then(normalize_single_path),
+            obj.bind_host.clone(),
+            obj.subdomain.clone(),
+            obj.name.clone(),
+            normalize_route_paths(&obj.paths),
+            obj.inject_flags,
+            obj.port_var.clone(),
+            obj.host_var.clone(),
+            obj.app_port,
+            obj.link,
+        ),
+    };
+
+    let effective_mode = explicit_mode.unwrap_or(config.routing.mode);
+
+    if effective_mode == RouteMode::Direct {
+        let https = match protocol {
+            Some(RouteProtocol::Https) => true,
+            Some(RouteProtocol::Http) => false,
+            None => config.routing.https,
+        };
+        let scheme = if https { "https" } else { "http" };
+        let hostname = direct_host
+            .or_else(|| config.routing.host.clone())
+            .unwrap_or_else(|| "localhost".to_string());
+        let effective_port = app_port.or(allocated_port);
+        let origin = match effective_port {
+            Some(p) if (!https && p == 80) || (https && p == 443) => {
+                format!("{scheme}://{hostname}")
+            }
+            Some(p) => format!("{scheme}://{hostname}:{p}"),
+            None => format!("{scheme}://{hostname}:{ALLOCATED_PORT_PLACEHOLDER}"),
+        };
+        let ws_origin = http_origin_to_ws(&origin);
+        let url = match entry_path.as_deref() {
+            Some(p) => format!("{origin}{p}"),
+            None => origin.clone(),
+        };
+        let internal_url = effective_port.map(|p| format!("{scheme}://127.0.0.1:{p}"));
+
+        return Some(ResolvedRouteSpec {
+            mode: RouteMode::Direct,
+            route_name: hostname.clone(),
+            hostname,
+            path: entry_path,
+            paths: vec![],
+            origin,
+            ws_origin,
+            url: url.clone(),
+            local_url: Some(url),
+            public_url: None,
+            is_default_fallback: false,
+            allocated_port: effective_port,
+            internal_url,
+            bind_host: explicit_bind_host,
+            inject_flags,
+            port_var,
+            host_var,
+            app_port,
+            https,
+            proxy_port: 0,
+            link,
+        });
+    }
+
     if !config.routing.enabled {
         return None;
     }
-    let (subdomain, explicit_name, paths, inject_flags, port_var, host_var, app_port, link) =
-        match service_route {
-            ServiceRouteConfig::Enabled(false) => return None,
-            ServiceRouteConfig::Enabled(true) => (None, None, vec![], true, None, None, None, true),
-            ServiceRouteConfig::Detailed(obj) => (
-                obj.subdomain.clone(),
-                obj.name.clone(),
-                normalize_route_paths(&obj.paths),
-                obj.inject_flags,
-                obj.port_var.clone(),
-                obj.host_var.clone(),
-                obj.app_port,
-                obj.link,
-            ),
-        };
 
     let base_name = if let Some(explicit) = explicit_name {
         explicit
@@ -173,34 +277,52 @@ pub fn compute_route_spec(
     let proxy_port = config.routing.effective_port();
     let scheme = config.routing.scheme();
     let is_standard_port = (!https && proxy_port == 80) || (https && proxy_port == 443);
-    let local_url = if is_standard_port {
+    let local_origin = if is_standard_port {
         format!("{scheme}://{hostname}")
     } else {
         format!("{scheme}://{hostname}:{proxy_port}")
     };
 
-    let resolved_public_url = if is_default_fallback {
-        public_origin.map(str::to_string)
+    let resolved_public_origin = if is_default_fallback {
+        public_origin.map(|s| s.trim_end_matches('/').to_string())
     } else {
         None
     };
-    let effective_url = resolved_public_url
+    let origin = resolved_public_origin
         .clone()
-        .unwrap_or_else(|| local_url.clone());
+        .unwrap_or_else(|| local_origin.clone());
+    let ws_origin = http_origin_to_ws(&origin);
+    let effective_url = match entry_path.as_deref() {
+        Some(p) => format!("{origin}{p}"),
+        None => origin.clone(),
+    };
+    let local_url = match entry_path.as_deref() {
+        Some(p) => format!("{local_origin}{p}"),
+        None => local_origin,
+    };
+    let resolved_public_url = resolved_public_origin.map(|po| match entry_path.as_deref() {
+        Some(p) => format!("{po}{p}"),
+        None => po,
+    });
 
     let effective_port = app_port.or(allocated_port);
     let internal_url = effective_port.map(|p| format!("http://127.0.0.1:{p}"));
 
     Some(ResolvedRouteSpec {
+        mode: RouteMode::Proxy,
         route_name,
         hostname,
+        path: entry_path,
         paths,
+        origin,
+        ws_origin,
         url: effective_url,
         local_url: Some(local_url),
         public_url: resolved_public_url,
         is_default_fallback,
         allocated_port: effective_port,
         internal_url,
+        bind_host: explicit_bind_host.or_else(|| Some("127.0.0.1".to_string())),
         inject_flags,
         port_var,
         host_var,
@@ -269,6 +391,8 @@ fn topological_order(
 
 #[derive(Debug, Clone)]
 struct ServiceEndpointRef {
+    origin: Option<String>,
+    ws_origin: Option<String>,
     url: Option<String>,
     local_url: Option<String>,
     public_url: Option<String>,
@@ -278,7 +402,7 @@ struct ServiceEndpointRef {
     ports: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct TemplateCtx<'a> {
     project: &'a str,
     worktree: &'a WorktreeInfo,
@@ -286,6 +410,8 @@ struct TemplateCtx<'a> {
     worktree_slot: &'a str,
     env_name: &'a str,
     env_color: &'a str,
+    service_origin: Option<&'a str>,
+    service_ws_origin: Option<&'a str>,
     service_url: Option<&'a str>,
     service_local_url: Option<&'a str>,
     service_public_url: Option<&'a str>,
@@ -296,6 +422,12 @@ struct TemplateCtx<'a> {
     service_endpoints: &'a BTreeMap<String, ServiceEndpointRef>,
     env_map: &'a BTreeMap<String, String>,
     missing_required_vars: Option<&'a std::cell::RefCell<BTreeSet<String>>>,
+}
+
+impl<'a> TemplateCtx<'a> {
+    fn with_env<'b>(&'b self, env_map: &'b BTreeMap<String, String>) -> TemplateCtx<'b> {
+        TemplateCtx { env_map, ..*self }
+    }
 }
 
 const ESCAPED_DOLLAR_BRACE: &str = "\x00RUNTREE_ESC_DOLLAR_BRACE\x00";
@@ -390,6 +522,8 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                     "worktree.path" => ctx.worktree.path.clone(),
                     "env.name" => ctx.env_name.to_string(),
                     "env.color" => ctx.env_color.to_string(),
+                    "origin" => ctx.service_origin.or(ctx.service_url).unwrap_or("").to_string(),
+                    "wsOrigin" => ctx.service_ws_origin.unwrap_or("").to_string(),
                     "url" => ctx.service_url.unwrap_or("").to_string(),
                     "localUrl" => ctx.service_local_url.or(ctx.service_url).unwrap_or("").to_string(),
                     "publicUrl" => ctx.service_public_url.or(ctx.service_url).unwrap_or("").to_string(),
@@ -430,6 +564,8 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                             if let Some((svc_id, field)) = rest.rsplit_once('.') {
                                 if let Some(ep) = ctx.service_endpoints.get(svc_id) {
                                     return match field {
+                                        "origin" => ep.origin.clone().or_else(|| ep.url.clone()).unwrap_or_default(),
+                                        "wsOrigin" => ep.ws_origin.clone().unwrap_or_default(),
                                         "url" => ep.url.clone().unwrap_or_default(),
                                         "localUrl" => ep.local_url.clone().or_else(|| ep.url.clone()).unwrap_or_default(),
                                         "publicUrl" => ep.public_url.clone().or_else(|| ep.url.clone()).unwrap_or_default(),
@@ -738,8 +874,8 @@ pub fn resolve_deployment(
     let ordered_ids = topological_order(&env_cfg.services, &config.services)?;
     let enabled_set: BTreeSet<&str> = ordered_ids.iter().map(String::as_str).collect();
 
-    // Determine whether any enabled routed service owns the primary hostname (no explicit subdomain/name)
-    let mut routed_service_count = 0usize;
+    // Determine whether any enabled proxy-routed service owns the primary hostname (no explicit subdomain/name)
+    let mut proxy_routed_service_count = 0usize;
     let mut has_primary_host_route = false;
     for svc_id in &ordered_ids {
         let base_svc = &config.services[svc_id];
@@ -748,12 +884,16 @@ pub fn resolve_deployment(
             .and_then(|o| o.route.as_ref())
             .or(base_svc.route.as_ref());
         match eff_route_cfg {
-            Some(ServiceRouteConfig::Enabled(true)) => {
-                routed_service_count += 1;
+            Some(ServiceRouteConfig::Enabled(true))
+                if config.routing.enabled && config.routing.mode == RouteMode::Proxy =>
+            {
+                proxy_routed_service_count += 1;
                 has_primary_host_route = true;
             }
-            Some(ServiceRouteConfig::Detailed(obj)) => {
-                routed_service_count += 1;
+            Some(ServiceRouteConfig::Detailed(obj))
+                if config.routing.enabled && obj.mode.unwrap_or(config.routing.mode) == RouteMode::Proxy =>
+            {
+                proxy_routed_service_count += 1;
                 if obj.subdomain.is_none() && obj.name.is_none() {
                     has_primary_host_route = true;
                 }
@@ -781,13 +921,17 @@ pub fn resolve_deployment(
             .or(base_svc.route.as_ref());
         let pre_alloc = options.allocated_ports.get(svc_id).copied();
         let is_primary_host = match eff_route_cfg {
-            Some(ServiceRouteConfig::Enabled(true)) => true,
-            Some(ServiceRouteConfig::Detailed(obj)) => obj.subdomain.is_none() && obj.name.is_none(),
+            Some(ServiceRouteConfig::Enabled(true)) => config.routing.mode == RouteMode::Proxy,
+            Some(ServiceRouteConfig::Detailed(obj)) => {
+                obj.mode.unwrap_or(config.routing.mode) == RouteMode::Proxy
+                    && obj.subdomain.is_none()
+                    && obj.name.is_none()
+            }
             _ => false,
         };
         let is_default_fallback = is_default_wt
             && is_default_env
-            && (is_primary_host || (!has_primary_host_route && routed_service_count == 1));
+            && (is_primary_host || (!has_primary_host_route && proxy_routed_service_count == 1));
         let resolved_route = eff_route_cfg.and_then(|rc| {
             compute_route_spec(
                 config,
@@ -842,14 +986,21 @@ pub fn resolve_deployment(
             .or(primary_named_port)
             .or_else(|| base_svc.detect.as_ref().and_then(|d| d.port).map(|p| p.to_string()))
             .or_else(|| resolved_route.as_ref().map(|_| "<allocated-port>".to_string()));
-        // Only synthesize an HTTP `internalUrl` for HTTP-routed services (never `http://127.0.0.1:5432` for Postgres/Redis).
-        let internal_url = resolved_route
-            .as_ref()
-            .and_then(|_| port_str.as_ref().map(|p| format!("http://127.0.0.1:{p}")));
+        // Only synthesize an HTTP/HTTPS `internalUrl` for HTTP-routed services (never `http://127.0.0.1:5432` for Postgres/Redis).
+        let internal_url = resolved_route.as_ref().and_then(|r| {
+            let scheme = if r.mode == RouteMode::Direct && r.https {
+                "https"
+            } else {
+                "http"
+            };
+            port_str.as_ref().map(|p| format!("{scheme}://127.0.0.1:{p}"))
+        });
 
         service_endpoints.insert(
             svc_id.clone(),
             ServiceEndpointRef {
+                origin: resolved_route.as_ref().map(|r| r.origin.clone()),
+                ws_origin: resolved_route.as_ref().map(|r| r.ws_origin.clone()),
                 url: resolved_route.as_ref().map(|r| r.url.clone()),
                 local_url: resolved_route.as_ref().and_then(|r| r.local_url.clone()),
                 public_url: resolved_route.as_ref().and_then(|r| r.public_url.clone()),
@@ -920,6 +1071,16 @@ pub fn resolve_deployment(
     insert_runtree_var(&mut env_base, "RUNTREE_WORKTREE_PATH".into(), worktree.path.clone());
     for (svc_id, ep) in &service_endpoints {
         let upper = to_env_ident(svc_id);
+        if let Some(ref origin) = ep.origin {
+            insert_runtree_var(&mut env_base, format!("RUNTREE_ORIGIN_{upper}"), origin.clone());
+        }
+        if let Some(ref ws_origin) = ep.ws_origin {
+            insert_runtree_var(
+                &mut env_base,
+                format!("RUNTREE_WS_ORIGIN_{upper}"),
+                ws_origin.clone(),
+            );
+        }
         if let Some(ref url) = ep.url {
             insert_runtree_var(&mut env_base, format!("RUNTREE_URL_{upper}"), url.clone());
         }
@@ -991,8 +1152,13 @@ pub fn resolve_deployment(
     let resolved_routing_cert = config.routing.cert.as_deref().map(expand_tilde_path);
     let resolved_routing_key = config.routing.key.as_deref().map(expand_tilde_path);
 
-    // Built-in local HTTPS CA trust env vars when routing.https is enabled
-    if config.routing.enabled && config.routing.https && proxy_ca_cert.is_none() {
+    // Built-in local HTTPS CA trust env vars ONLY when built-in proxy HTTPS is active (never in direct-only mode)
+    let has_proxy_https_route = config.routing.enabled
+        && config.routing.https
+        && service_routes
+            .values()
+            .any(|r| r.as_ref().map(|spec| spec.mode == RouteMode::Proxy).unwrap_or(false));
+    if has_proxy_https_route && proxy_ca_cert.is_none() {
         let ca_file = resolved_routing_cert
             .clone()
             .or_else(|| ca_cert_path().ok().map(|p| p.to_string_lossy().to_string()));
@@ -1009,28 +1175,38 @@ pub fn resolve_deployment(
         }
     }
 
-    // Interpolate top-level root `env` map, then environment-level `env` map (env overrides root; both override .env files)
+    // Interpolate root `env`/`envJson`/`envJsonPatch`, then environment-level `env`/`envJson`/`envJsonPatch`
+    // (env overrides root; explicit entries override `.env` files).
     let mut env_resolved = env_base.clone();
-    for (k, v) in config.env.iter().chain(env_cfg.env.iter()) {
-        let tctx = TemplateCtx {
-            project: &config.project,
-            worktree,
-            worktree_db_slug: &wt_db_slug,
-            worktree_slot: &wt_slot_str,
-            env_name,
-            env_color: &env_color,
-            service_url: None,
-            service_local_url: None,
-            service_public_url: None,
-            service_hostname: None,
-            service_port: None,
-            service_internal_url: None,
-            service_ports: None,
-            service_endpoints: &service_endpoints,
-            env_map: &env_resolved,
-            missing_required_vars: missing_vars_sink,
-        };
-        let rendered = interpolate_string(v, &tctx)?;
+    let mut env_warnings: Vec<String> = Vec::new();
+    let empty_tctx_env = BTreeMap::new();
+    let root_tctx = TemplateCtx {
+        project: &config.project,
+        worktree,
+        worktree_db_slug: &wt_db_slug,
+        worktree_slot: &wt_slot_str,
+        env_name,
+        env_color: &env_color,
+        service_origin: None,
+        service_ws_origin: None,
+        service_url: None,
+        service_local_url: None,
+        service_public_url: None,
+        service_hostname: None,
+        service_port: None,
+        service_internal_url: None,
+        service_ports: None,
+        service_endpoints: &service_endpoints,
+        env_map: &empty_tctx_env,
+        missing_required_vars: missing_vars_sink,
+    };
+    for (k, v) in &config.env {
+        let rendered = interpolate_string(v, &root_tctx.with_env(&env_resolved))?;
+        env_resolved.insert(k.clone(), rendered);
+        base_explicit_keys.insert(k.clone());
+    }
+    for (k, v) in &env_cfg.env {
+        let rendered = interpolate_string(v, &root_tctx.with_env(&env_resolved))?;
         env_resolved.insert(k.clone(), rendered);
         base_explicit_keys.insert(k.clone());
     }
@@ -1038,7 +1214,6 @@ pub fn resolve_deployment(
     // Second pass: resolve each service completely
     let mut resolved_services = Vec::new();
     let mut raw_links: Vec<(String, ResolvedLink)> = Vec::new();
-    let mut env_warnings: Vec<String> = Vec::new();
     let mut detect_warnings: Vec<String> = Vec::new();
     let mut config_warnings: Vec<String> = Vec::new();
     let mut pending_ready_env_from: Vec<(usize, String, Option<String>, bool)> = Vec::new();
@@ -1148,15 +1323,22 @@ pub fn resolve_deployment(
             if r.app_port.is_none() {
                 let port_var = r.port_var.as_deref().unwrap_or("PORT");
                 if let Some(static_port) = svc_env.get(port_var) {
+                    let target = if r.mode == RouteMode::Direct {
+                        "runtree (direct route)"
+                    } else {
+                        "runtree's built-in proxy"
+                    };
                     runtime_notes.push(format!(
-                        "{port_var}={static_port} from config/.env will be overridden dynamically at runtime by runtree's built-in proxy"
+                        "{port_var}={static_port} from config/.env will be overridden dynamically at runtime by {target}"
                     ));
                 }
             }
         }
 
-        // Apply base service env & override env with template expansion
+        // Apply base service env/envJson/envJsonPatch & override env/envJson/envJsonPatch with template expansion
         let svc_ep = service_endpoints.get(svc_id);
+        let svc_origin_str = svc_ep.and_then(|e| e.origin.as_deref());
+        let svc_ws_origin_str = svc_ep.and_then(|e| e.ws_origin.as_deref());
         let svc_url_str = svc_ep.and_then(|e| e.url.as_deref());
         let svc_local_url_str = svc_ep.and_then(|e| e.local_url.as_deref());
         let svc_public_url_str = svc_ep.and_then(|e| e.public_url.as_deref());
@@ -1165,57 +1347,42 @@ pub fn resolve_deployment(
         let svc_internal_str = svc_ep.and_then(|e| e.internal_url.as_deref());
         let svc_ports_map = svc_ep.map(|e| &e.ports);
 
+        let base_svc_tctx = TemplateCtx {
+            project: &config.project,
+            worktree,
+            worktree_db_slug: &wt_db_slug,
+            worktree_slot: &wt_slot_str,
+            env_name,
+            env_color: &env_color,
+            service_origin: svc_origin_str,
+            service_ws_origin: svc_ws_origin_str,
+            service_url: svc_url_str,
+            service_local_url: svc_local_url_str,
+            service_public_url: svc_public_url_str,
+            service_hostname: svc_host_str,
+            service_port: svc_port_str,
+            service_internal_url: svc_internal_str,
+            service_ports: svc_ports_map,
+            service_endpoints: &service_endpoints,
+            env_map: &empty_tctx_env,
+            missing_required_vars: missing_vars_sink,
+        };
+
         for (k, v) in &base_svc.env {
-            let tctx = TemplateCtx {
-                project: &config.project,
-                worktree,
-                worktree_db_slug: &wt_db_slug,
-                worktree_slot: &wt_slot_str,
-                env_name,
-                env_color: &env_color,
-                service_url: svc_url_str,
-                service_local_url: svc_local_url_str,
-                service_public_url: svc_public_url_str,
-                service_hostname: svc_host_str,
-                service_port: svc_port_str,
-                service_internal_url: svc_internal_str,
-                service_ports: svc_ports_map,
-                service_endpoints: &service_endpoints,
-                env_map: &svc_env,
-                missing_required_vars: missing_vars_sink,
-            };
-            let rendered = interpolate_string(v, &tctx)?;
+            let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
             svc_env.insert(k.clone(), rendered);
             svc_explicit_keys.insert(k.clone());
         }
         if let Some(ov_env) = ov.and_then(|o| o.env.as_ref()) {
             for (k, v) in ov_env {
-                let tctx = TemplateCtx {
-                    project: &config.project,
-                    worktree,
-                    worktree_db_slug: &wt_db_slug,
-                    worktree_slot: &wt_slot_str,
-                    env_name,
-                    env_color: &env_color,
-                    service_url: svc_url_str,
-                    service_local_url: svc_local_url_str,
-                    service_public_url: svc_public_url_str,
-                    service_hostname: svc_host_str,
-                    service_port: svc_port_str,
-                    service_internal_url: svc_internal_str,
-                    service_ports: svc_ports_map,
-                    service_endpoints: &service_endpoints,
-                    env_map: &svc_env,
-                    missing_required_vars: missing_vars_sink,
-                };
-                let rendered = interpolate_string(v, &tctx)?;
+                let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
                 svc_env.insert(k.clone(), rendered);
                 svc_explicit_keys.insert(k.clone());
             }
         }
 
         // Flag hardcoded `localhost:<port>` self-URL / CORS vars inherited from `.env` without override
-        if config.routing.enabled && route_spec.is_some() {
+        if route_spec.is_some() {
             for &warn_key in SELF_URL_WARN_KEYS {
                 if svc_explicit_keys.contains(warn_key) {
                     continue;
@@ -1235,24 +1402,7 @@ pub fn resolve_deployment(
             }
         }
 
-        let tctx = TemplateCtx {
-            project: &config.project,
-            worktree,
-            worktree_db_slug: &wt_db_slug,
-            worktree_slot: &wt_slot_str,
-            env_name,
-            env_color: &env_color,
-            service_url: svc_url_str,
-            service_local_url: svc_local_url_str,
-            service_public_url: svc_public_url_str,
-            service_hostname: svc_host_str,
-            service_port: svc_port_str,
-            service_internal_url: svc_internal_str,
-            service_ports: svc_ports_map,
-            service_endpoints: &service_endpoints,
-            env_map: &svc_env,
-            missing_required_vars: missing_vars_sink,
-        };
+        let tctx = base_svc_tctx.with_env(&svc_env);
 
         let raw_cmd = ov
             .and_then(|o| o.command.as_deref())
@@ -1472,12 +1622,17 @@ pub fn resolve_deployment(
         let mut svc_links = Vec::new();
         if let Some(ref r) = route_spec {
             if r.link && !merged_link_defs.contains_key(svc_id) {
-                let first_path = r.paths.first().map(String::as_str).filter(|p| *p != "/");
-                let link_url = match first_path {
+                let first_mount = if r.path.is_none() {
+                    r.paths.first().map(String::as_str).filter(|p| *p != "/")
+                } else {
+                    None
+                };
+                let link_url = match first_mount {
                     Some(p) => format!("{}{}", r.url, p),
                     None => r.url.clone(),
                 };
-                let link_label = match first_path {
+                let display_path = r.path.as_deref().or(first_mount);
+                let link_label = match display_path {
                     Some(p) => format!("{svc_id} ({}{p})", r.hostname),
                     None => format!("{svc_id} ({})", r.hostname),
                 };
@@ -1563,6 +1718,8 @@ pub fn resolve_deployment(
                     worktree_slot: &wt_slot_str,
                     env_name,
                     env_color: &env_color,
+                    service_origin: src_ep.and_then(|e| e.origin.as_deref()),
+                    service_ws_origin: src_ep.and_then(|e| e.ws_origin.as_deref()),
                     service_url: src_ep.and_then(|e| e.url.as_deref()),
                     service_local_url: src_ep.and_then(|e| e.local_url.as_deref()),
                     service_public_url: src_ep.and_then(|e| e.public_url.as_deref()),
@@ -1592,6 +1749,8 @@ pub fn resolve_deployment(
         worktree_slot: &wt_slot_str,
         env_name,
         env_color: &env_color,
+        service_origin: None,
+        service_ws_origin: None,
         service_url: None,
         service_local_url: None,
         service_public_url: None,
@@ -1663,6 +1822,8 @@ pub fn resolve_deployment(
             worktree_slot: &wt_slot_str,
             env_name,
             env_color: &env_color,
+            service_origin: src_ep.and_then(|e| e.origin.as_deref()),
+            service_ws_origin: src_ep.and_then(|e| e.ws_origin.as_deref()),
             service_url: src_ep.and_then(|e| e.url.as_deref()),
             service_local_url: src_ep.and_then(|e| e.local_url.as_deref()),
             service_public_url: src_ep.and_then(|e| e.public_url.as_deref()),
@@ -1891,13 +2052,19 @@ pub fn resolve_task_with_overrides(
             .and_then(|r| r.allocated_port.map(|p| p.to_string()))
             .or_else(|| s.allocated_ports.values().next().map(|p| p.to_string()))
             .or_else(|| s.detect.as_ref().and_then(|d| d.port).map(|p| p.to_string()));
-        let internal_url = s
-            .route
-            .as_ref()
-            .and_then(|_| port.as_ref().map(|p| format!("http://127.0.0.1:{p}")));
+        let internal_url = s.route.as_ref().and_then(|r| {
+            let scheme = if r.mode == RouteMode::Direct && r.https {
+                "https"
+            } else {
+                "http"
+            };
+            port.as_ref().map(|p| format!("{scheme}://127.0.0.1:{p}"))
+        });
         service_endpoints.insert(
             s.id.clone(),
             ServiceEndpointRef {
+                origin: s.route.as_ref().map(|r| r.origin.clone()),
+                ws_origin: s.route.as_ref().map(|r| r.ws_origin.clone()),
                 url: s.route.as_ref().map(|r| r.url.clone()),
                 local_url: s.route.as_ref().and_then(|r| r.local_url.clone()),
                 public_url: s.route.as_ref().and_then(|r| r.public_url.clone()),
@@ -1909,40 +2076,16 @@ pub fn resolve_task_with_overrides(
         );
     }
 
-    for (k, v) in &task_cfg.env {
-        let tctx = TemplateCtx {
-            project: &deployment.project,
-            worktree: &deployment.worktree,
-            worktree_db_slug: &task_db_slug,
-            worktree_slot: &task_slot_str,
-            env_name: &deployment.env_name,
-            env_color: &deployment.env_color,
-            service_url: None,
-            service_local_url: None,
-            service_public_url: None,
-            service_hostname: None,
-            service_port: None,
-            service_internal_url: None,
-            service_ports: None,
-            service_endpoints: &service_endpoints,
-            env_map: &env_map,
-            missing_required_vars: None,
-        };
-        let rendered = interpolate_string(v, &tctx)?;
-        env_map.insert(k.clone(), rendered);
-    }
-
-    for (k, v) in env_overrides {
-        env_map.insert(k.clone(), v.clone());
-    }
-
-    let tctx = TemplateCtx {
+    let empty_task_env = BTreeMap::new();
+    let base_task_tctx = TemplateCtx {
         project: &deployment.project,
         worktree: &deployment.worktree,
         worktree_db_slug: &task_db_slug,
         worktree_slot: &task_slot_str,
         env_name: &deployment.env_name,
         env_color: &deployment.env_color,
+        service_origin: None,
+        service_ws_origin: None,
         service_url: None,
         service_local_url: None,
         service_public_url: None,
@@ -1951,9 +2094,19 @@ pub fn resolve_task_with_overrides(
         service_internal_url: None,
         service_ports: None,
         service_endpoints: &service_endpoints,
-        env_map: &env_map,
+        env_map: &empty_task_env,
         missing_required_vars: None,
     };
+    for (k, v) in &task_cfg.env {
+        let rendered = interpolate_string(v, &base_task_tctx.with_env(&env_map))?;
+        env_map.insert(k.clone(), rendered);
+    }
+
+    for (k, v) in env_overrides {
+        env_map.insert(k.clone(), v.clone());
+    }
+
+    let tctx = base_task_tctx.with_env(&env_map);
     let (command, resolved_file) = if let Some(ref rel_file) = task_cfg.file {
         let trimmed = rel_file.trim();
         let candidate_in_dir = task_cwd_path.join(trimmed);

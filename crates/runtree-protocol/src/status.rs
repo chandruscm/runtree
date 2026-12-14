@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::{RestartPolicy, ServiceScope, SplitLayout, StopSignal};
+use crate::config::{RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal};
 
 fn default_true() -> bool {
     true
@@ -121,6 +121,8 @@ pub struct PaneInfo {
     pub rows: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_port: Option<u16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocated_ports: BTreeMap<String, u16>,
 }
@@ -172,10 +174,16 @@ pub struct ResolvedSplit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedRouteSpec {
+    #[serde(default)]
+    pub mode: RouteMode,
     pub route_name: String,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    pub origin: String,
+    pub ws_origin: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_url: Option<String>,
@@ -187,6 +195,8 @@ pub struct ResolvedRouteSpec {
     pub allocated_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
     pub inject_flags: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_var: Option<String>,
@@ -400,7 +410,11 @@ pub struct ServiceRuntimeStatus {
     pub origin: ServiceOrigin,
     pub pid: Option<u32>,
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocated_ports: BTreeMap<String, u16>,
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
     pub hostname: Option<String>,
     pub deployment_id: String,
     pub panes: Vec<PaneInfo>,

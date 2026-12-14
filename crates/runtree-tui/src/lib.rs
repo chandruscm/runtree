@@ -66,6 +66,7 @@ mod tests {
             cols: 60,
             rows: 20,
             size_pct: Some(60),
+            route_port: Some(4100),
             allocated_ports: BTreeMap::new(),
         };
         let p_shell = PaneInfo {
@@ -108,6 +109,8 @@ mod tests {
                         origin: ServiceOrigin::Runtree,
                         pid: Some(1234),
                         port: Some(4100),
+                        allocated_ports: BTreeMap::new(),
+                        origin_url: Some("http://api.demo.localhost:1356".into()),
                         url: Some("http://api.demo.localhost:1356".into()),
                         hostname: Some("api.demo.localhost".into()),
                         deployment_id: "rt-demo-main-local".into(),

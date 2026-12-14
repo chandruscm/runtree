@@ -1602,6 +1602,7 @@ print(msg)
                     size_pct: Some(100),
                 }],
                 route: Some(runtree_protocol::RouteRegistrationSpec {
+                    mode: runtree_protocol::RouteMode::Proxy,
                     hostname: "wt-vanished.reconcile.localhost".into(),
                     paths: vec![],
                     url: format!("http://wt-vanished.reconcile.localhost:{proxy_port}"),
@@ -1609,6 +1610,7 @@ print(msg)
                     proxy_port,
                     proxy_bind: None,
                     proxy_tld: None,
+                    bind_host: None,
                     is_default_fallback: false,
                     inject_flags: false,
                     port_var: None,
@@ -1795,5 +1797,164 @@ print(msg)
         assert_eq!(r_rebind.status(), StatusCode::FORBIDDEN);
 
         proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_mode_skips_proxy_sets_route_port_detects_fixed_port_collision_and_custom_log_ports() {
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(64);
+        let pty = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+
+        // 1. Launch two worktrees in `RouteMode::Direct`: proxy must stay OFF, ports must be distinct,
+        //    and runner `PaneInfo.route_port` must record each live allocated port.
+        let mut live_ports = Vec::new();
+        for slug in ["wt-a", "wt-b"] {
+            let res = pty
+                .start_service(StartServiceRequest {
+                    deployment_id: format!("rt-direct-{slug}-local"),
+                    repo_root: cwd.clone(),
+                    worktree_slug: slug.into(),
+                    worktree_path: cwd.clone(),
+                    env_name: "local".into(),
+                    service_id: "webapp".into(),
+                    scope: ServiceScope::Worktree,
+                    cwd: cwd.clone(),
+                    command: "sleep 30".into(),
+                    env: BTreeMap::new(),
+                    caller_path: None,
+                    caller_env: BTreeMap::new(),
+                    splits: vec![SplitLaunchSpec {
+                        name: "runner".into(),
+                        kind: PaneKind::Runner,
+                        cwd: cwd.clone(),
+                        command: Some("sleep 30".into()),
+                        size_pct: Some(100),
+                    }],
+                    route: Some(runtree_protocol::RouteRegistrationSpec {
+                        mode: runtree_protocol::RouteMode::Direct,
+                        hostname: "local.condens.io".into(),
+                        paths: vec![],
+                        url: "https://local.condens.io:<allocated-port>/app".into(),
+                        https: true,
+                        proxy_port: 0,
+                        proxy_bind: None,
+                        proxy_tld: None,
+                        bind_host: None,
+                        is_default_fallback: false,
+                        inject_flags: false,
+                        port_var: Some("PORT".into()),
+                        host_var: None,
+                        app_port: None,
+                        allocated_port: None,
+                        cert_path: None,
+                        key_path: None,
+                    }),
+                    allocated_ports: BTreeMap::new(),
+                    stop_signal: StopSignal::SIGTERM,
+                    stop_timeout_ms: 1_500,
+                    restart: RestartPolicy::Never,
+                    max_restarts: 0,
+                    cols: 80,
+                    rows: 24,
+                })
+                .await
+                .unwrap();
+
+            let port = res.allocated_port.expect("direct mode must allocate port");
+            live_ports.push(port);
+            let runner = res
+                .panes
+                .iter()
+                .find(|p| p.kind == PaneKind::Runner)
+                .unwrap();
+            assert_eq!(runner.route_port, Some(port));
+        }
+
+        assert_ne!(live_ports[0], live_ports[1], "worktrees must receive distinct ports");
+        let (listening, _, _, _) = proxy.status().await;
+        assert!(!listening, "direct-only launch must not start reverse proxy listener");
+        assert!(proxy.list_routes().is_empty(), "direct mode must not register proxy routes");
+        assert!(proxy.reserved_ports().contains(&live_ports[0]));
+        assert!(proxy.reserved_ports().contains(&live_ports[1]));
+
+        // 2. Fixed `app_port` collision with an already-bound socket fails fast with PORT_IN_USE (exit 5)
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixed_port = blocker.local_addr().unwrap().port();
+        let clash = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-direct-wt-c-local".into(),
+                repo_root: cwd.clone(),
+                worktree_slug: "wt-c".into(),
+                worktree_path: cwd.clone(),
+                env_name: "local".into(),
+                service_id: "webapp".into(),
+                scope: ServiceScope::Worktree,
+                cwd: cwd.clone(),
+                command: "sleep 30".into(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: cwd.clone(),
+                    command: Some("sleep 30".into()),
+                    size_pct: Some(100),
+                }],
+                route: Some(runtree_protocol::RouteRegistrationSpec {
+                    mode: runtree_protocol::RouteMode::Direct,
+                    hostname: "local.condens.io".into(),
+                    paths: vec![],
+                    url: format!("https://local.condens.io:{fixed_port}/app"),
+                    https: true,
+                    proxy_port: 0,
+                    proxy_bind: None,
+                    proxy_tld: None,
+                    bind_host: None,
+                    is_default_fallback: false,
+                    inject_flags: false,
+                    port_var: Some("PORT".into()),
+                    host_var: None,
+                    app_port: Some(fixed_port),
+                    allocated_port: Some(fixed_port),
+                    cert_path: None,
+                    key_path: None,
+                }),
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1_500,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(clash.code, "PORT_IN_USE");
+        assert_eq!(clash.exit_code, runtree_protocol::ExitCode::Conflict.as_i32());
+        drop(blocker);
+
+        // 3. Log-extracted bound port parser recognizes custom dev hostnames
+        let custom_ports = probes::extract_bound_ports_from_logs(
+            "  ➜  Local:   https://local.condens.io:8080/app\n  ➜  API: http://127.0.0.1:3100\n",
+            Some("local.condens.io"),
+        );
+        assert!(custom_ports.contains(&8080), "ports={custom_ports:?}");
+        assert!(custom_ports.contains(&3100), "ports={custom_ports:?}");
+
+        // Clean up panes and verify direct_ports are released
+        for slug in ["wt-a", "wt-b"] {
+            let _ = pty
+                .stop_service(&runtree_protocol::StopServiceRequest {
+                    deployment_id: format!("rt-direct-{slug}-local"),
+                    service_id: "webapp".into(),
+                    force: true,
+                })
+                .await;
+        }
+        assert!(!proxy.reserved_ports().contains(&live_ports[0]));
+        assert!(!proxy.reserved_ports().contains(&live_ports[1]));
     }
 }

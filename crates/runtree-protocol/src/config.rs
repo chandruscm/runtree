@@ -20,6 +20,9 @@ static ROUTE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TLD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$").expect("valid tld regex")
 });
+static HOSTNAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$").expect("valid hostname regex")
+});
 static DURATION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d+)(ms|s|m)$").expect("valid duration regex"));
 
@@ -37,6 +40,14 @@ pub fn is_valid_route_name(name: &str) -> bool {
 
 pub fn is_valid_tld(tld: &str) -> bool {
     TLD_RE.is_match(tld)
+}
+
+pub fn is_valid_direct_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && !trimmed.contains("..")
+        && (trimmed.parse::<std::net::IpAddr>().is_ok() || HOSTNAME_RE.is_match(trimmed))
 }
 
 /// Parses a human duration string (`"250ms"`, `"20s"`, `"2m"`) into milliseconds.
@@ -115,6 +126,10 @@ fn is_default_worktree_setup_timeout(v: &str) -> bool {
 
 fn default_verify_timeout() -> String {
     "15s".to_string()
+}
+
+fn is_default_route_mode(m: &RouteMode) -> bool {
+    *m == RouteMode::Proxy
 }
 
 fn default_http_method() -> String {
@@ -244,7 +259,26 @@ pub struct SplitConfig {
     pub size: Option<u8>,
 }
 
-/// Enable built-in collision-free HTTP/WS/TLS routing (`true` uses `<project>`, or pass a detailed object).
+/// Routing strategy for HTTP/HTTPS services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteMode {
+    /// Route through `runtree`'s built-in collision-free HTTP/WS/TLS reverse proxy (`*.localhost:1356`).
+    #[default]
+    Proxy,
+    /// Direct app-served HTTP/HTTPS on an allocated (or fixed `appPort`) port using the app's own domain/TLS without `runtree`'s reverse proxy.
+    Direct,
+}
+
+/// URL protocol for `route.mode: direct` services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteProtocol {
+    Http,
+    Https,
+}
+
+/// Enable HTTP/HTTPS service routing (`true` inherits top-level `routing.mode`, or pass a detailed object).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ServiceRouteConfig {
@@ -255,17 +289,32 @@ pub enum ServiceRouteConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRouteObject {
-    /// Optional subdomain prefix before `<project>` (e.g. `"api"` -> `api.<project>.localhost`).
+    /// Routing mode override (`proxy` uses built-in reverse proxy; `direct` serves directly from the app on an allocated or fixed port). Defaults to top-level `routing.mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RouteMode>,
+    /// Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<RouteProtocol>,
+    /// Public hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `routing.host` or `"localhost"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `"/app"`). Distinct from proxy-mode `paths:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional explicit bind host injected into `$HOST` / CLI `--host` flag (defaults to `"127.0.0.1"` in `proxy` mode; omitted in `direct` mode so existing framework host configs like `vite.config.*` `server.host` are preserved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
+    /// Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `"api"` -> `api.<project>.localhost`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subdomain: Option<String>,
-    /// Explicit base route name overriding `<subdomain>.<project>`.
+    /// Explicit base route name overriding `<subdomain>.<project>` in `proxy` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional URL path prefixes routed directly to this service on the same host (e.g. `["/api", "/socket.io", "/collab"]`).
+    /// Optional URL path prefixes routed directly to this service on the same host in `proxy` mode (e.g. `["/api", "/socket.io", "/collab"]`).
     /// Longest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// When true (default), allocates an isolated port, injects `$PORT`/`$HOST`, and injects CLI port flags for known dev frameworks.
+    /// When true (default), allocates an isolated port, injects `$PORT` (and `$HOST` in proxy mode), and injects CLI port flags for known dev frameworks.
     #[serde(default = "default_true")]
     pub inject_flags: bool,
     /// Custom env var name for the allocated port (default `PORT`).
@@ -274,10 +323,10 @@ pub struct ServiceRouteObject {
     /// Custom env var name for the bind host (default `HOST`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_var: Option<String>,
-    /// Fixed internal port when the app cannot bind a dynamic `$PORT`.
+    /// Fixed port when the app cannot bind a dynamic `$PORT` (fails with `PORT_IN_USE` if another worktree/process holds it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_port: Option<u16>,
-    /// Auto-register a link under this service ID in `runtree open` (default `true`; set `false` for internal API/WS path mounts).
+    /// Auto-register a link under this service ID in `runtree open` and `runtree url` (default `true`; set `false` for internal API/WS mounts).
     #[serde(default = "default_true")]
     pub link: bool,
 }
@@ -663,17 +712,23 @@ pub struct OpenPreferencesConfig {
     pub apps: BTreeMap<String, String>,
 }
 
-/// Global settings for `runtree`'s built-in HTTP/WS/TLS reverse proxy.
+/// Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingGlobalConfig {
-    /// Enable built-in collision-free reverse-proxy routing across worktrees and environments.
+    /// Enable built-in collision-free reverse-proxy routing across worktrees and environments (explicit per-service `route.mode: direct` still works when `false`).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Enable local HTTPS + HTTP/2 via `runtree`'s built-in local CA (`runtree tls trust`).
+    /// Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy).
+    #[serde(default, skip_serializing_if = "is_default_route_mode")]
+    pub mode: RouteMode,
+    /// Default hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `"localhost"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).
     #[serde(default)]
     pub https: bool,
-    /// Local domain suffix (default `localhost`; set `test` in `runtree.local.yaml` for macOS Proxyman routing).
+    /// Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).
     #[serde(default = "default_tld")]
     pub tld: String,
     /// Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).
@@ -700,6 +755,8 @@ impl Default for RoutingGlobalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: RouteMode::Proxy,
+            host: None,
             https: false,
             tld: default_tld(),
             port: None,
@@ -825,12 +882,12 @@ impl Default for WorktreeHooksConfig {
 
 /// Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).
 ///
-/// Supported template variables across `env`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
+/// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
 /// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,
-/// `{{ env.<VAR> }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
-/// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.url }}`,
-/// `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,
+/// `{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
+/// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,
+/// `{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,
 /// `{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,
 /// `${VAR:-fallback}`, and `${VAR:?message}`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -840,13 +897,13 @@ pub struct RuntreeConfig {
     pub version: u32,
     /// Short project slug used in routed hostnames and deployment identifiers.
     pub project: String,
-    /// Global built-in reverse-proxy settings.
+    /// Global routing settings (built-in reverse proxy or direct HTTP/HTTPS).
     #[serde(default)]
     pub routing: RoutingGlobalConfig,
-    /// Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).
+    /// Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
-    /// Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).
+    /// Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<OpenPreferencesConfig>,
     /// Worktree creation/removal automation hooks.
@@ -902,6 +959,17 @@ impl RuntreeConfig {
                 format!("Invalid routing.tld \"{}\"", self.routing.tld),
                 ExitCode::InvalidArgs,
             ));
+        }
+        if let Some(ref host) = self.routing.host {
+            if !is_valid_direct_host(host) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "Invalid routing.host \"{host}\": expected a hostname or IP without scheme, port, or path (e.g. \"local.example.io\" or \"localhost\")"
+                    ),
+                    ExitCode::InvalidArgs,
+                ));
+            }
         }
         if self.routing.port == Some(0) {
             return Err(RuntreeError::new(
@@ -1026,7 +1094,11 @@ impl RuntreeConfig {
                 validate_ready_check(ready, &self.services, &format!("services.{svc_id}.ready"))?;
             }
             if let Some(route) = &svc.route {
-                validate_route_config(route, &format!("services.{svc_id}.route"))?;
+                validate_route_config(
+                    route,
+                    self.routing.mode,
+                    &format!("services.{svc_id}.route"),
+                )?;
             }
             if let Some(ports_cfg) = &svc.ports {
                 match ports_cfg {
@@ -1253,6 +1325,7 @@ impl RuntreeConfig {
                 if let Some(route) = &ov.route {
                     validate_route_config(
                         route,
+                        self.routing.mode,
                         &format!("environments.{env_name}.serviceOverrides.{svc_id}.route"),
                     )?;
                 }
@@ -1437,8 +1510,95 @@ fn validate_verify_check(
     Ok(())
 }
 
-fn validate_route_config(route: &ServiceRouteConfig, path: &str) -> RuntreeResult<()> {
+fn validate_route_config(
+    route: &ServiceRouteConfig,
+    global_mode: RouteMode,
+    path: &str,
+) -> RuntreeResult<()> {
     if let ServiceRouteConfig::Detailed(obj) = route {
+        let effective_mode = obj.mode.unwrap_or(global_mode);
+
+        if let Some(ref entry_path) = obj.path {
+            let trimmed = entry_path.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('/') {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "Invalid route path \"{entry_path}\" at {path}.path: must start with \"/\" (e.g. \"/app\")"
+                    ),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+        }
+        if let Some(ref host) = obj.host {
+            if !is_valid_direct_host(host) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "Invalid host \"{host}\" at {path}.host: expected a hostname or IP without scheme, port, or path (e.g. \"local.example.io\")"
+                    ),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            if effective_mode == RouteMode::Proxy {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "{path}.host is only supported with `mode: direct` (current effective mode is `proxy`)"
+                    ),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "Set `route.mode: direct` (or top-level `routing.mode: direct`) for custom direct hosts, or use `route.subdomain` / `route.name` in proxy mode.",
+                ));
+            }
+        }
+        if let Some(ref bh) = obj.bind_host {
+            if !is_valid_direct_host(bh) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "Invalid bindHost \"{bh}\" at {path}.bindHost: expected a bind IP or hostname (e.g. \"127.0.0.1\" or \"0.0.0.0\")"
+                    ),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+        }
+        if effective_mode == RouteMode::Proxy && obj.protocol.is_some() {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "{path}.protocol only applies to `mode: direct`; in proxy mode configure top-level `routing.https: true` instead"
+                ),
+                ExitCode::InvalidArgs,
+            ));
+        }
+        if effective_mode == RouteMode::Direct {
+            if !obj.paths.is_empty() {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "{path}.paths (reverse-proxy path mounts) is only supported in `proxy` mode"
+                    ),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "For a direct service entry path (e.g. \"/app\"), use singular `route.path: \"/app\"`, or switch to `mode: proxy`.",
+                ));
+            }
+            if obj.subdomain.is_some() || obj.name.is_some() {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "{path}.subdomain / {path}.name only apply to `proxy` mode"
+                    ),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "In `direct` mode, set `route.host` (or top-level `routing.host`) instead.",
+                ));
+            }
+        }
         if let Some(sub) = &obj.subdomain {
             if !is_valid_route_name(sub) {
                 return Err(RuntreeError::new(

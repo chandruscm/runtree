@@ -55,9 +55,9 @@ use runtree_daemon::probes::run_verify_checks;
 use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
-    ExitCode, PaneKind, RepoContext, ResolvedDeployment, RpcPushEvent, RuntreeConfig,
-    RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, WorktreeInfo,
-    build_runtree_json_schema, is_valid_env_key, redact_env_map, scrub_text,
+    ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode, RpcPushEvent, RuntreeConfig,
+    RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig, ServiceScope, ServiceState,
+    WorktreeInfo, build_runtree_json_schema, is_valid_env_key, redact_env_map, scrub_text,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -551,6 +551,8 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "envfile" | "envfiles" | "envfileconfig" => "EnvFileEntry",
         "proxy" => "ProxyConfig",
         "split" | "splits" => "SplitConfig",
+        "routemode" => "RouteMode",
+        "routeprotocol" => "RouteProtocol",
         _ => raw.trim(),
     }
 }
@@ -1822,11 +1824,11 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     println!("  ✓ task {} ({}ms)", t.task_id, t.duration_ms);
                 }
                 for s in &res.services {
-                    let url_str = s
-                        .url
-                        .as_deref()
-                        .map(|u| format!("  {u}"))
-                        .unwrap_or_default();
+                    let endpoint_str = match (s.url.as_deref(), s.allocated_port) {
+                        (Some(u), _) => format!("  {u}"),
+                        (None, Some(p)) => format!("  :{p}"),
+                        (None, None) => String::new(),
+                    };
                     let note_str = s
                         .note
                         .as_deref()
@@ -1834,7 +1836,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                         .unwrap_or_default();
                     println!(
                         "  ● {:<14} [{}]{}{}",
-                        s.service_id, s.action, url_str, note_str
+                        s.service_id, s.action, endpoint_str, note_str
                     );
                     if let Some(ref eff) = s.effective_command {
                         println!("      ↳ effective command: `{eff}`");
@@ -4000,9 +4002,22 @@ async fn handle_doctor_cmd(
                 .map(|d| d.proxy_listening && d.proxy_port == Some(port))
                 .unwrap_or(false);
 
+            let uses_proxy_mode = loaded.config.routing.enabled
+                && loaded.config.services.values().any(|s| match s.route.as_ref() {
+                    Some(ServiceRouteConfig::Enabled(true)) => {
+                        loaded.config.routing.mode == RouteMode::Proxy
+                    }
+                    Some(ServiceRouteConfig::Detailed(obj)) => {
+                        obj.mode.unwrap_or(loaded.config.routing.mode) == RouteMode::Proxy
+                    }
+                    _ => false,
+                });
+
             let (port_status, port_available, port_conflict, perm_denied, bind_err) =
                 if !loaded.config.routing.enabled {
                     ("disabled", true, false, false, None)
+                } else if !uses_proxy_mode && loaded.config.routing.mode == RouteMode::Direct {
+                    ("direct_mode", true, false, false, None)
                 } else if proxy_already_ours {
                     ("owned_by_runtree", true, false, false, None)
                 } else {
@@ -4040,9 +4055,8 @@ async fn handle_doctor_cmd(
                     }
                 };
 
-            // Check OS wildcard `*.localhost` resolution (browsers resolve natively per RFC 6761,
-            // while CLI tools like `curl`/Node rely on OS DNS such as `systemd-resolved` or `nss-myhostname`).
-            let (dns_ok, dns_note) = if loaded.config.routing.enabled
+            // Check OS wildcard `*.localhost` resolution only when proxy mode with `tld: localhost` is active.
+            let (dns_ok, dns_note) = if uses_proxy_mode
                 && loaded.config.routing.tld.eq_ignore_ascii_case("localhost")
             {
                 let resolves = ("runtree-check.localhost", port)
@@ -4111,6 +4125,7 @@ async fn handle_doctor_cmd(
                 rt_env,
                 json!({
                     "enabled": loaded.config.routing.enabled,
+                    "mode": loaded.config.routing.mode,
                     "https": loaded.config.routing.https,
                     "bind": bind_ip,
                     "port": port,

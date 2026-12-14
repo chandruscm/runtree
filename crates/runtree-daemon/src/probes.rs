@@ -298,25 +298,39 @@ fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
     ))
 }
 
-/// Scans recent service logs for localhost bind URLs (e.g. Vite's `Local: http://localhost:5173/`)
+/// Scans recent service logs for bound HTTP/HTTPS ports (`http(s)://localhost:<port>`,
+/// `127.0.0.1`, `0.0.0.0`, `[::1]`, or custom dev hostnames like `https://local.example.io:8080`)
 /// as a fallback wrong-port signal when OS process-tree socket probing misses a re-parented child
 /// or runs under sandbox restrictions.
 pub fn extract_localhost_ports_from_logs(logs: &str) -> Vec<u16> {
-    const PREFIXES: &[&str] = &[
-        "http://localhost:",
-        "https://localhost:",
-        "http://127.0.0.1:",
-        "https://127.0.0.1:",
-        "http://0.0.0.0:",
-        "https://0.0.0.0:",
-        "http://[::1]:",
-        "https://[::1]:",
+    extract_bound_ports_from_logs(logs, None)
+}
+
+/// Variant of `extract_localhost_ports_from_logs` that also recognizes a service's custom
+/// `route_hostname` (e.g. `local.condens.io`) in addition to loopback addresses.
+pub fn extract_bound_ports_from_logs(logs: &str, route_hostname: Option<&str>) -> Vec<u16> {
+    let mut prefixes: Vec<String> = vec![
+        "http://localhost:".into(),
+        "https://localhost:".into(),
+        "http://127.0.0.1:".into(),
+        "https://127.0.0.1:".into(),
+        "http://0.0.0.0:".into(),
+        "https://0.0.0.0:".into(),
+        "http://[::1]:".into(),
+        "https://[::1]:".into(),
     ];
+    if let Some(host) = route_hostname {
+        let h = host.trim().to_ascii_lowercase();
+        if !h.is_empty() && h != "localhost" && h != "127.0.0.1" {
+            prefixes.push(format!("http://{h}:"));
+            prefixes.push(format!("https://{h}:"));
+        }
+    }
     let lower = logs.to_ascii_lowercase();
     let mut ports = Vec::new();
-    for prefix in PREFIXES {
+    for prefix in &prefixes {
         let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(prefix) {
+        while let Some(rel) = lower[search_from..].find(prefix.as_str()) {
             let start = search_from + rel + prefix.len();
             let digits: String = lower[start..]
                 .chars()
@@ -331,6 +345,27 @@ pub fn extract_localhost_ports_from_logs(logs: &str) -> Vec<u16> {
         }
     }
     ports
+}
+
+fn format_http_transport_error(method: &str, url: &str, err: &reqwest::Error) -> String {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+    {
+        if let Ok(parsed) = url::Url::parse(url) {
+            if let Some(host) = parsed.host_str() {
+                if host != "localhost" && host != "127.0.0.1" {
+                    return format!(
+                        "HTTP {method} {url} failed: DNS lookup failed for \"{host}\" — verify \"{host}\" resolves to 127.0.0.1 in /etc/hosts or local DNS ({msg})"
+                    );
+                }
+            }
+        }
+    }
+    format!("HTTP {method} {url} failed: {msg}")
 }
 
 /// Waits for a service's `ready` probe(s) (TCP, HTTP, and/or shell `command`) to succeed
@@ -402,13 +437,13 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             .with_detail("lastFailure", serde_json::json!(last_failure));
 
             // Wrong-port diagnostic: check whether the runner's process tree is listening on another port
-            // (and fall back to scanning `recentLogs` for `http://localhost:<port>` if process probing missed it).
+            // (and fall back to scanning `recentLogs` for `http(s)://<host>:<port>` if process probing missed it).
             if let Some(expected_port) = ctx.allocated_port {
                 let mut listening_ports = known_pid
                     .map(|pid| SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid))
                     .unwrap_or_default();
                 if listening_ports.is_empty() {
-                    listening_ports = extract_localhost_ports_from_logs(&recent);
+                    listening_ports = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
                 }
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
@@ -420,7 +455,8 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                             .collect::<Vec<_>>()
                             .join(", ");
                         hint = format!(
-                            "Listening on localhost:{ports_str} instead of allocated port {expected_port} — app may ignore $PORT / --port. Configure it to read $PORT or set `route.appPort: {}`.",
+                            "Listening on port(s) {ports_str} (e.g. localhost:{}) instead of allocated port {expected_port} — app may ignore $PORT / --port. Configure it to read $PORT (or set `route.portVar`), or declare fixed `route.appPort: {}`.",
+                            listening_ports[0],
                             listening_ports[0]
                         );
                     }
@@ -613,7 +649,7 @@ async fn check_probe_once(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("HTTP GET {} failed: {e}", probe.url))?;
+            .map_err(|e| format_http_transport_error("GET", &probe.url, &e))?;
         let status = resp.status().as_u16();
         let needs_body = status != ready.status
             || !ready.body_contains.is_empty()
@@ -970,7 +1006,7 @@ async fn run_single_verify_check(
                     ok: false,
                     duration_ms: started.elapsed().as_millis() as u64,
                     http_status: None,
-                    error: Some(format!("HTTP {} {} failed: {e}", chk.method, raw_url)),
+                    error: Some(format_http_transport_error(&chk.method, raw_url, &e)),
                 };
             }
         }

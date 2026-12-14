@@ -305,6 +305,11 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                     Some(ServiceRouteConfig::Enabled(true))
                 } else {
                     Some(ServiceRouteConfig::Detailed(ServiceRouteObject {
+                        mode: None,
+                        protocol: None,
+                        host: None,
+                        path: None,
+                        bind_host: None,
                         subdomain: Some(slug_id.clone()),
                         name: None,
                         paths: vec![],
@@ -366,6 +371,11 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                     before_start: vec![],
                     after_ready: vec![],
                     route: Some(ServiceRouteConfig::Detailed(ServiceRouteObject {
+                        mode: None,
+                        protocol: None,
+                        host: None,
+                        path: None,
+                        bind_host: None,
                         subdomain: Some(slug_id),
                         name: None,
                         paths: vec![],

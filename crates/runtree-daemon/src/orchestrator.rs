@@ -5,13 +5,15 @@ use tokio::process::Command;
 
 use runtree_core::detector::build_repo_status_snapshot;
 use runtree_core::framework::preview_dry_run_command;
-use runtree_core::resolver::{ResolveOptions, resolve_deployment, resolve_task};
+use runtree_core::resolver::{
+    ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
+};
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
-    EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedService,
-    ResolvedTask, RouteRegistrationSpec, RuntreeConfig, RuntreeError, RuntreeResult,
-    ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec, StartServiceRequest,
-    StopServiceRequest, WorktreeInfo, scrub_text,
+    EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedLink,
+    ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig, RuntreeError,
+    RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
+    StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_text,
 };
 
 use crate::client::DaemonClient;
@@ -31,7 +33,11 @@ pub struct ServiceActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
     pub allocated_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocated_ports: BTreeMap<String, u16>,
     pub pid: Option<u32>,
     pub runner_pane_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +65,8 @@ pub struct StartDeploymentResult {
     pub env_name: String,
     pub tasks_ran: Vec<TaskExecutionResult>,
     pub services: Vec<ServiceActionResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ResolvedLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify_results: Vec<VerifyCheckResult>,
 }
@@ -322,14 +330,31 @@ async fn prepare_allocated_ports(
             if let Some(fixed) = route.app_port {
                 route_ports.insert(svc.id.clone(), fixed);
             } else if !force_fresh_ids.contains(svc.id.as_str()) {
-                let live_match = existing_routes.iter().find(|r| {
-                    r.repo_root == repo_root
-                        && r.env_name == env_name
-                        && r.service_id == svc.id
-                        && (svc.scope == ServiceScope::Shared || r.worktree_slug == worktree_slug)
-                });
-                if let Some(live) = live_match {
-                    route_ports.insert(svc.id.clone(), live.target_port);
+                let live_route_port = existing_routes
+                    .iter()
+                    .find(|r| {
+                        r.repo_root == repo_root
+                            && r.env_name == env_name
+                            && r.service_id == svc.id
+                            && (svc.scope == ServiceScope::Shared || r.worktree_slug == worktree_slug)
+                    })
+                    .map(|r| r.target_port)
+                    .or_else(|| {
+                        existing_panes
+                            .iter()
+                            .find(|p| {
+                                p.running
+                                    && p.kind == PaneKind::Runner
+                                    && p.repo_root == repo_root
+                                    && p.env_name == env_name
+                                    && p.service_id == svc.id
+                                    && (svc.scope == ServiceScope::Shared
+                                        || p.worktree_slug == worktree_slug)
+                            })
+                            .and_then(|p| p.route_port)
+                    });
+                if let Some(live_port) = live_route_port {
+                    route_ports.insert(svc.id.clone(), live_port);
                 } else {
                     needs_route_alloc.push(svc.id.clone());
                 }
@@ -468,8 +493,15 @@ pub async fn start_deployment(
         })
         .collect();
 
-    // Ensure built-in reverse proxy is running whenever any targeted service is routed
-    if resolved.routing_enabled && target_services.iter().any(|s| s.route.is_some()) {
+    // Ensure built-in reverse proxy is running ONLY when at least one targeted service uses `mode: proxy`
+    if resolved.routing_enabled
+        && target_services.iter().any(|s| {
+            s.route
+                .as_ref()
+                .map(|r| r.mode == RouteMode::Proxy)
+                .unwrap_or(false)
+        })
+    {
         client
             .ensure_proxy(EnsureProxyRequest {
                 https: resolved.routing_https,
@@ -546,14 +578,35 @@ pub async fn start_deployment(
                     } else {
                         "already running in runtree".to_string()
                     };
+                    let live_url = ex
+                        .url
+                        .clone()
+                        .or_else(|| svc.route.as_ref().map(|r| r.url.clone()))
+                        .or_else(|| {
+                            svc.links
+                                .iter()
+                                .find(|l| !contains_unallocated_port(&l.url))
+                                .map(|l| l.url.clone())
+                        });
                     actions.push(ServiceActionResult {
                         service_id: svc.id.clone(),
                         action: "reused".into(),
                         scope: svc.scope,
                         origin: Some(ex.origin),
                         note: Some(reuse_note),
-                        url: ex.url.clone(),
-                        allocated_port: ex.port,
+                        url: live_url,
+                        origin_url: ex
+                            .origin_url
+                            .clone()
+                            .or_else(|| svc.route.as_ref().map(|r| r.origin.clone())),
+                        allocated_port: ex
+                            .port
+                            .or_else(|| svc.allocated_ports.values().next().copied()),
+                        allocated_ports: if !ex.allocated_ports.is_empty() {
+                            ex.allocated_ports.clone()
+                        } else {
+                            svc.allocated_ports.clone()
+                        },
                         pid: ex.pid,
                         runner_pane_id: ex
                             .panes
@@ -595,13 +648,21 @@ pub async fn start_deployment(
             .find(|p| p.pane_id == started.runner_pane_id)
             .and_then(|p| p.pid);
 
+        let effective_allocated_port = started.allocated_port.or_else(|| {
+            if svc.allocated_ports.len() == 1 {
+                svc.allocated_ports.values().next().copied()
+            } else {
+                None
+            }
+        });
+
         if opts.wait_ready {
             if let Some(ref ready) = svc.ready {
                 wait_for_service_ready(&ReadyProbeContext {
                     service_id: &svc.id,
                     runner_pane_id: &started.runner_pane_id,
                     runner_pid,
-                    allocated_port: started.allocated_port,
+                    allocated_port: effective_allocated_port,
                     proxy_port: Some(resolved.routing_port),
                     proxy_https: resolved.routing_https,
                     route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
@@ -642,18 +703,30 @@ pub async fn start_deployment(
             None
         };
 
+        let started_url = started
+            .route
+            .as_ref()
+            .map(|r| r.url.clone())
+            .or_else(|| svc.route.as_ref().map(|r| r.url.clone()))
+            .or_else(|| {
+                svc.links
+                    .iter()
+                    .find(|l| !contains_unallocated_port(&l.url))
+                    .map(|l| l.url.clone())
+            });
+
         actions.push(ServiceActionResult {
             service_id: svc.id.clone(),
             action: "started".into(),
             scope: svc.scope,
             origin: Some(ServiceOrigin::Runtree),
             note: None,
-            url: started
-                .route
-                .as_ref()
-                .map(|r| r.url.clone())
-                .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
-            allocated_port: started.allocated_port,
+            url: started_url,
+            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
+            allocated_port: started
+                .allocated_port
+                .or_else(|| svc.allocated_ports.values().next().copied()),
+            allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
             effective_command,
@@ -704,6 +777,7 @@ pub async fn start_deployment(
         env_name: env_name.to_string(),
         tasks_ran,
         services: actions,
+        links: resolved.links,
         verify_results,
     })
 }
@@ -768,7 +842,14 @@ pub async fn restart_service_or_deployment(
             .filter(|s| wanted.contains(s.id.as_str()))
             .collect();
 
-        if resolved.routing_enabled && targets.iter().any(|s| s.route.is_some()) {
+        if resolved.routing_enabled
+            && targets.iter().any(|s| {
+                s.route
+                    .as_ref()
+                    .map(|r| r.mode == RouteMode::Proxy)
+                    .unwrap_or(false)
+            })
+        {
             client
                 .ensure_proxy(EnsureProxyRequest {
                     https: resolved.routing_https,
@@ -805,13 +886,21 @@ pub async fn restart_service_or_deployment(
                 .find(|p| p.pane_id == started.runner_pane_id)
                 .and_then(|p| p.pid);
 
+            let effective_allocated_port = started.allocated_port.or_else(|| {
+                if svc.allocated_ports.len() == 1 {
+                    svc.allocated_ports.values().next().copied()
+                } else {
+                    None
+                }
+            });
+
             if wait_ready {
                 if let Some(ref ready) = svc.ready {
                     wait_for_service_ready(&ReadyProbeContext {
                         service_id: &svc.id,
                         runner_pane_id: &started.runner_pane_id,
                         runner_pid,
-                        allocated_port: started.allocated_port,
+                        allocated_port: effective_allocated_port,
                         proxy_port: Some(resolved.routing_port),
                         proxy_https: resolved.routing_https,
                         route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
@@ -836,18 +925,29 @@ pub async fn restart_service_or_deployment(
             } else {
                 None
             };
+            let restarted_url = started
+                .route
+                .as_ref()
+                .map(|r| r.url.clone())
+                .or_else(|| svc.route.as_ref().map(|r| r.url.clone()))
+                .or_else(|| {
+                    svc.links
+                        .iter()
+                        .find(|l| !contains_unallocated_port(&l.url))
+                        .map(|l| l.url.clone())
+                });
             results.push(ServiceActionResult {
                 service_id: svc.id.clone(),
                 action: "restarted".into(),
                 scope: svc.scope,
                 origin: Some(ServiceOrigin::Runtree),
                 note: None,
-                url: started
-                    .route
-                    .as_ref()
-                    .map(|r| r.url.clone())
-                    .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
-                allocated_port: started.allocated_port,
+                url: restarted_url,
+                origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
+                allocated_port: started
+                    .allocated_port
+                    .or_else(|| svc.allocated_ports.values().next().copied()),
+                allocated_ports: svc.allocated_ports.clone(),
                 pid: runner_pid,
                 runner_pane_id: Some(started.runner_pane_id),
                 effective_command,
@@ -863,6 +963,7 @@ pub async fn restart_service_or_deployment(
             env_name: env_name.to_string(),
             tasks_ran: vec![],
             services: results,
+            links: resolved.links,
             verify_results: vec![],
         });
     }
@@ -1014,7 +1115,9 @@ pub async fn stop_deployment(
                         origin: Some(ServiceOrigin::External),
                         note: None,
                         url: ex.url.clone(),
+                        origin_url: ex.origin_url.clone(),
                         allocated_port: ex.port,
+                        allocated_ports: ex.allocated_ports.clone(),
                         pid: ex.pid,
                         runner_pane_id: None,
                         effective_command: None,
@@ -1035,7 +1138,9 @@ pub async fn stop_deployment(
                         origin: Some(ServiceOrigin::Runtree),
                         note: None,
                         url: None,
+                        origin_url: None,
                         allocated_port: None,
+                        allocated_ports: BTreeMap::new(),
                         pid: None,
                         runner_pane_id: None,
                         effective_command: None,
@@ -1105,7 +1210,9 @@ pub async fn stop_deployment(
                     origin: Some(ServiceOrigin::Runtree),
                     note: None,
                     url: None,
+                    origin_url: None,
                     allocated_port: None,
+                    allocated_ports: BTreeMap::new(),
                     pid: None,
                     runner_pane_id: None,
                     effective_command: None,
@@ -1168,7 +1275,9 @@ pub async fn stop_deployment(
                     origin: Some(ServiceOrigin::Runtree),
                     note: None,
                     url: None,
+                    origin_url: None,
                     allocated_port: None,
+                    allocated_ports: BTreeMap::new(),
                     pid: None,
                     runner_pane_id: None,
                     effective_command: None,
@@ -1289,6 +1398,7 @@ fn build_start_service_request(
         .collect();
 
     let route = svc.route.as_ref().map(|r| RouteRegistrationSpec {
+        mode: r.mode,
         hostname: r.hostname.clone(),
         paths: r.paths.clone(),
         url: r.url.clone(),
@@ -1296,6 +1406,7 @@ fn build_start_service_request(
         proxy_port: r.proxy_port,
         proxy_bind: Some(resolved.routing_bind.clone()),
         proxy_tld: Some(resolved.routing_tld.clone()),
+        bind_host: r.bind_host.clone(),
         is_default_fallback: r.is_default_fallback,
         inject_flags: r.inject_flags,
         port_var: r.port_var.clone(),

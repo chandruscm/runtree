@@ -290,9 +290,11 @@ fn evaluate_service_status(
                 origin: ServiceOrigin::Runtree,
                 pid: rp.pid,
                 port,
+                allocated_ports: rp.allocated_ports.clone(),
                 url: route_info
                     .map(|r| r.url.clone())
                     .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
+                origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
                 hostname: route_info
                     .map(|r| r.hostname.clone())
                     .or_else(|| svc.route.as_ref().map(|r| r.hostname.clone())),
@@ -317,7 +319,9 @@ fn evaluate_service_status(
             origin: ServiceOrigin::External,
             pid: ext_pid,
             port: ext_port,
+            allocated_ports: BTreeMap::new(),
             url: svc.route.as_ref().map(|r| r.url.clone()),
+            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
             hostname: svc.route.as_ref().map(|r| r.hostname.clone()),
             deployment_id: effective_dep_id.to_string(),
             panes: svc_panes,
@@ -336,7 +340,9 @@ fn evaluate_service_status(
         origin: ServiceOrigin::None,
         pid: None,
         port: None,
+        allocated_ports: BTreeMap::new(),
         url: svc.route.as_ref().map(|r| r.url.clone()),
+        origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
         hostname: svc.route.as_ref().map(|r| r.hostname.clone()),
         deployment_id: effective_dep_id.to_string(),
         panes: svc_panes,

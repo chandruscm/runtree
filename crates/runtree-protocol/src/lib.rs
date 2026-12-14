@@ -145,5 +145,80 @@ mod tests {
         assert!(text.contains("query"));
         assert!(text.contains("pg_isready"));
         assert!(text.contains("worktree.slug"));
+        assert!(text.contains("RouteMode"));
+    }
+
+    #[test]
+    fn validates_direct_mode_routes_and_rejects_conflicts() {
+        // Valid direct mode config with custom host and entry path
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "condens",
+            "routing": {
+                "mode": "direct",
+                "https": true,
+                "host": "local.condens.io"
+            },
+            "services": {
+                "webapp": {
+                    "command": "npm run dev",
+                    "route": { "path": "/app" }
+                }
+            },
+            "environments": { "local": { "services": ["webapp"] } }
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok(), "expected valid config: {:?}", valid.validate());
+
+        // Invalid: `paths` on direct route
+        let bad_direct_paths: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "routing": { "mode": "direct", "host": "local.example.io" },
+            "services": {
+                "api": { "command": "node app.js", "route": { "paths": ["/api"] } }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_direct_paths.validate().is_err());
+
+        // Invalid: `subdomain` on direct route
+        let bad_direct_sub: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "routing": { "mode": "direct" },
+            "services": {
+                "api": { "command": "node app.js", "route": { "subdomain": "api" } }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_direct_sub.validate().is_err());
+
+        // Invalid: `host` on proxy route
+        let bad_proxy_host: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": { "command": "node app.js", "route": { "host": "local.example.io" } }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_proxy_host.validate().is_err());
+
+        // Invalid: `route.path` missing leading slash
+        let bad_path: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "routing": { "mode": "direct" },
+            "services": {
+                "web": { "command": "npm run dev", "route": { "path": "app" } }
+            },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_path.validate().is_err());
     }
 }

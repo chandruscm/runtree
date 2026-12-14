@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::config::{RestartPolicy, ServiceScope, StopSignal};
+use crate::config::{RestartPolicy, RouteMode, ServiceScope, StopSignal};
 use crate::exit_code::RuntreeError;
 use crate::status::{DaemonInfo, PaneInfo, PaneKind, RouteInfo};
 
@@ -21,6 +21,8 @@ pub struct SplitLaunchSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteRegistrationSpec {
+    #[serde(default)]
+    pub mode: RouteMode,
     pub hostname: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
@@ -31,6 +33,8 @@ pub struct RouteRegistrationSpec {
     pub proxy_bind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_tld: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
     #[serde(default)]
     pub is_default_fallback: bool,
     pub inject_flags: bool,
