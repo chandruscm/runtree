@@ -103,6 +103,16 @@
           },
           "type": "array"
         },
+        "envJson": {
+          "additionalProperties": true,
+          "description": "Environment-wide structured JSON variables (interpolated and serialized as compact JSON).",
+          "type": "object"
+        },
+        "envJsonPatch": {
+          "additionalProperties": true,
+          "description": "Environment-wide RFC 7396 JSON merge patches applied onto existing JSON-encoded variables.",
+          "type": "object"
+        },
         "links": {
           "additionalProperties": {
             "$ref": "#/$defs/LinkTarget"
@@ -257,6 +267,83 @@
       "required": [
         "command"
       ],
+      "type": "object"
+    },
+    "PrerequisiteCheckConfig": {
+      "description": "Declarative machine/environment prerequisite verified by `runtree doctor --services`.",
+      "properties": {
+        "command": {
+          "description": "Shell command or inline script that must exit 0 (runs with caller `PATH`/env; output is scrubbed and only shown on failure).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "Short human-readable description shown in `runtree doctor --services`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environments": {
+          "description": "Optional list of environment names where this check applies (empty = all environments).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "expectLoopback": {
+          "default": false,
+          "description": "When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).",
+          "type": "boolean"
+        },
+        "file": {
+          "description": "File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hint": {
+          "description": "Actionable remediation hint shown when this check fails (e.g. `\"aws sso login --profile production\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Hostname that must resolve via OS DNS (e.g. `\"local.condens.io\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": true,
+          "description": "When `true` (default), failure marks `runtree doctor --services` unhealthy (`ok: false`). Set `false` for advisory warnings.",
+          "type": "boolean"
+        },
+        "shell": {
+          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skipIfReused": {
+          "description": "Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "default": "10s",
+          "description": "Maximum runtime for `command` checks (default `\"10s\"`).",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "ProxyConfig": {
@@ -426,8 +513,31 @@
         }
       ]
     },
+    "RouteMode": {
+      "description": "Routing strategy for HTTP/HTTPS services.",
+      "oneOf": [
+        {
+          "const": "proxy",
+          "description": "Route through `runtree`'s built-in collision-free HTTP/WS/TLS reverse proxy (`*.localhost:1356`).",
+          "type": "string"
+        },
+        {
+          "const": "direct",
+          "description": "Direct app-served HTTP/HTTPS on an allocated (or fixed `appPort`) port using the app's own domain/TLS without `runtree`'s reverse proxy.",
+          "type": "string"
+        }
+      ]
+    },
+    "RouteProtocol": {
+      "description": "URL protocol for `route.mode: direct` services.",
+      "enum": [
+        "http",
+        "https"
+      ],
+      "type": "string"
+    },
     "RoutingGlobalConfig": {
-      "description": "Global settings for `runtree`'s built-in HTTP/WS/TLS reverse proxy.",
+      "description": "Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).",
       "properties": {
         "bind": {
           "description": "Bind IP address for the built-in proxy (`\"127.0.0.1\"` locally; auto-switches to `\"0.0.0.0\"` in cloud sandboxes/containers; override via `RUNTREE_BIND`).",
@@ -452,12 +562,19 @@
         },
         "enabled": {
           "default": true,
-          "description": "Enable built-in collision-free reverse-proxy routing across worktrees and environments.",
+          "description": "Enable built-in collision-free reverse-proxy routing across worktrees and environments (explicit per-service `route.mode: direct` still works when `false`).",
           "type": "boolean"
+        },
+        "host": {
+          "description": "Default hostname for `mode: direct` services (e.g. `\"local.condens.io\"`; defaults to `\"localhost\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "https": {
           "default": false,
-          "description": "Enable local HTTPS + HTTP/2 via `runtree`'s built-in local CA (`runtree tls trust`).",
+          "description": "Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).",
           "type": "boolean"
         },
         "key": {
@@ -466,6 +583,10 @@
             "string",
             "null"
           ]
+        },
+        "mode": {
+          "$ref": "#/$defs/RouteMode",
+          "description": "Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy)."
         },
         "port": {
           "description": "Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).",
@@ -486,7 +607,7 @@
         },
         "tld": {
           "default": "localhost",
-          "description": "Local domain suffix (default `localhost`; set `test` in `runtree.local.yaml` for macOS Proxyman routing).",
+          "description": "Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).",
           "type": "string"
         }
       },
@@ -561,6 +682,16 @@
             "$ref": "#/$defs/EnvFileEntry"
           },
           "type": "array"
+        },
+        "envJson": {
+          "additionalProperties": true,
+          "description": "Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).",
+          "type": "object"
+        },
+        "envJsonPatch": {
+          "additionalProperties": true,
+          "description": "RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.",
+          "type": "object"
         },
         "envPassthrough": {
           "description": "Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).",
@@ -710,6 +841,20 @@
             "null"
           ]
         },
+        "envJson": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "envJsonPatch": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "links": {
           "additionalProperties": {
             "anyOf": [
@@ -794,17 +939,31 @@
           "$ref": "#/$defs/ServiceRouteObject"
         }
       ],
-      "description": "Enable built-in collision-free HTTP/WS/TLS routing (`true` uses `<project>`, or pass a detailed object)."
+      "description": "Enable HTTP/HTTPS service routing (`true` inherits top-level `routing.mode`, or pass a detailed object)."
     },
     "ServiceRouteObject": {
       "properties": {
         "appPort": {
-          "description": "Fixed internal port when the app cannot bind a dynamic `$PORT`.",
+          "description": "Fixed port when the app cannot bind a dynamic `$PORT` (fails with `PORT_IN_USE` if another worktree/process holds it).",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "bindHost": {
+          "description": "Optional explicit bind host injected into `$HOST` / CLI `--host` flag (defaults to `\"127.0.0.1\"` in `proxy` mode; omitted in `direct` mode so existing framework host configs like `vite.config.*` `server.host` are preserved).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Public hostname for `mode: direct` services (e.g. `\"local.condens.io\"`; defaults to `routing.host` or `\"localhost\"`).",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -817,23 +976,41 @@
         },
         "injectFlags": {
           "default": true,
-          "description": "When true (default), allocates an isolated port, injects `$PORT`/`$HOST`, and injects CLI port flags for known dev frameworks.",
+          "description": "When true (default), allocates an isolated port, injects `$PORT` (and `$HOST` in proxy mode), and injects CLI port flags for known dev frameworks.",
           "type": "boolean"
         },
         "link": {
           "default": true,
-          "description": "Auto-register a link under this service ID in `runtree open` (default `true`; set `false` for internal API/WS path mounts).",
+          "description": "Auto-register a link under this service ID in `runtree open` and `runtree url` (default `true`; set `false` for internal API/WS mounts).",
           "type": "boolean"
         },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Routing mode override (`proxy` uses built-in reverse proxy; `direct` serves directly from the app on an allocated or fixed port). Defaults to top-level `routing.mode`."
+        },
         "name": {
-          "description": "Explicit base route name overriding `<subdomain>.<project>`.",
+          "description": "Explicit base route name overriding `<subdomain>.<project>` in `proxy` mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `\"/app\"`). Distinct from proxy-mode `paths:`.",
           "type": [
             "string",
             "null"
           ]
         },
         "paths": {
-          "description": "Optional URL path prefixes routed directly to this service on the same host (e.g. `[\"/api\", \"/socket.io\", \"/collab\"]`).\nLongest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.",
+          "description": "Optional URL path prefixes routed directly to this service on the same host in `proxy` mode (e.g. `[\"/api\", \"/socket.io\", \"/collab\"]`).\nLongest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.",
           "items": {
             "type": "string"
           },
@@ -846,8 +1023,19 @@
             "null"
           ]
         },
+        "protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`)."
+        },
         "subdomain": {
-          "description": "Optional subdomain prefix before `<project>` (e.g. `\"api\"` -> `api.<project>.localhost`).",
+          "description": "Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `\"api\"` -> `api.<project>.localhost`).",
           "type": [
             "string",
             "null"
@@ -994,6 +1182,16 @@
             "string",
             "null"
           ]
+        },
+        "envJson": {
+          "additionalProperties": true,
+          "description": "Structured JSON environment variables for this task.",
+          "type": "object"
+        },
+        "envJsonPatch": {
+          "additionalProperties": true,
+          "description": "RFC 7396 JSON merge patches applied onto inherited JSON-encoded environment variables for this task.",
+          "type": "object"
         },
         "file": {
           "description": "Optional path to a script file relative to `dir` / worktree root (prefer inline `shell:` + `command: |` to keep setup in a single `runtree.yaml` file). Specify either `file` or `command`.",
@@ -1186,7 +1384,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).\n\nSupported template variables across `env`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,\n`{{ env.<VAR> }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.url }}`,\n`{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
+  "description": "Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
   "properties": {
     "env": {
       "additionalProperties": {
@@ -1202,6 +1400,16 @@
       },
       "type": "array"
     },
+    "envJson": {
+      "additionalProperties": true,
+      "description": "Global structured JSON environment variables (interpolated and serialized as compact JSON).",
+      "type": "object"
+    },
+    "envJsonPatch": {
+      "additionalProperties": true,
+      "description": "Global RFC 7396 JSON merge patches applied onto existing JSON-encoded variables from global `envFiles`.",
+      "type": "object"
+    },
     "envPassthrough": {
       "description": "Env var names forwarded from the invoking client's shell to all services (in addition to `PATH`).",
       "items": {
@@ -1216,6 +1424,13 @@
       "description": "Map of environment name (e.g. `local`, `staging`, `production`) -> environment topology.",
       "type": "object"
     },
+    "notes": {
+      "description": "Optional project-specific onboarding/operating notes surfaced by `runtree prompt operate`, `runtree prompt onboard`, and optional `SKILL.md`.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "open": {
       "anyOf": [
         {
@@ -1225,7 +1440,14 @@
           "type": "null"
         }
       ],
-      "description": "Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`)."
+      "description": "Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`)."
+    },
+    "prerequisites": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PrerequisiteCheckConfig"
+      },
+      "description": "Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.",
+      "type": "object"
     },
     "project": {
       "description": "Short project slug used in routed hostnames and deployment identifiers.",
@@ -1240,7 +1462,7 @@
           "type": "null"
         }
       ],
-      "description": "Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`)."
+      "description": "Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`)."
     },
     "routing": {
       "$ref": "#/$defs/RoutingGlobalConfig",
@@ -1249,7 +1471,7 @@
         "https": false,
         "tld": "localhost"
       },
-      "description": "Global built-in reverse-proxy settings."
+      "description": "Global routing settings (built-in reverse proxy or direct HTTP/HTTPS)."
     },
     "services": {
       "additionalProperties": {

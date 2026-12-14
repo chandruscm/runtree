@@ -4238,3 +4238,828 @@ environments:
         .unwrap();
     assert!(stop_out.status.success());
 }
+
+#[test]
+fn end_to_end_legacy_https_monorepo_zero_source_change() {
+    use std::net::TcpStream;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("condens-fixture");
+    let wt_b = tmp.path().join("condens-wt-b");
+    let state_dir = tmp.path().join("state");
+    let runtree_home = tmp.path().join("home_runtree");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+
+    // 1. Build a legacy HTTPS monorepo (no root package.json; independent webapp/, functions/, backend/, shared_stuff_orig/)
+    for rel in [
+        "webapp",
+        "functions",
+        "backend",
+        "shared_stuff_orig",
+        "scripts",
+        "local_certificates",
+    ] {
+        fs::create_dir_all(repo.join(rel)).unwrap();
+    }
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    // Self-signed TLS cert/key for `localhost` (simulates existing trusted local dev certs)
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    fs::write(
+        repo.join("local_certificates/localhost.pem"),
+        cert.cert.pem(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("local_certificates/localhost-key.pem"),
+        cert.key_pair.serialize_pem(),
+    )
+    .unwrap();
+
+    // Manifests (no root package.json!)
+    fs::write(
+        repo.join("webapp/package.json"),
+        r#"{"name":"webapp","scripts":{"dev":"python3 server.py"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("functions/package.json"),
+        r#"{"name":"functions","scripts":{"start":"python3 server.py"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/package.json"),
+        r#"{"name":"backend","scripts":{"start":"python3 server.py"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("shared_stuff_orig/package.json"),
+        r#"{"name":"shared-lib","scripts":{"test":"echo ok"}}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("shared_stuff_orig/version.txt"), "synced-v1\n").unwrap();
+
+    // Base `.env.base` containing JSON-encoded regional URLs to test `envJsonPatch`
+    fs::write(
+        repo.join("functions/.env.base"),
+        "CONDENS_BACKEND_SERVER_URLS={\"eu\":\"https://backend-staging.condens.io\",\"us\":\"https://backend-staging-us.condens.io\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("scripts/sync_shared.sh"),
+        "#!/bin/sh\nmkdir -p backend/shared_copy\ncp shared_stuff_orig/version.txt backend/shared_copy/version.txt\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repo.join("scripts/sync_shared.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    // Backend HTTPS + WebSocket server (checks external tunnel TCP connectivity on /health, supports WSS upgrade on /ws)
+    let tunnel_port = free_port();
+    fs::write(
+        repo.join("backend/server.py"),
+        r#"import base64, hashlib, json, os, socket, ssl, threading
+port = int(os.environ['PORT'])
+tunnel_port = int(os.environ['TUNNEL_PORT'])
+cert_file = os.environ['CERT_FILE']
+key_file = os.environ['KEY_FILE']
+wt_slug = os.environ.get('RUNTREE_WORKTREE_SLUG', 'unknown')
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+
+def handle(conn):
+    try:
+        data = conn.recv(4096).decode('utf-8', 'ignore')
+        if not data:
+            return
+        lines = data.split('\r\n')
+        req_line = lines[0]
+        path = req_line.split(' ')[1] if len(req_line.split(' ')) > 1 else '/'
+        headers = {}
+        for l in lines[1:]:
+            if ':' in l:
+                k, v = l.split(':', 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get('upgrade', '').lower() == 'websocket' and 'sec-websocket-key' in headers:
+            key = headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                f"X-Runtree-Worktree: {wt_slug}\r\n\r\n"
+            )
+            conn.sendall(resp.encode())
+            return
+        if path == '/health':
+            # Verify shared external tunnel is reachable
+            with socket.create_connection(('127.0.0.1', tunnel_port), timeout=1.0):
+                pass
+            synced = open('shared_copy/version.txt').read().strip()
+            body = f"backend server is healthy slug={wt_slug} synced={synced}".encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        else:
+            body = json.dumps({"service": "backend", "slug": wt_slug, "port": port}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    except Exception as e:
+        msg = str(e).encode()
+        try:
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: " + str(len(msg)).encode() + b"\r\n\r\n" + msg)
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', port))
+srv.listen(32)
+while True:
+    raw, _ = srv.accept()
+    try:
+        tls_conn = ctx.wrap_socket(raw, server_side=True)
+        threading.Thread(target=handle, args=(tls_conn,), daemon=True).start()
+    except Exception:
+        try:
+            raw.close()
+        except Exception:
+            pass
+"#,
+    )
+    .unwrap();
+
+    // Functions HTTPS server returning injected origins + patched JSON map
+    fs::write(
+        repo.join("functions/server.py"),
+        r#"import http.server, json, os, socketserver, ssl
+port = int(os.environ['PORT'])
+cert_file = os.environ['CERT_FILE']
+key_file = os.environ['KEY_FILE']
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            body = b"functions server is healthy"
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            payload = {
+                "appUrl": os.environ.get("CONDENS_APP_URL"),
+                "backendUrls": json.loads(os.environ.get("CONDENS_BACKEND_SERVER_URLS", "{}")),
+                "functionsUrls": json.loads(os.environ.get("CONDENS_FUNCTIONS_SERVER_URLS", "{}")),
+                "wsOrigin": os.environ.get("BACKEND_WS_ORIGIN"),
+                "hasProxyCa": "NODE_EXTRA_CA_CERTS" in os.environ,
+            }
+            out = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+httpd = socketserver.TCPServer(('127.0.0.1', port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    // Webapp HTTPS server serving `/app` and `/src/main.app.js`
+    fs::write(
+        repo.join("webapp/server.py"),
+        r#"import http.server, os, socketserver, ssl
+port = int(os.environ['PORT'])
+cert_file = os.environ['CERT_FILE']
+key_file = os.environ['KEY_FILE']
+slug = os.environ.get('RUNTREE_WORKTREE_SLUG', 'unknown')
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/app':
+            body = f"<html><script src='/src/main.app.js'></script><body>wt={slug} port={port}</body></html>".encode()
+            ct = 'text/html'
+        elif self.path == '/src/main.app.js':
+            body = f"export const backend = {os.environ.get('VUE_APP_BACKEND_SERVER_URLS', '{}')};\n".encode()
+            ct = 'application/javascript'
+        else:
+            body = b"ok"
+            ct = 'text/plain'
+        self.send_response(200)
+        self.send_header('Content-Type', ct)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+httpd = socketserver.TCPServer(('127.0.0.1', port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(repo.join(".gitignore"), "backend/shared_copy/\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial legacy https monorepo"]);
+
+    // Create second git worktree `wt-b` BEFORE adding runtree.yaml (and copy runtree.yaml to wt-b or commit? Keep runtree.yaml untracked in main to verify strict single-file `git status --short`!)
+    // Actually commit runtree.yaml on main so wt-b shares the exact same tracked repo config while verifying ZERO other files changed!
+    let cert_abs = repo.join("local_certificates/localhost.pem");
+    let key_abs = repo.join("local_certificates/localhost-key.pem");
+    let runtree_yaml = format!(
+        r#"version: 1
+project: condens
+notes:
+  - "Direct HTTPS monorepo with shared external DB tunnel."
+routing:
+  mode: direct
+  https: true
+  host: localhost
+prerequisites:
+  tls-cert:
+    file: "local_certificates/localhost.pem"
+    hint: "Install local TLS certificate"
+  local-dns:
+    host: "localhost"
+    expectLoopback: true
+  python-runtime:
+    command: "python3 --version"
+  tunnel-cli:
+    command: "definitely-missing-tunnel-cli-xyz --version"
+    skipIfReused: tunnel
+    hint: "Start your SSH tunnel or install tunnel CLI"
+env:
+  TUNNEL_PORT: "{tunnel_port}"
+  CERT_FILE: "{cert_file}"
+  KEY_FILE: "{key_file}"
+tasks:
+  sync:
+    command: "./scripts/sync_shared.sh"
+services:
+  tunnel:
+    scope: shared
+    command: "python3 -c 'import time; time.sleep(60)'"
+    detect:
+      port: {tunnel_port}
+      matchCwd: false
+    ready:
+      tcp: "127.0.0.1:{tunnel_port}"
+  backend:
+    dir: backend
+    command: "python3 server.py"
+    dependsOn: [tunnel]
+    beforeStart: [sync]
+    route:
+      portVar: PORT
+    ready:
+      http: "{{{{ origin }}}}/health"
+      bodyContains: "backend server is healthy"
+      timeout: 15s
+  functions:
+    dir: functions
+    command: "python3 server.py"
+    dependsOn: [backend]
+    envFiles: [.env.base]
+    route:
+      portVar: PORT
+    env:
+      CONDENS_APP_URL: "{{{{ services.webapp.url }}}}"
+      BACKEND_WS_ORIGIN: "{{{{ services.backend.wsOrigin }}}}"
+    envJson:
+      CONDENS_FUNCTIONS_SERVER_URLS:
+        eu: "{{{{ origin }}}}"
+        us: "https://functions-staging-us.condens.io"
+    envJsonPatch:
+      CONDENS_BACKEND_SERVER_URLS:
+        eu: "{{{{ services.backend.origin }}}}"
+    ready:
+      http: "{{{{ origin }}}}/health"
+      bodyContains: "functions server is healthy"
+      timeout: 15s
+  webapp:
+    dir: webapp
+    command: "python3 server.py"
+    dependsOn: [functions]
+    route:
+      path: /app
+    envJson:
+      VUE_APP_BACKEND_SERVER_URLS:
+        eu: "{{{{ services.backend.origin }}}}"
+        us: "https://backend-staging-us.condens.io"
+    ready:
+      http: "{{{{ url }}}}"
+      bodyContains: "/src/main.app.js"
+      timeout: 15s
+verify:
+  webapp-entry:
+    http: "{{{{ services.webapp.origin }}}}/src/main.app.js"
+    bodyContains: "https://localhost:"
+  functions-config:
+    http: "{{{{ services.functions.origin }}}}/info"
+    json:
+      hasProxyCa: false
+      backendUrls.us: "https://backend-staging-us.condens.io"
+environments:
+  staging:
+    default: true
+    services: [tunnel, backend, functions, webapp]
+"#,
+        cert_file = cert_abs.display(),
+        key_file = key_abs.display()
+    );
+    fs::write(repo.join("runtree.yaml"), &runtree_yaml).unwrap();
+
+    // 2. Verify strict single-file repo footprint BEFORE committing runtree.yaml: ONLY `?? runtree.yaml`!
+    let git_st = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&git_st.stdout).trim(),
+        "?? runtree.yaml",
+        "only runtree.yaml may be added — zero source, manifest, .gitignore, or agent-doc modifications!"
+    );
+
+    // Commit ONLY runtree.yaml so linked worktree `wt-b` sees it cleanly without touching any app files
+    run_git(&repo, &["add", "runtree.yaml"]);
+    run_git(&repo, &["commit", "-m", "add runtree.yaml"]);
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "feat-b", wt_b.to_str().unwrap()],
+    );
+
+    // 3. Configure out-of-tree personal project override (`~/.runtree/projects/<hash>/config.yaml`,
+    //    using `state_dir` because `--state-dir` sets `RUNTREE_HOME`) WITHOUT touching `.gitignore` or `runtree.yaml`!
+    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let hash_hex = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in canon_repo.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    };
+    let project_override_dir = state_dir.join("projects").join(&hash_hex);
+    fs::create_dir_all(&project_override_dir).unwrap();
+    fs::write(
+        project_override_dir.join("config.yaml"),
+        "open:\n  default: \"none\"\n",
+    )
+    .unwrap();
+
+    // 4. Before starting external tunnel, `doctor --services --json` must FAIL `tunnel-cli` prerequisite with custom hint!
+    let doc_fail = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--services",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(!doc_fail.status.success(), "expected doctor to fail missing prereq before external tunnel starts");
+    let doc_fail_v: Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
+    assert_eq!(doc_fail_v["ok"], false);
+    assert!(
+        doc_fail_v["checks"]["config"]["projectOverridePath"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&hash_hex),
+        "expected out-of-tree project override path in doctor: {doc_fail_v}"
+    );
+    let prereqs_fail = doc_fail_v["checks"]["prerequisites"].as_array().unwrap();
+    let tunnel_cli_chk = prereqs_fail
+        .iter()
+        .find(|p| p["id"] == "tunnel-cli")
+        .unwrap();
+    assert_eq!(tunnel_cli_chk["ok"], false);
+    assert_eq!(
+        tunnel_cli_chk["hint"],
+        "Start your SSH tunnel or install tunnel CLI"
+    );
+
+    // 5. Start external shared TCP tunnel process OUTSIDE runtree
+    let tunnel_proc = Command::new("python3")
+        .args([
+            "-c",
+            &format!(
+                "import socket, time\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {tunnel_port}))\ns.listen(16)\nwhile True:\n    c, _ = s.accept()\n    c.close()\n"
+            ),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _tunnel_guard = ChildGuard(Some(tunnel_proc));
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok());
+
+    // Now `doctor --services --json` MUST pass because `tunnel-cli` has `skipIfReused: tunnel` and external tunnel is detected!
+    let doc_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--services",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        doc_ok.status.success(),
+        "doctor should pass once external tunnel is running: {}",
+        String::from_utf8_lossy(&doc_ok.stdout)
+    );
+    let doc_ok_v: Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    assert_eq!(doc_ok_v["ok"], true);
+    let prereqs_ok = doc_ok_v["checks"]["prerequisites"].as_array().unwrap();
+    let tunnel_cli_ok = prereqs_ok.iter().find(|p| p["id"] == "tunnel-cli").unwrap();
+    assert_eq!(tunnel_cli_ok["status"], "skipped");
+    assert_eq!(tunnel_cli_ok["ok"], true);
+
+    // 6. Start BOTH worktrees (`main` and `wt-b`) simultaneously!
+    let start_a = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        start_a.status.success(),
+        "start main failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_a.stdout),
+        String::from_utf8_lossy(&start_a.stderr)
+    );
+    let start_a_v: Value = serde_json::from_slice(&start_a.stdout).unwrap();
+
+    let start_b = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
+        .current_dir(&wt_b)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        start_b.status.success(),
+        "start wt-b failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_b.stdout),
+        String::from_utf8_lossy(&start_b.stderr)
+    );
+    let start_b_v: Value = serde_json::from_slice(&start_b.stdout).unwrap();
+
+    // Extract allocated ports & URLs from start results: all 6 app ports must be distinct, tunnel reused externally
+    let get_svc = |v: &Value, id: &str| -> Value {
+        v["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["serviceId"] == id)
+            .unwrap()
+            .clone()
+    };
+    let tunnel_a = get_svc(&start_a_v, "tunnel");
+    let tunnel_b = get_svc(&start_b_v, "tunnel");
+    assert_eq!(tunnel_a["action"], "reused");
+    assert_eq!(tunnel_a["origin"], "external");
+    assert_eq!(tunnel_b["action"], "reused");
+    assert_eq!(tunnel_b["origin"], "external");
+
+    let backend_a_port = get_svc(&start_a_v, "backend")["allocatedPort"].as_u64().unwrap();
+    let functions_a_port = get_svc(&start_a_v, "functions")["allocatedPort"].as_u64().unwrap();
+    let webapp_a_port = get_svc(&start_a_v, "webapp")["allocatedPort"].as_u64().unwrap();
+    let backend_b_port = get_svc(&start_b_v, "backend")["allocatedPort"].as_u64().unwrap();
+    let functions_b_port = get_svc(&start_b_v, "functions")["allocatedPort"].as_u64().unwrap();
+    let webapp_b_port = get_svc(&start_b_v, "webapp")["allocatedPort"].as_u64().unwrap();
+
+    let all_ports: std::collections::HashSet<u64> = [
+        backend_a_port,
+        functions_a_port,
+        webapp_a_port,
+        backend_b_port,
+        functions_b_port,
+        webapp_b_port,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(all_ports.len(), 6, "all 6 worktree service ports must be distinct");
+
+    let webapp_a_url = get_svc(&start_a_v, "webapp")["url"].as_str().unwrap().to_string();
+    let webapp_b_url = get_svc(&start_b_v, "webapp")["url"].as_str().unwrap().to_string();
+    assert_eq!(webapp_a_url, format!("https://localhost:{webapp_a_port}/app"));
+    assert_eq!(webapp_b_url, format!("https://localhost:{webapp_b_port}/app"));
+
+    // 7. Verify `runtree url webapp` (bare stdout in pipe!), `runtree url --json`, `open --list --json`,
+    //    `status -w current --compact --json`, `status --active --compact --json`, and `prompt operate --json`!
+    let bare_url = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "url",
+            "webapp",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(bare_url.status.success());
+    assert_eq!(String::from_utf8_lossy(&bare_url.stdout).trim(), webapp_a_url);
+
+    let open_list = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "open",
+            "--list",
+            "--json",
+        ])
+        .current_dir(&wt_b)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(open_list.status.success());
+    let open_list_txt = String::from_utf8_lossy(&open_list.stdout);
+    assert!(open_list_txt.contains(&webapp_b_url), "open --list={open_list_txt}");
+    assert!(!open_list_txt.contains("<allocated-port>"), "must never leak placeholder: {open_list_txt}");
+
+    let status_compact = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "status",
+            "-w",
+            "current",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(status_compact.status.success());
+    let status_v: Value = serde_json::from_slice(&status_compact.stdout).unwrap();
+    assert_eq!(status_v["services"]["webapp"]["port"], webapp_a_port);
+    assert_eq!(status_v["services"]["webapp"]["url"], webapp_a_url);
+    assert_eq!(status_v["services"]["tunnel"]["state"], "external");
+    assert!(status_v["services"]["webapp"].get("panes").is_none(), "compact status must omit pane blobs");
+
+    let status_active = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "status",
+            "--active",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(status_active.status.success());
+    let active_v: Value = serde_json::from_slice(&status_active.stdout).unwrap();
+    assert_eq!(active_v["deployments"].as_array().unwrap().len(), 2);
+
+    // Verify `runtree verify --json` passes on both worktrees
+    for dir_cur in [&repo, &wt_b] {
+        let ver = Command::new(runtree_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "verify",
+                "--json",
+            ])
+            .current_dir(dir_cur)
+            .env("RUNTREE_HOME", &runtree_home)
+            .output()
+            .unwrap();
+        assert!(
+            ver.status.success(),
+            "verify failed in {}: {}",
+            dir_cur.display(),
+            String::from_utf8_lossy(&ver.stdout)
+        );
+    }
+
+    // Verify direct `wss://` WebSocket handshake succeeds on BOTH worktrees' backends!
+    for (port, expected_slug) in [(backend_a_port, "main"), (backend_b_port, "feat-b")] {
+        let ws_check = Command::new("python3")
+            .args([
+                "-c",
+                &format!(
+                    "import socket, ssl\nctx = ssl._create_unverified_context()\ns = ctx.wrap_socket(socket.create_connection(('127.0.0.1', {port}), timeout=3), server_hostname='localhost')\ns.sendall(b'GET /ws HTTP/1.1\\r\\nHost: localhost:{port}\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n')\nresp = s.recv(1024).decode()\nassert '101 Switching Protocols' in resp, resp\nassert 'X-Runtree-Worktree: {expected_slug}' in resp, resp\nprint('WSS_OK')\n"
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ws_check.status.success(),
+            "WSS handshake failed for {expected_slug}: {}",
+            String::from_utf8_lossy(&ws_check.stderr)
+        );
+    }
+
+    // Verify `prompt operate --json` works without any repository SKILL.md
+    let op_out = Command::new(runtree_bin())
+        .args(["prompt", "operate", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(op_out.status.success());
+    let op_v: Value = serde_json::from_slice(&op_out.stdout).unwrap();
+    assert!(
+        op_v["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Direct HTTPS monorepo with shared external DB tunnel.")
+    );
+
+    // 8. Repeated `start` is idempotent, and `restart` cleanly propagates live ports across services/URLs/verify
+    let start_idem = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(start_idem.status.success());
+    let idem_v: Value = serde_json::from_slice(&start_idem.stdout).unwrap();
+    assert_eq!(get_svc(&idem_v, "webapp")["allocatedPort"], webapp_a_port);
+
+    let restart_a = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "restart",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        restart_a.status.success(),
+        "restart main failed: {}",
+        String::from_utf8_lossy(&restart_a.stdout)
+    );
+    let restart_v: Value = serde_json::from_slice(&restart_a.stdout).unwrap();
+    let restarted_webapp_url = get_svc(&restart_v, "webapp")["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url_after_restart = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "url", "webapp"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(url_after_restart.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&url_after_restart.stdout).trim(),
+        restarted_webapp_url
+    );
+
+    // 9. Stopping `wt-b` preserves `main` AND preserves external `tunnel`, and makes `open`/`url` on `wt-b` fail fast with `SERVICE_NOT_RUNNING` (exit 3)!
+    let stop_b = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--json",
+        ])
+        .current_dir(&wt_b)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stop_b.status.success());
+    let stop_b_v: Value = serde_json::from_slice(&stop_b.stdout).unwrap();
+    let stop_tunnel = stop_b_v["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["serviceId"] == "tunnel")
+        .unwrap();
+    assert_eq!(stop_tunnel["action"], "kept-external");
+    assert!(TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok(), "external tunnel must survive stop");
+
+    // `main` still passes verify after `wt-b` stopped!
+    let ver_a_after = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "verify",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(ver_a_after.status.success());
+
+    // Stopped `wt-b`: `open webapp` and `url webapp` fail fast with SERVICE_NOT_RUNNING (exit 3)
+    let open_stopped = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "open",
+            "webapp",
+            "--json",
+        ])
+        .current_dir(&wt_b)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(open_stopped.status.code(), Some(3));
+    let open_stopped_v: Value = serde_json::from_slice(&open_stopped.stdout).unwrap();
+    assert_eq!(open_stopped_v["error"]["code"], "SERVICE_NOT_RUNNING");
+
+    let url_stopped = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "url",
+            "webapp",
+            "--json",
+        ])
+        .current_dir(&wt_b)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(url_stopped.status.code(), Some(3));
+    let url_stopped_v: Value = serde_json::from_slice(&url_stopped.stdout).unwrap();
+    assert_eq!(url_stopped_v["error"]["code"], "SERVICE_NOT_RUNNING");
+
+    // 10. Verify ZERO unexpected repository modifications occurred during all operations
+    let git_st_end = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&git_st_end.stdout).trim(),
+        "",
+        "repo working tree must remain completely clean after full lifecycle!"
+    );
+
+    // Clean stop of remaining deployment
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+}

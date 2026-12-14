@@ -2052,6 +2052,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "futures-util",
+ "rcgen",
  "regex",
  "runtree-core",
  "runtree-daemon",

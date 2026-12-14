@@ -22,14 +22,19 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
   - Services with `restart: on-failure` or `always` automatically respawn inside the same PTY pane with exponential backoff (`500ms -> 8s`, up to `maxRestarts`, resetting after 30s healthy uptime). Deterministic startup crashes (exit code `126`/`127`, `MODULE_NOT_FOUND`, or crashing within 2s of initial boot) **fail fast immediately** without burning retries.
   - `runtree start -f` / `--foreground` streams ANSI-colored `[service]` prefixed logs to stdout and shuts down cleanly on `SIGINT`/`SIGTERM` (ideal for Docker `CMD`, CI, and ephemeral sandboxes)."#;
 
-const ROUTING_SECTION: &str = r#"## Built-In Collision-Free Routing (`routing`)
+const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS Routing (`routing`)
 
-- **Deterministic Hostnames (`routing:` / `route:`):** Every `(worktree, environment)` gets deterministic hostnames:
-  - Main worktree + default env: `http://[<subdomain>.]<project>.localhost:1356`
-  - Non-main worktree: `http://<worktree-slug>.[<subdomain>.]<project>.localhost:1356`
-  - Non-default env: `http://<env>.[<worktree-slug>.][<subdomain>.]<project>.localhost:1356`
-- **Automatic Port Allocation & Flag Injection:** Allocates isolated local ports, injects `PORT`/`HOST` (or custom `portVar`/`hostVar`, or fixed `appPort`), auto-injects `--port`/`--host`/`--ip`/`-b` flags for Vite, Next, Astro, Nuxt, Remix, Angular, Expo, Wrangler, FastAPI, Flask, Django, Gunicorn, Uvicorn, Rails, Storybook, Webpack, Parcel, Docusaurus, Laravel Artisan, Hugo, and Eleventy (including `package.json` scripts, monorepo workspace filters like `pnpm --filter ./apps/client run dev` / `npm -w` / `yarn --cwd` / `bun --cwd`, and `cross-env`/`dotenv`/`bundle exec`/`uv run`/`poetry run` wrappers), injects `RUNTREE_URL_<SERVICE>`, `RUNTREE_PORT_<SERVICE>`, and (for HTTP-routed services) `RUNTREE_INTERNAL_URL_<SERVICE>` into every service, proxies HTTP + WebSockets + SSE, and detects proxy loops (`508 Loop Detected`).
-- **Zero-Change Path Routing (`route.paths`):** Mount backend/WebSocket paths directly on the main worktree hostname (e.g. `route: { paths: ["/api", "/socket.io", "/collab"], link: false }`) so longest-prefix matches route directly to your backend — bypassing hardcoded frontend dev proxies (`changeOrigin: false` or hardcoded `localhost:3000`) and eliminating CORS with zero source-file edits!
+- **Two First-Class Routing Modes (`proxy` vs `direct`):**
+  - **`mode: proxy` (default):** Routes through `runtree`'s built-in collision-free HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy (`*.localhost:1356` / `:1443`):
+    - Main worktree + default env: `http://[<subdomain>.]<project>.localhost:1356`
+    - Non-main worktree: `http://<worktree-slug>.[<subdomain>.]<project>.localhost:1356`
+    - Non-default env: `http://<env>.[<worktree-slug>.][<subdomain>.]<project>.localhost:1356`
+  - **`mode: direct` (Direct App-Served HTTP/HTTPS):** For apps that already own their custom development domain (e.g. `local.example.io`), locally trusted HTTPS certificates, cookie domain rules, or Vite HMR host. Set globally (`routing: { mode: direct, https: true, host: local.example.io }`) or per service (`route: { mode: direct, protocol: https, host: local.example.io, path: /app }`) — works even when `routing.enabled: false`!
+    - Allocates a free dynamic port per worktree (or enforces fixed `route.appPort`, failing fast with `PORT_IN_USE` if held by another worktree/process).
+    - Injects `$PORT` (or `route.portVar`) and framework `--port` flags (`--strictPort` for Vite) **without** overriding `$HOST` / `--host 127.0.0.1` unless `route.bindHost` or `route.hostVar` is explicitly set — preserving `vite.config.*` `server.host` and TLS settings with zero source edits.
+    - Exposes `{{ origin }}` (`https://local.example.io:4342`), `{{ wsOrigin }}` (`wss://local.example.io:4342`), `{{ url }}` (`origin` + optional singular `route.path`, e.g. `https://local.example.io:4342/app`), and auto-registers the live link in `runtree open` / `runtree url`.
+- **Automatic Port Allocation & Flag Injection:** Allocates isolated local ports, injects `PORT`/`HOST` (or custom `portVar`/`hostVar`, or fixed `appPort`), auto-injects `--port`/`--host`/`--ip`/`-b` flags for Vite, Next, Astro, Nuxt, Remix, Angular, Expo, Wrangler, FastAPI, Flask, Django, Gunicorn, Uvicorn, Rails, Storybook, Webpack, Parcel, Docusaurus, Laravel Artisan, Hugo, and Eleventy (including `package.json` scripts, monorepo workspace filters like `pnpm --filter ./apps/client run dev` / `npm -w` / `yarn --cwd` / `bun --cwd`, and `cross-env`/`dotenv`/`bundle exec`/`uv run`/`poetry run` wrappers), injects `RUNTREE_ORIGIN_<SERVICE>`, `RUNTREE_WS_ORIGIN_<SERVICE>`, `RUNTREE_URL_<SERVICE>`, `RUNTREE_PORT_<SERVICE>`, and `RUNTREE_INTERNAL_URL_<SERVICE>` into every service, proxies HTTP + WebSockets + SSE, and detects proxy loops (`508 Loop Detected`).
+- **Zero-Change Path Routing (`route.paths` — `proxy` mode only):** Mount backend/WebSocket paths directly on the main worktree hostname (e.g. `route: { paths: ["/api", "/socket.io", "/collab"], link: false }`) so longest-prefix matches route directly to your backend — bypassing hardcoded frontend dev proxies (`changeOrigin: false` or hardcoded `localhost:3000`) and eliminating CORS with zero source-file edits!
   - **How resolution works:** Both services share `isDefaultFallback: true` on the same hostname (`<project>.localhost:1356`). Incoming requests match the longest segment-aligned `pathPrefix` first (`/api/v2` > `/api` > catch-all `/`), so `/api-docs` still falls through to the frontend.
   - **Readiness probe tip:** For path-mounted backends, prefer `ready: { http: "{{ internalUrl }}/api/health" }` (hits `127.0.0.1:<port>` directly, completely unambiguous) or include a mounted prefix (`{{ url }}/api/health`), never bare `{{ url }}/`.
   - **Auto-links:** Path-mounted services auto-link to their first prefix (`http://<host>/api`), or set `route.link: false` to hide internal API mounts from `runtree open`.
@@ -43,6 +48,10 @@ const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`
   2. Root `env:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`
   3. Runtime injected `RUNTREE_*`, `PORT`, and `HOST` (always win unless fixed `appPort` is configured).
   - **Key rule:** Explicit `env:` maps ALWAYS override `.env` files (`envFiles:`), and `services.<id>.env:` overrides `environments.<env>.env:` (`serviceOverrides.<id>.env:` wins last). Put shared defaults (like `envFiles: [.env]` and `APP_URL: "{{ services.client.url }}"`) at top-level `env:` / `envFiles:`. If you define per-env DB/Redis URLs under `environments.local.env` and `environments.staging.env`, use **`services.<frontend>.envExclude: [DATABASE_URL, REDIS_URL, POSTGRES_*]`** so frontend-only services do not inherit backend credentials; if you instead set `DATABASE_URL` on `services.server.env`, override it per-env under `environments.staging.serviceOverrides.server.env` (`doctor` & `--dry-run` warn if `environments.<env>.env` is shadowed by `services.<id>.env`).
+- **Structured JSON Environment Variables (`envJson` & `envJsonPatch`):**
+  - Available at root, `environments.<env>`, `services.<id>`, `serviceOverrides.<id>`, and `tasks.<id>` levels (evaluated right after `env:` at each layer).
+  - **`envJson:`** recursively interpolates `{{ ... }}` / `${...}` templates inside YAML maps/arrays and serializes compact JSON (e.g. `envJson: { BACKEND_URLS: { eu: "{{ services.backend.origin }}", us: "https://us.example.com" } }`).
+  - **`envJsonPatch:`** parses the existing JSON string from `envFiles` / inherited `env` and applies an RFC 7396 recursive merge patch (`null` removes keys; other keys are preserved), failing fast with `ENV_JSON_PATCH_ERROR` if the existing value is not valid JSON.
 - **Fail-Fast Staging Safety (`required: true`, `${VAR:?message}` & `--allow-missing-env`):**
   - `${VAR:-fallback}` and `${VAR:?message}` consult **loaded `envFiles` (`.env`, `.env.staging`, etc.) first**, then previously resolved `env:` vars, and finally the host shell environment.
   - Mark remote env files as required (`envFiles: [{ path: ".env.staging", required: true }]`) and/or require variables via `${STAGING_DATABASE_URL:?Set STAGING_DATABASE_URL in .env.staging}` so a missing `.env.staging` fails fast instead of silently inheriting local `.env` values!
@@ -52,9 +61,9 @@ const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`
   - Maps (`env:`) **merge** onto base keys (override keys win).
   - Links (`links:`): **`links: {}` clears all inherited base links**, **`links: { db: null }` removes a single inherited link**, and `{ db: "..." }` adds/overrides a link.
   - Note: templates like `{{ worktree.dbSlug }}` / `{{ worktree.slug }}` inside a `scope: shared` service's `links:` resolve to the **invoking worktree** (so `runtree open db -w feat-a` opens `feat_a`'s DB on shared Postgres).
-- **Personal Machine Preferences (`~/.runtree/config.yaml`) & Local Overrides (`runtree.local.yaml`):**
-  - Config merges in 3 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, and `open`) → optional gitignored `runtree.local.yaml` (per-repo overrides).
-  - Keep committed `runtree.yaml` 100% team-portable across macOS, Linux, and WSL2 (`doctor` and `--dry-run` emit `portabilityWarnings` if committed config contains `/Users/...`, `/home/...`, `/opt/homebrew/...`, `proxy:`, `open:`, or non-default `routing.tld`).
+- **Personal Machine Preferences (`~/.runtree/config.yaml`) & Out-of-Tree Per-Repo Overrides (`~/.runtree/projects/<hash>/config.yaml`):**
+  - Config merges in 4 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, and `open`) → optional out-of-tree per-repo `~/.runtree/projects/<repo-hash>/config.yaml` (full overrides with zero `.gitignore` modifications!) → optional repo-local `runtree.local.yaml`.
+  - Keep committed `runtree.yaml` 100% team-portable across macOS, Linux, and WSL2 (`doctor` and `--dry-run` emit `portabilityWarnings` if committed config contains `/Users/...`, `/home/...`, `/opt/homebrew/...`, `proxy:`, `open:`, or non-default `routing.tld` in proxy mode).
   - Use `open.schemes` / `open.apps` in `~/.runtree/config.yaml` to set your personal DB client across all repos (e.g. `open: { schemes: { postgresql: DBeaver, redis: none }, apps: { TablePlus: DBeaver } }`; `"none"` prints/copies the URI instead of launching). Missing macOS apps or Linux URI handlers fall back gracefully to printing/copying the clickable URI.
   - Paths in `proxy.caCert`, `routing.cert`, and `routing.key` automatically expand leading `~/`.
 - **Invoking Shell Environment & State Directory:**
@@ -72,13 +81,16 @@ const READY_SECTION: &str = r#"## Readiness Probes (`ready`)
 - **Resolved Env, `ready.dir`, `ready.envFrom` & Inline `shell:`:** `ready.command` executes in `ready.dir` (defaulting to the service's `dir`) with the service's resolved environment (or `ready.envFrom: <service>`). Setting `dir: apps/server` + `envFrom: server` on a DB service's `ready:` lets inline `shell: node --input-type=module` / `python3` probes import project DB drivers cleanly without path hacks.
 - **Deep HTTP Assertions (optional):** Pair `http:` with `status` (default `200`), `headers`, `bodyContains`, `bodyNotContains`, and/or `json` dot-path assertions — supporting both exact equality (`{ status: "ok", "info.database.status": "up" }`) and matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`) — so readiness verifies real dependency health instead of just HTTP 200. Timeout errors (`exit 6`) report `details.lastFailure` and `details.listeningPorts`."#;
 
-const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification (`verify`)
+const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites (`verify`)
 
 - **Optional `verify:` Map (top-level + per-environment override):** Define named end-to-end smoke checks (`http` with `method`/`headers`/`body`/`status`/`bodyContains`/`bodyNotContains`/`json` and/or `command` with optional `shell:` + `envFrom:`) that run automatically after all services in a deployment become ready during `runtree start` (skip with `--no-verify`) and on demand via `runtree verify --json`.
   - **`body:`** accepts a raw string (supports `{{ ... }}` templates unless `interpolate: false`) or a structured YAML/JSON object (automatically serialized with `Content-Type: application/json`) for `POST`/`PUT`/`PATCH` checks.
   - **`json:`** supports exact equality OR matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`) for dynamic fields like random workspace IDs.
 - **Failure Behavior:** If any check fails, `runtree start` exits `6` (`VERIFY_FAILED`) with structured per-check diagnostics while **leaving services running** so you can immediately run `runtree logs <service> --plain --grep error`, fix the issue, and re-run `runtree verify`.
-- **Vite / SPA Tip:** Because Vite's `GET /` serves static `index.html` with HTTP 200 before transforming modules, add a second check for the entry module (e.g. `http: "{{ services.client.url }}/src/main.tsx"`, `status: 200`) to catch broken imports or missing `node_modules` packages immediately."#;
+- **Vite / SPA Tip:** Because Vite's `GET /` serves static `index.html` with HTTP 200 before transforming modules, add a second check for the entry module (e.g. `http: "{{ services.client.origin }}/src/main.tsx"`, `status: 200`) to catch broken imports or missing `node_modules` packages immediately.
+- **Declarative Machine Prerequisites (`prerequisites:`):** Define named prerequisite checks verified by `runtree doctor --services --json`:
+  - `file:` (checks worktree/repo-relative or `~/` file/dir exists), `host:` (+ optional `expectLoopback: true` for `/etc/hosts` custom dev domains), and/or `command:` (+ optional `shell:` & `timeout:`).
+  - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips check when an external service is already running), `required: true|false`, and actionable `hint:` (e.g. `aws sso login --profile production`). Command output is scrubbed and only surfaced on failure."#;
 
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
 
@@ -128,14 +140,18 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ env.name }}` | `local` / `staging` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ env.color }}` | `2E8B57` / `D97706` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ env.<VAR> }}` | `postgresql://...` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ url }}` | `http://api.myapp.localhost:1356` (or cloud preview URL) | routed service `env`, `command`, `ready`, `links` |
-| `{{ localUrl }}` | `http://api.myapp.localhost:1356` (always local proxy URL) | routed service `env`, `command`, `ready`, `links` |
+| `{{ origin }}` | `https://local.example.io:4342` (scheme + host + port, no path) | routed service `env`, `envJson`, `command`, `ready`, `links` |
+| `{{ wsOrigin }}` | `wss://local.example.io:4342` | routed service `env`, `envJson`, `command`, `ready`, `links` |
+| `{{ url }}` | `https://local.example.io:4342/app` (`origin` + optional `route.path`) | routed service `env`, `envJson`, `command`, `ready`, `links` |
+| `{{ localUrl }}` | `http://api.myapp.localhost:1356` (always local URL) | routed service `env`, `command`, `ready`, `links` |
 | `{{ publicUrl }}` | `https://1356-id.e2b.app` (cloud preview URL, or local URL) | routed service `env`, `command`, `ready`, `links` |
-| `{{ hostname }}` | `api.myapp.localhost` | routed service `env`, `command`, `ready`, `links` |
+| `{{ hostname }}` | `api.myapp.localhost` or `local.example.io` | routed service `env`, `command`, `ready`, `links` |
 | `{{ port }}` | `4100` (allocated or `appPort`/`detect.port`) | service `env`, `command`, `ready`, `links` |
-| `{{ internalUrl }}` | `http://127.0.0.1:4100` | service `env`, `command`, `ready`, `links` |
+| `{{ internalUrl }}` | `http://127.0.0.1:4100` (or `https://127.0.0.1:4100` in direct HTTPS mode) | service `env`, `command`, `ready`, `links` |
 | `{{ ports.<name> }}` | `4105` (allocated named TCP port) | service `env`, `command`, `ready`, `links` |
-| `{{ services.<id>.url }}` | `http://api.myapp.localhost:1356` (or cloud preview URL) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.origin }}` | `https://local.example.io:4342` | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.wsOrigin }}` | `wss://local.example.io:4342` | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.url }}` | `https://local.example.io:4342/app` (or proxy/cloud URL) | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.localUrl }}` | `http://api.myapp.localhost:1356` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.publicUrl }}` | `https://1356-id.e2b.app` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.hostname }}` | `api.myapp.localhost` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
@@ -152,22 +168,23 @@ Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`
 | Command | Purpose |
 |---|---|
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
-| `runtree init [--format yaml\|jsonc\|json] [--agents]` | Context-aware wizard: teammate onboarding (when `runtree.yaml` exists) or repo setup/scaffold + agent docs |
+| `runtree init [--format yaml\|jsonc\|json] [--agents] [--gitignore]` | Context-aware wizard: creates ONLY `runtree.yaml` by default (opt-in `--agents` for `SKILL.md`/`AGENTS.md`, `--gitignore` for `runtree.local.*`) |
 | `runtree start [services...]` *(alias: `up`)* | Start stack or specific service(s) + deps (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--dry-run [--compact] [--allow-missing-env]`, `--no-setup`, `--no-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
 | `runtree verify` | Run configured post-start `verify:` smoke checks against the active deployment |
 | `runtree stop [services...]` *(alias: `down`)* | Stop stack, specific service(s), or `--all` (also cleans up crashed/exited panes) |
 | `runtree restart [services...]` *(alias: `rs`)* | Restart entire deployment (re-runs `beforeStart`/`afterReady`/`verify:`) or hot-restart specific service(s) |
-| `runtree status [--routes]` *(aliases: `ps`, `ls`)* | Live 4-signal status, ports & reverse-proxy routes across worktrees |
+| `runtree status [--routes] [--compact] [--active]` *(aliases: `ps`, `ls`)* | Live 4-signal status, live ports, URLs & routes (`--compact` omits pane metadata for agents; `--active` shows active stacks only) |
+| `runtree url [target]` | Print a live resolved service/link URL (plain text for scripts like `curl "$(runtree url api)/health"`, or `--json` for structured output; lists all live URLs when target omitted) |
 | `runtree logs [service] [-n\|--tail 80] [-f]` | Read or follow logs (`--plain` raw ANSI-stripped text even when piped, `--grep <pattern>`, `--pane <name>`) |
 | `runtree run [task] [--set 'KEY=VAL'] [--dry-run]` | Execute a one-shot task under `tasks:` (or inspect resolved command & redacted env via `--dry-run --json`; quote URLs containing `?` in zsh) |
 | `runtree attach [service] [--raw]` | Focus service in TUI or raw direct PTY attach (`Ctrl+\` detaches) |
 | `runtree shell [service]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
-| `runtree open [link]` | Open browser URL or native app link (respects `~/.runtree/config.yaml` `open:` prefs; graceful fallback if app missing; `--list`) |
+| `runtree open [link]` | Open browser URL or native app link with live resolved ports (fails with `SERVICE_NOT_RUNNING` if dynamic port not allocated yet; `--list`) |
 | `runtree env [service] [--reveal]` | Print resolved env vars (secrets redacted by default) |
 | `runtree wt list \| setup \| new \| rm \| gc` *(alias: `worktree`)* | List worktrees, bootstrap `main` or hydrate linked worktrees (`setup [--from-example]`), create (`new`), remove (`rm` + `preRemove`), or clean up externally deleted worktrees (`gc` + `postRemove`) |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect/stop background daemon, inspect all proxy routes, or manage local HTTPS CA (`daemon tls trust`) |
-| `runtree doctor [-e <env>] [--services] [--json]` | Verify git, daemon, proxy port, wildcard DNS, portability warnings, `.env.example` templates, `SKILL.md` sync, and (`--services`) service binaries & Docker daemon |
-| `runtree prompt [setup\|onboard\|debug] [-c]` | Output or copy ready-to-paste AI agent instructions (`setup` author config, `onboard` new machine, `debug` live stack) |
+| `runtree doctor [-e <env>] [--services] [--json]` | Verify git, daemon, proxy port, wildcard DNS, portability warnings, `.env.example` templates, `SKILL.md` sync, and (`--services`) service binaries, Docker daemon & declarative `prerequisites:` checks |
+| `runtree prompt [setup\|onboard\|operate\|debug] [-c]` | Output or copy ready-to-paste AI agent instructions (`setup` strict zero-source-change config authoring, `onboard` new machine, `operate` zero-file operating guide, `debug` live stack) |
 | `runtree docs [--section NAME\|list] [--schema [DEF\|list]] [--props] [--field NAME] [--compact]` | Offline reference (full or single section) & JSON Schema (full, single `$defs`, shallow `--props`, single `--field`, or minified) |
 | `runtree completion <bash\|zsh\|fish>` | Generate shell completion scripts |"#;
 

@@ -13,20 +13,21 @@ With `runtree`, you define your stack **once** in `runtree.yaml`, and every work
 
 ## Highlights
 
-- **One-time setup, repeatable across every worktree & teammate:** Author `runtree.yaml` once (manually or by pasting `runtree init`'s setup prompt into your coding agent). New worktrees automatically copy `.env` files (or bootstrap from `.env.example`) and run `postCreate` install hooks on first `runtree start` — and `runtree start` automatically re-runs affected install hooks when lockfiles or `.npmrc` change after `git pull`.
-- **Collision-free ports & built-in reverse proxy:** Automatically allocates free ports, injects port/host flags across common frameworks (Vite, Next.js, FastAPI/Uvicorn, Rails, Astro, etc.), and routes clean URLs like `http://<worktree>.<project>.localhost:1356` — including `/api` path routing on the same hostname, WebSockets, and optional local HTTPS (`runtree daemon tls trust`).
+- **One-file adoption (zero codebase changes):** Define your stack once in `runtree.yaml` without editing application source code, bundler configs, lockfiles, or `.gitignore` (`runtree init` writes only `runtree.yaml` by default; `--agents` and `--gitignore` are opt-in). New worktrees automatically copy `.env`/cert files (or bootstrap from `.env.example`) and run `postCreate` install hooks on first `runtree start` — and automatically re-run affected install hooks when lockfiles change after `git pull`.
+- **Collision-free ports — reverse proxy OR direct HTTPS:** Automatically allocates free ports and injects port flags across common frameworks (Vite, Next.js, FastAPI/Uvicorn, Rails, Astro, etc.). Choose either the built-in HTTP/WS/TLS reverse proxy (`routing.mode: proxy`, default `*.localhost`) or direct app-terminated HTTP/HTTPS (`routing.mode: direct` with your existing dev domain & trusted TLS certs, exposing `{{ origin }}`, `{{ wsOrigin }}`, and `{{ url }}` without clobbering `vite.config.*`).
+- **Structured env & JSON overrides:** Layer `.env` files, `env:`, `envJson:` (YAML → JSON string), and `envJsonPatch:` (RFC 7396 merge patch preserving existing keys in JSON env vars) with `envExclude:` filtering.
 - **Persistent PTY panes & interactive TUI:** Runs services inside real OS pseudoterminals via a background daemon so stacks survive closing your terminal. Run `runtree` for a split-pane TUI with each service's live runner alongside a pre-configured `$SHELL` pane in that service's directory and environment.
 - **Queryable, secret-redacted service logs:** Pull or follow logs from any running or crashed service (`runtree logs api -f`, `--tail 100`, `--plain` to strip ANSI codes, `--grep error` or `/regex/i`), with automatic redaction of tokens, passwords, and connection-string credentials.
-- **Deep links for TablePlus, DBeaver, browsers & Proxyman:** Open routed apps, API docs, or per-worktree database connections via `runtree open db` — including native app integration like **TablePlus** (with environment color tags via `statusColor: "{{ env.color }}"`). Teammates can remap apps or enable Proxyman locally in `~/.runtree/config.yaml` without editing the repo's `runtree.yaml`.
-- **Shared or isolated infrastructure & multi-env guardrails:** Share heavy services like Postgres/Redis across worktrees (`scope: shared`) while isolating database names or Redis DB indices per worktree (`{{ worktree.dbSlug }}`, `{{ worktree.slot % 16 }}`), and switch between `local` and `staging` (`confirm: true` protection).
+- **Deep links & pipe-friendly URLs:** Open routed apps, API docs, or per-worktree database connections via `runtree open db` (including **TablePlus** color tags via `statusColor: "{{ env.color }}"`) or print bare live URLs for scripts and browser automation via `runtree url webapp`. Put personal preferences in `~/.runtree/config.yaml` or per-repo `~/.runtree/projects/<hash>/config.yaml` without touching `.gitignore`.
+- **Shared or isolated infrastructure & machine prerequisites:** Share heavy services like Postgres/Redis or external SSH tunnels across worktrees (`scope: shared` + `detect:`), declare machine checks under `prerequisites:` (`file`, `host`, `command`, `skipIfReused`, custom `hint`) for `runtree doctor --services`, and switch between `local` and `staging` (`confirm: true` protection).
 
 ## Built for AI Coding Agents
 
 `runtree` gives coding agents (Antigravity, Claude Code, Cursor, Codex) a reliable way to run, inspect, and verify your app without babysitting background shell sessions:
 
-- **Generated repo skill (`.agents/skills/runtree/SKILL.md`):** `runtree init` writes an agent skill and `AGENTS.md` snippet tailored to your repo so agents immediately know your services, environments, tasks, and URLs.
-- **Structured `--json` & semantic exit codes:** Every command emits machine-readable JSON envelopes and distinct exit codes (config error, confirmation required, port/lock conflict, readiness/verify failure, early crash with recent logs).
-- **Token-efficient debugging:** Agents can preflight binaries and Docker (`runtree doctor --services --json`), inspect clean filtered logs (`runtree logs api --plain --grep error`), run `ready:` and `verify:` HTTP/JSON/TCP checks, and look up config definitions offline (`runtree docs --schema ServiceConfig --compact`).
+- **Zero-file operating instructions (`runtree prompt operate`) & optional repo skill:** Agents can fetch config-tailored operating instructions dynamically with `runtree prompt operate`, or you can opt in to generating `.agents/skills/runtree/SKILL.md` and `AGENTS.md` via `runtree init --agents` (preserving custom sections outside generated markers).
+- **Compact JSON, live URLs & semantic exit codes:** Every command emits machine-readable `--json` envelopes and distinct exit codes (`status -w current --compact --json`, `status --active --compact --json`, `runtree url <service>`).
+- **Token-efficient debugging:** Agents can preflight binaries, Docker, and repo-declared `prerequisites:` (`runtree doctor --services --json`), inspect clean filtered logs (`runtree logs api --plain --grep error`), run `ready:` and `verify:` HTTP/JSON/TCP checks, and look up config definitions offline (`runtree docs --schema ServiceConfig --compact`).
 - **Shared visibility with humans:** When an agent starts or restarts a stack in a worktree, you can open `runtree` at any time to watch its live panes, open links, or type directly into a service shell.
 
 ## Install
@@ -136,11 +137,12 @@ Run `runtree docs` or `runtree docs --schema` for the full offline reference.
 | Command | Description |
 |---|---|
 | `runtree` | Open the interactive split-pane TUI |
-| `runtree init` | Copy AI setup/onboarding prompt or scaffold `runtree.yaml` + `.agents/skills/runtree/SKILL.md` |
+| `runtree init` | Copy AI setup/onboarding prompt or scaffold `runtree.yaml` (`--agents`, `--gitignore` opt-in) |
 | `runtree start [services...]` | Start stack or specific services (auto-hydrates worktrees; `--dry-run`, `--foreground`) |
 | `runtree stop [services...]` | Stop current deployment (`--all` stops across all worktrees) |
 | `runtree restart [services...]` | Restart services or full deployment |
-| `runtree status [--routes]` | Live service status, allocated ports, and proxy routes across worktrees |
+| `runtree status [--routes]` | Live service status, allocated ports, and routes (`--compact`, `--active`) |
+| `runtree url [service\|link]` | Print a live resolved URL (bare stdout for scripts/pipes, `--json`, or omit target to list all) |
 | `runtree logs [service] [-f]` | Read or follow redacted logs (`-n/--tail`, `--plain`, `--grep <pattern>`, `--pane`) |
 | `runtree verify` | Run post-start `verify:` smoke checks against the active deployment |
 | `runtree run [task]` | Run a one-shot task defined under `tasks:` (`--set KEY=VAL`) |
@@ -148,8 +150,8 @@ Run `runtree docs` or `runtree docs --schema` for the full offline reference.
 | `runtree shell [service]` | Open `$SHELL` in a service directory with its resolved environment |
 | `runtree env [service]` | Print resolved environment variables (secrets redacted unless `--reveal`) |
 | `runtree wt list \| setup \| new \| rm \| gc` | Create, hydrate (`--from-example`), list, remove, or garbage-collect git worktrees |
-| `runtree doctor [--services]` | Check DNS, proxy port, config portability, `.env` templates, and service binaries/Docker |
-| `runtree prompt [setup\|onboard\|debug] [-c]` | Generate or copy AI prompts for repo setup, machine onboarding, or live debugging |
+| `runtree doctor [--services]` | Check DNS, proxy, config portability, `.env` templates, service binaries/Docker, and `prerequisites:` |
+| `runtree prompt [setup\|onboard\|operate\|debug] [-c]` | Generate or copy AI prompts for setup, onboarding, daily operation, or debugging |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect/stop the background daemon, view routes, or trust local HTTPS CA |
 | `runtree docs` | Built-in config reference (`--section`) and JSON Schema (`--schema [DEF] [--compact]`) |
 
@@ -157,7 +159,7 @@ Global flags: `-w, --worktree <wt>`, `-e, --env <env>`, `--json`, `-q, --quiet`,
 
 ## Personal Machine Preferences (`~/.runtree/config.yaml`)
 
-Keep committed `runtree.yaml` portable for the team and put personal tool preferences (preferred DB client, HTTP debugging proxy like Proxyman, etc.) in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`:
+Keep committed `runtree.yaml` portable for the team and put personal tool preferences (preferred DB client, HTTP debugging proxy like Proxyman, etc.) in `~/.runtree/config.yaml` (global), `~/.runtree/projects/<repo-hash>/config.yaml` (per-repo out-of-tree — zero `.gitignore` changes), or optional gitignored `runtree.local.yaml`:
 
 ```yaml
 proxy:
