@@ -99,6 +99,7 @@ mod tests {
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "feat.app.localhost".into(),
@@ -113,6 +114,7 @@ mod tests {
             pid: None,
             https: false,
             is_default_fallback: false,
+            cookie_domain: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -511,6 +513,7 @@ mod tests {
             pid: None,
             https: true,
             is_default_fallback: false,
+            cookie_domain: None,
         });
 
         let ca_pem = std::fs::read(tmp.path().join("tls/ca.pem")).unwrap();
@@ -576,6 +579,7 @@ mod tests {
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         };
 
         proxy.register_route(mk_route(None, "frontend", frontend_port));
@@ -706,6 +710,7 @@ mod tests {
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "cloudapp.localhost".into(),
@@ -720,6 +725,7 @@ mod tests {
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1458,6 +1464,7 @@ print(msg)
             pid: Some(1234),
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
 
         let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
@@ -1628,6 +1635,7 @@ print(msg)
                     allocated_port: None,
                     cert_path: None,
                     key_path: None,
+                    cookie_domain: None,
                 }),
                 allocated_ports: BTreeMap::new(),
                 stop_signal: StopSignal::SIGTERM,
@@ -1708,6 +1716,7 @@ print(msg)
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1766,6 +1775,7 @@ print(msg)
             pid: None,
             https: false,
             is_default_fallback: true,
+            cookie_domain: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1860,6 +1870,7 @@ print(msg)
                         allocated_port: None,
                         cert_path: None,
                         key_path: None,
+                        cookie_domain: None,
                     }),
                     allocated_ports: BTreeMap::new(),
                     stop_signal: StopSignal::SIGTERM,
@@ -1932,6 +1943,7 @@ print(msg)
                     allocated_port: Some(fixed_port),
                     cert_path: None,
                     key_path: None,
+                    cookie_domain: None,
                 }),
                 allocated_ports: BTreeMap::new(),
                 stop_signal: StopSignal::SIGTERM,
@@ -2272,5 +2284,128 @@ print(msg)
         cache.clear();
         assert!(cache.get("k1").is_none());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "must write zero files to disk");
+    }
+
+    #[tokio::test]
+    async fn proxy_share_cookies_rewrites_set_cookie_headers_and_skips_host_prefix() {
+        use crate::proxy::{ProxyManager, rewrite_set_cookie_domain};
+        use http_body_util::Full;
+        use hyper::body::Bytes;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use runtree_protocol::{EnsureProxyRequest, RouteInfo};
+
+        // 1. Unit cases for `rewrite_set_cookie_domain`
+        assert_eq!(
+            rewrite_set_cookie_domain("sid=abc123; Path=/; HttpOnly", "myapp.localhost"),
+            "sid=abc123; Path=/; HttpOnly; Domain=myapp.localhost"
+        );
+        assert_eq!(
+            rewrite_set_cookie_domain(
+                "sid=abc123; Domain=feat-a.myapp.localhost; Path=/",
+                "myapp.localhost"
+            ),
+            "sid=abc123; Domain=myapp.localhost; Path=/"
+        );
+        assert_eq!(
+            rewrite_set_cookie_domain(
+                "sid=abc123; Domain=.api.feat-a.myapp.localhost; Path=/",
+                "myapp.localhost"
+            ),
+            "sid=abc123; Domain=myapp.localhost; Path=/"
+        );
+        assert_eq!(
+            rewrite_set_cookie_domain("__Host-csrf=xyz; Path=/; Secure", "myapp.localhost"),
+            "__Host-csrf=xyz; Path=/; Secure"
+        );
+        assert_eq!(
+            rewrite_set_cookie_domain("ext=1; Domain=auth.example.com; Path=/", "myapp.localhost"),
+            "ext=1; Domain=auth.example.com; Path=/"
+        );
+
+        // 2. Live HTTP proxy round-trip rewriting multiple Set-Cookie headers
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = upstream_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(|_req| async move {
+                            let resp = hyper::Response::builder()
+                                .status(200)
+                                .header("set-cookie", "session=tok1; Path=/; HttpOnly")
+                                .header(
+                                    "set-cookie",
+                                    "prefs=dark; Domain=feat-a.myapp.localhost; Path=/",
+                                )
+                                .header("set-cookie", "__Host-csrf=sec; Path=/; Secure")
+                                .header("set-cookie", "ext=1; Domain=other.example.com; Path=/")
+                                .body(Full::new(Bytes::from_static(b"logged-in")))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let proxy = ProxyManager::new();
+        let proxy_port = proxy.allocate_port().unwrap();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+        proxy.register_route(RouteInfo {
+            hostname: "feat-a.myapp.localhost".into(),
+            path_prefix: None,
+            url: format!("http://feat-a.myapp.localhost:{proxy_port}"),
+            target_port: upstream_port,
+            repo_root: "/tmp/myapp".into(),
+            worktree_slug: "feat-a".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("p-cookie".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: Some("myapp.localhost".into()),
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{proxy_port}/login"))
+            .header("host", format!("feat-a.myapp.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                "session=tok1; Path=/; HttpOnly; Domain=myapp.localhost",
+                "prefs=dark; Domain=myapp.localhost; Path=/",
+                "__Host-csrf=sec; Path=/; Secure",
+                "ext=1; Domain=other.example.com; Path=/",
+            ]
+        );
+
+        proxy.shutdown().await;
+        upstream_task.abort();
     }
 }

@@ -584,6 +584,7 @@ impl PtyManager {
                     pid: runner_pid,
                     https: route_spec.https,
                     is_default_fallback: route_spec.is_default_fallback,
+                    cookie_domain: route_spec.cookie_domain.clone(),
                 };
                 self.proxy.register_route(route.clone());
                 registered_route = Some(route);
@@ -607,6 +608,7 @@ impl PtyManager {
                         pid: runner_pid,
                         https: route_spec.https,
                         is_default_fallback: route_spec.is_default_fallback,
+                        cookie_domain: route_spec.cookie_domain.clone(),
                     };
                     self.proxy.register_route(route.clone());
                     if registered_route.is_none() {

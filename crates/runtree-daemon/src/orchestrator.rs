@@ -1618,6 +1618,7 @@ fn build_start_service_request(
         allocated_port: r.allocated_port,
         cert_path: resolved.routing_cert.clone(),
         key_path: resolved.routing_key.clone(),
+        cookie_domain: r.cookie_domain.clone(),
     });
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);

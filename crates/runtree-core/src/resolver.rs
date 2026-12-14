@@ -322,6 +322,7 @@ pub fn compute_route_spec(
             https,
             proxy_port: 0,
             link,
+            cookie_domain: None,
         });
     }
 
@@ -382,6 +383,11 @@ pub fn compute_route_spec(
 
     let effective_port = app_port.or(allocated_port);
     let internal_url = effective_port.map(|p| format!("http://127.0.0.1:{p}"));
+    let cookie_domain = if config.routing.share_cookies {
+        Some(format!("{}.{}", slugify(&config.project), config.routing.tld))
+    } else {
+        None
+    };
 
     Some(ResolvedRouteSpec {
         mode: RouteMode::Proxy,
@@ -405,6 +411,7 @@ pub fn compute_route_spec(
         https,
         proxy_port,
         link,
+        cookie_domain,
     })
 }
 

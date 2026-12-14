@@ -4429,6 +4429,7 @@ async fn handle_doctor_cmd(
         wildcard_dns_ok,
         wildcard_dns_note,
         fresh_clone_hint,
+        cookie_advisory,
     ) = match cfg_check {
         Ok(loaded) => {
             let target_wt = resolve_worktree(ctx, worktree_sel)
@@ -4500,7 +4501,7 @@ async fn handle_doctor_cmd(
                 .as_ref()
                 .map(|r| r.detect_warnings.clone())
                 .unwrap_or_default();
-            let config_warns = target_resolved
+            let mut config_warns = target_resolved
                 .as_ref()
                 .map(|r| r.config_warnings.clone())
                 .unwrap_or_default();
@@ -4652,6 +4653,67 @@ async fn handle_doctor_cmd(
                 (None, None)
             };
 
+            // Lint `worktree.clone:` for Python `.venv` paths (hardcoded absolute shebangs break on clone)
+            for rel_clone in &loaded.config.worktree.clone {
+                let norm = rel_clone.trim().trim_end_matches('/');
+                if norm == ".venv"
+                    || norm == "venv"
+                    || norm.ends_with("/.venv")
+                    || norm.ends_with("/venv")
+                {
+                    config_warns.push(format!(
+                        "worktree.clone includes `{rel_clone}` — Python virtualenvs embed absolute shebang paths; prefer `uv sync --frozen` in `worktree.postCreate` instead."
+                    ));
+                }
+            }
+
+            // Non-failing browser cookie scope advisory for direct mode or opt-in proxy shareCookies
+            let mut direct_hosts: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut has_direct_route = loaded.config.routing.mode == RouteMode::Direct;
+            if let Some(ref dep) = target_resolved {
+                for s in &dep.services {
+                    if let Some(ref r) = s.route {
+                        if r.mode == RouteMode::Direct {
+                            has_direct_route = true;
+                            direct_hosts.insert(r.hostname.clone());
+                        }
+                    }
+                }
+            }
+            let cookie_note: Option<String> = if has_direct_route {
+                let hosts = if direct_hosts.is_empty() {
+                    loaded
+                        .config
+                        .routing
+                        .host
+                        .clone()
+                        .unwrap_or_else(|| "localhost".into())
+                } else {
+                    direct_hosts.into_iter().collect::<Vec<_>>().join(", ")
+                };
+                Some(format!(
+                    "Direct mode shares host `{hosts}` across per-worktree ports: browser cookies carry across worktrees automatically (sign in once), while localStorage stays isolated per port. Use separate browser profiles for multi-account or isolated-DB session testing."
+                ))
+            } else if loaded.config.routing.enabled && loaded.config.routing.share_cookies {
+                let shared_dom = format!(
+                    "{}.{}",
+                    runtree_core::worktrees::slugify(&loaded.config.project),
+                    loaded.config.routing.tld
+                );
+                if loaded.config.routing.tld == "localhost" && !loaded.config.routing.https {
+                    Some(format!(
+                        "routing.shareCookies is enabled (rewriting Set-Cookie to Domain={shared_dom}, skipping __Host- cookies) for cross-worktree login sharing in Chrome/Firefox. For Safari, enable `routing.https: true` or set a custom `routing.tld` (e.g. `test`)."
+                    ))
+                } else {
+                    Some(format!(
+                        "routing.shareCookies is enabled (rewriting Set-Cookie to Domain={shared_dom}, skipping __Host- cookies) so browser logins carry across worktrees of this project."
+                    ))
+                }
+            } else {
+                None
+            };
+
             let main_stamped = load_worktree_state(&target_wt.path)
                 .map(|r| r.state == "ready")
                 .unwrap_or(false);
@@ -4717,6 +4779,7 @@ async fn handle_doctor_cmd(
                 dns_ok,
                 dns_note,
                 clone_hint,
+                cookie_note,
             )
         }
         Err(e) => (
@@ -4744,6 +4807,7 @@ async fn handle_doctor_cmd(
             json!({ "checked": false }),
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -4886,6 +4950,7 @@ async fn handle_doctor_cmd(
             "envErrorsByEnv": env_errors_by_env,
             "unconfiguredEnvs": unconfigured_envs,
             "freshCloneHint": fresh_clone_hint,
+            "cookieScope": cookie_advisory,
             "agentSkill": skill_sync,
         });
         if let Some(ref svc_list) = service_checks {
@@ -5000,6 +5065,9 @@ async fn handle_doctor_cmd(
         }
         if let Some(ref note) = wildcard_dns_note {
             println!("  i dns: {note}");
+        }
+        if let Some(ref note) = cookie_advisory {
+            println!("  i cookies: {note}");
         }
         if let Some(ref svc_list) = service_checks {
             println!(

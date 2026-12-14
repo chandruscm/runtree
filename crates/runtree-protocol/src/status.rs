@@ -180,6 +180,8 @@ pub struct RouteInfo {
     pub https: bool,
     #[serde(default)]
     pub is_default_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +246,8 @@ pub struct ResolvedRouteSpec {
     pub proxy_port: u16,
     #[serde(default = "default_true")]
     pub link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

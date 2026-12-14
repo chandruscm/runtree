@@ -227,6 +227,29 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         sections.push(format!("## Project Notes\n\n{}", notes_md.join("\n")));
     }
 
+    if feat.uses_direct {
+        let host_label = if feat.direct_hosts.is_empty() {
+            "localhost".to_string()
+        } else {
+            feat.direct_hosts.join("`, `")
+        };
+        sections.push(format!(
+            "## Browser Cookie Scope (Direct Mode)\n\n\
+             - Direct-mode services share host `{host_label}` across dynamic per-worktree ports: browser cookies carry across worktrees automatically (sign in once), while `localStorage` remains isolated per port. Use separate browser profiles when testing multiple user accounts simultaneously."
+        ));
+    } else if feat.uses_proxy && config.routing.share_cookies {
+        let shared_domain = format!(
+            "{}.{}",
+            crate::worktrees::slugify(&config.project),
+            config.routing.tld
+        );
+        sections.push(format!(
+            "## Browser Cookie Scope (`routing.shareCookies: true`)\n\n\
+             - Upstream `Set-Cookie` headers are scoped to `Domain={shared_domain}` (skipping `__Host-` cookies) so dev sign-in sessions carry across parallel worktrees of `{}` without re-logging in.",
+            config.project
+        ));
+    }
+
     sections.push(format!(
         "## Configured Environments\n\n{}",
         env_list.join("\n")

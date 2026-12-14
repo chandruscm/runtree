@@ -1063,6 +1063,9 @@ pub struct RoutingGlobalConfig {
     /// Optional custom TLS private key path; must be paired with `cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// When `true` in `proxy` mode, rewrites upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies) so browser login sessions carry across parallel worktrees of this project without re-authenticating. Defaults to `false` (opt-in; also supported in personal `~/.runtree/config.yaml`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_cookies: bool,
 }
 
 impl Default for RoutingGlobalConfig {
@@ -1079,6 +1082,7 @@ impl Default for RoutingGlobalConfig {
             default_worktree: None,
             cert: None,
             key: None,
+            share_cookies: false,
         }
     }
 }

@@ -458,6 +458,83 @@ fn is_upgrade_request(req: &Request<Incoming>) -> bool {
         .unwrap_or(false)
 }
 
+/// Rewrites an upstream `Set-Cookie` header value so browser cookies are shared across all
+/// proxy-mode worktrees of the same project (`Domain=<project>.<tld>`):
+/// - Preserves `__Host-` prefixed cookies untouched (RFC 6265bis forbids `Domain=` on `__Host-`).
+/// - Replaces an existing `Domain=` attribute when it targets `<shared_domain>` or a subdomain thereof.
+/// - Leaves cookies targeting unrelated external domains untouched.
+/// - Appends `; Domain=<shared_domain>` to host-only cookies.
+pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> String {
+    let target = shared_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if target.is_empty() {
+        return raw.to_string();
+    }
+    let parts: Vec<&str> = raw.split(';').collect();
+    let Some(first) = parts.first() else {
+        return raw.to_string();
+    };
+    let cookie_name = first
+        .split_once('=')
+        .map(|(n, _)| n.trim())
+        .unwrap_or_else(|| first.trim());
+    if cookie_name.starts_with("__Host-") {
+        return raw.to_string();
+    }
+
+    let suffix = format!(".{target}");
+    let mut found_domain = false;
+    let mut rebuilt: Vec<String> = Vec::with_capacity(parts.len() + 1);
+    rebuilt.push((*first).to_string());
+
+    for attr in &parts[1..] {
+        let trimmed = attr.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("domain") {
+                found_domain = true;
+                let dom_val = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                if dom_val == target || dom_val.ends_with(&suffix) {
+                    rebuilt.push(format!(" Domain={target}"));
+                } else {
+                    // Explicit external domain — leave the entire header untouched
+                    return raw.to_string();
+                }
+                continue;
+            }
+        }
+        rebuilt.push((*attr).to_string());
+    }
+
+    if !found_domain {
+        rebuilt.push(format!(" Domain={target}"));
+    }
+    rebuilt.join(";")
+}
+
+fn rewrite_response_set_cookies(headers: &mut http::HeaderMap, shared_domain: Option<&str>) {
+    let Some(domain) = shared_domain else {
+        return;
+    };
+    let existing: Vec<HeaderValue> = headers
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if existing.is_empty() {
+        return;
+    }
+    headers.remove(http::header::SET_COOKIE);
+    for val in existing {
+        if let Ok(raw) = val.to_str() {
+            let rewritten = rewrite_set_cookie_domain(raw, domain);
+            if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                headers.append(http::header::SET_COOKIE, hv);
+                continue;
+            }
+        }
+        headers.append(http::header::SET_COOKIE, val);
+    }
+}
+
 fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
@@ -848,6 +925,15 @@ async fn handle_proxy_request(
         if upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut client_res = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
             for (k, v) in upstream_res.headers() {
+                if k == http::header::SET_COOKIE {
+                    if let (Some(domain), Ok(raw)) = (route.cookie_domain.as_deref(), v.to_str()) {
+                        let rewritten = rewrite_set_cookie_domain(raw, domain);
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            client_res = client_res.header(k, hv);
+                            continue;
+                        }
+                    }
+                }
                 client_res = client_res.header(k, v);
             }
             let upstream_upgrade = hyper::upgrade::on(&mut upstream_res);
@@ -867,7 +953,8 @@ async fn handle_proxy_request(
         }
 
         // Upstream declined upgrade; stream its normal HTTP response
-        let (parts, body) = upstream_res.into_parts();
+        let (mut parts, body) = upstream_res.into_parts();
+        rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
         return Ok(Response::from_parts(parts, body.boxed()));
     }
 
@@ -884,6 +971,7 @@ async fn handle_proxy_request(
             parts.headers.remove("transfer-encoding");
             parts.headers.remove("connection");
             parts.headers.remove("keep-alive");
+            rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
             Ok(Response::from_parts(parts, body.boxed()))
         }
         Err(e) => Ok(Response::builder()

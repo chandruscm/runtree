@@ -47,6 +47,8 @@ pub struct RouteRegistrationSpec {
     pub allocated_port: Option<u16>,
     pub cert_path: Option<String>,
     pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

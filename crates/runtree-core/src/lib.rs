@@ -3671,4 +3671,85 @@ environments:
         let redacted = redact_env_map(api_env, false);
         assert_ne!(redacted.get("API_SECRET").unwrap(), "top-secret-42");
     }
+
+    #[test]
+    fn share_cookies_resolves_project_cookie_domain_and_skill_notes() {
+        use runtree_protocol::RuntreeConfig;
+
+        let proxy_yaml = r#"
+version: 1
+project: My App
+routing:
+  shareCookies: true
+  tld: localhost
+services:
+  web:
+    command: npm run dev
+    route: true
+environments:
+  local:
+    default: true
+    services: [web]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(proxy_yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: "/tmp/myapp-wt".into(),
+            head: "abc".into(),
+            branch: Some("feat-a".into()),
+            slug: "feat-a".into(),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Git,
+        };
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            "/tmp/myapp",
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        let route = resolved.services[0].route.as_ref().unwrap();
+        assert_eq!(route.hostname, "feat-a.my-app.localhost");
+        assert_eq!(route.cookie_domain.as_deref(), Some("my-app.localhost"));
+
+        let ops = skill::render_operating_instructions(&cfg);
+        assert!(ops.contains("routing.shareCookies: true"));
+        assert!(ops.contains("Domain=my-app.localhost"));
+
+        // Direct mode has cookie_domain == None and renders direct-mode shared-host cookie note
+        let direct_yaml = r#"
+version: 1
+project: condens
+routing:
+  mode: direct
+  host: local.condens.io
+  https: true
+services:
+  web:
+    command: npm run dev
+    route: true
+environments:
+  local:
+    default: true
+    services: [web]
+"#;
+        let dcfg: RuntreeConfig = serde_yaml_ng::from_str(direct_yaml).unwrap();
+        dcfg.validate().unwrap();
+        let dresolved = resolver::resolve_deployment(
+            &dcfg,
+            &wt,
+            "local",
+            "/tmp/condens",
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        assert!(dresolved.services[0].route.as_ref().unwrap().cookie_domain.is_none());
+        let dops = skill::render_operating_instructions(&dcfg);
+        assert!(dops.contains("Browser Cookie Scope (Direct Mode)"));
+        assert!(dops.contains("local.condens.io"));
+    }
 }
