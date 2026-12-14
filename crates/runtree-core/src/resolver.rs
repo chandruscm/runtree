@@ -679,6 +679,82 @@ fn interpolate_json_value(
     }
 }
 
+/// Applies RFC 7396 JSON Merge Patch recursively (`null` removes keys; objects merge; scalars/arrays replace).
+fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match patch {
+        serde_json::Value::Object(patch_map) => {
+            if !target.is_object() {
+                *target = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let target_map = target.as_object_mut().expect("object target");
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(&k);
+                } else if let Some(existing) = target_map.get_mut(&k) {
+                    json_merge_patch(existing, v);
+                } else {
+                    let mut slot = serde_json::Value::Null;
+                    json_merge_patch(&mut slot, v);
+                    target_map.insert(k, slot);
+                }
+            }
+        }
+        other => {
+            *target = other;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_env_json_and_patch(
+    env_json: &BTreeMap<String, serde_json::Value>,
+    env_json_patch: &BTreeMap<String, serde_json::Value>,
+    scope_label: &str,
+    env_map: &mut BTreeMap<String, String>,
+    explicit_keys: &mut BTreeSet<String>,
+    env_warnings: &mut Vec<String>,
+    base_ctx: &TemplateCtx<'_>,
+) -> RuntreeResult<()> {
+    for (k, raw_val) in env_json {
+        let rendered = interpolate_json_value(raw_val, &base_ctx.with_env(env_map))?;
+        let serialized = serde_json::to_string(&rendered).unwrap_or_default();
+        env_map.insert(k.clone(), serialized);
+        explicit_keys.insert(k.clone());
+    }
+    for (k, raw_patch) in env_json_patch {
+        let rendered_patch = interpolate_json_value(raw_patch, &base_ctx.with_env(env_map))?;
+        let mut base_val = match env_map.get(k) {
+            Some(existing_str) if !existing_str.trim().is_empty() => {
+                serde_json::from_str::<serde_json::Value>(existing_str).map_err(|e| {
+                    RuntreeError::new(
+                        "ENV_JSON_PATCH_ERROR",
+                        format!(
+                            "Cannot apply envJsonPatch to \"{k}\" ({scope_label}): existing value is not valid JSON ({e})"
+                        ),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("variable", serde_json::json!(k))
+                    .with_detail("scope", serde_json::json!(scope_label))
+                    .with_hint(format!(
+                        "Ensure \"{k}\" in your envFiles/env contains valid JSON, or use `envJson` to define the full JSON value directly."
+                    ))
+                })?
+            }
+            _ => {
+                env_warnings.push(format!(
+                    "envJsonPatch for \"{k}\" ({scope_label}) found no existing value in envFiles/env; initialized a new JSON value from the patch."
+                ));
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        };
+        json_merge_patch(&mut base_val, rendered_patch);
+        let serialized = serde_json::to_string(&base_val).unwrap_or_default();
+        env_map.insert(k.clone(), serialized);
+        explicit_keys.insert(k.clone());
+    }
+    Ok(())
+}
+
 /// Checks whether a missing `.env` file has a sibling template (`.example`, `.sample`, `.template`),
 /// preferring templates in `base_dir` over `fallback_dir`.
 pub fn find_env_file_template(
@@ -1261,11 +1337,29 @@ pub fn resolve_deployment(
         env_resolved.insert(k.clone(), rendered);
         base_explicit_keys.insert(k.clone());
     }
+    apply_env_json_and_patch(
+        &config.env_json,
+        &config.env_json_patch,
+        "root",
+        &mut env_resolved,
+        &mut base_explicit_keys,
+        &mut env_warnings,
+        &root_tctx,
+    )?;
     for (k, v) in &env_cfg.env {
         let rendered = interpolate_string(v, &root_tctx.with_env(&env_resolved))?;
         env_resolved.insert(k.clone(), rendered);
         base_explicit_keys.insert(k.clone());
     }
+    apply_env_json_and_patch(
+        &env_cfg.env_json,
+        &env_cfg.env_json_patch,
+        &format!("environments.{env_name}"),
+        &mut env_resolved,
+        &mut base_explicit_keys,
+        &mut env_warnings,
+        &root_tctx,
+    )?;
 
     // Second pass: resolve each service completely
     let mut resolved_services = Vec::new();
@@ -1429,12 +1523,35 @@ pub fn resolve_deployment(
             svc_env.insert(k.clone(), rendered);
             svc_explicit_keys.insert(k.clone());
         }
+        apply_env_json_and_patch(
+            &base_svc.env_json,
+            &base_svc.env_json_patch,
+            &format!("services.{svc_id}"),
+            &mut svc_env,
+            &mut svc_explicit_keys,
+            &mut env_warnings,
+            &base_svc_tctx,
+        )?;
         if let Some(ov_env) = ov.and_then(|o| o.env.as_ref()) {
             for (k, v) in ov_env {
                 let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
                 svc_env.insert(k.clone(), rendered);
                 svc_explicit_keys.insert(k.clone());
             }
+        }
+        if let Some(ov_cfg) = ov {
+            let empty_map = BTreeMap::new();
+            let ov_json = ov_cfg.env_json.as_ref().unwrap_or(&empty_map);
+            let ov_patch = ov_cfg.env_json_patch.as_ref().unwrap_or(&empty_map);
+            apply_env_json_and_patch(
+                ov_json,
+                ov_patch,
+                &format!("environments.{env_name}.serviceOverrides.{svc_id}"),
+                &mut svc_env,
+                &mut svc_explicit_keys,
+                &mut env_warnings,
+                &base_svc_tctx,
+            )?;
         }
 
         // Flag hardcoded `localhost:<port>` self-URL / CORS vars inherited from `.env` without override
@@ -2153,10 +2270,22 @@ pub fn resolve_task_with_overrides(
         env_map: &empty_task_env,
         missing_required_vars: None,
     };
+    let mut task_explicit = BTreeSet::new();
+    let mut task_warnings = Vec::new();
     for (k, v) in &task_cfg.env {
         let rendered = interpolate_string(v, &base_task_tctx.with_env(&env_map))?;
         env_map.insert(k.clone(), rendered);
+        task_explicit.insert(k.clone());
     }
+    apply_env_json_and_patch(
+        &task_cfg.env_json,
+        &task_cfg.env_json_patch,
+        &format!("tasks.{task_id}"),
+        &mut env_map,
+        &mut task_explicit,
+        &mut task_warnings,
+        &base_task_tctx,
+    )?;
 
     for (k, v) in env_overrides {
         env_map.insert(k.clone(), v.clone());

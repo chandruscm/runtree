@@ -541,6 +541,12 @@ pub struct ServiceConfig {
     /// Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json: BTreeMap<String, Value>,
+    /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json_patch: BTreeMap<String, Value>,
     /// Optional `.env` files loaded for this service (plain path string or `{ path, required: true }`).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
@@ -584,6 +590,10 @@ pub struct ServiceOverrideConfig {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_json: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_json_patch: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_files: Option<Vec<EnvFileEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -636,6 +646,12 @@ pub struct TaskConfig {
     /// Task-specific environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Structured JSON environment variables for this task.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json: BTreeMap<String, Value>,
+    /// RFC 7396 JSON merge patches applied onto inherited JSON-encoded environment variables for this task.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json_patch: BTreeMap<String, Value>,
     /// Optional `.env` files loaded for this task (plain path string or `{ path, required: true }`).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
@@ -668,6 +684,12 @@ pub struct EnvironmentConfig {
     /// Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Environment-wide structured JSON variables (interpolated and serialized as compact JSON).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json: BTreeMap<String, Value>,
+    /// Environment-wide RFC 7396 JSON merge patches applied onto existing JSON-encoded variables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json_patch: BTreeMap<String, Value>,
     /// Environment-level links opened via `runtree open <id>`.
     #[serde(default)]
     pub links: BTreeMap<String, LinkTarget>,
@@ -915,6 +937,12 @@ pub struct RuntreeConfig {
     /// Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Global structured JSON environment variables (interpolated and serialized as compact JSON).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json: BTreeMap<String, Value>,
+    /// Global RFC 7396 JSON merge patches applied onto existing JSON-encoded variables from global `envFiles`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json_patch: BTreeMap<String, Value>,
     /// Env var names forwarded from the invoking client's shell to all services (in addition to `PATH`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_passthrough: Vec<String>,
@@ -1023,6 +1051,8 @@ impl RuntreeConfig {
             ));
         }
         validate_env_keys(&self.env, "env")?;
+        validate_json_env_keys(&self.env_json, "envJson")?;
+        validate_json_env_keys(&self.env_json_patch, "envJsonPatch")?;
         validate_env_files(&self.env_files, "envFiles")?;
         parse_duration_ms(&self.worktree.setup_timeout)?;
         for (idx, hook) in self.worktree.post_create.iter().enumerate() {
@@ -1079,6 +1109,11 @@ impl RuntreeConfig {
                 ));
             }
             validate_env_keys(&svc.env, &format!("services.{svc_id}.env"))?;
+            validate_json_env_keys(&svc.env_json, &format!("services.{svc_id}.envJson"))?;
+            validate_json_env_keys(
+                &svc.env_json_patch,
+                &format!("services.{svc_id}.envJsonPatch"),
+            )?;
             validate_env_files(&svc.env_files, &format!("services.{svc_id}.envFiles"))?;
             for key in &svc.env_passthrough {
                 if !is_valid_env_key(key) {
@@ -1241,6 +1276,11 @@ impl RuntreeConfig {
                 }
             }
             validate_env_keys(&task.env, &format!("tasks.{task_id}.env"))?;
+            validate_json_env_keys(&task.env_json, &format!("tasks.{task_id}.envJson"))?;
+            validate_json_env_keys(
+                &task.env_json_patch,
+                &format!("tasks.{task_id}.envJsonPatch"),
+            )?;
             validate_env_files(&task.env_files, &format!("tasks.{task_id}.envFiles"))?;
             parse_duration_ms(&task.timeout)?;
             if let Some(env_from) = &task.env_from {
@@ -1283,6 +1323,11 @@ impl RuntreeConfig {
                 ));
             }
             validate_env_keys(&env_cfg.env, &format!("environments.{env_name}.env"))?;
+            validate_json_env_keys(&env_cfg.env_json, &format!("environments.{env_name}.envJson"))?;
+            validate_json_env_keys(
+                &env_cfg.env_json_patch,
+                &format!("environments.{env_name}.envJsonPatch"),
+            )?;
             validate_env_files(&env_cfg.env_files, &format!("environments.{env_name}.envFiles"))?;
             for svc_id in &env_cfg.services {
                 if !self.services.contains_key(svc_id) {
@@ -1307,6 +1352,18 @@ impl RuntreeConfig {
                     validate_env_keys(
                         env_map,
                         &format!("environments.{env_name}.serviceOverrides.{svc_id}.env"),
+                    )?;
+                }
+                if let Some(env_json_map) = &ov.env_json {
+                    validate_json_env_keys(
+                        env_json_map,
+                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJson"),
+                    )?;
+                }
+                if let Some(env_json_patch_map) = &ov.env_json_patch {
+                    validate_json_env_keys(
+                        env_json_patch_map,
+                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJsonPatch"),
                     )?;
                 }
                 if let Some(ov_files) = &ov.env_files {
@@ -1371,6 +1428,21 @@ impl RuntreeConfig {
 }
 
 fn validate_env_keys(env: &BTreeMap<String, String>, path: &str) -> RuntreeResult<()> {
+    for key in env.keys() {
+        if !is_valid_env_key(key) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid environment variable name \"{key}\" at {path}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                ),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_json_env_keys(env: &BTreeMap<String, Value>, path: &str) -> RuntreeResult<()> {
     for key in env.keys() {
         if !is_valid_env_key(key) {
             return Err(RuntreeError::new(

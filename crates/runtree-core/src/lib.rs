@@ -1153,6 +1153,8 @@ environments:
                 services: vec!["web".into()],
                 env_files: vec![],
                 env: BTreeMap::new(),
+                env_json: BTreeMap::new(),
+                env_json_patch: BTreeMap::new(),
                 links: BTreeMap::new(),
                 service_overrides: BTreeMap::new(),
                 verify: BTreeMap::new(),
@@ -2849,6 +2851,120 @@ environments:
             !warnings.iter().any(|w| w.contains("routing.tld")),
             "unexpected routing.tld warning in direct mode: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn env_json_and_env_json_patch_merge_validation_and_warnings() {
+        use runtree_protocol::{ExitCode, RuntreeConfig};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(".env.base"),
+            "REGIONS={\"eu\":\"https://old-eu.example.io\",\"us\":\"https://us.example.io\",\"legacy\":true,\"nested\":{\"keep\":1,\"override\":\"old\"}}\n",
+        )
+        .unwrap();
+        let yaml = r#"
+version: 1
+project: json-demo
+routing:
+  mode: direct
+  https: true
+  host: local.example.io
+envFiles: [.env.base]
+services:
+  backend:
+    command: "node backend.js"
+    route: true
+  webapp:
+    command: "npm run dev"
+    dependsOn: [backend]
+    route:
+      path: /app
+    envJson:
+      FULL_MAP:
+        eu: "{{ services.backend.origin }}"
+        ws: "{{ services.backend.wsOrigin }}"
+        retries: 3
+    envJsonPatch:
+      REGIONS:
+        eu: "{{ services.backend.origin }}"
+        legacy: null
+        nested:
+          override: "new"
+      BRAND_NEW_JSON:
+        onlyKey: "{{ origin }}"
+environments:
+  local:
+    services: [backend, webapp]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut live = BTreeMap::new();
+        live.insert("backend".into(), 4400);
+        live.insert("webapp".into(), 4402);
+        let dep = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                allocated_ports: live.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let web = dep.services.iter().find(|s| s.id == "webapp").unwrap();
+        let full: serde_json::Value =
+            serde_json::from_str(web.env.get("FULL_MAP").unwrap()).unwrap();
+        assert_eq!(full["eu"], "https://local.example.io:4400");
+        assert_eq!(full["ws"], "wss://local.example.io:4400");
+        assert_eq!(full["retries"], 3);
+
+        let patched: serde_json::Value =
+            serde_json::from_str(web.env.get("REGIONS").unwrap()).unwrap();
+        assert_eq!(patched["eu"], "https://local.example.io:4400");
+        assert_eq!(patched["us"], "https://us.example.io");
+        assert!(patched.get("legacy").is_none(), "null patch key must delete key");
+        assert_eq!(patched["nested"]["keep"], 1);
+        assert_eq!(patched["nested"]["override"], "new");
+
+        let created: serde_json::Value =
+            serde_json::from_str(web.env.get("BRAND_NEW_JSON").unwrap()).unwrap();
+        assert_eq!(created["onlyKey"], "https://local.example.io:4402");
+        assert!(
+            dep.env_warnings
+                .iter()
+                .any(|w| w.contains("BRAND_NEW_JSON") && w.contains("envJsonPatch")),
+            "expected warning when envJsonPatch base variable is absent: {:?}",
+            dep.env_warnings
+        );
+
+        // Invalid JSON base must fail fast with ENV_JSON_PATCH_ERROR
+        fs::write(dir.path().join(".env.base"), "REGIONS=not-valid-json\n").unwrap();
+        let err = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                allocated_ports: live,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ENV_JSON_PATCH_ERROR");
+        assert_eq!(err.exit_code, ExitCode::InvalidArgs.as_i32());
     }
 
     #[test]

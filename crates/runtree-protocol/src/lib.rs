@@ -146,6 +146,7 @@ mod tests {
         assert!(text.contains("pg_isready"));
         assert!(text.contains("worktree.slug"));
         assert!(text.contains("RouteMode"));
+        assert!(text.contains("envJsonPatch"));
     }
 
     #[test]
@@ -162,7 +163,9 @@ mod tests {
             "services": {
                 "webapp": {
                     "command": "npm run dev",
-                    "route": { "path": "/app" }
+                    "route": { "path": "/app" },
+                    "envJson": { "URLS": { "eu": "{{ origin }}" } },
+                    "envJsonPatch": { "REGIONS": { "eu": "{{ origin }}" } }
                 }
             },
             "environments": { "local": { "services": ["webapp"] } }
@@ -220,5 +223,16 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_path.validate().is_err());
+
+        // Invalid: bad envJson key
+        let bad_env_json_key: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "envJson": { "1BAD-KEY": { "a": 1 } },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_env_json_key.validate().is_err());
     }
 }
