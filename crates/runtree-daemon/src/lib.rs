@@ -2119,8 +2119,10 @@ print(msg)
         .await
         .unwrap();
 
-        // 2. `action: restart` -> deletes marker -> daemon restarts runner -> marker recreated & Healthy
+        // 2. `action: restart` -> deletes marker -> daemon restarts runner -> slow reboot honors
+        //    startup_grace_ms (never killed mid-boot) -> marker recreated & Healthy with restart_count == 1
         let marker_restart = tmp.path().join("restart_ok");
+        let boot_once_flag = tmp.path().join("booted_once");
         let restart_health = ResolvedHealthCheck {
             tcp: None,
             tcp_send: None,
@@ -2139,7 +2141,7 @@ print(msg)
             timeout_ms: 1_000,
             failures: 2,
             action: HealthAction::Restart,
-            startup_grace_ms: 0,
+            startup_grace_ms: 4_000,
         };
         let started_restart = pty
             .start_service(StartServiceRequest {
@@ -2151,7 +2153,14 @@ print(msg)
                 service_id: "restart-svc".into(),
                 scope: ServiceScope::Worktree,
                 cwd: cwd.clone(),
-                command: format!("touch '{}' && exec sleep 30", marker_restart.display()),
+                // First boot is instant; second boot sleeps 0.6s (> failures * interval_ms = 240ms)
+                // to verify post-restart startup_grace protects slow reboots without re-killing.
+                command: format!(
+                    "if [ -f '{}' ]; then sleep 0.6; else touch '{}'; fi; touch '{}' && exec sleep 30",
+                    boot_once_flag.display(),
+                    boot_once_flag.display(),
+                    marker_restart.display()
+                ),
                 env: BTreeMap::new(),
                 caller_path: std::env::var("PATH").ok(),
                 caller_env: BTreeMap::new(),
@@ -2167,7 +2176,7 @@ print(msg)
                 stop_signal: StopSignal::SIGTERM,
                 stop_timeout_ms: 1_000,
                 restart: RestartPolicy::Never,
-                max_restarts: 3,
+                max_restarts: 2,
                 health: Some(restart_health),
                 cols: 80,
                 rows: 24,
@@ -2182,17 +2191,17 @@ print(msg)
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started_restart.runner_pane_id)
+                && p.health == Some(ServiceHealthState::Healthy)
             {
-                if p.health == Some(ServiceHealthState::Healthy) {
-                    init_healthy = true;
-                    break;
-                }
+                init_healthy = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         assert!(init_healthy, "expected restart-svc to start Healthy");
 
         // Break marker -> health monitor must restart process (even though restart: never!)
+        // and grant startup_grace to the 0.6s reboot so it recovers in exactly 1 restart.
         std::fs::remove_file(&marker_restart).unwrap();
         let mut restarted_and_recovered = false;
         for _ in 0..60 {
@@ -2200,21 +2209,19 @@ print(msg)
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started_restart.runner_pane_id)
+                && p.restart_count == 1
+                && p.pid != initial_pid
+                && p.health == Some(ServiceHealthState::Healthy)
+                && marker_restart.exists()
             {
-                if p.restart_count >= 1
-                    && p.pid != initial_pid
-                    && p.health == Some(ServiceHealthState::Healthy)
-                    && marker_restart.exists()
-                {
-                    restarted_and_recovered = true;
-                    break;
-                }
+                restarted_and_recovered = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(
             restarted_and_recovered,
-            "expected action: restart to recycle pane and recover Healthy; panes={:?}",
+            "expected action: restart to recycle pane once with post-restart startup_grace and recover Healthy; panes={:?}",
             pty.list_panes()
         );
 

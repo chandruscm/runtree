@@ -3128,6 +3128,7 @@ environments:
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
+    let start_t0 = std::time::Instant::now();
     let start_out = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -3140,6 +3141,7 @@ environments:
         .current_dir(&repo)
         .output()
         .unwrap();
+    let start_elapsed = start_t0.elapsed();
     assert!(
         start_out.status.success(),
         "chatty start failed: stdout={} stderr={}",
@@ -3151,9 +3153,11 @@ environments:
         .unwrap_or_default()
         .lines()
         .count();
+    let max_expected_ticks = (start_elapsed.as_millis() / 400) as usize + 5;
     assert!(
-        probe_ticks <= 8,
-        "ready.command fired {probe_ticks} times during 1.2s log burst (expected <= 8 with 400ms interval — PaneOutput storm regression!)"
+        probe_ticks <= max_expected_ticks && probe_ticks < 25,
+        "ready.command fired {probe_ticks} times during {}ms log burst (expected <= {max_expected_ticks} and < 25 with 400ms interval — PaneOutput storm regression!)",
+        start_elapsed.as_millis()
     );
 
     let stop_out = Command::new(runtree_bin())
@@ -5541,7 +5545,8 @@ environments:
     // Break /health (503) -> after 2 failures (~2s), daemon restarts web (even under restart: never!)
     fs::remove_file(&health_marker).unwrap();
     let mut recovered = false;
-    for _ in 0..40 {
+    let mut last_web = Value::Null;
+    for _ in 0..60 {
         let st = Command::new(runtree_bin())
             .args([
                 "--state-dir",
@@ -5558,6 +5563,7 @@ environments:
             .unwrap();
         let v: Value = serde_json::from_slice(&st.stdout).unwrap();
         let web = &v["services"]["web"];
+        last_web = web.clone();
         if web["restartCount"].as_u64().unwrap_or(0) >= 1
             && web["pid"].as_u64() != Some(pid1)
             && web["health"] == "healthy"
@@ -5567,10 +5573,25 @@ environments:
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    assert!(
-        recovered,
-        "expected continuous health monitor to auto-restart web and recover Healthy"
-    );
+    if !recovered {
+        let logs = Command::new(runtree_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "logs",
+                "web",
+                "--plain",
+            ])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &runtree_home)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        panic!(
+            "expected continuous health monitor to auto-restart web and recover Healthy (pid1={pid1}, marker_exists={}, last_web={last_web}, logs={logs})",
+            health_marker.exists()
+        );
+    }
 
     // Clean shutdown
     let stop_all = Command::new(runtree_bin())

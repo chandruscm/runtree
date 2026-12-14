@@ -660,22 +660,35 @@ impl PtyManager {
                     loop {
                         tokio::time::sleep(interval).await;
 
-                        let (still_running, current_pid, current_restarts, dep_id, svc_id, stop_req) = {
+                        let (
+                            still_running,
+                            current_restarts,
+                            dep_id,
+                            svc_id,
+                            stop_req,
+                            restart_pending,
+                        ) = {
                             let Ok(g) = mon_pane_arc.lock() else { break };
                             (
                                 g.info.running,
-                                g.info.pid,
                                 g.info.restart_count,
                                 g.info.deployment_id.clone(),
                                 g.info.service_id.clone(),
                                 g.stop_requested.load(Ordering::SeqCst),
+                                g.health_restart_requested.load(Ordering::SeqCst),
                             )
                         };
                         if stop_req || !still_running {
                             break;
                         }
+                        if restart_pending {
+                            // A health-triggered restart is already in flight; avoid double-triggering.
+                            continue;
+                        }
                         if current_restarts != last_seen_restart_count {
                             last_seen_restart_count = current_restarts;
+                            // Grant full startup_grace to the newly restarted process before counting failures.
+                            seen_healthy = false;
                             phase_started = Instant::now();
                         }
 
@@ -704,6 +717,10 @@ impl PtyManager {
                                 let now_rfc3339 = chrono::Utc::now().to_rfc3339();
                                 let emit = {
                                     let Ok(mut g) = mon_pane_arc.lock() else { break };
+                                    if g.info.restart_count != last_seen_restart_count {
+                                        last_seen_restart_count = g.info.restart_count;
+                                        phase_started = Instant::now();
+                                    }
                                     let prev_health = g.info.health;
                                     let prev_fails = g.info.consecutive_failures;
                                     g.info.health = Some(ServiceHealthState::Healthy);
@@ -736,41 +753,60 @@ impl PtyManager {
                                 }
                                 let short_err = scrub_text(&err_msg);
                                 let threshold = health_chk.failures.max(1);
-                                let (new_state, fails, last_ok, rc, trigger_restart) = {
+                                let failure_action = {
                                     let Ok(mut g) = mon_pane_arc.lock() else { break };
-                                    g.info.consecutive_failures =
-                                        g.info.consecutive_failures.saturating_add(1);
-                                    let fails = g.info.consecutive_failures;
-                                    let reached = fails >= threshold;
-                                    let state = if reached {
-                                        ServiceHealthState::Unhealthy
-                                    } else {
-                                        ServiceHealthState::Degraded
-                                    };
-                                    g.info.health = Some(state);
-                                    g.info.last_health_error = Some(short_err.clone());
-                                    let can_restart = reached
-                                        && health_chk.action == HealthAction::Restart
-                                        && g.info.restart_count < max_restarts;
-                                    if can_restart {
-                                        g.health_restart_requested.store(true, Ordering::SeqCst);
-                                        let notice = format!(
-                                            "\r\n\x1b[33m[runtree] health check failed ({fails}/{threshold}) — {short_err}; restarting service...\x1b[0m\r\n"
-                                        );
-                                        let seq = g.push_output(notice.as_bytes());
-                                        let _ = events_tx.send(RpcPushEvent::PaneOutput {
-                                            pane_id: mon_pane_id.clone(),
-                                            seq,
-                                            data_b64: B64.encode(notice.as_bytes()),
-                                        });
+                                    if g.stop_requested.load(Ordering::SeqCst) || !g.info.running {
+                                        break;
                                     }
-                                    (
-                                        state,
-                                        fails,
-                                        g.info.last_healthy_at.clone(),
-                                        g.info.restart_count,
-                                        can_restart,
-                                    )
+                                    if g.info.restart_count != current_restarts {
+                                        // Process restarted while this probe was in flight — discard stale failure
+                                        // and grant startup_grace to the new process.
+                                        last_seen_restart_count = g.info.restart_count;
+                                        seen_healthy = false;
+                                        phase_started = Instant::now();
+                                        None
+                                    } else {
+                                        g.info.consecutive_failures =
+                                            g.info.consecutive_failures.saturating_add(1);
+                                        let fails = g.info.consecutive_failures;
+                                        let reached = fails >= threshold;
+                                        let state = if reached {
+                                            ServiceHealthState::Unhealthy
+                                        } else {
+                                            ServiceHealthState::Degraded
+                                        };
+                                        g.info.health = Some(state);
+                                        g.info.last_health_error = Some(short_err.clone());
+                                        let can_restart = reached
+                                            && health_chk.action == HealthAction::Restart
+                                            && g.info.restart_count < max_restarts
+                                            && !g.health_restart_requested.load(Ordering::SeqCst);
+                                        if can_restart {
+                                            g.health_restart_requested.store(true, Ordering::SeqCst);
+                                            let notice = format!(
+                                                "\r\n\x1b[33m[runtree] health check failed ({fails}/{threshold}) — {short_err}; restarting service...\x1b[0m\r\n"
+                                            );
+                                            let seq = g.push_output(notice.as_bytes());
+                                            let _ = events_tx.send(RpcPushEvent::PaneOutput {
+                                                pane_id: mon_pane_id.clone(),
+                                                seq,
+                                                data_b64: B64.encode(notice.as_bytes()),
+                                            });
+                                        }
+                                        Some((
+                                            state,
+                                            fails,
+                                            g.info.last_healthy_at.clone(),
+                                            g.info.restart_count,
+                                            g.info.pid,
+                                            can_restart,
+                                        ))
+                                    }
+                                };
+                                let Some((new_state, fails, last_ok, rc, target_pid, trigger_restart)) =
+                                    failure_action
+                                else {
+                                    continue;
                                 };
                                 let _ = events_tx.send(RpcPushEvent::PaneHealth {
                                     pane_id: mon_pane_id.clone(),
@@ -783,13 +819,39 @@ impl PtyManager {
                                     restart_count: rc,
                                 });
                                 if trigger_restart {
-                                    if let Some(pid) = current_pid {
+                                    if let Some(pid) = target_pid {
                                         let _ = tokio::task::spawn_blocking(move || {
                                             cleanup_process_group_sync(pid)
                                         })
                                         .await;
                                     }
-                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    // Wait for the waiter thread to reap the old process and spawn its replacement
+                                    // (`restart_count` advancing), so we never probe mid-respawn or double-trigger.
+                                    let wait_deadline =
+                                        tokio::time::Instant::now() + Duration::from_secs(5);
+                                    loop {
+                                        let (done_or_stopped, new_rc) = match mon_pane_arc.lock() {
+                                            Ok(g) => (
+                                                g.stop_requested.load(Ordering::SeqCst)
+                                                    || !g.info.running
+                                                    || g.info.restart_count != rc,
+                                                g.info.restart_count,
+                                            ),
+                                            Err(_) => (true, rc),
+                                        };
+                                        if done_or_stopped {
+                                            if new_rc != rc {
+                                                last_seen_restart_count = new_rc;
+                                                seen_healthy = false;
+                                                phase_started = Instant::now();
+                                            }
+                                            break;
+                                        }
+                                        if tokio::time::Instant::now() >= wait_deadline {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
                                 }
                             }
                         }
@@ -1094,44 +1156,59 @@ impl PtyManager {
                             if let Some(old_pid) = old_pid_opt {
                                 cleanup_process_group_sync(old_pid);
                             }
-                            if let Ok((new_master, new_writer, new_reader, new_child, new_pid)) =
-                                spawn_child_pty(
-                                    &restart_launch,
-                                    &restart_cwd,
-                                    restart_caller_path.as_deref(),
-                                    &restart_caller_env,
-                                    &restart_env,
-                                    cur_cols,
-                                    cur_rows,
-                                    &restart_svc,
-                                    &restart_name,
-                                    &restart_display,
-                                )
-                            {
-                                if let Ok(mut g) = waiter_pane.lock() {
-                                    g.master = Some(new_master);
-                                    g.writer = Some(new_writer);
-                                    g.info.pid = new_pid;
-                                    g.info.running = true;
-                                    g.info.exit_code = None;
-                                    g.info.restart_count = g.info.restart_count.saturating_add(1);
-                                    g.info.consecutive_failures = 0;
-                                    g.info.last_health_error = None;
+                            match spawn_child_pty(
+                                &restart_launch,
+                                &restart_cwd,
+                                restart_caller_path.as_deref(),
+                                &restart_caller_env,
+                                &restart_env,
+                                cur_cols,
+                                cur_rows,
+                                &restart_svc,
+                                &restart_name,
+                                &restart_display,
+                            ) {
+                                Ok((new_master, new_writer, new_reader, new_child, new_pid)) => {
+                                    if let Ok(mut g) = waiter_pane.lock() {
+                                        g.master = Some(new_master);
+                                        g.writer = Some(new_writer);
+                                        g.info.pid = new_pid;
+                                        g.info.running = true;
+                                        g.info.exit_code = None;
+                                        g.info.restart_count =
+                                            g.info.restart_count.saturating_add(1);
+                                        g.info.consecutive_failures = 0;
+                                        g.info.last_health_error = None;
+                                    }
+                                    spawn_reader_thread(
+                                        new_reader,
+                                        Arc::clone(&waiter_pane),
+                                        waiter_tx.clone(),
+                                        waiter_pane_id.clone(),
+                                    );
+                                    let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
+                                        pane_id: waiter_pane_id.clone(),
+                                        running: true,
+                                        pid: new_pid,
+                                        exit_code: None,
+                                    });
+                                    current_child = new_child;
+                                    continue;
                                 }
-                                spawn_reader_thread(
-                                    new_reader,
-                                    Arc::clone(&waiter_pane),
-                                    waiter_tx.clone(),
-                                    waiter_pane_id.clone(),
-                                );
-                                let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
-                                    pane_id: waiter_pane_id.clone(),
-                                    running: true,
-                                    pid: new_pid,
-                                    exit_code: None,
-                                });
-                                current_child = new_child;
-                                continue;
+                                Err(err) => {
+                                    let notice = format!(
+                                        "\r\n\x1b[31m[runtree] failed to restart service: {}\x1b[0m\r\n",
+                                        err.message
+                                    );
+                                    if let Ok(mut g) = waiter_pane.lock() {
+                                        let seq = g.push_output(notice.as_bytes());
+                                        let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                                            pane_id: waiter_pane_id.clone(),
+                                            seq,
+                                            data_b64: B64.encode(notice.as_bytes()),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1377,17 +1454,39 @@ fn cleanup_process_group_sync(old_pid: u32) {
     if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
         return;
     }
-    let pgid = Pid::from_raw(old_pid as i32);
-    if !pgid_has_members(old_pid) {
+    let root_alive = pid_is_alive(old_pid);
+    if !pgid_has_members(old_pid) && !root_alive {
         return;
     }
-    let _ = killpg(pgid, Signal::SIGTERM);
+    let mut tracked = if root_alive {
+        let mut set = SystemProcessSnapshot::capture_descendants(&[old_pid]);
+        set.insert(old_pid);
+        set
+    } else {
+        BTreeSet::new()
+    };
+    tracked.remove(&my_pid);
+    tracked.remove(&0);
+    tracked.remove(&1);
+
+    let still_alive = |set: &BTreeSet<u32>| {
+        pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p))
+    };
+
+    signal_process_tree(old_pid, &tracked, Signal::SIGTERM);
     let deadline = Instant::now() + Duration::from_millis(250);
-    while Instant::now() < deadline && pgid_has_members(old_pid) {
+    while Instant::now() < deadline && still_alive(&tracked) {
         std::thread::sleep(Duration::from_millis(25));
     }
-    if pgid_has_members(old_pid) {
-        let _ = killpg(pgid, Signal::SIGKILL);
+    if still_alive(&tracked) {
+        if pid_is_alive(old_pid) {
+            for p in SystemProcessSnapshot::capture_descendants(&[old_pid]) {
+                if p > 1 && p != my_pid {
+                    tracked.insert(p);
+                }
+            }
+        }
+        signal_process_tree(old_pid, &tracked, Signal::SIGKILL);
         std::thread::sleep(Duration::from_millis(25));
     }
 }
