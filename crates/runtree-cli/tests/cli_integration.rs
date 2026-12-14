@@ -2388,14 +2388,16 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert!(props_out.status.success());
     let props_raw = String::from_utf8_lossy(&props_out.stdout);
     assert!(
-        props_raw.len() < 5_000,
-        "expected compact --props under 5KB, got {} bytes",
+        props_raw.len() < 8_000,
+        "expected compact --props under 8KB, got {} bytes",
         props_raw.len()
     );
     let props_v: Value = serde_json::from_str(&props_raw).unwrap();
     assert_eq!(props_v["definition"], "ServiceConfig");
     assert!(props_v.get("$defs").is_none(), "--props must omit recursive $defs");
     assert!(props_v["properties"].get("ready").is_some());
+    assert!(props_v["properties"].get("health").is_some());
+    assert!(props_v["properties"].get("envCommand").is_some());
 
     let field_out = Command::new(runtree_bin())
         .args([
@@ -5049,6 +5051,528 @@ environments:
     );
 
     // Clean stop of remaining deployment
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+}
+
+#[test]
+fn e2e_roadmap_cow_clone_parity_skip_disk_and_stale_gc() {
+    let tmp = TempDir::new().unwrap();
+    let runtree_home = tmp.path().join("runtree-home");
+    let repo = tmp.path().join("cow-repo");
+    fs::create_dir_all(repo.join("backend/node_modules/pkg")).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(
+        repo.join(".gitignore"),
+        "backend/node_modules/\nbackend/.install_ran\npre_remove_log.txt\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"pkg":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/node_modules/pkg/index.js"),
+        "module.exports = 42;\n".repeat(256),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: cowdemo
+services:
+  web:
+    command: sleep 5
+environments:
+  local:
+    default: true
+    services: [web]
+worktree:
+  clone:
+    - backend/node_modules
+  postCreate:
+    - command: "touch backend/.install_ran"
+      inputs: ["backend/package-lock.json"]
+  preRemove:
+    - "echo {{ worktree.slug }} >> {{ worktree.mainPath }}/pre_remove_log.txt"
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // 1. Create clean linked worktree -> CoW clone + lockfile-parity skip (on CoW FS)
+    let wt_base = tmp.path().join("wts");
+    let new_clean = Command::new(runtree_bin())
+        .args([
+            "wt",
+            "new",
+            "feat-clean",
+            "--base-dir",
+            wt_base.to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        new_clean.status.success(),
+        "wt new feat-clean failed: {}\n{}",
+        String::from_utf8_lossy(&new_clean.stdout),
+        String::from_utf8_lossy(&new_clean.stderr)
+    );
+    let clean_v: Value = serde_json::from_slice(&new_clean.stdout).unwrap();
+    let wt_clean_path = PathBuf::from(clean_v["worktree"]["path"].as_str().unwrap());
+    let cloned_list = clean_v["cloned"].as_array().unwrap();
+    if !cloned_list.is_empty() {
+        assert_eq!(cloned_list[0], "backend/node_modules");
+        assert!(wt_clean_path.join("backend/node_modules/pkg/index.js").is_file());
+        assert!(
+            !wt_clean_path.join("backend/.install_ran").exists(),
+            "matching lockfile + CoW clone must skip postCreate install"
+        );
+        assert_eq!(
+            clean_v["postCreateSkippedByClone"].as_array().unwrap().len(),
+            1
+        );
+
+        // Lockfile drift in linked worktree MUST trigger incremental postCreate re-run
+        fs::write(
+            wt_clean_path.join("backend/package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"pkg":{"version":"2.0.0"}}}"#,
+        )
+        .unwrap();
+        let drift_setup = Command::new(runtree_bin())
+            .args(["wt", "setup", "--json"])
+            .current_dir(&wt_clean_path)
+            .env("RUNTREE_HOME", &runtree_home)
+            .output()
+            .unwrap();
+        assert!(drift_setup.status.success());
+        let drift_v: Value = serde_json::from_slice(&drift_setup.stdout).unwrap();
+        assert_eq!(drift_v["postCreateDetails"][0]["reason"], "inputs-changed");
+        assert!(wt_clean_path.join("backend/.install_ran").exists());
+        // Restore lockfile so feat-clean is git-clean for stale GC verification below
+        run_git(&wt_clean_path, &["checkout", "--", "backend/package-lock.json"]);
+    }
+
+    // 2. Create dirty linked worktree (must be protected by `wt gc --stale`)
+    let new_dirty = Command::new(runtree_bin())
+        .args([
+            "wt",
+            "new",
+            "feat-dirty",
+            "--base-dir",
+            wt_base.to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(new_dirty.status.success());
+    let dirty_v: Value = serde_json::from_slice(&new_dirty.stdout).unwrap();
+    let wt_dirty_path = PathBuf::from(dirty_v["worktree"]["path"].as_str().unwrap());
+    fs::write(wt_dirty_path.join("uncommitted.txt"), "wip").unwrap();
+
+    // 3. `wt list --disk --json` reports per-worktree apparent & allocated bytes + hydration timestamp
+    let list_disk = Command::new(runtree_bin())
+        .args(["wt", "list", "--disk", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(list_disk.status.success());
+    let list_v: Value = serde_json::from_slice(&list_disk.stdout).unwrap();
+    assert!(list_v["diskBySlug"]["feat-clean"]["apparentBytes"].as_u64().unwrap() > 0);
+    assert!(list_v["diskBySlug"]["feat-clean"]["lastHydratedAt"].is_string());
+    assert!(list_v["totalApparentBytes"].as_u64().unwrap() > 0);
+
+    // 4. `wt gc --stale 0s --dry-run --json` selects feat-clean and protects feat-dirty
+    let gc_dry = Command::new(runtree_bin())
+        .args(["wt", "gc", "--stale", "0s", "--dry-run", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(gc_dry.status.success());
+    let dry_v: Value = serde_json::from_slice(&gc_dry.stdout).unwrap();
+    assert!(
+        dry_v["staleCandidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["slug"] == "feat-clean"),
+        "expected feat-clean candidate: {dry_v}"
+    );
+    assert!(
+        dry_v["staleSkipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["slug"] == "feat-dirty" && s["reason"] == "dirty-working-tree"),
+        "expected feat-dirty protected: {dry_v}"
+    );
+    assert!(wt_clean_path.is_dir(), "dry-run must not remove feat-clean");
+
+    // 5. Real `wt gc --stale 0s --json` removes feat-clean (running preRemove) and preserves feat-dirty
+    let gc_live = Command::new(runtree_bin())
+        .args(["wt", "gc", "--stale", "0s", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        gc_live.status.success(),
+        "wt gc --stale failed: {}",
+        String::from_utf8_lossy(&gc_live.stdout)
+    );
+    let live_v: Value = serde_json::from_slice(&gc_live.stdout).unwrap();
+    assert!(
+        live_v["staleRemoved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["slug"] == "feat-clean"),
+        "expected feat-clean removed: {live_v}"
+    );
+    assert!(live_v["reclaimedApparentBytes"].as_u64().unwrap() > 0);
+    assert!(!wt_clean_path.exists(), "feat-clean directory must be removed");
+    assert!(wt_dirty_path.is_dir(), "dirty worktree must survive stale GC");
+    let pre_log = fs::read_to_string(repo.join("pre_remove_log.txt")).unwrap();
+    assert!(pre_log.contains("feat-clean"), "preRemove hook must run on stale removal");
+}
+
+#[test]
+fn e2e_roadmap_health_recovery_env_command_and_share_cookies() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let runtree_home = tmp.path().join("runtree-home");
+    let repo = tmp.path().join("rm-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // Counter + mutable secret file backing `envCommand:` to prove RAM cache + `--refresh-env`
+    let fetch_count_file = tmp.path().join("env_fetch_count.txt");
+    let secret_src_file = tmp.path().join("secret_val.txt");
+    let health_marker = tmp.path().join("health_ok.flag");
+    fs::write(&fetch_count_file, "0").unwrap();
+    fs::write(&secret_src_file, "secret-v1-token").unwrap();
+
+    fs::write(
+        repo.join("server.py"),
+        format!(
+            r#"import http.server, json, os, pathlib, sys
+port = int(os.environ["PORT"])
+marker = pathlib.Path({:?})
+marker.write_text(str(os.getpid()))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path == "/health":
+            if marker.exists():
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"db pool dead")
+        elif self.path == "/login":
+            self.send_response(200)
+            self.send_header("Set-Cookie", "sid=abc123; Path=/; HttpOnly")
+            self.send_header("Set-Cookie", "sub=1; Domain=web.rmdemo.localhost; Path=/")
+            self.send_header("Set-Cookie", "__Host-csrf=sec; Path=/; Secure")
+            self.end_headers()
+            self.wfile.write(b"logged-in")
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({{
+                "secret": os.environ.get("API_SECRET", ""),
+                "regions": json.loads(os.environ.get("REGIONAL_URLS", "{{}}")),
+            }}).encode())
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+            health_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let env_cmd_script = format!(
+        r#"import json, pathlib
+cf = pathlib.Path({:?})
+n = int(cf.read_text().strip()) + 1
+cf.write_text(str(n))
+sec = pathlib.Path({:?}).read_text().strip()
+print(json.dumps({{
+    "API_SECRET": sec,
+    "FETCH_SEQ": n,
+    "REGIONAL_URLS": {{"eu": "https://old-eu.example", "us": "https://us.example"}}
+}}))"#,
+        fetch_count_file.to_string_lossy(),
+        secret_src_file.to_string_lossy()
+    );
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: rmdemo
+routing:
+  port: {proxy_port}
+  shareCookies: true
+envCommand:
+  shell: python3
+  format: json
+  ttl: 10m
+  timeout: 10s
+  command: |
+    {}
+services:
+  web:
+    command: python3 server.py
+    route: true
+    envJsonPatch:
+      REGIONAL_URLS:
+        eu: "{{{{ origin }}}}"
+    ready:
+      http: "{{{{ internalUrl }}}}/health"
+      timeout: 15s
+    health:
+      http: "{{{{ internalUrl }}}}/health"
+      interval: 1s
+      timeout: 1s
+      failures: 2
+      action: restart
+    restart: never
+    maxRestarts: 3
+environments:
+  local:
+    default: true
+    services: [web]
+"#,
+            env_cmd_script.replace('\n', "\n    ")
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // 1. `doctor --json` surfaces non-failing `cookieScope` advisory
+    let doc = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_v: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_v["healthy"], true);
+    let cookie_note = doc_v["checks"]["cookieScope"].as_str().unwrap();
+    assert!(cookie_note.contains("routing.shareCookies is enabled"));
+    assert!(cookie_note.contains("rmdemo.localhost"));
+
+    // 2. `start --json` evaluates `envCommand` ONCE and caches it strictly in daemon RAM
+    let start_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "start failed: {}\n{}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&fetch_count_file).unwrap().trim(), "1");
+
+    // `runtree env web --reveal --json` hits daemon RAM cache (count stays 1!) and confirms envJsonPatch
+    let env_cached = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "env",
+            "web",
+            "--reveal",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(env_cached.status.success());
+    let env_v: Value = serde_json::from_slice(&env_cached.stdout).unwrap();
+    assert_eq!(env_v["variables"]["API_SECRET"], "secret-v1-token");
+    assert_eq!(
+        fs::read_to_string(&fetch_count_file).unwrap().trim(),
+        "1",
+        "daemon RAM cache must serve envCommand without re-executing"
+    );
+    let reg_urls: Value =
+        serde_json::from_str(env_v["variables"]["REGIONAL_URLS"].as_str().unwrap()).unwrap();
+    assert_eq!(reg_urls["us"], "https://us.example");
+    assert_eq!(reg_urls["eu"], format!("http://rmdemo.localhost:{proxy_port}"));
+
+    // Redacted `runtree env web --json` scrubs API_SECRET
+    let env_redacted = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "env", "web", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    let red_v: Value = serde_json::from_slice(&env_redacted.stdout).unwrap();
+    assert_ne!(red_v["variables"]["API_SECRET"], "secret-v1-token");
+
+    // Mutate secret source and pass `--refresh-env` -> busts daemon RAM cache (count becomes 2!)
+    fs::write(&secret_src_file, "secret-v2-rotated").unwrap();
+    let env_refreshed = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "env",
+            "web",
+            "--reveal",
+            "--refresh-env",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(env_refreshed.status.success());
+    let ref_v: Value = serde_json::from_slice(&env_refreshed.stdout).unwrap();
+    assert_eq!(ref_v["variables"]["API_SECRET"], "secret-v2-rotated");
+    assert_eq!(fs::read_to_string(&fetch_count_file).unwrap().trim(), "2");
+
+    // Verify ZERO secret cache files were written to state_dir on disk
+    for entry in fs::read_dir(&state_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            matches!(name.as_str(), "daemon.sock" | "daemon.lock" | "daemon.json"),
+            "unexpected file written to state_dir (secrets must stay RAM-only): {name}"
+        );
+    }
+
+    // 3. Live proxy HTTP request verifies `routing.shareCookies: true` rewrites Set-Cookie headers
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /login HTTP/1.1\r\nHost: rmdemo.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).unwrap();
+    assert!(
+        raw_resp.contains("sid=abc123; Path=/; HttpOnly; Domain=rmdemo.localhost"),
+        "expected rewritten host-only Set-Cookie:\n{raw_resp}"
+    );
+    assert!(
+        raw_resp.contains("sub=1; Domain=rmdemo.localhost; Path=/"),
+        "expected rewritten subdomain Set-Cookie:\n{raw_resp}"
+    );
+    assert!(
+        raw_resp.contains("__Host-csrf=sec; Path=/; Secure\r\n"),
+        "expected __Host- cookie left untouched:\n{raw_resp}"
+    );
+
+    // 4. Continuous `health:` monitoring: Healthy -> remove marker -> action: restart -> recovers Healthy!
+    let mut pid1: Option<u64> = None;
+    for _ in 0..30 {
+        let st = Command::new(runtree_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "status",
+                "-w",
+                "current",
+                "--compact",
+                "--json",
+            ])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &runtree_home)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&st.stdout).unwrap();
+        if v["services"]["web"]["health"] == "healthy" {
+            pid1 = v["services"]["web"]["pid"].as_u64();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let pid1 = pid1.expect("expected web to reach health=healthy");
+
+    // Break /health (503) -> after 2 failures (~2s), daemon restarts web (even under restart: never!)
+    fs::remove_file(&health_marker).unwrap();
+    let mut recovered = false;
+    for _ in 0..40 {
+        let st = Command::new(runtree_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "status",
+                "-w",
+                "current",
+                "--compact",
+                "--json",
+            ])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &runtree_home)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&st.stdout).unwrap();
+        let web = &v["services"]["web"];
+        if web["restartCount"].as_u64().unwrap_or(0) >= 1
+            && web["pid"].as_u64() != Some(pid1)
+            && web["health"] == "healthy"
+        {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        recovered,
+        "expected continuous health monitor to auto-restart web and recover Healthy"
+    );
+
+    // Clean shutdown
     let stop_all = Command::new(runtree_bin())
         .args([
             "--state-dir",

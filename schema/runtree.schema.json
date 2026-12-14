@@ -28,6 +28,84 @@
       },
       "type": "object"
     },
+    "EnvCommandConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/EnvCommandObject"
+        }
+      ],
+      "description": "Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, hint }`)."
+    },
+    "EnvCommandFormat": {
+      "description": "Output format produced by an `envCommand:` secret/config bootstrap command.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Detect JSON object when trimmed stdout starts with `{`, otherwise parse as dotenv `KEY=VALUE` lines (default).",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "Parse stdout as a flat JSON object (`{\"KEY\": \"VAL\", ...}`; nested objects/arrays are compact-JSON serialized for `envJsonPatch:`).",
+          "type": "string"
+        },
+        {
+          "const": "dotenv",
+          "description": "Parse stdout as dotenv `KEY=VALUE` lines (`export ` prefix and quotes supported).",
+          "type": "string"
+        }
+      ]
+    },
+    "EnvCommandObject": {
+      "description": "Detailed dynamic environment bootstrap command (`envCommand:`) cached strictly in daemon RAM (never written to disk).",
+      "properties": {
+        "command": {
+          "description": "Shell command or inline script that prints environment variables to stdout (e.g. `\"doppler secrets download --no-file --format json\"` or `\"aws secretsmanager get-secret-value ...\"`).",
+          "type": "string"
+        },
+        "format": {
+          "$ref": "#/$defs/EnvCommandFormat",
+          "default": "auto",
+          "description": "Output parser format (`auto` default | `json` | `dotenv`)."
+        },
+        "hint": {
+          "description": "Optional actionable hint shown if the command fails (e.g. `\"Run `doppler login` or `aws sso login`\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": true,
+          "description": "When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).",
+          "type": "boolean"
+        },
+        "shell": {
+          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "default": "15s",
+          "description": "Command execution timeout (default `\"15s\"`).",
+          "type": "string"
+        },
+        "ttl": {
+          "default": "15m",
+          "description": "In-memory daemon cache TTL (e.g. `\"15m\"`, `\"5m\"`, `\"0s\"` to disable caching; default `\"15m\"`). Stored in daemon RAM only; cleared on `runtree daemon stop` or bypassed with `--refresh-env`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
     "EnvFileEntry": {
       "anyOf": [
         {
@@ -95,6 +173,17 @@
           "description": "Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).",
           "type": "object"
         },
+        "envCommand": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvCommandConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional dynamic environment command evaluated for this environment after `envFiles` (cached strictly in daemon RAM)."
+        },
         "envFiles": {
           "default": [],
           "description": "Environment-wide `.env` files loaded in order (later files override earlier ones; use `{ path: \".env.staging\", required: true }` to fail fast if absent).",
@@ -148,6 +237,21 @@
         "services"
       ],
       "type": "object"
+    },
+    "HealthAction": {
+      "description": "Action taken by the daemon when continuous `health:` checks reach `failures` consecutive failures.",
+      "oneOf": [
+        {
+          "const": "warn",
+          "description": "Mark service `unhealthy` in `status` & TUI without restarting its process (default).",
+          "type": "string"
+        },
+        {
+          "const": "restart",
+          "description": "Restart the managed runner process group automatically (respects `maxRestarts`; never restarts external services).",
+          "type": "string"
+        }
+      ]
     },
     "LinkTarget": {
       "anyOf": [
@@ -262,6 +366,10 @@
             "array",
             "null"
           ]
+        },
+        "skipOnClone": {
+          "description": "When `true` (default), skip running this hook on initial linked-worktree hydration if a matching `worktree.clone:` directory was CoW-cloned from `main` and all watched `inputs` match `main`'s file hashes. Set `false` to always execute this hook.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -605,6 +713,10 @@
             "null"
           ]
         },
+        "shareCookies": {
+          "description": "When `true` in `proxy` mode, rewrites upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies) so browser login sessions carry across parallel worktrees of this project without re-authenticating. Defaults to `false` (opt-in; also supported in personal `~/.runtree/config.yaml`).",
+          "type": "boolean"
+        },
         "tld": {
           "default": "localhost",
           "description": "Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).",
@@ -668,6 +780,17 @@
           "description": "Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).",
           "type": "object"
         },
+        "envCommand": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvCommandConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM."
+        },
         "envExclude": {
           "description": "Optional env var names or trailing-wildcard prefixes (e.g. `DATABASE_URL`, `POSTGRES_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).",
           "items": {
@@ -699,6 +822,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceHealthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`)."
         },
         "inheritEnv": {
           "default": false,
@@ -794,6 +928,148 @@
       ],
       "type": "object"
     },
+    "ServiceHealthConfig": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/ServiceHealthObject"
+        }
+      ],
+      "description": "Optional continuous post-start health check (`true` reuses `ready:` with defaults; `false` disables; or detailed object)."
+    },
+    "ServiceHealthObject": {
+      "description": "Detailed continuous post-start health check configuration.\nWhen `tcp`, `http`, and `command` are all omitted, inherits the service's `ready:` probe automatically.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/HealthAction",
+          "default": "warn",
+          "description": "Action taken once `failures` consecutive health checks fail (`warn` default | `restart`)."
+        },
+        "bodyContains": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringOrVec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional substring(s) that MUST appear in the HTTP response body."
+        },
+        "bodyNotContains": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringOrVec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body."
+        },
+        "command": {
+          "description": "Optional shell/interpreter command health probe (must exit 0).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dir": {
+          "description": "Optional working directory relative to worktree/repo root for `command` health probes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "envFrom": {
+          "description": "Optional service ID whose resolved environment variables `command` probes inherit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failures": {
+          "default": 3,
+          "description": "Consecutive failures required to transition from `degraded` to `unhealthy` and trigger `action` (default 3).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP request headers sent on `http` health probes.",
+          "type": "object"
+        },
+        "http": {
+          "description": "Optional HTTP/HTTPS health probe URL template (e.g. `\"{{ origin }}/health\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interpolate": {
+          "default": true,
+          "description": "When `false`, passes `command`/`tcpSend`/`tcpExpect` verbatim without template expansion (default `true`).",
+          "type": "boolean"
+        },
+        "interval": {
+          "default": "30s",
+          "description": "Polling interval between continuous health checks (minimum `\"1s\"`, default `\"30s\"`).",
+          "type": "string"
+        },
+        "json": {
+          "additionalProperties": true,
+          "description": "Optional JSON dot-path assertions on the HTTP response body.",
+          "type": "object"
+        },
+        "shell": {
+          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "default": 200,
+          "description": "Expected HTTP status code for `http` health probes (default 200).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tcp": {
+          "description": "Optional TCP `host:port` health probe override (inherits `ready:` when all probe targets are omitted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tcpExpect": {
+          "description": "Optional expected substring in TCP response/banner (requires `tcp`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tcpSend": {
+          "description": "Optional payload sent after connecting to `tcp` (requires `tcp`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "default": "5s",
+          "description": "Per-probe timeout before counting a failure (minimum `\"200ms\"`, default `\"5s\"`).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "ServiceOverrideConfig": {
       "description": "Per-environment overrides applied on top of a base service definition.",
       "properties": {
@@ -832,6 +1108,16 @@
             "null"
           ]
         },
+        "envCommand": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvCommandConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "envFiles": {
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
@@ -853,6 +1139,16 @@
           "type": [
             "object",
             "null"
+          ]
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceHealthConfig"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "links": {
@@ -1340,8 +1636,15 @@
             "null"
           ]
         },
+        "clone": {
+          "description": "Repo-relative heavy dependency or build-cache directories (e.g. `[\"node_modules\", \"backend/node_modules\", \".next/cache\"]`) seeded strictly via OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with zero initial disk duplication. Skipped cleanly (never byte-copied) on non-CoW filesystems like `ext4` or cross-volume mounts, falling back to `postCreate`. Avoid Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "copy": {
-          "description": "Repo-relative gitignored files or dirs copied from the main worktree into linked worktrees (e.g. `[\".env\", \"backend/.env\"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.",
+          "description": "Repo-relative gitignored files or dirs copied (using OS Copy-on-Write when available, falling back to regular copy) from the main worktree into linked worktrees (e.g. `[\".env\", \"backend/.env\"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.",
           "items": {
             "type": "string"
           },
@@ -1373,7 +1676,7 @@
           "type": "string"
         },
         "symlink": {
-          "description": "Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `postCreate` instead).",
+          "description": "Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).",
           "items": {
             "type": "string"
           },
@@ -1392,6 +1695,17 @@
       },
       "description": "Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).",
       "type": "object"
+    },
+    "envCommand": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EnvCommandConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional global dynamic environment command (e.g. Doppler, 1Password, AWS Secrets Manager) evaluated after `envFiles` and cached strictly in daemon RAM."
     },
     "envFiles": {
       "description": "Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).",
