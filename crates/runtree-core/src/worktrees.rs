@@ -1,0 +1,2079 @@
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use runtree_protocol::{
+    AgentOrigin, ExitCode, RepoContext, RuntreeConfig, RuntreeError, RuntreeResult, WorktreeInfo,
+    parse_duration_ms, scrub_text,
+};
+
+use crate::config::find_config_file;
+use crate::state::{get_or_assign_worktree_slot, release_worktree_slot};
+use crate::worktree_state::{
+    WorktreeStateRecord, acquire_worktree_lock, compute_worktree_config_hash, load_worktree_state,
+    remove_worktree_state, save_worktree_state,
+};
+
+static HOOK_TEMPLATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid hook template regex"));
+
+const MAX_HOOK_OUTPUT_BYTES: usize = 32 * 1024;
+const WORKTREEINCLUDE_MAX_DEPTH: usize = 6;
+const WORKTREEINCLUDE_MAX_ENTRIES: usize = 10_000;
+const WORKTREEINCLUDE_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    ".next",
+    ".nuxt",
+    "__pycache__",
+    ".turbo",
+    ".cache",
+    "vendor",
+    ".claude",
+    ".cursor",
+    ".codex",
+];
+
+/// Produces a clean, deterministic DNS-safe slug (max 32 chars) from a branch or folder name.
+pub fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let capped = if trimmed.len() > 32 {
+        trimmed[..32].trim_end_matches('-')
+    } else {
+        trimmed
+    };
+    if capped.is_empty() {
+        "worktree".to_string()
+    } else {
+        capped.to_string()
+    }
+}
+
+/// Produces an underscore-only SQL/Docker-safe identifier (max 32 chars) from a branch or slug,
+/// prefixing `wt_` if it would start with a digit (safe for unquoted Postgres/MySQL DB & schema names).
+pub fn db_slug(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_under = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_under = false;
+        } else if !prev_under && !out.is_empty() {
+            out.push('_');
+            prev_under = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    let prefixed = if trimmed.is_empty() {
+        "worktree".to_string()
+    } else if trimmed
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
+        format!("wt_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if prefixed.len() > 32 {
+        prefixed[..32].trim_end_matches('_').to_string()
+    } else {
+        prefixed
+    }
+}
+
+/// Renders template variables (`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`,
+/// `{{ worktree.branch }}`, `{{ worktree.slot }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`)
+/// inside a worktree lifecycle hook command and returns matching `RUNTREE_*` env vars.
+pub fn render_worktree_hook_with_main(
+    cmd: &str,
+    project: &str,
+    wt: &WorktreeInfo,
+    slot: u32,
+    main_repo_root: Option<&str>,
+) -> (String, BTreeMap<String, String>) {
+    let db_s = db_slug(&wt.slug);
+    let branch = wt.branch.as_deref().unwrap_or(&wt.slug);
+    let slot_s = slot.to_string();
+
+    let rendered = HOOK_TEMPLATE_RE
+        .replace_all(cmd, |caps: &regex::Captures| match caps[1].trim() {
+            "project" => project.to_string(),
+            "worktree.slug" => wt.slug.clone(),
+            "worktree.dbSlug" => db_s.clone(),
+            "worktree.branch" => branch.to_string(),
+            "worktree.slot" => slot_s.clone(),
+            "worktree.path" => wt.path.clone(),
+            "worktree.mainPath" => main_repo_root.unwrap_or(&wt.path).to_string(),
+            _ => caps[0].to_string(),
+        })
+        .into_owned();
+
+    let mut env = BTreeMap::new();
+    env.insert("RUNTREE_PROJECT".into(), project.to_string());
+    env.insert("RUNTREE_WORKTREE_SLUG".into(), wt.slug.clone());
+    env.insert("RUNTREE_WORKTREE_DB_SLUG".into(), db_s);
+    env.insert("RUNTREE_WORKTREE_BRANCH".into(), branch.to_string());
+    env.insert("RUNTREE_WORKTREE_SLOT".into(), slot_s);
+    env.insert("RUNTREE_WORKTREE_PATH".into(), wt.path.clone());
+    if let Some(main_root) = main_repo_root {
+        env.insert("RUNTREE_MAIN_WORKTREE_PATH".into(), main_root.to_string());
+    }
+    (rendered, env)
+}
+
+/// Renders template variables inside a worktree lifecycle hook command and returns matching `RUNTREE_*` env vars.
+pub fn render_worktree_hook(
+    cmd: &str,
+    project: &str,
+    wt: &WorktreeInfo,
+    slot: u32,
+) -> (String, BTreeMap<String, String>) {
+    render_worktree_hook_with_main(cmd, project, wt, slot, None)
+}
+
+/// Classifies which coding agent (or git/main) created a worktree based on path conventions.
+pub fn classify_agent_origin(path: &str, is_main: bool) -> AgentOrigin {
+    if is_main {
+        return AgentOrigin::Main;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("/.gemini/antigravity/worktrees/")
+        || lower.contains("/antigravity/worktrees/")
+        || lower.contains("/.antigravity/worktrees/")
+    {
+        return AgentOrigin::Antigravity;
+    }
+    if lower.contains("/.claude/worktrees/") || lower.contains("/claude-worktrees/") {
+        return AgentOrigin::Claude;
+    }
+    if lower.contains("/.codex/worktrees/") || lower.contains("/codex-worktrees/") {
+        return AgentOrigin::Codex;
+    }
+    if lower.contains("/.cursor/worktrees/") || lower.contains("/cursor-worktrees/") {
+        return AgentOrigin::Cursor;
+    }
+    AgentOrigin::Git
+}
+
+fn canonical_string(p: &Path) -> String {
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> RuntreeResult<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| {
+            RuntreeError::new(
+                "GIT_EXEC_ERROR",
+                format!("Failed to execute git: {e}"),
+                ExitCode::GeneralError,
+            )
+            .with_hint("Ensure `git` is installed and available on PATH.")
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(RuntreeError::new(
+            "GIT_ERROR",
+            if stderr.is_empty() {
+                format!("git {} failed", args.join(" "))
+            } else {
+                stderr
+            },
+            ExitCode::GeneralError,
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Walks upward from `start` looking for a directory containing a `runtree.{yaml,yml,jsonc,json}` file.
+fn find_config_root_upward(start: &Path) -> Option<PathBuf> {
+    let mut cur = start.to_path_buf();
+    loop {
+        if find_config_file(&cur).is_some() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Parses `<gitdir>/HEAD` best-effort (tolerating `EPERM` under sandboxes) into `(head_sha, branch, is_detached)`.
+fn read_head_file_best_effort(gitdir: &Path) -> (String, Option<String>, bool) {
+    let Ok(raw) = fs::read_to_string(gitdir.join("HEAD")) else {
+        return (String::new(), None, false);
+    };
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let target = rest.trim();
+        let branch = target
+            .strip_prefix("refs/heads/")
+            .unwrap_or(target)
+            .to_string();
+        (String::new(), Some(branch), false)
+    } else if !trimmed.is_empty() {
+        (trimmed.to_string(), None, true)
+    } else {
+        (String::new(), None, false)
+    }
+}
+
+/// Fallback git discovery used when `git rev-parse` or `git worktree list` fails (for example,
+/// inside a terminal sandbox that grants access to the linked worktree directory while blocking
+/// `<main-repo>/.git/worktrees/<slug>`).
+///
+/// Recovers linked worktree identity directly from the `.git` file (`gitdir: <main>/.git/worktrees/<leaf>`)
+/// so hostnames, `worktree.dbSlug`, `worktree.slot`, and `origin` remain accurate and never silently
+/// collide with `main`.
+pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
+    let mut cur = start.to_path_buf();
+    loop {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+            let wt_path = canonical_string(&cur);
+            let wt_folder_name = Path::new(&wt_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("worktree")
+                .to_string();
+
+            if meta.is_file() {
+                if let Ok(content) = fs::read_to_string(&dot_git) {
+                    if let Some(raw_gitdir) = content
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let resolved_gitdir = if Path::new(raw_gitdir).is_absolute() {
+                            PathBuf::from(raw_gitdir)
+                        } else {
+                            cur.join(raw_gitdir)
+                        };
+                        let gitdir_norm = resolved_gitdir
+                            .to_string_lossy()
+                            .replace('\\', "/");
+
+                        if let Some((main_raw, leaf_raw)) =
+                            gitdir_norm.rsplit_once("/.git/worktrees/")
+                        {
+                            let main_repo_root = canonical_string(Path::new(main_raw));
+                            let repo_name = Path::new(&main_repo_root)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("repo")
+                                .to_string();
+                            let (head, branch, is_detached) =
+                                read_head_file_best_effort(&resolved_gitdir);
+                            let leaf = leaf_raw.trim_matches('/');
+                            let slug_src = branch
+                                .as_deref()
+                                .or(if !leaf.is_empty() { Some(leaf) } else { None })
+                                .unwrap_or(&wt_folder_name);
+                            let slug = slugify(slug_src);
+                            let origin = classify_agent_origin(&wt_path, false);
+                            let wt = WorktreeInfo {
+                                path: wt_path.clone(),
+                                head,
+                                branch,
+                                slug,
+                                is_main: false,
+                                is_detached,
+                                is_locked: false,
+                                is_prunable: false,
+                                origin,
+                            };
+                            return Some(RepoContext {
+                                repo_root: main_repo_root,
+                                repo_name,
+                                current_worktree_path: wt_path,
+                                worktrees: vec![wt.clone()],
+                                current_worktree: wt,
+                                is_git_repo: true,
+                                git_sandbox_restricted: true,
+                            });
+                        }
+
+                        // Submodule or non-worktree `.git` file
+                        let (head, branch, is_detached) =
+                            read_head_file_best_effort(&resolved_gitdir);
+                        let slug = slugify(branch.as_deref().unwrap_or("main"));
+                        let wt = WorktreeInfo {
+                            path: wt_path.clone(),
+                            head,
+                            branch,
+                            slug,
+                            is_main: true,
+                            is_detached,
+                            is_locked: false,
+                            is_prunable: false,
+                            origin: AgentOrigin::Main,
+                        };
+                        return Some(RepoContext {
+                            repo_root: wt_path.clone(),
+                            repo_name: wt_folder_name,
+                            current_worktree_path: wt_path,
+                            worktrees: vec![wt.clone()],
+                            current_worktree: wt,
+                            is_git_repo: true,
+                            git_sandbox_restricted: true,
+                        });
+                    }
+                }
+            } else if meta.is_dir() {
+                let (head, branch, is_detached) = read_head_file_best_effort(&dot_git);
+                let slug = slugify(branch.as_deref().unwrap_or("main"));
+                let wt = WorktreeInfo {
+                    path: wt_path.clone(),
+                    head,
+                    branch,
+                    slug,
+                    is_main: true,
+                    is_detached,
+                    is_locked: false,
+                    is_prunable: false,
+                    origin: AgentOrigin::Main,
+                };
+                return Some(RepoContext {
+                    repo_root: wt_path.clone(),
+                    repo_name: wt_folder_name,
+                    current_worktree_path: wt_path,
+                    worktrees: vec![wt.clone()],
+                    current_worktree: wt,
+                    is_git_repo: true,
+                    git_sandbox_restricted: true,
+                });
+            }
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Discovers the git repository root and all active worktrees (main, git, and agent worktrees).
+/// When executed inside a sandboxed linked worktree where `<main>/.git/worktrees` is blocked,
+/// recovers worktree identity from `.git` with `git_sandbox_restricted: true`.
+/// When executed outside a git repository (e.g. cloud sandboxes, containers, or fresh folders),
+/// synthesizes a single workspace context with `is_git_repo: false`.
+pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
+    let git_top = run_git(cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(current_top) = git_top else {
+        if let Some(fallback) = discover_git_dotfile_fallback(cwd) {
+            return Ok(fallback);
+        }
+        let root_path = find_config_root_upward(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        let repo_root = canonical_string(&root_path);
+        let repo_name = Path::new(&repo_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let slug = slugify(&repo_name);
+        let wt = WorktreeInfo {
+            path: repo_root.clone(),
+            head: String::new(),
+            branch: None,
+            slug,
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        return Ok(RepoContext {
+            repo_root: repo_root.clone(),
+            repo_name,
+            current_worktree_path: repo_root,
+            worktrees: vec![wt.clone()],
+            current_worktree: wt,
+            is_git_repo: false,
+            git_sandbox_restricted: false,
+        });
+    };
+
+    let current_wt_path = canonical_string(Path::new(&current_top));
+    let porcelain = match run_git(Path::new(&current_wt_path), &["worktree", "list", "--porcelain"])
+    {
+        Ok(out) => out,
+        Err(err) => {
+            if let Some(fallback) = discover_git_dotfile_fallback(Path::new(&current_wt_path)) {
+                return Ok(fallback);
+            }
+            return Err(err);
+        }
+    };
+
+    let mut raw_entries: Vec<WorktreeInfo> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_head = String::new();
+    let mut cur_branch: Option<String> = None;
+    let mut cur_detached = false;
+    let mut cur_locked = false;
+    let mut cur_prunable = false;
+    let mut is_first = true;
+
+    let flush = |entries: &mut Vec<WorktreeInfo>,
+                 cur_path: &mut Option<String>,
+                 cur_head: &mut String,
+                 cur_branch: &mut Option<String>,
+                 cur_detached: &mut bool,
+                 cur_locked: &mut bool,
+                 cur_prunable: &mut bool,
+                 is_first: &mut bool| {
+        if let Some(p) = cur_path.take() {
+            let canon = canonical_string(Path::new(&p));
+            let is_main = *is_first;
+            *is_first = false;
+            let folder_name = Path::new(&canon)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("worktree");
+            let raw_slug_src = if is_main {
+                cur_branch.as_deref().unwrap_or("main")
+            } else {
+                cur_branch.as_deref().unwrap_or(folder_name)
+            };
+            let slug = slugify(raw_slug_src);
+            let origin = classify_agent_origin(&canon, is_main);
+            entries.push(WorktreeInfo {
+                path: canon,
+                head: std::mem::take(cur_head),
+                branch: cur_branch.take(),
+                slug,
+                is_main,
+                is_detached: std::mem::take(cur_detached),
+                is_locked: std::mem::take(cur_locked),
+                is_prunable: std::mem::take(cur_prunable),
+                origin,
+            });
+        }
+    };
+
+    for line in porcelain.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut raw_entries,
+                &mut cur_path,
+                &mut cur_head,
+                &mut cur_branch,
+                &mut cur_detached,
+                &mut cur_locked,
+                &mut cur_prunable,
+                &mut is_first,
+            );
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("worktree ") {
+            cur_path = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("HEAD ") {
+            cur_head = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("branch ") {
+            let b = rest.trim().strip_prefix("refs/heads/").unwrap_or(rest.trim());
+            cur_branch = Some(b.to_string());
+        } else if trimmed == "detached" {
+            cur_detached = true;
+        } else if trimmed.starts_with("locked") {
+            cur_locked = true;
+        } else if trimmed.starts_with("prunable") {
+            cur_prunable = true;
+        }
+    }
+    flush(
+        &mut raw_entries,
+        &mut cur_path,
+        &mut cur_head,
+        &mut cur_branch,
+        &mut cur_detached,
+        &mut cur_locked,
+        &mut cur_prunable,
+        &mut is_first,
+    );
+
+    // Deduplicate colliding slugs deterministically
+    let mut seen_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for wt in &mut raw_entries {
+        let count = seen_counts.entry(wt.slug.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            wt.slug = format!("{}-{}", wt.slug, *count);
+        }
+    }
+
+    let main_wt = raw_entries.first().cloned().ok_or_else(|| {
+        RuntreeError::new(
+            "NO_WORKTREES",
+            "git worktree list returned no worktrees",
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let repo_root = main_wt.path.clone();
+    let repo_name = Path::new(&repo_root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_string();
+
+    let current_worktree = raw_entries
+        .iter()
+        .find(|w| w.path == current_wt_path)
+        .cloned()
+        .unwrap_or(main_wt);
+
+    Ok(RepoContext {
+        repo_root,
+        repo_name,
+        current_worktree_path: current_wt_path,
+        worktrees: raw_entries,
+        current_worktree,
+        is_git_repo: true,
+        git_sandbox_restricted: false,
+    })
+}
+
+/// Resolves a worktree selector (slug, branch name, exact path, or `"current"` / `None`).
+pub fn resolve_worktree(ctx: &RepoContext, selector: Option<&str>) -> RuntreeResult<WorktreeInfo> {
+    let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ctx.current_worktree.clone());
+    };
+    if raw == "current" || raw == "." {
+        return Ok(ctx.current_worktree.clone());
+    }
+    let slug_sel = slugify(raw);
+
+    if let Some(wt) = ctx.worktrees.iter().find(|w| w.slug == raw) {
+        return Ok(wt.clone());
+    }
+    if let Some(wt) = ctx
+        .worktrees
+        .iter()
+        .find(|w| w.branch.as_deref() == Some(raw))
+    {
+        return Ok(wt.clone());
+    }
+    if let Some(wt) = ctx.worktrees.iter().find(|w| w.slug == slug_sel) {
+        return Ok(wt.clone());
+    }
+    let canon = canonical_string(Path::new(raw));
+    if let Some(wt) = ctx.worktrees.iter().find(|w| w.path == raw || w.path == canon) {
+        return Ok(wt.clone());
+    }
+
+    let available: Vec<String> = ctx.worktrees.iter().map(|w| w.slug.clone()).collect();
+    Err(RuntreeError::new(
+        "WORKTREE_NOT_FOUND",
+        format!("Worktree \"{raw}\" not found"),
+        ExitCode::NotFound,
+    )
+    .with_hint(format!("Available worktrees: {}", available.join(", "))))
+}
+
+/// Verifies a relative hook path stays strictly inside `root` (prevents `../` traversal).
+pub fn resolve_confined_path(root: &Path, relative: &str) -> RuntreeResult<PathBuf> {
+    let rel = Path::new(relative);
+    if rel.is_absolute() {
+        return Err(RuntreeError::new(
+            "PATH_ESCAPE",
+            format!("Worktree hook path must be relative: \"{relative}\""),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(RuntreeError::new(
+                "PATH_ESCAPE",
+                format!("Worktree hook path escapes repo root: \"{relative}\""),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    Ok(root.join(rel))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn copy_recursive(src_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let link_target = fs::read_link(src)?;
+        if link_target.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to copy absolute symlink {}", src.display()),
+            ));
+        }
+        let resolved = normalize_lexical(&src.parent().unwrap_or(src_root).join(&link_target));
+        let norm_root = normalize_lexical(src_root);
+        if !resolved.starts_with(&norm_root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to copy symlink escaping repository root: {}",
+                    src.display()
+                ),
+            ));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(dst).is_ok() {
+            let _ = fs::remove_file(dst);
+        }
+        std::os::unix::fs::symlink(&link_target, dst)?;
+    } else if meta.is_dir() {
+        if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+            if dst_meta.file_type().is_symlink() || dst_meta.is_file() {
+                fs::remove_file(dst)?;
+            }
+        }
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(src_root, &entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+            if dst_meta.file_type().is_symlink() {
+                fs::remove_file(dst)?;
+            }
+        }
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Converts a `.gitignore`-style `.worktreeinclude` pattern into a regex matching repo-relative paths.
+fn compile_worktreeinclude_pattern(raw: &str) -> Option<(Regex, Option<String>)> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let anchored = trimmed.starts_with('/') || trimmed.trim_end_matches('/').contains('/');
+    let dir_only = trimmed.ends_with('/');
+    let core = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if core.is_empty() {
+        return None;
+    }
+
+    let is_literal = !core.contains('*') && !core.contains('?') && !core.contains('[');
+    let literal = if is_literal && !dir_only {
+        Some(core.to_string())
+    } else {
+        None
+    };
+
+    let mut re = String::from("^");
+    if !anchored {
+        re.push_str("(?:.*/)?");
+    }
+    let bytes = core.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'/' {
+                    re.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    re.push_str(".*");
+                    i += 2;
+                }
+            } else {
+                re.push_str("[^/]*");
+                i += 1;
+            }
+        } else if bytes[i] == b'?' {
+            re.push_str("[^/]");
+            i += 1;
+        } else {
+            let ch = core[i..].chars().next()?;
+            re.push_str(&regex::escape(&ch.to_string()));
+            i += ch.len_utf8();
+        }
+    }
+    if dir_only {
+        re.push_str("/.*$");
+    } else {
+        re.push_str("(?:/.*)?$");
+    }
+
+    Regex::new(&re).ok().map(|compiled| (compiled, literal))
+}
+
+fn collect_repo_files_bounded(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<String>,
+) {
+    if depth > WORKTREEINCLUDE_MAX_DEPTH || *visited >= WORKTREEINCLUDE_MAX_ENTRIES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *visited >= WORKTREEINCLUDE_MAX_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if WORKTREEINCLUDE_SKIP_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            collect_repo_files_bounded(root, &path, depth + 1, visited, out);
+        } else if ft.is_file() {
+            *visited += 1;
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+/// Filters `candidates` to ONLY those paths that git considers ignored (never copies tracked files).
+fn filter_gitignored_paths(main_repo_root: &Path, candidates: &[String]) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut child = match Command::new("git")
+        .args(["check-ignore", "--stdin"])
+        .current_dir(main_repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for p in candidates {
+            let _ = writeln!(stdin, "{p}");
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    // `git check-ignore` exits 0 when matches found, 1 when none matched, 128 on error
+    if !matches!(output.status.code(), Some(0) | Some(1)) {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            matched.insert(trimmed.to_string());
+        }
+    }
+    matched.into_iter().collect()
+}
+
+/// Read-only `.worktreeinclude` interop: resolves gitignored files in `main_repo_root` matching
+/// `<main_repo_root>/.worktreeinclude` patterns (`.gitignore`-style syntax, `!` negation supported).
+/// Returns `(resolved_relative_paths, raw_file_content)`.
+pub fn resolve_worktreeinclude_entries(main_repo_root: &Path) -> (Vec<String>, Option<String>) {
+    let inc_path = main_repo_root.join(".worktreeinclude");
+    let Ok(content) = fs::read_to_string(&inc_path) else {
+        return (Vec::new(), None);
+    };
+
+    let mut rules: Vec<(bool, Regex)> = Vec::new();
+    let mut literal_candidates: BTreeSet<String> = BTreeSet::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (negated, pat) = match trimmed.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        if let Some((re, lit)) = compile_worktreeinclude_pattern(pat) {
+            if !negated {
+                if let Some(l) = lit {
+                    literal_candidates.insert(l);
+                }
+            }
+            rules.push((negated, re));
+        }
+    }
+    if rules.is_empty() {
+        return (Vec::new(), Some(content));
+    }
+
+    let mut all_files = Vec::new();
+    let mut visited = 0usize;
+    collect_repo_files_bounded(main_repo_root, main_repo_root, 0, &mut visited, &mut all_files);
+    for lit in literal_candidates {
+        if let Ok(full) = resolve_confined_path(main_repo_root, &lit) {
+            if full.is_file() && !all_files.contains(&lit) {
+                all_files.push(lit);
+            }
+        }
+    }
+
+    let mut matched: Vec<String> = Vec::new();
+    for rel in all_files {
+        let mut included = false;
+        for (negated, re) in &rules {
+            if re.is_match(&rel) {
+                included = !negated;
+            }
+        }
+        if included && resolve_confined_path(main_repo_root, &rel).is_ok() {
+            matched.push(rel);
+        }
+    }
+    matched.sort();
+    matched.dedup();
+
+    let gitignored_only = filter_gitignored_paths(main_repo_root, &matched);
+    (gitignored_only, Some(content))
+}
+
+fn append_bounded(buf: &Arc<Mutex<Vec<u8>>>, chunk: &[u8]) {
+    if let Ok(mut g) = buf.lock() {
+        if chunk.len() >= MAX_HOOK_OUTPUT_BYTES {
+            g.clear();
+            g.extend_from_slice(&chunk[chunk.len() - MAX_HOOK_OUTPUT_BYTES..]);
+        } else {
+            let total = g.len() + chunk.len();
+            if total > MAX_HOOK_OUTPUT_BYTES {
+                g.drain(..(total - MAX_HOOK_OUTPUT_BYTES));
+            }
+            g.extend_from_slice(chunk);
+        }
+    }
+}
+
+fn spawn_pipe_drainer(
+    mut reader: impl Read + Send + 'static,
+    buf: Arc<Mutex<Vec<u8>>>,
+    echo_stderr: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match reader.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &tmp[..n];
+                    append_bounded(&buf, slice);
+                    if echo_stderr {
+                        let _ = std::io::stderr().write_all(slice);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+/// Executes a shell hook command inside its own Unix process group with a strict timeout,
+/// capturing scrubbed stdout/stderr (so CLI `--json` stdout is never corrupted) and reaping
+/// the entire descendant process group on timeout.
+fn run_shell_hook_with_timeout(
+    hook_kind: &str,
+    cmd_str: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+    stream_stderr: bool,
+) -> RuntreeResult<(i32, String)> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", cmd_str])
+        .current_dir(cwd)
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        RuntreeError::new(
+            format!("{hook_kind}_ERROR"),
+            format!("Failed executing {hook_kind} hook \"{cmd_str}\": {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let pgid = child.id() as i32;
+    let output_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let h_out = child
+        .stdout
+        .take()
+        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), stream_stderr));
+    let h_err = child
+        .stderr
+        .take()
+        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), stream_stderr));
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status.code().unwrap_or(1)),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if pgid > 1 {
+                        let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                        let grace = Instant::now() + Duration::from_millis(400);
+                        while Instant::now() < grace {
+                            if matches!(child.try_wait(), Ok(Some(_))) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.wait();
+                break Some(1);
+            }
+        }
+    };
+
+    if let Some(h) = h_out {
+        let _ = h.join();
+    }
+    if let Some(h) = h_err {
+        let _ = h.join();
+    }
+
+    let raw_out = output_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+    let clean_out = scrub_text(raw_out.trim());
+
+    match exit_code {
+        Some(code) => Ok((code, clean_out)),
+        None => Err(RuntreeError::new(
+            "WORKTREE_HOOK_TIMEOUT",
+            format!("{hook_kind} hook \"{cmd_str}\" timed out after {timeout_ms}ms"),
+            ExitCode::ReadyTimeout,
+        )
+        .with_detail("command", serde_json::json!(cmd_str))
+        .with_detail("timeoutMs", serde_json::json!(timeout_ms))
+        .with_detail("output", serde_json::json!(clean_out))
+        .with_hint("Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.")),
+    }
+}
+
+/// Optional step filter for `runtree wt setup --only <step>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HydrateStepFilter {
+    Copy,
+    Symlink,
+    PostCreate,
+}
+
+impl HydrateStepFilter {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "copy" => Ok(Self::Copy),
+            "symlink" => Ok(Self::Symlink),
+            "postcreate" | "post-create" | "post_create" => Ok(Self::PostCreate),
+            other => Err(format!(
+                "Invalid --only step \"{other}\"; expected copy, symlink, or postCreate"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HydrateOptions {
+    pub force: bool,
+    pub only: Option<HydrateStepFilter>,
+    pub dry_run: bool,
+    pub show_progress: bool,
+    /// Allow explicit Day-0 bootstrap (`runtree wt setup` / `runtree init`) to run on the `main`
+    /// worktree (runs `worktree.postCreate` and optional `--from-example`, while skipping self-copies).
+    /// Remains `false` during lazy auto-hydration in `runtree start` so existing checkouts are never surprised.
+    pub allow_main: bool,
+    /// Initialize missing `.env` files from sibling `.env.example` / `.env.sample` / `.env.template`
+    /// templates when the target `.env` file does not exist (never overwrites existing `.env` files).
+    pub from_example: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeHydrateResult {
+    /// `"hydrated"` | `"already-hydrated"` | `"skipped-main"` | `"not-configured"` | `"dry-run"`
+    pub status: String,
+    pub worktree_slug: String,
+    pub worktree_path: String,
+    /// `"config"` | `"worktreeinclude"` | `"none"`
+    pub copy_source: String,
+    pub hydrated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initialized_from_example: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symlinked: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_existing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_create_ran: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_copy: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_init_from_example: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_symlink: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_run_post_create: Vec<String>,
+    pub duration_ms: u64,
+}
+
+/// Scans configured `envFiles` (root, default environment, and enabled services) plus `worktree.copy`
+/// env entries for missing `.env*` files that have a sibling `.example` / `.sample` / `.template` file.
+/// Returns a map of `missing_relative_path -> template_relative_path`.
+pub fn find_missing_env_template_pairs(
+    config: &RuntreeConfig,
+    wt_dir: &Path,
+) -> BTreeMap<String, String> {
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for entry in &config.env_files {
+        let p = entry.path().trim();
+        if !p.is_empty() {
+            candidates.insert(p.to_string());
+        }
+    }
+    let default_env_name = config
+        .environments
+        .iter()
+        .find(|(_, e)| e.default == Some(true))
+        .map(|(k, _)| k.as_str())
+        .or_else(|| config.environments.contains_key("local").then_some("local"))
+        .or_else(|| config.environments.keys().next().map(String::as_str));
+
+    if let Some(env_k) = default_env_name {
+        if let Some(env_cfg) = config.environments.get(env_k) {
+            for entry in &env_cfg.env_files {
+                let p = entry.path().trim();
+                if !p.is_empty() {
+                    candidates.insert(p.to_string());
+                }
+            }
+            for svc_id in &env_cfg.services {
+                if let Some(svc) = config.services.get(svc_id) {
+                    let prefix = if svc.dir == "." {
+                        String::new()
+                    } else {
+                        format!("{}/", svc.dir.trim_end_matches('/'))
+                    };
+                    for entry in &svc.env_files {
+                        let p = entry.path().trim();
+                        if !p.is_empty() {
+                            candidates.insert(format!("{prefix}{p}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for rel in &config.worktree.copy {
+        let trimmed = rel.trim();
+        let file_name = Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if file_name.starts_with(".env") {
+            candidates.insert(trimmed.to_string());
+        }
+    }
+
+    let mut pairs = BTreeMap::new();
+    for rel in candidates {
+        let Ok(target_path) = resolve_confined_path(wt_dir, &rel) else {
+            continue;
+        };
+        if target_path.exists() {
+            continue;
+        }
+        for suffix in [".example", ".sample", ".template"] {
+            let tpl_rel = format!("{rel}{suffix}");
+            if let Ok(tpl_path) = resolve_confined_path(wt_dir, &tpl_rel) {
+                if tpl_path.is_file() {
+                    pairs.insert(rel.clone(), tpl_rel);
+                    break;
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn check_stamp_fresh(
+    wt_dir: &Path,
+    main_repo_root: &Path,
+    is_main: bool,
+    copy_entries: &[String],
+    symlink_entries: &[String],
+    expected_hash: &str,
+) -> bool {
+    let Some(rec) = load_worktree_state(&wt_dir.to_string_lossy()) else {
+        return false;
+    };
+    if rec.state != "ready" || rec.worktree_config_hash != expected_hash {
+        return false;
+    }
+    if is_main {
+        return true;
+    }
+    for rel in copy_entries {
+        if let (Ok(src), Ok(dst)) = (
+            resolve_confined_path(main_repo_root, rel),
+            resolve_confined_path(wt_dir, rel),
+        ) {
+            if src.exists() && !dst.exists() {
+                return false;
+            }
+        }
+    }
+    for rel in symlink_entries {
+        if let (Ok(src), Ok(dst)) = (
+            resolve_confined_path(main_repo_root, rel),
+            resolve_confined_path(wt_dir, rel),
+        ) {
+            if src.exists() && fs::symlink_metadata(&dst).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Records lightweight worktree metadata under `~/.runtree/worktrees/<hash>.json` so external
+/// worktree deletion cleanup (`runtree wt gc`) can still find the worktree's `slug`, `dbSlug`, and `slot`
+/// even when no `worktree:` hooks are configured.
+pub fn register_worktree_metadata(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: Option<&Path>,
+    wt: &WorktreeInfo,
+) {
+    if wt.is_main {
+        return;
+    }
+    let existing = load_worktree_state(&wt.path);
+    if existing.as_ref().map(|r| r.state.as_str()) == Some("ready") {
+        return;
+    }
+    let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
+    let rec = WorktreeStateRecord {
+        worktree_path: wt.path.clone(),
+        repo_root: ctx.repo_root.clone(),
+        worktree_slug: wt.slug.clone(),
+        db_slug: db_slug(&wt.slug),
+        slot,
+        config_path: config_path.map(|p| p.to_string_lossy().to_string()),
+        origin: Some(wt.origin),
+        worktree_config_hash: compute_worktree_config_hash(&config.worktree, None),
+        state: "registered".into(),
+        completed_at: Some(WorktreeStateRecord::now_rfc3339()),
+        duration_ms: 0,
+        copied: vec![],
+        symlinked: vec![],
+        skipped_existing: vec![],
+        missing_sources: vec![],
+        post_create_ran: vec![],
+        error: None,
+    };
+    let _ = save_worktree_state(&rec);
+}
+
+/// Idempotently hydrates a linked worktree by applying `worktree.copy` (or read-only `.worktreeinclude`
+/// fallback), `worktree.symlink`, and `worktree.postCreate`, serialized under an OS `flock` and stamped
+/// out-of-tree under `~/.runtree/worktrees/<hash>.json`.
+pub fn hydrate_worktree(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: Option<&Path>,
+    wt: &WorktreeInfo,
+    opts: &HydrateOptions,
+) -> RuntreeResult<WorktreeHydrateResult> {
+    let started = Instant::now();
+    let main_repo_root = Path::new(&ctx.repo_root);
+    let wt_dir = Path::new(&wt.path);
+
+    let (copy_entries, copy_source, raw_worktreeinclude): (Vec<String>, &str, Option<String>) =
+        if !config.worktree.copy.is_empty() {
+            (config.worktree.copy.clone(), "config", None)
+        } else {
+            let (inc_entries, raw_inc) = resolve_worktreeinclude_entries(main_repo_root);
+            if !inc_entries.is_empty() {
+                (inc_entries, "worktreeinclude", raw_inc)
+            } else {
+                (Vec::new(), "none", raw_inc)
+            }
+        };
+
+    // Main worktree safely no-ops during lazy auto-hydration (`allow_main: false`) unless
+    // explicitly invoked via `runtree wt setup` (`allow_main: true`) or `--force --only postCreate`.
+    if wt.is_main && !opts.allow_main && !(opts.force && opts.only == Some(HydrateStepFilter::PostCreate)) {
+        return Ok(WorktreeHydrateResult {
+            status: "skipped-main".into(),
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            copy_source: copy_source.into(),
+            hydrated: true,
+            copied: vec![],
+            initialized_from_example: vec![],
+            symlinked: vec![],
+            skipped_existing: vec![],
+            missing_sources: vec![],
+            post_create_ran: vec![],
+            would_copy: vec![],
+            would_init_from_example: vec![],
+            would_symlink: vec![],
+            would_run_post_create: vec![],
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    // Never copy/symlink `main` onto itself; on `main` we run optional `--from-example` + `postCreate`.
+    let effective_copy_entries: Vec<String> = if wt.is_main {
+        Vec::new()
+    } else {
+        copy_entries
+    };
+    let effective_symlink_entries: Vec<String> = if wt.is_main {
+        Vec::new()
+    } else {
+        config.worktree.symlink.clone()
+    };
+    let missing_example_pairs = if opts.from_example {
+        find_missing_env_template_pairs(config, wt_dir)
+    } else {
+        BTreeMap::new()
+    };
+
+    if effective_copy_entries.is_empty()
+        && effective_symlink_entries.is_empty()
+        && missing_example_pairs.is_empty()
+        && config.worktree.post_create.is_empty()
+    {
+        if !opts.dry_run {
+            register_worktree_metadata(ctx, config, config_path, wt);
+        }
+        return Ok(WorktreeHydrateResult {
+            status: "not-configured".into(),
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            copy_source: copy_source.into(),
+            hydrated: true,
+            copied: vec![],
+            initialized_from_example: vec![],
+            symlinked: vec![],
+            skipped_existing: vec![],
+            missing_sources: vec![],
+            post_create_ran: vec![],
+            would_copy: vec![],
+            would_init_from_example: vec![],
+            would_symlink: vec![],
+            would_run_post_create: vec![],
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let config_hash =
+        compute_worktree_config_hash(&config.worktree, raw_worktreeinclude.as_deref());
+    let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
+
+    if opts.dry_run {
+        let already_fresh = check_stamp_fresh(
+            wt_dir,
+            main_repo_root,
+            wt.is_main,
+            &effective_copy_entries,
+            &effective_symlink_entries,
+            &config_hash,
+        ) && missing_example_pairs.is_empty();
+        let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
+        let run_symlink = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Symlink);
+        let run_post = opts.only.is_none() || opts.only == Some(HydrateStepFilter::PostCreate);
+
+        let mut would_copy = Vec::new();
+        let mut would_init_from_example = Vec::new();
+        let mut would_symlink = Vec::new();
+        let mut skipped_existing = Vec::new();
+        let mut missing_sources = Vec::new();
+        let mut would_run_post_create = Vec::new();
+
+        if !(already_fresh && !opts.force && opts.only.is_none()) {
+            if run_copy {
+                for (target_rel, tpl_rel) in &missing_example_pairs {
+                    would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
+                }
+                for rel in &effective_copy_entries {
+                    let src = resolve_confined_path(main_repo_root, rel)?;
+                    let dst = resolve_confined_path(wt_dir, rel)?;
+                    if !src.exists() {
+                        missing_sources.push(rel.clone());
+                    } else if dst.exists() && !opts.force {
+                        skipped_existing.push(rel.clone());
+                    } else {
+                        would_copy.push(rel.clone());
+                    }
+                }
+            }
+            if run_symlink {
+                for rel in &effective_symlink_entries {
+                    let src = resolve_confined_path(main_repo_root, rel)?;
+                    let dst = resolve_confined_path(wt_dir, rel)?;
+                    if !src.exists() {
+                        missing_sources.push(rel.clone());
+                    } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
+                        skipped_existing.push(rel.clone());
+                    } else {
+                        would_symlink.push(rel.clone());
+                    }
+                }
+            }
+            if run_post {
+                for raw_cmd in &config.worktree.post_create {
+                    let (cmd, _) = render_worktree_hook_with_main(
+                        raw_cmd,
+                        &config.project,
+                        wt,
+                        slot,
+                        Some(&ctx.repo_root),
+                    );
+                    would_run_post_create.push(cmd);
+                }
+            }
+        }
+
+        return Ok(WorktreeHydrateResult {
+            status: "dry-run".into(),
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            copy_source: copy_source.into(),
+            hydrated: already_fresh,
+            copied: vec![],
+            initialized_from_example: vec![],
+            symlinked: vec![],
+            skipped_existing,
+            missing_sources,
+            post_create_ran: vec![],
+            would_copy,
+            would_init_from_example,
+            would_symlink,
+            would_run_post_create,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    // Fast path before lock if stamp is already fresh and no force/filter/from-example work remains
+    if !opts.force
+        && opts.only.is_none()
+        && missing_example_pairs.is_empty()
+        && check_stamp_fresh(
+            wt_dir,
+            main_repo_root,
+            wt.is_main,
+            &effective_copy_entries,
+            &effective_symlink_entries,
+            &config_hash,
+        )
+    {
+        return Ok(WorktreeHydrateResult {
+            status: "already-hydrated".into(),
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            copy_source: copy_source.into(),
+            hydrated: true,
+            copied: vec![],
+            initialized_from_example: vec![],
+            symlinked: vec![],
+            skipped_existing: vec![],
+            missing_sources: vec![],
+            post_create_ran: vec![],
+            would_copy: vec![],
+            would_init_from_example: vec![],
+            would_symlink: vec![],
+            would_run_post_create: vec![],
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let _lock = acquire_worktree_lock(&wt.path)?;
+
+    // Re-check after acquiring lock in case a concurrent caller just finished hydration
+    let missing_example_pairs = if opts.from_example {
+        find_missing_env_template_pairs(config, wt_dir)
+    } else {
+        BTreeMap::new()
+    };
+    if !opts.force
+        && opts.only.is_none()
+        && missing_example_pairs.is_empty()
+        && check_stamp_fresh(
+            wt_dir,
+            main_repo_root,
+            wt.is_main,
+            &effective_copy_entries,
+            &effective_symlink_entries,
+            &config_hash,
+        )
+    {
+        return Ok(WorktreeHydrateResult {
+            status: "already-hydrated".into(),
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            copy_source: copy_source.into(),
+            hydrated: true,
+            copied: vec![],
+            initialized_from_example: vec![],
+            symlinked: vec![],
+            skipped_existing: vec![],
+            missing_sources: vec![],
+            post_create_ran: vec![],
+            would_copy: vec![],
+            would_init_from_example: vec![],
+            would_symlink: vec![],
+            would_run_post_create: vec![],
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
+    let run_symlink = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Symlink);
+    let run_post = opts.only.is_none() || opts.only == Some(HydrateStepFilter::PostCreate);
+
+    let mut copied = Vec::new();
+    let mut initialized_from_example = Vec::new();
+    let mut symlinked = Vec::new();
+    let mut skipped_existing = Vec::new();
+    let mut missing_sources = Vec::new();
+    let mut post_create_ran = Vec::new();
+
+    if run_copy {
+        for (target_rel, tpl_rel) in &missing_example_pairs {
+            let src = resolve_confined_path(wt_dir, tpl_rel)?;
+            let dst = resolve_confined_path(wt_dir, target_rel)?;
+            if dst.exists() {
+                skipped_existing.push(target_rel.clone());
+                continue;
+            }
+            if opts.show_progress {
+                eprintln!("  initializing {target_rel} from {tpl_rel}...");
+            }
+            copy_recursive(wt_dir, &src, &dst).map_err(|e| {
+                RuntreeError::new(
+                    "HOOK_COPY_ERROR",
+                    format!("Failed initializing {target_rel} from {tpl_rel}: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
+            if dst.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            }
+            initialized_from_example.push(format!("{tpl_rel} -> {target_rel}"));
+        }
+        for rel in &effective_copy_entries {
+            let src = resolve_confined_path(main_repo_root, rel)?;
+            let dst = resolve_confined_path(wt_dir, rel)?;
+            match fs::symlink_metadata(&src) {
+                Ok(_) => {
+                    if fs::symlink_metadata(&dst).is_ok() && !opts.force {
+                        skipped_existing.push(rel.clone());
+                        continue;
+                    }
+                    if opts.show_progress {
+                        eprintln!("  copying {rel} from main worktree...");
+                    }
+                    copy_recursive(main_repo_root, &src, &dst).map_err(|e| {
+                        RuntreeError::new(
+                            "HOOK_COPY_ERROR",
+                            format!("Failed copying {rel} into worktree: {e}"),
+                            ExitCode::GeneralError,
+                        )
+                    })?;
+                    copied.push(rel.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(RuntreeError::new(
+                        "SANDBOX_PERMISSION_DENIED",
+                        format!(
+                            "Cannot read {rel} from main worktree {} ({e})",
+                            main_repo_root.display()
+                        ),
+                        ExitCode::GeneralError,
+                    )
+                    .with_detail("sandboxRestricted", serde_json::json!(true))
+                    .with_detail("mainRepoRoot", serde_json::json!(ctx.repo_root))
+                    .with_hint(
+                        "Running inside a sandbox? Re-run unsandboxed so runtree can copy gitignored files from the main worktree.",
+                    ));
+                }
+                Err(_) => {
+                    missing_sources.push(rel.clone());
+                }
+            }
+        }
+    }
+
+    if run_symlink {
+        for rel in &effective_symlink_entries {
+            let src = resolve_confined_path(main_repo_root, rel)?;
+            let dst = resolve_confined_path(wt_dir, rel)?;
+            match fs::metadata(&src) {
+                Ok(_) => {
+                    if let Ok(meta) = fs::symlink_metadata(&dst) {
+                        if !opts.force {
+                            skipped_existing.push(rel.clone());
+                            continue;
+                        }
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            let _ = fs::remove_dir_all(&dst);
+                        } else {
+                            let _ = fs::remove_file(&dst);
+                        }
+                    }
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if opts.show_progress {
+                        eprintln!("  symlinking {rel} from main worktree...");
+                    }
+                    std::os::unix::fs::symlink(&src, &dst).map_err(|e| {
+                        RuntreeError::new(
+                            "HOOK_SYMLINK_ERROR",
+                            format!("Failed symlinking {rel} into worktree: {e}"),
+                            ExitCode::GeneralError,
+                        )
+                    })?;
+                    symlinked.push(rel.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(RuntreeError::new(
+                        "SANDBOX_PERMISSION_DENIED",
+                        format!(
+                            "Cannot access {rel} in main worktree {} ({e})",
+                            main_repo_root.display()
+                        ),
+                        ExitCode::GeneralError,
+                    )
+                    .with_detail("sandboxRestricted", serde_json::json!(true))
+                    .with_hint("Re-run unsandboxed so runtree can symlink from the main worktree."));
+                }
+                Err(_) => {
+                    missing_sources.push(rel.clone());
+                }
+            }
+        }
+    }
+
+    if run_post && !config.worktree.post_create.is_empty() {
+        let timeout_ms =
+            parse_duration_ms(&config.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
+        for raw_cmd in &config.worktree.post_create {
+            let (cmd, mut hook_env) = render_worktree_hook_with_main(
+                raw_cmd,
+                &config.project,
+                wt,
+                slot,
+                Some(&ctx.repo_root),
+            );
+            // Prevent Corepack/pnpm from silently pinning `packageManager` and dirtying `package.json`
+            if std::env::var_os("COREPACK_ENABLE_AUTO_PIN").is_none() {
+                hook_env.insert("COREPACK_ENABLE_AUTO_PIN".into(), "0".into());
+            }
+            if opts.show_progress {
+                eprintln!("  running postCreate: `{cmd}`...");
+            }
+            let (code, output) = match run_shell_hook_with_timeout(
+                "POST_CREATE",
+                &cmd,
+                wt_dir,
+                &hook_env,
+                timeout_ms,
+                opts.show_progress,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let failed_rec = WorktreeStateRecord {
+                        worktree_path: wt.path.clone(),
+                        repo_root: ctx.repo_root.clone(),
+                        worktree_slug: wt.slug.clone(),
+                        db_slug: db_slug(&wt.slug),
+                        slot,
+                        config_path: config_path.map(|p| p.to_string_lossy().to_string()),
+                        origin: Some(wt.origin),
+                        worktree_config_hash: config_hash.clone(),
+                        state: "failed".into(),
+                        completed_at: Some(WorktreeStateRecord::now_rfc3339()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        copied: copied.clone(),
+                        symlinked: symlinked.clone(),
+                        skipped_existing: skipped_existing.clone(),
+                        missing_sources: missing_sources.clone(),
+                        post_create_ran: post_create_ran.clone(),
+                        error: Some(err.message.clone()),
+                    };
+                    let _ = save_worktree_state(&failed_rec);
+                    return Err(err);
+                }
+            };
+            if code != 0 {
+                let err_msg = format!("postCreate hook \"{cmd}\" exited with code {code}");
+                let failed_rec = WorktreeStateRecord {
+                    worktree_path: wt.path.clone(),
+                    repo_root: ctx.repo_root.clone(),
+                    worktree_slug: wt.slug.clone(),
+                    db_slug: db_slug(&wt.slug),
+                    slot,
+                    config_path: config_path.map(|p| p.to_string_lossy().to_string()),
+                    origin: Some(wt.origin),
+                    worktree_config_hash: config_hash.clone(),
+                    state: "failed".into(),
+                    completed_at: Some(WorktreeStateRecord::now_rfc3339()),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    copied: copied.clone(),
+                    symlinked: symlinked.clone(),
+                    skipped_existing: skipped_existing.clone(),
+                    missing_sources: missing_sources.clone(),
+                    post_create_ran: post_create_ran.clone(),
+                    error: Some(err_msg.clone()),
+                };
+                let _ = save_worktree_state(&failed_rec);
+                let mut err = RuntreeError::new("POST_CREATE_FAILED", err_msg, ExitCode::ServiceExited)
+                    .with_detail("command", serde_json::json!(cmd))
+                    .with_detail("exitCode", serde_json::json!(code));
+                if !output.is_empty() {
+                    err = err.with_detail("output", serde_json::json!(output));
+                }
+                return Err(err.with_hint(
+                    "Fix the failing setup command and re-run `runtree wt setup` (or `runtree start`).",
+                ));
+            }
+            post_create_ran.push(cmd);
+        }
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if opts.only.is_none() {
+        let ready_rec = WorktreeStateRecord {
+            worktree_path: wt.path.clone(),
+            repo_root: ctx.repo_root.clone(),
+            worktree_slug: wt.slug.clone(),
+            db_slug: db_slug(&wt.slug),
+            slot,
+            config_path: config_path.map(|p| p.to_string_lossy().to_string()),
+            origin: Some(wt.origin),
+            worktree_config_hash: config_hash,
+            state: "ready".into(),
+            completed_at: Some(WorktreeStateRecord::now_rfc3339()),
+            duration_ms,
+            copied: copied.clone(),
+            symlinked: symlinked.clone(),
+            skipped_existing: skipped_existing.clone(),
+            missing_sources: missing_sources.clone(),
+            post_create_ran: post_create_ran.clone(),
+            error: None,
+        };
+        let _ = save_worktree_state(&ready_rec);
+    }
+
+    Ok(WorktreeHydrateResult {
+        status: "hydrated".into(),
+        worktree_slug: wt.slug.clone(),
+        worktree_path: wt.path.clone(),
+        copy_source: copy_source.into(),
+        hydrated: opts.only.is_none(),
+        copied,
+        initialized_from_example,
+        symlinked,
+        skipped_existing,
+        missing_sources,
+        post_create_ran,
+        would_copy: vec![],
+        would_init_from_example: vec![],
+        would_symlink: vec![],
+        would_run_post_create: vec![],
+        duration_ms,
+    })
+}
+
+/// Runs configured `worktree.postRemove` commands from `repo_root` after a linked worktree
+/// directory was deleted externally (expanding `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`,
+/// `{{ worktree.slot }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}` from the deleted
+/// worktree's cached metadata so `main`'s own resources are never targeted).
+pub fn run_post_remove_hooks(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    deleted_slug: &str,
+    deleted_path: &str,
+    deleted_slot: u32,
+    show_progress: bool,
+) -> RuntreeResult<Vec<String>> {
+    if config.worktree.post_remove.is_empty() {
+        return Ok(Vec::new());
+    }
+    let synthetic_wt = WorktreeInfo {
+        path: deleted_path.to_string(),
+        head: String::new(),
+        branch: Some(deleted_slug.to_string()),
+        slug: deleted_slug.to_string(),
+        is_main: false,
+        is_detached: false,
+        is_locked: false,
+        is_prunable: true,
+        origin: classify_agent_origin(deleted_path, false),
+    };
+    let timeout_ms = parse_duration_ms(&config.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
+    let mut ran = Vec::new();
+    for raw_cmd in &config.worktree.post_remove {
+        let (cmd, hook_env) = render_worktree_hook_with_main(
+            raw_cmd,
+            &config.project,
+            &synthetic_wt,
+            deleted_slot,
+            Some(repo_root),
+        );
+        if show_progress {
+            eprintln!("  running postRemove for `{deleted_slug}`: `{cmd}`...");
+        }
+        let (code, output) = run_shell_hook_with_timeout(
+            "POST_REMOVE",
+            &cmd,
+            Path::new(repo_root),
+            &hook_env,
+            timeout_ms,
+            show_progress,
+        )?;
+        if code != 0 {
+            let mut err = RuntreeError::new(
+                "POST_REMOVE_FAILED",
+                format!("postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"),
+                ExitCode::GeneralError,
+            )
+            .with_detail("command", serde_json::json!(cmd))
+            .with_detail("exitCode", serde_json::json!(code));
+            if !output.is_empty() {
+                err = err.with_detail("output", serde_json::json!(output));
+            }
+            return Err(err);
+        }
+        ran.push(cmd);
+    }
+    Ok(ran)
+}
+
+/// Runs `git worktree prune` inside `repo_root`.
+pub fn prune_git_worktrees(repo_root: &Path) -> RuntreeResult<()> {
+    run_git(repo_root, &["worktree", "prune"])?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedWorktree {
+    pub worktree: WorktreeInfo,
+    pub copied: Vec<String>,
+    pub symlinked: Vec<String>,
+    pub post_create_ran: Vec<String>,
+}
+
+/// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine.
+pub fn create_worktree(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: Option<&Path>,
+    branch: &str,
+    from_ref: Option<&str>,
+    base_dir_override: Option<&str>,
+) -> RuntreeResult<CreatedWorktree> {
+    if !ctx.is_git_repo {
+        return Err(RuntreeError::new(
+            "NOT_A_GIT_REPO",
+            format!(
+                "Cannot create git worktree: {} is not a git repository",
+                ctx.repo_root
+            ),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Initialize git with `git init` before using `runtree wt` commands."));
+    }
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(RuntreeError::new(
+            "INVALID_BRANCH_NAME",
+            format!("Invalid branch name \"{branch}\""),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    if let Some(r) = from_ref {
+        if r.trim().is_empty() || r.trim().starts_with('-') {
+            return Err(RuntreeError::new(
+                "INVALID_REF_NAME",
+                format!("Invalid base ref \"{r}\""),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    let repo_root = Path::new(&ctx.repo_root);
+    let slug = slugify(branch);
+
+    let base_dir = if let Some(b) = base_dir_override.or(config.worktree.base_dir.as_deref()) {
+        let p = PathBuf::from(b);
+        if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        }
+    } else {
+        repo_root
+            .parent()
+            .unwrap_or(repo_root)
+            .join(format!("{}-worktrees", ctx.repo_name))
+    };
+
+    fs::create_dir_all(&base_dir).map_err(|e| {
+        RuntreeError::new(
+            "IO_ERROR",
+            format!(
+                "Failed to create worktrees base dir {}: {e}",
+                base_dir.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let target_dir = base_dir.join(&slug);
+    if target_dir.exists() {
+        return Err(RuntreeError::new(
+            "WORKTREE_EXISTS",
+            format!(
+                "Target worktree directory already exists: {}",
+                target_dir.display()
+            ),
+            ExitCode::Conflict,
+        ));
+    }
+
+    // Check if branch already exists
+    let branch_exists = Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(repo_root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let target_str = target_dir.to_string_lossy().to_string();
+    if branch_exists {
+        run_git(repo_root, &["worktree", "add", &target_str, branch])?;
+    } else if let Some(base_ref) = from_ref {
+        run_git(
+            repo_root,
+            &["worktree", "add", "-b", branch, &target_str, base_ref],
+        )?;
+    } else {
+        run_git(repo_root, &["worktree", "add", "-b", branch, &target_str])?;
+    }
+
+    let updated = discover_repo_context(&target_dir)?;
+    let wt = updated
+        .worktrees
+        .iter()
+        .find(|w| w.path == canonical_string(&target_dir))
+        .cloned()
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "WORKTREE_NOT_FOUND",
+                "Created worktree could not be rediscovered",
+                ExitCode::GeneralError,
+            )
+        })?;
+
+    let hydrated = hydrate_worktree(
+        &updated,
+        config,
+        config_path,
+        &wt,
+        &HydrateOptions {
+            force: true,
+            only: None,
+            dry_run: false,
+            show_progress: false,
+            allow_main: false,
+            from_example: false,
+        },
+    )?;
+
+    Ok(CreatedWorktree {
+        worktree: wt,
+        copied: hydrated.copied,
+        symlinked: hydrated.symlinked,
+        post_create_ran: hydrated.post_create_ran,
+    })
+}
+
+/// Runs configured `worktree.preRemove` hooks (with template interpolation + `RUNTREE_WORKTREE_*` env),
+/// removes the git worktree, and frees its persisted numeric worktree slot and hydration stamp.
+pub fn remove_worktree(
+    ctx: &RepoContext,
+    config: Option<&RuntreeConfig>,
+    target: &WorktreeInfo,
+    force: bool,
+) -> RuntreeResult<Vec<String>> {
+    if !ctx.is_git_repo {
+        return Err(RuntreeError::new(
+            "NOT_A_GIT_REPO",
+            format!(
+                "Cannot remove git worktree: {} is not a git repository",
+                ctx.repo_root
+            ),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    if target.is_main {
+        return Err(RuntreeError::new(
+            "CANNOT_REMOVE_MAIN",
+            "Cannot remove the main repository worktree",
+            ExitCode::InvalidArgs,
+        ));
+    }
+
+    let mut pre_remove_ran = Vec::new();
+    if let Some(cfg) = config {
+        if !cfg.worktree.pre_remove.is_empty() && Path::new(&target.path).is_dir() {
+            let slot = get_or_assign_worktree_slot(&ctx.repo_root, &target.slug, target.is_main);
+            let timeout_ms =
+                parse_duration_ms(&cfg.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
+            for raw_cmd in &cfg.worktree.pre_remove {
+                let (cmd, hook_env) = render_worktree_hook_with_main(
+                    raw_cmd,
+                    &cfg.project,
+                    target,
+                    slot,
+                    Some(&ctx.repo_root),
+                );
+                let (code, output) = run_shell_hook_with_timeout(
+                    "PRE_REMOVE",
+                    &cmd,
+                    Path::new(&target.path),
+                    &hook_env,
+                    timeout_ms,
+                    false,
+                )?;
+                if code != 0 && !force {
+                    let mut err = RuntreeError::new(
+                        "PRE_REMOVE_FAILED",
+                        format!("preRemove hook \"{cmd}\" exited with code {code}"),
+                        ExitCode::GeneralError,
+                    )
+                    .with_detail("command", serde_json::json!(cmd))
+                    .with_detail("exitCode", serde_json::json!(code));
+                    if !output.is_empty() {
+                        err = err.with_detail("output", serde_json::json!(output));
+                    }
+                    return Err(err.with_hint(
+                        "Pass `--force` to remove the worktree even if preRemove fails.",
+                    ));
+                }
+                pre_remove_ran.push(cmd);
+            }
+        }
+    }
+
+    let repo_root = Path::new(&ctx.repo_root);
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&target.path);
+    run_git(repo_root, &args)?;
+    release_worktree_slot(&ctx.repo_root, &target.slug);
+    remove_worktree_state(&target.path);
+    Ok(pre_remove_ran)
+}

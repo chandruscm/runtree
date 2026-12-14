@@ -1,0 +1,17 @@
+[package]
+name = "runtree-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+runtree-core.workspace = true
+runtree-daemon.workspace = true
+runtree-protocol.workspace = true
+tokio.workspace = true
+tui-term.workspace = true
+vt100.workspace = true

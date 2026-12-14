@@ -1,0 +1,3906 @@
+use serde_json::Value;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use tempfile::TempDir;
+
+/// RAII test guard ensuring isolated test daemons are ALWAYS shut down (even on panic/assertion failure).
+/// Declare AFTER `TempDir` so Rust drops this guard BEFORE removing the temporary directory.
+struct DaemonGuard {
+    state_dir: Option<PathBuf>,
+    socket_path: Option<PathBuf>,
+}
+
+impl DaemonGuard {
+    fn for_socket(sock: &Path) -> Self {
+        Self {
+            state_dir: None,
+            socket_path: Some(sock.to_path_buf()),
+        }
+    }
+
+    fn for_state_dir(dir: &Path) -> Self {
+        Self {
+            state_dir: Some(dir.to_path_buf()),
+            socket_path: None,
+        }
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let mut cmd = Command::new(runtree_bin());
+        let meta_path = if let Some(ref dir) = self.state_dir {
+            cmd.args(["--state-dir", dir.to_str().unwrap_or(""), "daemon", "stop", "--json"]);
+            Some(dir.join("daemon.json"))
+        } else if let Some(ref sock) = self.socket_path {
+            cmd.args(["daemon", "stop", "--json"])
+                .env("RUNTREE_DAEMON_SOCKET", sock);
+            sock.parent().map(|p| p.join("daemon.json"))
+        } else {
+            None
+        };
+        let _ = cmd.output();
+
+        // Fallback: if the daemon failed to respond (e.g. sandbox EPERM), terminate PID from daemon.json
+        if let Some(mp) = meta_path {
+            if let Ok(raw) = fs::read_to_string(&mp) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(pid) = v["pid"].as_u64() {
+                        if pid > 1 {
+                            let _ = Command::new("kill")
+                                .args(["-TERM", &pid.to_string()])
+                                .output();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child present").id()
+    }
+
+    fn take(mut self) -> Child {
+        self.0.take().expect("child present")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn runtree_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_runtree")
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git exec");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cli_docs_schema_completion_and_dry_run_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = free_port();
+    fs::write(repo.join(".env"), "APP_SECRET=my_super_secret_123\nJWT_TOKEN_EXPIRES_IN=30d\nAWS_S3_ACCESS_KEY_ID=\n").unwrap();
+    fs::create_dir_all(repo.join("apps/web")).unwrap();
+    fs::write(
+        repo.join("apps/web/package.json"),
+        r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: testproj
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  api:
+    command: "sleep 30"
+    route:
+      subdomain: api
+    env:
+      MY_TOKEN: "tok_abc123456"
+  web:
+    dir: apps/web
+    command: "pnpm run dev"
+    route: true
+tasks:
+  migrate:
+    command: "echo MIGRATE_OK"
+environments:
+  local:
+    default: true
+    envFiles: [.env, .env.optional.missing]
+    services: [api, web]
+  staging:
+    confirm: true
+    services: [api]
+"#
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let sock = tmp.path().join("daemon.sock");
+
+    // 0. Grouped root --help (no `ui`, clean 4 sections)
+    let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_txt.contains("Core Workflow:"));
+    assert!(help_txt.contains("Interactive & Inspection:"));
+    assert!(help_txt.contains("Setup & Worktrees:"));
+    assert!(help_txt.contains("System & Agents:"));
+    assert!(!help_txt.contains("\n  ui "));
+
+    // 1. docs, docs --schema, and hidden backward-compatible `schema`
+    let docs_out = Command::new(runtree_bin()).arg("docs").output().unwrap();
+    assert!(docs_out.status.success());
+    let docs_txt = String::from_utf8_lossy(&docs_out.stdout);
+    assert!(docs_txt.contains("changeOrigin: true"));
+    assert!(docs_txt.contains("built-in HTTP/1.1"));
+
+    let schema_flag_out = Command::new(runtree_bin())
+        .args(["docs", "--schema"])
+        .output()
+        .unwrap();
+    assert!(schema_flag_out.status.success());
+    let schema_json: Value = serde_json::from_slice(&schema_flag_out.stdout).unwrap();
+    assert!(schema_json.to_string().contains("routing"));
+
+    let schema_alias_out = Command::new(runtree_bin()).arg("schema").output().unwrap();
+    assert!(schema_alias_out.status.success());
+    assert_eq!(schema_flag_out.stdout, schema_alias_out.stdout);
+
+    // 1b. Aliases (`ps`, `up`, `worktree`) and `daemon tls status`
+    let ps_out = Command::new(runtree_bin())
+        .args(["ps", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(ps_out.status.success());
+    let wt_alias_out = Command::new(runtree_bin())
+        .args(["worktree", "list", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(wt_alias_out.status.success());
+    let tls_out = Command::new(runtree_bin())
+        .args(["daemon", "tls", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(tls_out.status.success());
+
+    // 2. completion
+    let comp_out = Command::new(runtree_bin())
+        .args(["completion", "zsh"])
+        .output()
+        .unwrap();
+    assert!(comp_out.status.success());
+
+    // 3. doctor --json
+    let doc_out = Command::new(runtree_bin())
+        .args(["doctor", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success(), "stderr: {}", String::from_utf8_lossy(&doc_out.stderr));
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["healthy"], true);
+    assert_eq!(doc_json["zeroExternalDependencies"], true);
+
+    // 4. dry-run via `up` alias -> exit 0, secrets redacted cleanly (empty & _EXPIRES_IN preserved),
+    // package.json script flag injection previewed, and missingEnvFiles surfaced!
+    let dry_out = Command::new(runtree_bin())
+        .args(["up", "-e", "local", "--dry-run", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_txt = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_txt.contains("***REDACTED***"));
+    assert!(!dry_txt.contains("my_super_secret_123"));
+    assert!(!dry_txt.contains("tok_abc123456"));
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["missingEnvFiles"], serde_json::json!([".env.optional.missing"]));
+    let web_svc = dry_json["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "web")
+        .unwrap();
+    assert_eq!(web_svc["frameworkDetected"], "vite");
+    assert!(
+        web_svc["effectiveCommand"]
+            .as_str()
+            .unwrap()
+            .contains("pnpm run dev --port <allocated-port> --strictPort --host 127.0.0.1")
+    );
+    assert_eq!(web_svc["env"]["JWT_TOKEN_EXPIRES_IN"], "30d");
+    assert_eq!(web_svc["env"]["AWS_S3_ACCESS_KEY_ID"], "");
+
+    // 4b. doctor detects genuine port_in_use conflict and reports healthy: false
+    let occupied = TcpListener::bind(("127.0.0.1", proxy_port)).unwrap();
+    let doc_conflict = Command::new(runtree_bin())
+        .args(["doctor", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(!doc_conflict.status.success());
+    let doc_conflict_json: Value = serde_json::from_slice(&doc_conflict.stdout).unwrap();
+    assert_eq!(doc_conflict_json["healthy"], false);
+    assert_eq!(doc_conflict_json["checks"]["routingProxy"]["status"], "port_in_use");
+    drop(occupied);
+
+    // 5. staging confirm guard -> exit 4
+    let stg_out = Command::new(runtree_bin())
+        .args(["start", "--env", "staging", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert_eq!(stg_out.status.code(), Some(4));
+
+    // 6. run one-shot task
+    let task_out = Command::new(runtree_bin())
+        .args(["run", "migrate", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(task_out.status.success());
+    let task_json: Value = serde_json::from_slice(&task_out.stdout).unwrap();
+    assert!(task_json["output"].as_str().unwrap().contains("MIGRATE_OK"));
+
+    // 7. init --format jsonc --agents --dry-run -> exit 0 & plans jsonc + SKILL.md + AGENTS.md
+    let fresh = tmp.path().join("fresh-init");
+    fs::create_dir_all(&fresh).unwrap();
+    run_git(&fresh, &["init", "-b", "main"]);
+    run_git(&fresh, &["config", "user.email", "dev@example.com"]);
+    run_git(&fresh, &["config", "user.name", "Dev"]);
+    fs::write(fresh.join("README.md"), "# fresh\n").unwrap();
+    run_git(&fresh, &["add", "."]);
+    run_git(&fresh, &["commit", "-m", "init"]);
+
+    let init_dry = Command::new(runtree_bin())
+        .args(["init", "--format", "jsonc", "--agents", "--dry-run", "--yes", "--json"])
+        .current_dir(&fresh)
+        .output()
+        .unwrap();
+    assert_eq!(init_dry.status.code(), Some(0));
+    let init_dry_txt = String::from_utf8_lossy(&init_dry.stdout);
+    assert!(init_dry_txt.contains("runtree.jsonc"));
+    assert!(init_dry_txt.contains(".agents/skills/runtree/SKILL.md"));
+    assert!(init_dry_txt.contains("AGENTS.md"));
+    assert!(!fresh.join("runtree.jsonc").exists());
+
+    // 8. init --yes --agents creates runtree.yaml, .gitignore, .agents/skills/runtree/SKILL.md, AGENTS.md
+    let init_real = Command::new(runtree_bin())
+        .args(["init", "--yes", "--agents", "--json"])
+        .current_dir(&fresh)
+        .output()
+        .unwrap();
+    assert!(init_real.status.success());
+    assert!(fresh.join("runtree.yaml").is_file());
+    assert!(fresh.join(".agents/skills/runtree/SKILL.md").is_file());
+    assert!(fresh.join("AGENTS.md").is_file());
+    let gi = fs::read_to_string(fresh.join(".gitignore")).unwrap();
+    assert!(gi.contains("runtree.local.yaml"));
+
+    // 9. init --agents-only --yes succeeds without overwriting runtree.yaml
+    let agents_only = Command::new(runtree_bin())
+        .args(["init", "--agents-only", "--yes", "--json"])
+        .current_dir(&fresh)
+        .output()
+        .unwrap();
+    assert!(agents_only.status.success());
+}
+
+#[test]
+fn end_to_end_parallel_worktrees_reverse_proxy_shared_refcount_and_fail_fast() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = free_port();
+    let shared_port = free_port();
+    let wrong_port = free_port();
+
+    // Tiny Python 3 HTTP server returning worktree slug + env var so we can test built-in reverse proxy routing!
+    fs::write(
+        repo.join("srv.py"),
+        r#"
+import http.server, os, socketserver, sys
+port = int(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORT", "8000"))
+slug = os.environ.get("RUNTREE_WORKTREE_SLUG", "unknown")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"slug={slug}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"READY_ON_{port}", flush=True)
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("crash.sh"),
+        "#!/bin/sh\necho 'CRASH_BOOT_SECRET=supersecret999'\nexit 42\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: e2eapp
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  db:
+    command: "python3 srv.py {shared_port}"
+    scope: shared
+    ready:
+      tcp: "127.0.0.1:{shared_port}"
+      timeout: 15s
+    detect:
+      port: {shared_port}
+      matchCwd: false
+  web:
+    command: "python3 srv.py"
+    dependsOn: [db]
+    beforeStart: [prep]
+    route: true
+    ready:
+      http: "{{{{ url }}}}/"
+      timeout: 15s
+  crasher:
+    command: "sh crash.sh"
+    ready:
+      tcp: "127.0.0.1:65432"
+      timeout: 30s
+  cmdready:
+    command: "sh -c 'sleep 0.3 && touch .cmd_ready_ok && sleep 30'"
+    ready:
+      command: "test -f .cmd_ready_ok"
+      timeout: 10s
+      interval: 150ms
+  wrongport:
+    command: "python3 srv.py {wrong_port}"
+    route:
+      subdomain: wp
+    ready:
+      http: "{{{{ url }}}}/"
+      timeout: 2s
+      interval: 200ms
+tasks:
+  prep:
+    command: "echo PREP_DONE > .prep_ran"
+environments:
+  local:
+    default: true
+    services: [db, web]
+  broken:
+    services: [crasher]
+  cmdprobe:
+    services: [cmdready]
+  badport:
+    services: [wrongport]
+"#
+        ),
+    )
+    .unwrap();
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // Create second worktree `feat-a`
+    let wt_feat = tmp.path().join("feat-a");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-a",
+            wt_feat.to_str().unwrap(),
+        ],
+    );
+
+    let sock = tmp.path().join("daemon.sock");
+    let _daemon_guard = DaemonGuard::for_socket(&sock);
+
+    // 1. Start `web` in `main` (service-targeted start transitively includes `db`!)
+    let s1 = Command::new(runtree_bin())
+        .args(["start", "web", "-w", "main", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        s1.status.success(),
+        "start main failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(repo.join(".prep_ran").exists(), "beforeStart task should have executed");
+
+    // 1b. Restart only `web` using uniform positional service syntax (`runtree restart web -w main`)
+    let rs_web = Command::new(runtree_bin())
+        .args(["restart", "web", "-w", "main", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        rs_web.status.success(),
+        "restart web failed: {}",
+        String::from_utf8_lossy(&rs_web.stdout)
+    );
+    let rs_json: Value = serde_json::from_slice(&rs_web.stdout).unwrap();
+    assert_eq!(rs_json["services"].as_array().unwrap().len(), 1);
+    assert_eq!(rs_json["services"][0]["serviceId"], "web");
+
+    // 2. Start `feat-a` in `local` simultaneously (reuses shared `db`!)
+    let s2 = Command::new(runtree_bin())
+        .args(["start", "-w", "feat-a", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        s2.status.success(),
+        "start feat-a failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let s2_json: Value = serde_json::from_slice(&s2.stdout).unwrap();
+    let db_action = s2_json["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["serviceId"] == "db")
+        .unwrap();
+    assert_eq!(db_action["action"], "reused");
+
+    // 3. Verify `status --routes --json` and `daemon routes --json` list BOTH worktree hostnames!
+    let status_routes_out = Command::new(runtree_bin())
+        .args(["status", "--routes", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(status_routes_out.status.success());
+    let status_routes_txt = String::from_utf8_lossy(&status_routes_out.stdout);
+    assert!(status_routes_txt.contains("e2eapp.localhost"));
+    assert!(status_routes_txt.contains("feat-a.e2eapp.localhost"));
+
+    let routes_out = Command::new(runtree_bin())
+        .args(["daemon", "routes", "--json"])
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(routes_out.status.success());
+    let routes_txt = String::from_utf8_lossy(&routes_out.stdout);
+    assert!(routes_txt.contains("e2eapp.localhost"));
+    assert!(routes_txt.contains("feat-a.e2eapp.localhost"));
+
+    // Send actual HTTP requests over TCP to the built-in proxy verifying Host-header routing to each worktree!
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    for (host, expected_body) in [
+        ("e2eapp.localhost", "slug=main"),
+        ("feat-a.e2eapp.localhost", "slug=feat-a"),
+    ] {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let req = format!("GET / HTTP/1.1\r\nHost: {host}:{proxy_port}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains(expected_body), "host={host} resp={resp}");
+    }
+
+    // Verify logs command works cleanly with global `-w`
+    let logs_out = Command::new(runtree_bin())
+        .args(["logs", "web", "-w", "main", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(logs_out.status.success());
+    assert!(String::from_utf8_lossy(&logs_out.stdout).contains("READY_ON_"));
+
+    // 4. Test fail-fast SERVICE_EXITED (exit code 7, < 5s instead of 30s timeout, secrets scrubbed!)
+    let crash_start = std::time::Instant::now();
+    let crash_out = Command::new(runtree_bin())
+        .args(["start", "-w", "main", "-e", "broken", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert_eq!(
+        crash_out.status.code(),
+        Some(7),
+        "expected exit 7, got {:?}: {}",
+        crash_out.status.code(),
+        String::from_utf8_lossy(&crash_out.stdout)
+    );
+    assert!(
+        crash_start.elapsed().as_secs() < 6,
+        "fail-fast took too long: {:?}",
+        crash_start.elapsed()
+    );
+    let crash_txt = String::from_utf8_lossy(&crash_out.stdout);
+    assert!(crash_txt.contains("SERVICE_EXITED"));
+    assert!(crash_txt.contains("***REDACTED***"));
+    assert!(!crash_txt.contains("supersecret999"));
+
+    // 4b. Test `ready: { command: "test -f .cmd_ready_ok" }` exec probe
+    let cmd_ready_out = Command::new(runtree_bin())
+        .args(["start", "-w", "main", "-e", "cmdprobe", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        cmd_ready_out.status.success(),
+        "cmdprobe failed: {}",
+        String::from_utf8_lossy(&cmd_ready_out.stdout)
+    );
+    let _ = Command::new(runtree_bin())
+        .args(["stop", "-w", "main", "-e", "cmdprobe", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output();
+
+    // 4c. Test wrong-port timeout diagnostic (`exit 6` + `details.listeningPorts` + hint naming wrong_port!)
+    let wp_out = Command::new(runtree_bin())
+        .args(["start", "-w", "main", "-e", "badport", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert_eq!(wp_out.status.code(), Some(6));
+    let wp_json: Value = serde_json::from_slice(&wp_out.stdout).unwrap();
+    assert_eq!(wp_json["error"]["code"], "SERVICE_READY_TIMEOUT");
+    assert!(
+        wp_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("localhost:{wrong_port}")),
+        "expected wrong-port hint naming {wrong_port}, got: {}",
+        wp_json
+    );
+    assert!(
+        wp_json["error"]["details"]["listeningPorts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_u64() == Some(wrong_port as u64))
+    );
+    let _ = Command::new(runtree_bin())
+        .args(["stop", "-w", "main", "-e", "badport", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output();
+
+    // 5. Stop feat-a -> shared `db` must be kept-shared while main still uses it!
+    let stop_feat = Command::new(runtree_bin())
+        .args(["stop", "-w", "feat-a", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(stop_feat.status.success());
+    let stop_feat_json: Value = serde_json::from_slice(&stop_feat.stdout).unwrap();
+    let db_stop_action = stop_feat_json["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["serviceId"] == "db")
+        .unwrap();
+    assert_eq!(db_stop_action["action"], "kept-shared");
+
+    // 6. Stop main -> shared `db` now cleanly stops!
+    let stop_main = Command::new(runtree_bin())
+        .args(["stop", "-w", "main", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(stop_main.status.success());
+
+    // 7. Shut down isolated test daemon cleanly
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["daemon", "stop", "--json"])
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_zero_change_path_routing_and_loopback_internal_urls() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = free_port();
+
+    // Minimal server echoing its own role, requested path, and resolved loopback template vars
+    fs::write(
+        repo.join("srv.py"),
+        r#"
+import http.server, os, socketserver, sys
+port = int(os.environ.get("PORT", "8000"))
+role = sys.argv[1]
+api_internal = os.environ.get("API_INTERNAL", "")
+api_port = os.environ.get("API_PORT", "")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"role={role}|path={self.path}|api_internal={api_internal}|api_port={api_port}|self_port={port}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"READY_{role}_{port}", flush=True)
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: zeroapp
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  backend:
+    command: "python3 srv.py backend"
+    route:
+      paths: ["/api", "/socket.io"]
+    ready:
+      http: "{{{{ url }}}}/api/health"
+      timeout: 15s
+  frontend:
+    command: "python3 srv.py frontend"
+    dependsOn: [backend]
+    route: true
+    env:
+      API_INTERNAL: "{{{{ services.backend.internalUrl }}}}"
+      API_PORT: "{{{{ services.backend.port }}}}"
+    ready:
+      http: "{{{{ url }}}}/"
+      timeout: 15s
+environments:
+  local:
+    default: true
+    services: [backend, frontend]
+"#
+        ),
+    )
+    .unwrap();
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let sock = tmp.path().join("daemon.sock");
+    let _daemon_guard = DaemonGuard::for_socket(&sock);
+
+    let start_out = Command::new(runtree_bin())
+        .args(["start", "-w", "main", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    let backend_port = start_json["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["serviceId"] == "backend")
+        .unwrap()["allocatedPort"]
+        .as_u64()
+        .unwrap();
+
+    // Hit `/` and `/api/health` on the SAME hostname!
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    let fetch = |path: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: zeroapp.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let fe_resp = fetch("/");
+    assert!(fe_resp.contains("role=frontend"), "fe_resp={fe_resp}");
+    assert!(
+        fe_resp.contains(&format!("api_internal=http://127.0.0.1:{backend_port}")),
+        "frontend should receive backend's concrete internalUrl! fe_resp={fe_resp}"
+    );
+    assert!(
+        fe_resp.contains(&format!("api_port={backend_port}")),
+        "frontend should receive backend's concrete port! fe_resp={fe_resp}"
+    );
+
+    let be_resp = fetch("/api/health");
+    assert!(be_resp.contains("role=backend"), "be_resp={be_resp}");
+    assert!(be_resp.contains("path=/api/health"), "be_resp={be_resp}");
+
+    let sio_resp = fetch("/socket.io/?EIO=4");
+    assert!(sio_resp.contains("role=backend"), "sio_resp={sio_resp}");
+
+    // Segment boundary check: `/api-docs` must fall through to frontend!
+    let boundary_resp = fetch("/api-docs");
+    assert!(boundary_resp.contains("role=frontend"), "boundary_resp={boundary_resp}");
+
+    // Verify `status --routes --json` exposes both path routes and catch-all route
+    let status_out = Command::new(runtree_bin())
+        .args(["status", "--routes", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let routes = status_json["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 3, "expected /, /api, /socket.io routes: {routes:?}");
+    assert!(routes.iter().any(|r| r["pathPrefix"] == "/api" && r["serviceId"] == "backend"));
+    assert!(routes.iter().any(|r| r["pathPrefix"] == "/socket.io" && r["serviceId"] == "backend"));
+    assert!(routes.iter().any(|r| r["pathPrefix"].is_null() && r["serviceId"] == "frontend"));
+
+    // Verify `runtree env frontend --json` surfaces live loopback ports & URLs
+    let env_out = Command::new(runtree_bin())
+        .args(["env", "frontend", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(env_out.status.success());
+    let env_json: Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    assert_eq!(
+        env_json["variables"]["RUNTREE_INTERNAL_URL_BACKEND"],
+        format!("http://127.0.0.1:{backend_port}")
+    );
+    assert_eq!(
+        env_json["variables"]["RUNTREE_PORT_BACKEND"],
+        backend_port.to_string()
+    );
+
+    // Clean stop + daemon shutdown
+    let stop_out = Command::new(runtree_bin())
+        .args(["stop", "-w", "main", "-e", "local", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["daemon", "stop", "--json"])
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_non_git_cloud_sandbox_e2b_single_port_routing() {
+    // No `git init` at all — simulates an uploaded E2B/Modal sandbox or fresh non-git workspace!
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("sandbox-app");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let proxy_port = free_port();
+    let sock = tmp.path().join("daemon.sock");
+    let _daemon_guard = DaemonGuard::for_socket(&sock);
+
+    fs::write(
+        workspace.join("srv.py"),
+        r#"
+import http.server, os, socketserver, sys
+port = int(os.environ.get("PORT", "8000"))
+role = sys.argv[1]
+pub_url = os.environ.get("PUBLIC_APP_URL", "")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        host = self.headers.get("Host", "")
+        xfh = self.headers.get("X-Forwarded-Host", "")
+        xfp = self.headers.get("X-Forwarded-Proto", "")
+        body = f"role={role}|path={self.path}|host={host}|xfh={xfh}|xfp={xfp}|pub={pub_url}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"READY_{role}_{port}", flush=True)
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        workspace.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: cloudbox
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  api:
+    command: "python3 srv.py api"
+    route:
+      paths: ["/api"]
+    ready:
+      http: "{{{{ url }}}}/api/health"
+      timeout: 15s
+  web:
+    command: "python3 srv.py web"
+    dependsOn: [api]
+    route: true
+    env:
+      PUBLIC_APP_URL: "{{{{ url }}}}"
+    ready:
+      http: "{{{{ url }}}}/"
+      timeout: 15s
+environments:
+  local:
+    default: true
+    services: [api, web]
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. `runtree wt list` cleanly rejects non-git workspace with NOT_A_GIT_REPO
+    let wt_out = Command::new(runtree_bin())
+        .args(["wt", "list", "--json"])
+        .current_dir(&workspace)
+        .output()
+        .unwrap();
+    assert_eq!(wt_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wt_out.stdout).contains("NOT_A_GIT_REPO"));
+
+    // 2. `runtree doctor --json` inside simulated E2B sandbox -> healthy: true, isGitRepo: false, bind: 0.0.0.0!
+    let doc_out = Command::new(runtree_bin())
+        .args(["doctor", "--json"])
+        .current_dir(&workspace)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .env("E2B_SANDBOX_ID", "sbx123")
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stdout)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["healthy"], true);
+    assert_eq!(doc_json["isGitRepo"], false);
+    assert_eq!(doc_json["runtime"]["provider"], "e2b");
+    assert_eq!(doc_json["runtime"]["effectiveBind"], "0.0.0.0");
+    assert_eq!(
+        doc_json["runtime"]["publicUrl"],
+        format!("https://{proxy_port}-sbx123.e2b.app")
+    );
+
+    // 3. `runtree start --json` with E2B_SANDBOX_ID:
+    //    `ready.http: "{{ url }}/api/health"` resolves to `https://<port>-sbx123.e2b.app/api/health`
+    //    and MUST pass locally via container-safe local proxy rewrite without external DNS!
+    let start_out = Command::new(runtree_bin())
+        .args(["start", "--json"])
+        .current_dir(&workspace)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .env("E2B_SANDBOX_ID", "sbx123")
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "cloud start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // 4. External cloud Host header routes `/` -> web and `/api/health` -> api on the SAME port,
+    //    rewriting upstream Host -> localhost:<target_port> (zero Vite allowedHosts errors)!
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    let ext_host = format!("{proxy_port}-sbx123.e2b.app");
+    let fetch_ext = |path: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {ext_host}\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let web_resp = fetch_ext("/");
+    assert!(web_resp.contains("role=web"), "web_resp={web_resp}");
+    assert!(web_resp.contains("host=localhost:"), "upstream Host must be rewritten: {web_resp}");
+    assert!(web_resp.contains(&format!("xfh={ext_host}")), "web_resp={web_resp}");
+    assert!(web_resp.contains("xfp=https"), "web_resp={web_resp}");
+    assert!(
+        web_resp.contains(&format!("pub=https://{ext_host}")),
+        "web env PUBLIC_APP_URL should receive cloud preview URL: {web_resp}"
+    );
+
+    let api_resp = fetch_ext("/api/health");
+    assert!(api_resp.contains("role=api"), "api_resp={api_resp}");
+    assert!(api_resp.contains("host=localhost:"), "api_resp={api_resp}");
+
+    // 5. `runtree open web --json` inside E2B returns headless: true cleanly instead of failing!
+    let open_out = Command::new(runtree_bin())
+        .args(["open", "web", "--json"])
+        .current_dir(&workspace)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .env("E2B_SANDBOX_ID", "sbx123")
+        .output()
+        .unwrap();
+    assert!(open_out.status.success());
+    let open_json: Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(open_json["headless"], true);
+    assert_eq!(open_json["opened"]["url"], format!("https://{ext_host}"));
+
+    // 6. Clean stop & daemon shutdown
+    let stop_out = Command::new(runtree_bin())
+        .args(["stop", "--json"])
+        .current_dir(&workspace)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .env("E2B_SANDBOX_ID", "sbx123")
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["daemon", "stop", "--json"])
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_worktree_db_isolation_named_tcp_ports_hooks_and_foreground_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let hook_log = tmp.path().join("hooks.log");
+    let sock = tmp.path().join("daemon.sock");
+    let _daemon_guard = DaemonGuard::for_socket(&sock);
+    let home = tmp.path().join("runtree-home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Minimal TCP mock DB server binding the dynamically allocated named port
+    fs::write(
+        repo.join("tcp_db.py"),
+        r#"
+import os, socket, sys
+port = int(sys.argv[1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(5)
+print(f"DB_READY_PORT={port}", flush=True)
+while True:
+    conn, _ = s.accept()
+    conn.close()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: isoapp
+routing:
+  enabled: false
+worktree:
+  postCreate:
+    - "echo CREATE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
+  preRemove:
+    - "echo REMOVE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
+services:
+  pgmock:
+    command: "python3 tcp_db.py {{{{ ports.db }}}}"
+    ports: [db]
+    ready:
+      tcp: "127.0.0.1:{{{{ ports.db }}}}"
+      timeout: 15s
+  worker:
+    command: "sh -c 'echo WORKER_DB=$DATABASE_URL && sleep 30'"
+    dependsOn: [pgmock]
+    env:
+      DATABASE_URL: "postgresql://pg:pg@127.0.0.1:{{{{ services.pgmock.ports.db }}}}/{{{{ project }}}}_{{{{ worktree.dbSlug }}}}"
+environments:
+  local:
+    default: true
+    services: [pgmock, worker]
+"#,
+            hook_log.display(),
+            hook_log.display()
+        ),
+    )
+    .unwrap();
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 1. Create worktree `feat/auth-db` -> verifies templated `postCreate` hook with dbSlug + slot=1!
+    let wt_new = Command::new(runtree_bin())
+        .args(["wt", "new", "feat/auth-db", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        wt_new.status.success(),
+        "wt new failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&wt_new.stdout),
+        String::from_utf8_lossy(&wt_new.stderr)
+    );
+    let log_after_create = fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        log_after_create.contains("CREATE:feat-auth-db:feat_auth_db:1"),
+        "expected templated postCreate output, got: {log_after_create}"
+    );
+
+    // 2. Start `feat-auth-db` in `--foreground` mode, verify live TCP port in `runtree env`,
+    //    verify `[pgmock]` and `[worker]` logs stream, then stop cleanly via SIGTERM!
+    use std::process::Stdio;
+    let fg_child = ChildGuard::new(
+        Command::new(runtree_bin())
+            .args(["start", "--foreground", "-w", "feat-auth-db", "-e", "local"])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &home)
+            .env("RUNTREE_DAEMON_SOCKET", &sock)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut live_db_port: Option<String> = None;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let env_out = Command::new(runtree_bin())
+            .args(["env", "worker", "-w", "feat-auth-db", "-e", "local", "--json"])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &home)
+            .env("RUNTREE_DAEMON_SOCKET", &sock)
+            .output()
+            .unwrap();
+        if env_out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&env_out.stdout) {
+                if let Some(p) = v["variables"]["RUNTREE_PORT_PGMOCK_DB"].as_str() {
+                    if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
+                        assert_eq!(
+                            v["variables"]["DATABASE_URL"],
+                            format!("postgresql://pg:***REDACTED***@127.0.0.1:{p}/isoapp_feat_auth_db")
+                        );
+                        live_db_port = Some(p.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let live_port = live_db_port.expect("expected live allocated TCP port for pgmock");
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = Command::new("kill")
+        .args(["-TERM", &fg_child.id().to_string()])
+        .status();
+    let fg_out = fg_child.take().wait_with_output().unwrap();
+    assert!(
+        fg_out.status.success(),
+        "foreground SIGTERM should exit 0, got {:?}: stdout={} stderr={}",
+        fg_out.status.code(),
+        String::from_utf8_lossy(&fg_out.stdout),
+        String::from_utf8_lossy(&fg_out.stderr)
+    );
+    let fg_stdout = String::from_utf8_lossy(&fg_out.stdout);
+    assert!(
+        fg_stdout.contains(&format!("DB_READY_PORT={live_port}")),
+        "foreground stdout missing pgmock log: {fg_stdout}"
+    );
+    assert!(
+        fg_stdout.contains(&format!(
+            "WORKER_DB=postgresql://pg:***REDACTED***@127.0.0.1:{live_port}/isoapp_feat_auth_db"
+        )),
+        "foreground stdout missing worker log: {fg_stdout}"
+    );
+
+    // 3. Remove worktree `feat-auth-db` -> verifies templated `preRemove` cleanup hook runs!
+    let wt_rm = Command::new(runtree_bin())
+        .args(["wt", "rm", "feat-auth-db", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &home)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(
+        wt_rm.status.success(),
+        "wt rm failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&wt_rm.stdout),
+        String::from_utf8_lossy(&wt_rm.stderr)
+    );
+    let log_after_rm = fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        log_after_rm.contains("REMOVE:feat-auth-db:feat_auth_db:1"),
+        "expected templated preRemove output, got: {log_after_rm}"
+    );
+
+    // 4. Clean daemon shutdown
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["daemon", "stop", "--json"])
+        .env("RUNTREE_HOME", &home)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn docs_schema_list_per_def_and_compact_lookup() {
+    let full = Command::new(runtree_bin())
+        .args(["docs", "--schema"])
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+
+    let list_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let defs = list_json["definitions"].as_array().unwrap();
+    assert!(defs.iter().any(|d| d == "ServiceConfig"));
+    assert!(defs.iter().any(|d| d == "ServiceRouteObject"));
+
+    let compact_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "ServiceRouteObject", "--compact"])
+        .output()
+        .unwrap();
+    assert!(compact_out.status.success());
+    let compact_str = String::from_utf8_lossy(&compact_out.stdout);
+    assert!(
+        compact_str.lines().count() == 1,
+        "compact JSON should be single-line: {compact_str}"
+    );
+    assert!(
+        compact_str.len() < full.stdout.len() / 4,
+        "per-def compact schema ({} bytes) should be much smaller than full schema ({} bytes)",
+        compact_str.len(),
+        full.stdout.len()
+    );
+    let compact_json: Value = serde_json::from_str(compact_str.trim()).unwrap();
+    assert_eq!(compact_json["definition"], "ServiceRouteObject");
+    assert!(compact_json["schema"]["properties"]["link"].is_object());
+
+    let missing_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "NoSuchDef", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&missing_out.stdout).contains("DEF_NOT_FOUND"));
+}
+
+#[test]
+fn doctor_services_preflight_detects_missing_and_broken_runtime_shims() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let fake_bin = tmp.path().join("fake-bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    let broken_pnpm = fake_bin.join("pnpm");
+    fs::write(
+        &broken_pnpm,
+        "#!/bin/sh\necho 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&broken_pnpm, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: preflight-demo
+routing:
+  enabled: false
+services:
+  good:
+    command: "sh -c 'sleep 10'"
+  broken:
+    command: "pnpm dev"
+  missing:
+    command: "definitely-not-installed-bin-9999 serve"
+environments:
+  local:
+    default: true
+    services: [good, broken, missing]
+"#,
+    )
+    .unwrap();
+
+    let custom_path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    );
+    let doc_out = Command::new(runtree_bin())
+        .args(["doctor", "--services", "--json"])
+        .current_dir(&repo)
+        .env("PATH", &custom_path)
+        .output()
+        .unwrap();
+    // Should exit non-zero because broken & missing services failed preflight
+    assert!(!doc_out.status.success());
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["healthy"], false);
+    let svcs = doc_json["checks"]["services"].as_array().unwrap();
+    assert_eq!(svcs.len(), 3);
+
+    let good = svcs.iter().find(|s| s["service"] == "good").unwrap();
+    assert_eq!(good["ok"], true);
+
+    let broken = svcs.iter().find(|s| s["service"] == "broken").unwrap();
+    assert_eq!(broken["ok"], false);
+    assert!(
+        broken["error"]
+            .as_str()
+            .unwrap()
+            .contains("MODULE_NOT_FOUND"),
+        "expected MODULE_NOT_FOUND in broken error: {broken}"
+    );
+
+    let missing = svcs.iter().find(|s| s["service"] == "missing").unwrap();
+    assert_eq!(missing["ok"], false);
+    assert!(
+        missing["error"].as_str().unwrap().contains("not found"),
+        "expected not found in missing error: {missing}"
+    );
+}
+
+#[test]
+fn state_dir_caller_path_passthrough_failfast_and_dead_pane_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("custom-state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    let custom_bin = tmp.path().join("custom-bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&custom_bin).unwrap();
+
+    // Custom binary ONLY added to the second client invocation's PATH (never in daemon's initial PATH!)
+    let runner_bin = custom_bin.join("runtree-e2e-custom-bin");
+    fs::write(
+        &runner_bin,
+        "#!/bin/sh\necho CUSTOM_BIN_OK PASSTHROUGH=$MY_CUSTOM_FLAG\nsleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&runner_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: v3-e2e
+routing:
+  enabled: false
+services:
+  keeper:
+    command: "sh -c 'echo KEEPER_UP && sleep 30'"
+  runner:
+    command: "runtree-e2e-custom-bin"
+  crasher:
+    command: "sh -c 'echo Error: MODULE_NOT_FOUND >&2; exit 1'"
+    restart: on-failure
+    maxRestarts: 5
+    ready:
+      tcp: "127.0.0.1:1"
+      timeout: 15s
+environments:
+  local:
+    default: true
+    services: [keeper, runner, crasher]
+"#,
+    )
+    .unwrap();
+
+    // 1. Spawn persistent daemon via `--state-dir` WITHOUT custom_bin on PATH
+    let start_keeper = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "keeper",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_keeper.status.success(),
+        "keeper start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_keeper.stdout),
+        String::from_utf8_lossy(&start_keeper.stderr)
+    );
+    assert!(
+        state_dir.join("daemon.sock").exists(),
+        "daemon socket should live inside --state-dir"
+    );
+
+    // 2. Start `runner` against the ALREADY-RUNNING daemon with custom PATH + `--env-passthrough`
+    let augmented_path = format!(
+        "{}:{}",
+        custom_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    );
+    let start_runner = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "runner",
+            "--env-passthrough",
+            "MY_CUSTOM_FLAG",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("PATH", &augmented_path)
+        .env("MY_CUSTOM_FLAG", "hello_from_cli")
+        .output()
+        .unwrap();
+    assert!(
+        start_runner.status.success(),
+        "runner start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_runner.stdout),
+        String::from_utf8_lossy(&start_runner.stderr)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let runner_logs = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "runner",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(runner_logs.status.success());
+    let runner_logs_json: Value = serde_json::from_slice(&runner_logs.stdout).unwrap();
+    assert!(
+        runner_logs_json["content"]
+            .as_str()
+            .unwrap()
+            .contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli"),
+        "expected caller PATH + env passthrough across persistent daemon, got: {runner_logs_json}"
+    );
+
+    // 3. Start `crasher` (restart: on-failure, maxRestarts: 5) -> must fail fast (< 4s) with exit 7 + doctor hint!
+    let t0 = std::time::Instant::now();
+    let start_crasher = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "crasher",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        start_crasher.status.code(),
+        Some(7),
+        "expected exit 7 (SERVICE_EXITED), got {:?}: {}",
+        start_crasher.status.code(),
+        String::from_utf8_lossy(&start_crasher.stdout)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "crasher should fail fast instead of burning 5 retries (took {elapsed:?})"
+    );
+    let crash_json: Value = serde_json::from_slice(&start_crasher.stdout).unwrap();
+    assert_eq!(crash_json["error"]["code"], "SERVICE_EXITED");
+    assert!(
+        crash_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("runtree doctor --services"),
+        "expected doctor --services hint, got: {crash_json}"
+    );
+
+    // 4. Stop running services first, leaving ONLY `crasher`'s exited pane, then run `runtree stop --all --json`
+    //    and verify `stop --all` cleans up the exited pane (`cleanedPanes >= 1`, action == "cleaned")!
+    let stop_live = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "keeper",
+            "runner",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_live.status.success());
+
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+    let stop_all_json: Value = serde_json::from_slice(&stop_all.stdout).unwrap();
+    let stopped_list = stop_all_json["stopped"].as_array().unwrap();
+    assert_eq!(
+        stopped_list.len(),
+        1,
+        "stop --all should find and clean deployment with leftover dead panes: {stop_all_json}"
+    );
+    assert!(
+        stopped_list[0]["cleanedPanes"].as_u64().unwrap() >= 1,
+        "expected cleanedPanes >= 1: {stop_all_json}"
+    );
+    assert_eq!(stopped_list[0]["services"][0]["serviceId"], "crasher");
+    assert_eq!(stopped_list[0]["services"][0]["action"], "cleaned");
+
+    // 5. Clean daemon shutdown inside `--state-dir`
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_rich_ready_json_verify_smoke_task_file_logs_grep_and_init_diff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    let scripts_dir = repo.join("scripts");
+    fs::create_dir_all(&scripts_dir).unwrap();
+
+    let proxy_port = free_port();
+    let ready_flag = tmp.path().join("page_healthy");
+    let task_marker = tmp.path().join("file_task_ran");
+
+    // Task backed by `file:` (non-executable .sh dispatched cleanly with zero YAML quoting!)
+    fs::write(
+        scripts_dir.join("setup.sh"),
+        format!(
+            "echo \"FILE_TASK_OK project=$RUNTREE_PROJECT\" > '{}'\n",
+            task_marker.display()
+        ),
+    )
+    .unwrap();
+
+    // Test server returning rich JSON on `/api/health` and an initially broken `/` page
+    fs::write(
+        repo.join("app.py"),
+        format!(
+            r#"
+import http.server, os, socketserver
+port = int(os.environ.get("PORT", "8000"))
+flag_path = {flag:?}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/health":
+            body = b'{{"status":"ok","info":{{"database":{{"status":"up"}}}}}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+        elif os.path.exists(flag_path):
+            body = b"<html>APP_HEALTHY_OK</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+        else:
+            body = b"<html>Something went wrong: missing migration</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+print("\x1b[31mERROR migration table missing\x1b[0m", flush=True)
+print("\x1b[32mINFO server listening cleanly\x1b[0m", flush=True)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    httpd.serve_forever()
+"#,
+            flag = ready_flag.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: v4e2e
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  app:
+    command: "python3 app.py"
+    beforeStart: [file-setup]
+    route: true
+    ready:
+      http: "{{{{ internalUrl }}}}/api/health"
+      json:
+        status: "ok"
+        info.database.status: "up"
+      timeout: 15s
+tasks:
+  file-setup:
+    envFrom: app
+    file: scripts/setup.sh
+  raw-check:
+    envFrom: app
+    interpolate: false
+    command: "python3 -c 'print(\"RAW_LITERAL_${{not_expanded}}\")'"
+verify:
+  app-home:
+    http: "{{{{ services.app.url }}}}/"
+    status: 200
+    bodyNotContains: "Something went wrong"
+environments:
+  local:
+    default: true
+    services: [app]
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. `runtree start` passes `file-setup` + `ready.json`, then FAILS `verify.app-home` (exit 6, VERIFY_FAILED)
+    //    while keeping `app` running so logs/verify can be inspected immediately!
+    let start_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        start_out.status.code(),
+        Some(6),
+        "expected exit 6 (VERIFY_FAILED), got {:?}: {}",
+        start_out.status.code(),
+        String::from_utf8_lossy(&start_out.stdout)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_json["error"]["code"], "VERIFY_FAILED");
+    assert!(
+        start_json["error"]["details"]["checks"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Something went wrong")
+    );
+    assert!(
+        fs::read_to_string(&task_marker)
+            .unwrap()
+            .contains("FILE_TASK_OK project=v4e2e"),
+        "file-backed beforeStart task should have executed with RUNTREE_PROJECT"
+    );
+
+    // 2. `runtree logs --plain --grep migration` returns ANSI-stripped plain text matching the migration line
+    let plain_logs = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "app",
+            "--plain",
+            "--grep",
+            "migration",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(plain_logs.status.success());
+    let plain_str = String::from_utf8_lossy(&plain_logs.stdout);
+    assert!(
+        !plain_str.trim_start().starts_with('{'),
+        "logs --plain must emit raw plain text even when piped (not JSON!): {plain_str}"
+    );
+    assert!(plain_str.contains("ERROR migration table missing"), "got: {plain_str}");
+    assert!(!plain_str.contains("\x1b["), "plain logs must strip ANSI: {plain_str:?}");
+    assert!(!plain_str.contains("INFO server listening"), "grep should filter non-matching lines: {plain_str}");
+
+    // 3. `runtree logs --grep /listening|migration/i --json` returns structured `lines` array + `matchCount: 2`
+    let json_logs = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "app",
+            "--grep",
+            "/listening|migration/i",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(json_logs.status.success());
+    let logs_v: Value = serde_json::from_slice(&json_logs.stdout).unwrap();
+    assert_eq!(logs_v["matchCount"], 2);
+    assert_eq!(logs_v["lines"].as_array().unwrap().len(), 2);
+
+    // 4. `runtree run raw-check` executes `interpolate: false` task preserving literal `${not_expanded}`
+    let raw_run = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "run", "raw-check", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(raw_run.status.success());
+    let raw_v: Value = serde_json::from_slice(&raw_run.stdout).unwrap();
+    assert_eq!(raw_v["output"], "RAW_LITERAL_${not_expanded}");
+
+    // 5. Flip the page healthy and run `runtree verify --json` -> exits 0!
+    fs::write(&ready_flag, "ok").unwrap();
+    let verify_ok = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "verify", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        verify_ok.status.success(),
+        "verify should pass after fixing page: {}",
+        String::from_utf8_lossy(&verify_ok.stdout)
+    );
+    let verify_v: Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(verify_v["passed"], 1);
+    assert_eq!(verify_v["failed"], 0);
+
+    // 6. `runtree init --agents-only --force --yes --json` reports `created` then `unchanged`
+    let init1 = Command::new(runtree_bin())
+        .args(["init", "--agents-only", "--force", "--yes", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(init1.status.success());
+    let init1_v: Value = serde_json::from_slice(&init1.stdout).unwrap();
+    assert_eq!(init1_v["changes"][0]["status"], "created");
+
+    let init2 = Command::new(runtree_bin())
+        .args(["init", "--agents-only", "--force", "--yes", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(init2.status.success());
+    let init2_v: Value = serde_json::from_slice(&init2.stdout).unwrap();
+    assert_eq!(init2_v["changes"][0]["status"], "unchanged");
+
+    // 7. Clean stop & daemon shutdown
+    let stop_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--all", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "daemon", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse_and_doc_sections() {
+    use std::net::TcpListener;
+
+    // 1. `runtree docs --section list` & `--section routing` & invalid section
+    let list_out = Command::new(runtree_bin())
+        .args(["docs", "--section", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_v: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let sections = list_v["sections"].as_array().unwrap();
+    assert!(sections.iter().any(|s| s == "routing"));
+    assert!(sections.iter().any(|s| s == "tasks"));
+
+    let sec_out = Command::new(runtree_bin())
+        .args(["docs", "--section", "routing"])
+        .output()
+        .unwrap();
+    assert!(sec_out.status.success());
+    let sec_str = String::from_utf8_lossy(&sec_out.stdout);
+    assert!(sec_str.contains("route.paths"));
+    assert!(!sec_str.contains("Semantic Exit Codes"));
+
+    let bad_sec = Command::new(runtree_bin())
+        .args(["docs", "--section", "does-not-exist", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sec.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad_sec.stdout).contains("SECTION_NOT_FOUND"));
+
+    // 2. Repo with `.env`, top-level `env:`, inline `shell: python3` multiline task,
+    //    and a `scope: shared` service whose detect port is externally bound!
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(&repo).unwrap();
+
+    // Hold an external TCP listener to simulate already-running Postgres/Redis
+    let ext_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ext_port = ext_listener.local_addr().unwrap().port();
+    let marker = tmp.path().join("no_reuse_ran");
+
+    fs::write(
+        repo.join(".env"),
+        "UNUSED_DOTENV_A=aaa\nUNUSED_DOTENV_B=bbb\nAPP_URL=http://localhost:3000\nCORS_ORIGIN=http://localhost:3000\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: v5e2e
+envFiles: [.env]
+env:
+  APP_URL: "{{{{ services.web.url }}}}"
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: 1356
+services:
+  infra:
+    command: "sh -c 'echo RAN_OWN_CMD > \"{marker}\" && sleep 20'"
+    scope: shared
+    detect:
+      port: {ext_port}
+      matchCwd: false
+  web:
+    command: "sh -c 'sleep 20'"
+    route: true
+    env:
+      REDIS_DB: "{{{{ worktree.slot % 16 }}}}"
+tasks:
+  inline-py:
+    envFrom: web
+    shell: python3
+    interpolate: false
+    command: |
+      import os
+      db = os.environ.get("SCRATCH_DB", "missing")
+      print("INLINE_PY_OK db=" + db + " literal=${{keep}} quotes='a'\"b\"")
+environments:
+  local:
+    default: true
+    services: [infra, web]
+"#,
+            marker = marker.display(),
+            ext_port = ext_port,
+        ),
+    )
+    .unwrap();
+
+    // 3. `runtree start --dry-run --compact --json`:
+    //    omits UNUSED_DOTENV_A/B, warns on unoverridden CORS_ORIGIN, and flags infra `wouldReuse`!
+    let dry_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--dry-run",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_out.status.code(),
+        Some(0),
+        "expected exit 0 dry-run: {}",
+        String::from_utf8_lossy(&dry_out.stdout)
+    );
+    let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_v["compact"], true);
+    assert!(
+        dry_v["runtreeEnv"]["RUNTREE_PROJECT"].is_string(),
+        "compact dry-run should lift shared RUNTREE_* vars once at top-level: {dry_v}"
+    );
+    let env_warns = dry_v["envWarnings"].as_array().unwrap();
+    assert!(
+        env_warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("CORS_ORIGIN")),
+        "expected CORS_ORIGIN warning: {dry_v}"
+    );
+    let web_svc = dry_v["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "web")
+        .unwrap();
+    assert_eq!(web_svc["envCompact"], true);
+    assert!(web_svc["env"]["APP_URL"].is_string());
+    assert!(
+        web_svc["env"]["RUNTREE_PROJECT"].is_null(),
+        "compact dry-run should not repeat RUNTREE_* boilerplate inside each service: {web_svc}"
+    );
+    assert!(
+        web_svc["env"]["UNUSED_DOTENV_A"].is_null(),
+        "compact dry-run should omit untouched .env vars: {web_svc}"
+    );
+    assert!(
+        web_svc["envTotalCount"].as_u64().unwrap() > web_svc["env"].as_object().unwrap().len() as u64
+    );
+
+    let infra_svc = dry_v["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "infra")
+        .unwrap();
+    assert_eq!(
+        infra_svc["wouldReuse"]["origin"], "external",
+        "dry-run should flag externally listening service as wouldReuse: {infra_svc}"
+    );
+
+    // 4. `runtree run inline-py --set SCRATCH_DB=throwaway_db --json` runs inline python3 with ZERO extra files!
+    let run_out = Command::new(runtree_bin())
+        .args([
+            "run",
+            "inline-py",
+            "--set",
+            "SCRATCH_DB=throwaway_db",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "inline-py task failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_v: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(
+        run_v["output"],
+        "INLINE_PY_OK db=throwaway_db literal=${keep} quotes='a'\"b\""
+    );
+
+    // 5. `runtree start infra --no-reuse --json` executes the configured command instead of reusing external listener!
+    let start_no_reuse = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "infra",
+            "--no-reuse",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_no_reuse.status.success(),
+        "start --no-reuse failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_no_reuse.stdout),
+        String::from_utf8_lossy(&start_no_reuse.stderr)
+    );
+    let start_v: Value = serde_json::from_slice(&start_no_reuse.stdout).unwrap();
+    assert_eq!(start_v["services"][0]["action"], "started");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        marker.is_file(),
+        "--no-reuse should have executed infra's own command"
+    );
+
+    drop(ext_listener);
+    let stop_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--all", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "daemon", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_v6_schema_aliases_staging_doctor_tcp_probes_and_after_ready() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("v6-repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(repo.join("apps/server")).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    // 1. Schema aliases (`WorktreeConfig` -> `WorktreeHooksConfig`) & fuzzy Did-you-mean suggestion
+    let alias_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "WorktreeConfig", "--compact"])
+        .output()
+        .unwrap();
+    assert!(alias_out.status.success());
+    let alias_v: Value = serde_json::from_slice(&alias_out.stdout).unwrap();
+    assert_eq!(alias_v["definition"], "WorktreeHooksConfig");
+
+    let fuzzy_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "WorktreeConfg", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(fuzzy_out.status.code(), Some(3));
+    let fuzzy_txt = String::from_utf8_lossy(&fuzzy_out.stdout);
+    assert!(
+        fuzzy_txt.contains("Did you mean: WorktreeHooksConfig"),
+        "expected fuzzy suggestion, got: {fuzzy_txt}"
+    );
+
+    // 2. Setup repo with mock Redis RESP server, server with `afterReady: [seed]` + `verify:`,
+    //    optional missing `.env.qa`, and required missing `.env.staging`!
+    let proxy_port = free_port();
+    let resp_port = free_port();
+    let seed_marker = repo.join("seeded.txt");
+
+    // Local helper module inside apps/server to prove `ready.dir: apps/server` + `ready.envFrom: server` works
+    fs::write(
+        repo.join("apps/server/probe_helper.py"),
+        "import os, sys\nassert os.environ.get('SERVER_PROBE_TOKEN') == 'tok_v6'\nprint('HELPER_OK')\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("mock_resp.py"),
+        format!(
+            r#"import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', {resp_port}))
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    data = c.recv(64)
+    if b'PING' in data:
+        c.sendall(b'+PONG\r\n')
+    c.close()
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("apps/server/api.py"),
+        format!(
+            r#"import http.server, json, os, socketserver
+port = int(os.environ.get('PORT', '8080'))
+marker = {marker_repr}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{{"status":"ok"}}')
+        elif self.path == '/seeded':
+            ok = os.path.isfile(marker)
+            self.send_response(200 if ok else 503); self.end_headers()
+            self.wfile.write(json.dumps({{"seeded": ok}}).encode())
+    def do_POST(self):
+        if self.path == '/seed':
+            with open(marker, 'w') as f: f.write('seeded')
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{{"ok":true}}')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
+    httpd.serve_forever()
+"#,
+            marker_repr = serde_json::to_string(seed_marker.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"version: 1
+project: v6e2e
+routing:
+  enabled: true
+  port: {proxy_port}
+services:
+  cache:
+    command: "python3 mock_resp.py"
+    scope: shared
+    detect: {{ port: {resp_port}, matchCwd: false }}
+    ready:
+      tcp: "127.0.0.1:{resp_port}"
+      tcpSend: "PING\r\n"
+      tcpExpect: "+PONG"
+      dir: apps/server
+      envFrom: server
+      command: "python3 probe_helper.py"
+      timeout: 15s
+  server:
+    dir: apps/server
+    command: "python3 api.py"
+    dependsOn: [cache]
+    afterReady: [seed]
+    route: true
+    env:
+      SERVER_PROBE_TOKEN: "tok_v6"
+    ready:
+      http: "{{{{ internalUrl }}}}/health"
+      json: {{ status: "ok" }}
+      timeout: 15s
+tasks:
+  seed:
+    envFrom: server
+    shell: python3
+    interpolate: false
+    command: |
+      import os, urllib.request
+      url = os.environ['RUNTREE_INTERNAL_URL_SERVER'] + '/seed'
+      req = urllib.request.Request(url, method='POST')
+      with urllib.request.urlopen(req) as r:
+          assert r.status == 200
+          print('SEED_TASK_OK')
+verify:
+  check-seeded:
+    http: "{{{{ services.server.url }}}}/seeded"
+    status: 200
+    json: {{ seeded: true }}
+environments:
+  local:
+    default: true
+    services: [cache, server]
+  qa:
+    envFiles: [.env.qa]
+    services: [server]
+  staging:
+    confirm: true
+    envFiles: [{{ path: ".env.staging", required: true }}]
+    serviceOverrides:
+      server: {{ afterReady: [] }}
+    services: [server]
+"#
+    );
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 3. `doctor --json` (default local env): stays healthy: true, flags missing `.env.qa` in `missingEnvFilesByEnv`,
+    //    puts non-targeted missing required `.env.staging` in `unconfiguredEnvs` (NOT `envErrorsByEnv`)!
+    let doc_local = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        doc_local.status.success(),
+        "doctor local should be healthy: {}",
+        String::from_utf8_lossy(&doc_local.stdout)
+    );
+    let doc_v: Value = serde_json::from_slice(&doc_local.stdout).unwrap();
+    assert_eq!(doc_v["healthy"], true);
+    assert_eq!(
+        doc_v["checks"]["missingEnvFilesByEnv"]["qa"],
+        serde_json::json!([".env.qa"])
+    );
+    assert_eq!(
+        doc_v["checks"]["envErrorsByEnv"],
+        serde_json::json!({}),
+        "non-targeted staging guard should not pollute envErrorsByEnv: {doc_v}"
+    );
+    assert_eq!(
+        doc_v["checks"]["unconfiguredEnvs"]["staging"]["expectedLocally"],
+        serde_json::json!(true),
+        "expected staging under unconfiguredEnvs: {doc_v}"
+    );
+    assert!(
+        doc_v["checks"]["unconfiguredEnvs"]["staging"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".env.staging"),
+        "expected staging required env message in unconfiguredEnvs: {doc_v}"
+    );
+
+    // 4. `doctor -e staging --json` fails unhealthy and puts staging under `envErrorsByEnv`,
+    //    and `start -e staging --dry-run --json` fails fast (`exit 2`)!
+    let doc_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "-e",
+            "staging",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!doc_stg.status.success());
+    let doc_stg_v: Value = serde_json::from_slice(&doc_stg.stdout).unwrap();
+    assert_eq!(doc_stg_v["healthy"], false);
+    assert!(
+        doc_stg_v["checks"]["envErrorsByEnv"]["staging"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".env.staging"),
+        "targeted staging check must report in envErrorsByEnv: {doc_stg_v}"
+    );
+
+    let dry_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "staging",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(dry_stg.status.code(), Some(2));
+    let dry_stg_v: Value = serde_json::from_slice(&dry_stg.stdout).unwrap();
+    assert_eq!(dry_stg_v["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
+
+    // 5. Live `runtree start -e local --json`:
+    //    - `cache` passes `tcpSend: "PING\r\n"` / `tcpExpect: "+PONG"` + `ready.dir: apps/server` + `ready.envFrom: server`!
+    //    - `server` passes `ready.http` + `json`, then automatically runs `afterReady: [seed]`!
+    //    - `verify.check-seeded` passes because `afterReady` ran BEFORE `verify:`!
+    let start_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "local",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "v6 live start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_v: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_v["tasksRan"][0]["taskId"], "seed");
+    assert_eq!(start_v["verifyResults"][0]["id"], "check-seeded");
+    assert_eq!(start_v["verifyResults"][0]["ok"], true);
+    assert!(seed_marker.is_file(), "afterReady seed task should have run");
+
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--include-shared",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
+    // 1. Compact schema introspection: `--props` and `--field`
+    let props_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "ServiceConfig", "--props", "--compact"])
+        .output()
+        .unwrap();
+    assert!(props_out.status.success());
+    let props_raw = String::from_utf8_lossy(&props_out.stdout);
+    assert!(
+        props_raw.len() < 5_000,
+        "expected compact --props under 5KB, got {} bytes",
+        props_raw.len()
+    );
+    let props_v: Value = serde_json::from_str(&props_raw).unwrap();
+    assert_eq!(props_v["definition"], "ServiceConfig");
+    assert!(props_v.get("$defs").is_none(), "--props must omit recursive $defs");
+    assert!(props_v["properties"].get("ready").is_some());
+
+    let field_out = Command::new(runtree_bin())
+        .args([
+            "docs",
+            "--schema",
+            "ServiceConfig",
+            "--field",
+            "ready",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(field_out.status.success());
+    let field_raw = String::from_utf8_lossy(&field_out.stdout);
+    assert!(
+        field_raw.len() < 4_000,
+        "expected compact --field under 4KB, got {} bytes",
+        field_raw.len()
+    );
+    let field_v: Value = serde_json::from_str(&field_raw).unwrap();
+    assert_eq!(field_v["field"], "ready");
+    assert!(field_v["$defs"].get("ReadyCheckConfig").is_some());
+    assert!(
+        field_v["$defs"].get("WorktreeHooksConfig").is_none(),
+        "--field must include only directly referenced defs"
+    );
+
+    // Union definition field lookup (`route` -> `ServiceRouteConfig` -> `ServiceRouteObject.paths`)
+    let route_field_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "route", "--field", "paths", "--compact"])
+        .output()
+        .unwrap();
+    assert!(route_field_out.status.success());
+    let route_field_v: Value = serde_json::from_slice(&route_field_out.stdout).unwrap();
+    assert_eq!(route_field_v["field"], "paths");
+
+    // Missing field returns FIELD_NOT_FOUND with available fields hint
+    let bad_field = Command::new(runtree_bin())
+        .args(["docs", "--schema", "ServiceConfig", "--field", "nope", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_field.status.success());
+    let bad_field_v: Value = serde_json::from_slice(&bad_field.stdout).unwrap();
+    assert_eq!(bad_field_v["error"]["code"], "FIELD_NOT_FOUND");
+    assert!(
+        bad_field_v["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ready")
+    );
+
+    // 2. Workspace-filter dry-run detection + unrecognized routed service warning + live logs --tail & op locks
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("v7repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(repo.join("apps/client")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(
+        repo.join("apps/client/package.json"),
+        r#"{"name":"@v7/client","scripts":{"dev":"vite"}}"#,
+    )
+    .unwrap();
+
+    // Simple Python HTTP server that prints 12 lines so we can verify `--plain --tail 3`
+    let server_py = repo.join("server.py");
+    fs::write(
+        &server_py,
+        r#"import http.server, os, socketserver, sys
+port = int(os.environ['PORT'])
+for i in range(1, 13):
+    print(f"\x1b[32mLINE_{i:02d}\x1b[0m", flush=True)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'OK')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let proxy_port = free_port();
+    let yaml = format!(
+        r#"version: 1
+project: v7e2e
+routing:
+  enabled: true
+  tld: localhost
+  port: {proxy_port}
+services:
+  client-filter:
+    command: "pnpm --filter ./apps/client run dev"
+    route: true
+  server:
+    command: "python3 server.py"
+    route:
+      paths: ["/api"]
+      link: false
+    ready:
+      http: "{{{{ internalUrl }}}}/health"
+      timeout: 15s
+tasks:
+  slow-prep:
+    command: "sleep 1.2"
+environments:
+  local:
+    default: true
+    services: [server]
+  filter-dry:
+    services: [client-filter, server]
+  slow-start:
+    services: [server]
+    serviceOverrides:
+      server:
+        beforeStart: [slow-prep]
+"#
+    );
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 2a. Dry-run on `filter-dry` detects `vite` through `pnpm --filter ./apps/client run dev`
+    //     AND emits the flag-injection runtimeNote on `server` (python3 is not a known dev-server CLI).
+    let dry_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "filter-dry",
+            "--dry-run",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry_out.stdout));
+    let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    let svcs = dry_v["services"].as_array().unwrap();
+    let cf = svcs.iter().find(|s| s["id"] == "client-filter").unwrap();
+    assert_eq!(cf["frameworkDetected"], "vite");
+    assert!(
+        cf["effectiveCommand"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--strictPort"),
+        "expected injected flags in effectiveCommand: {cf}"
+    );
+    let srv = svcs.iter().find(|s| s["id"] == "server").unwrap();
+    assert!(
+        srv["runtimeNotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("No known dev-server CLI detected")),
+        "expected flag-injection warning note on python3 server: {srv}"
+    );
+
+    // 2b. Start `local`, verify `logs server --plain --tail 3` emits raw plain text (<=3 lines, NOT JSON!)
+    let start_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "local",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_ok.status.success(),
+        "start local failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_ok.stdout),
+        String::from_utf8_lossy(&start_ok.stderr)
+    );
+
+    let tail_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "server",
+            "--plain",
+            "--tail",
+            "3",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(tail_out.status.success());
+    let tail_text = String::from_utf8_lossy(&tail_out.stdout);
+    assert!(
+        !tail_text.trim_start().starts_with('{'),
+        "logs --plain --tail 3 must output raw plain text, got: {tail_text}"
+    );
+    assert!(!tail_text.contains("\x1b["), "must strip ANSI escapes: {tail_text:?}");
+    let tail_lines: Vec<&str> = tail_text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        tail_lines.len() <= 3 && tail_lines.iter().any(|l| l.contains("LINE_12")),
+        "expected last <=3 lines containing LINE_12, got: {tail_lines:?}"
+    );
+
+    // 2c. Asymmetric hybrid op lock: launch slow `start -e slow-start` in background, immediately call `stop -e slow-start`
+    //     -> `stop` fails fast with exit 5 (`DEPLOYMENT_BUSY`, holdingOp="start"), while `start` completes cleanly!
+    let slow_start_child = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "slow-start",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Poll briefly until `slow-start` acquires the deployment lock and enters `sleep 1.2`
+    let mut saw_busy = false;
+    for _ in 0..15 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let clash_stop = Command::new(runtree_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "stop",
+                "-e",
+                "slow-start",
+                "--json",
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        if clash_stop.status.code() == Some(5) {
+            let v: Value = serde_json::from_slice(&clash_stop.stdout).unwrap();
+            assert_eq!(v["error"]["code"], "DEPLOYMENT_BUSY");
+            assert_eq!(v["error"]["details"]["holdingOp"], "start");
+            saw_busy = true;
+            break;
+        }
+    }
+    let slow_res = slow_start_child.wait_with_output().unwrap();
+    assert!(
+        slow_res.status.success(),
+        "slow-start should complete cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&slow_res.stdout),
+        String::from_utf8_lossy(&slow_res.stderr)
+    );
+    assert!(saw_busy, "expected concurrent `stop` during `start` to fail fast with exit 5 DEPLOYMENT_BUSY");
+
+    // 2d. Clean up all deployments & daemon
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_v8_doctor_ok_parity_allow_missing_env_env_exclude_lints_and_post_verify() {
+    // 1. `--help` top lines surface `runtree docs`
+    let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
+    assert!(help_out.status.success());
+    let help_head: String = String::from_utf8_lossy(&help_out.stdout)
+        .lines()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        help_head.contains("runtree docs"),
+        "expected `runtree docs` discoverable at top of --help, got:\n{help_head}"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("v8repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(
+        repo.join(".env"),
+        "DATABASE_URL=postgresql://local/app\nPOSTGRES_PASSWORD=localpw\nSHARED_PUBLIC=hello\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("api.py"),
+        r#"import http.server, json, os, socketserver
+port = int(os.environ['PORT'])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('content-type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+    def do_POST(self):
+        n = int(self.headers.get('content-length', '0'))
+        raw = self.rfile.read(n).decode('utf-8') if n else ''
+        data = json.loads(raw) if raw else {}
+        out = json.dumps({"ok": True, "workspaceId": "ws-live-123", "echo": data.get("action")}).encode()
+        self.send_response(200)
+        self.send_header('content-type', 'application/json')
+        self.end_headers()
+        self.wfile.write(out)
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
+    httpd.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let proxy_port = free_port();
+    let yaml = format!(
+        r#"version: 1
+project: v8e2e
+routing:
+  enabled: true
+  tld: localhost
+  port: {proxy_port}
+envFiles: [.env]
+services:
+  api:
+    command: "python3 api.py"
+    route: true
+    env:
+      DATABASE_URL: "postgresql://127.0.0.1:5432/v8_{{{{ worktree.dbSlug }}}}"
+    ready:
+      http: "{{{{ internalUrl }}}}/health"
+      json: {{ status: "ok" }}
+      timeout: 15s
+  web:
+    command: "python3 -c 'import time; time.sleep(60)'"
+    envExclude:
+      - DATABASE_URL
+      - POSTGRES_*
+tasks:
+  bad-double-dollar:
+    interpolate: false
+    command: "echo '$${{SHOULD_WARN}}'"
+verify:
+  post-workspace:
+    http: "{{{{ services.api.url }}}}/workspace"
+    method: POST
+    body:
+      action: "check-{{{{ project }}}}"
+    status: 200
+    json:
+      workspaceId: {{ "$exists": true, "$nonEmpty": true }}
+      echo: {{ "$contains": "v8e2e", "$ne": "wrong" }}
+environments:
+  local:
+    default: true
+    services: [api, web]
+  staging:
+    confirm: true
+    envFiles: [{{ path: ".env.staging", required: true }}]
+    env:
+      DATABASE_URL: "${{STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}}"
+    services: [api, web]
+"#
+    );
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 2. `doctor -e staging --json` fails unhealthy AND reports `"ok": false` (never contradictory `"ok": true`!)
+    let doc_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "-e",
+            "staging",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!doc_stg.status.success());
+    let doc_stg_v: Value = serde_json::from_slice(&doc_stg.stdout).unwrap();
+    assert_eq!(doc_stg_v["ok"], false, "unhealthy doctor must emit ok:false: {doc_stg_v}");
+    assert_eq!(doc_stg_v["healthy"], false);
+
+    // 3. `doctor --services --json` (default local) reports `configWarnings` for `$${` inside `interpolate: false`
+    //    AND `services[].status == "ok"`
+    let doc_local = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--services",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(doc_local.status.success(), "doctor local failed: {}", String::from_utf8_lossy(&doc_local.stdout));
+    let doc_local_v: Value = serde_json::from_slice(&doc_local.stdout).unwrap();
+    assert_eq!(doc_local_v["ok"], true);
+    assert_eq!(doc_local_v["healthy"], true);
+    assert!(
+        doc_local_v["checks"]["configWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("bad-double-dollar")),
+        "expected configWarnings in doctor: {doc_local_v}"
+    );
+    assert_eq!(doc_local_v["checks"]["services"][0]["status"], "ok");
+
+    // 4. `start -e staging --allow-missing-env` WITHOUT `--dry-run` is rejected with exit 2!
+    let bad_flag = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "staging",
+            "--allow-missing-env",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    // 5. `start -e staging --dry-run --allow-missing-env --compact --json` succeeds (exit 0) WITHOUT `.env.staging`,
+    //    reports missingRequiredEnvFiles/Vars, shadowing warning, `web` envExclude, and `--yes` in `nextActions`!
+    let dry_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "staging",
+            "--dry-run",
+            "--allow-missing-env",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        dry_stg.status.success(),
+        "staging dry-run --allow-missing-env failed: {}",
+        String::from_utf8_lossy(&dry_stg.stdout)
+    );
+    let dry_stg_v: Value = serde_json::from_slice(&dry_stg.stdout).unwrap();
+    assert_eq!(dry_stg_v["missingRequiredEnvFiles"], serde_json::json!([".env.staging"]));
+    assert_eq!(dry_stg_v["missingRequiredEnvVars"], serde_json::json!(["STAGING_DB_URL"]));
+    assert!(
+        dry_stg_v["envWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("shadowed by `services.api.env.DATABASE_URL`")),
+        "expected shadowing warning: {dry_stg_v}"
+    );
+    assert!(
+        dry_stg_v["nextActions"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("--yes"),
+        "confirm:true dry-run nextActions should include --yes: {dry_stg_v}"
+    );
+    let web_svc = dry_stg_v["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "web")
+        .unwrap();
+    assert!(
+        web_svc["env"].get("DATABASE_URL").is_none(),
+        "envExclude must strip DATABASE_URL from web: {web_svc}"
+    );
+
+    // 6. Live `start -e local --json`: executes `verify.post-workspace` (POST + JSON body + `$exists`/`$nonEmpty`/`$contains`/`$ne`)!
+    let start_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "local",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_ok.status.success(),
+        "v8 live start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_ok.stdout),
+        String::from_utf8_lossy(&start_ok.stderr)
+    );
+    let start_v: Value = serde_json::from_slice(&start_ok.stdout).unwrap();
+    assert_eq!(start_v["verifyResults"][0]["id"], "post-workspace");
+    assert_eq!(start_v["verifyResults"][0]["ok"], true);
+
+    // 7. Clean shutdown
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Single-instance `flock` + socket-inode liveness watchdog:
+    //    Spawning a second daemon against the same `--state-dir` must exit cleanly without
+    //    unlinking the winner's socket; unlinking `daemon.sock` must make the winner self-exit!
+    let wd_state = tmp.path().join("wd-state");
+    fs::create_dir_all(&wd_state).unwrap();
+    let _wd_guard = DaemonGuard::for_state_dir(&wd_state);
+
+    let d1 = ChildGuard::new(
+        Command::new(runtree_bin())
+            .args(["--state-dir", wd_state.to_str().unwrap(), "__daemon"])
+            .env("RUNTREE_DAEMON_WATCHDOG_MS", "150")
+            .env("RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait for winner daemon to bind socket
+    let mut running = false;
+    for _ in 0..30 {
+        let st = Command::new(runtree_bin())
+            .args(["--state-dir", wd_state.to_str().unwrap(), "daemon", "status", "--json"])
+            .output()
+            .unwrap();
+        if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout) {
+            if v["running"] == true {
+                running = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(running, "expected primary daemon to start");
+
+    // Second concurrent daemon on the same state dir must hit `flock` and exit 0 immediately!
+    let dup_out = Command::new(runtree_bin())
+        .args(["--state-dir", wd_state.to_str().unwrap(), "__daemon"])
+        .output()
+        .unwrap();
+    assert!(dup_out.status.success(), "duplicate daemon should exit 0 under flock");
+
+    // Winner must STILL be alive and serving status!
+    let st_after_dup = Command::new(runtree_bin())
+        .args(["--state-dir", wd_state.to_str().unwrap(), "daemon", "status", "--json"])
+        .output()
+        .unwrap();
+    let st_v: Value = serde_json::from_slice(&st_after_dup.stdout).unwrap();
+    assert_eq!(st_v["running"], true);
+    assert_eq!(st_v["daemon"]["pid"], d1.id() as u64);
+
+    // Unlink `daemon.sock` -> socket-inode watchdog must gracefully self-exit `d1` within ~1.5s!
+    fs::remove_file(wd_state.join("daemon.sock")).unwrap();
+    let mut d1_child = d1.take();
+    let mut d1_exited = false;
+    for _ in 0..30 {
+        if let Ok(Some(_)) = d1_child.try_wait() {
+            d1_exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !d1_exited {
+        let _ = d1_child.kill();
+        let _ = d1_child.wait();
+    }
+    assert!(
+        d1_exited,
+        "daemon must self-exit promptly when its socket file is unlinked!"
+    );
+
+    // 2. Idle auto-shutdown: daemon with `RUNTREE_DAEMON_IDLE_TIMEOUT_SECS=1` exits on its own!
+    let idle_state = tmp.path().join("idle-state");
+    fs::create_dir_all(&idle_state).unwrap();
+    let _idle_guard = DaemonGuard::for_state_dir(&idle_state);
+
+    let d_idle = ChildGuard::new(
+        Command::new(runtree_bin())
+            .args(["--state-dir", idle_state.to_str().unwrap(), "__daemon"])
+            .env("RUNTREE_DAEMON_WATCHDOG_MS", "150")
+            .env("RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut d_idle_child = d_idle.take();
+    let mut idle_exited = false;
+    for _ in 0..40 {
+        if let Ok(Some(_)) = d_idle_child.try_wait() {
+            idle_exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !idle_exited {
+        let _ = d_idle_child.kill();
+        let _ = d_idle_child.wait();
+    }
+    assert!(
+        idle_exited,
+        "idle daemon should auto-exit cleanly after RUNTREE_DAEMON_IDLE_TIMEOUT_SECS=1"
+    );
+
+    // 3. `wait_for_service_ready` log-burst non-storm test:
+    //    Emit 40 lines of boot output over 1.2s while `ready.command` has `interval: 400ms`.
+    //    Previously, every single `PaneOutput` chunk cancelled sleep and fired `ready.command` (~40x)!
+    //    Now `status_only` + pinned `sleep_until` keeps probe invocations strictly paced (<= 8).
+    let repo = tmp.path().join("probe-pacing-repo");
+    let state_dir = tmp.path().join("probe-state");
+    fs::create_dir_all(&repo).unwrap();
+    let _probe_guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let probe_count_file = tmp.path().join("probe_runs.log");
+    let ready_marker = tmp.path().join("ready.ok");
+    fs::write(
+        repo.join("chatty.py"),
+        format!(
+            r#"
+import pathlib, time
+for i in range(40):
+    print(f"BOOT_LOG_LINE_{{i}}", flush=True)
+    time.sleep(0.03)
+pathlib.Path({:?}).write_text("ok")
+time.sleep(30)
+"#,
+            ready_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: pacertest
+routing:
+  enabled: false
+services:
+  chatty:
+    command: "python3 chatty.py"
+    ready:
+      command: "echo tick >> '{}' && test -f '{}'"
+      interval: 400ms
+      timeout: 15s
+environments:
+  local:
+    default: true
+    services: [chatty]
+"#,
+            probe_count_file.display(),
+            ready_marker.display()
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let start_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-e",
+            "local",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "chatty start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let probe_ticks = fs::read_to_string(&probe_count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(
+        probe_ticks <= 8,
+        "ready.command fired {probe_ticks} times during 1.2s log burst (expected <= 8 with 400ms interval — PaneOutput storm regression!)"
+    );
+
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+}
+
+#[test]
+fn external_worktree_lazy_auto_hydration_wt_setup_worktreeinclude_and_wt_local_init_doctor() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(repo.join("backend")).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(
+        repo.join(".gitignore"),
+        ".env\nbackend/.env\nhydrated.marker\n",
+    )
+    .unwrap();
+    fs::write(repo.join("backend/keep.txt"), "ok\n").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: hydapp
+routing:
+  enabled: false
+envFiles: [.env, backend/.env]
+worktree:
+  copy:
+    - .env
+    - backend/.env
+  postCreate:
+    - "echo PIN=$COREPACK_ENABLE_AUTO_PIN MAIN={{ worktree.mainPath }} SLUG={{ worktree.slug }} > hydrated.marker"
+services:
+  app:
+    command: "sh -c 'echo HYD_BOOT MAIN_VAL=$MAIN_FLAG BACKEND=$BACKEND_FLAG && sleep 30'"
+environments:
+  local:
+    default: true
+    services: [app]
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Gitignored env files exist ONLY in `main`
+    fs::write(repo.join(".env"), "MAIN_FLAG=hydrated_ok_42\n").unwrap();
+    fs::write(repo.join("backend/.env"), "BACKEND_FLAG=ready_7\n").unwrap();
+
+    // 1. Create an external linked worktree via plain `git worktree add` (NOT `runtree wt new`)
+    let ext_wt = tmp.path().join("feat-external");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/external",
+            ext_wt.to_str().unwrap(),
+        ],
+    );
+    assert!(!ext_wt.join(".env").exists());
+    assert!(!ext_wt.join("backend/.env").exists());
+
+    // 2. `start --dry-run --json` previews hydration without mutating disk
+    let dry_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["worktreeSetup"]["status"], "dry-run");
+    assert_eq!(dry_json["worktreeSetup"]["hydrated"], false);
+    assert_eq!(
+        dry_json["worktreeSetup"]["wouldCopy"],
+        serde_json::json!([".env", "backend/.env"])
+    );
+    assert!(
+        !ext_wt.join(".env").exists(),
+        "dry-run must not copy files"
+    );
+
+    // 3. First `runtree start` auto-hydrates BEFORE resolving `.env` files!
+    let start_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "lazy start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_json["worktreeSetup"]["status"], "hydrated");
+    assert_eq!(
+        start_json["worktreeSetup"]["copied"],
+        serde_json::json!([".env", "backend/.env"])
+    );
+
+    // Verify `COREPACK_ENABLE_AUTO_PIN=0` and `{{ worktree.mainPath }}` in postCreate
+    let marker = fs::read_to_string(ext_wt.join("hydrated.marker")).unwrap();
+    assert!(
+        marker.contains("PIN=0") && marker.contains("SLUG=feat-external"),
+        "unexpected postCreate marker: {marker}"
+    );
+    // Verify out-of-tree stamp leaves zero untracked stamp files in `git status`
+    let git_status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&git_status.stdout).trim().is_empty(),
+        "worktree hydration must not leave untracked repo files: {}",
+        String::from_utf8_lossy(&git_status.stdout)
+    );
+
+    // Verify service received env vars from the freshly copied `.env` & `backend/.env`!
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let logs_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "app",
+            "--plain",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(logs_out.status.success());
+    let logs_txt = String::from_utf8_lossy(&logs_out.stdout);
+    assert!(
+        logs_txt.contains("HYD_BOOT MAIN_VAL=hydrated_ok_42 BACKEND=ready_7"),
+        "service should see lazily copied .env values: {logs_txt}"
+    );
+
+    // 4. Subsequent `runtree wt setup --json` hits out-of-tree stamp immediately
+    let setup_hit = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(setup_hit.status.success());
+    let setup_hit_json: Value = serde_json::from_slice(&setup_hit.stdout).unwrap();
+    assert_eq!(setup_hit_json["status"], "already-hydrated");
+
+    // 5. Local edit to `.env` is preserved unless `--force` is passed
+    fs::write(ext_wt.join(".env"), "MAIN_FLAG=local_override\n").unwrap();
+    let skip_copy = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--only",
+            "copy",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(skip_copy.status.success());
+    let skip_json: Value = serde_json::from_slice(&skip_copy.stdout).unwrap();
+    assert!(
+        skip_json["skippedExisting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == ".env"),
+        "existing .env should be skipped without --force: {skip_json}"
+    );
+    assert_eq!(
+        fs::read_to_string(ext_wt.join(".env")).unwrap(),
+        "MAIN_FLAG=local_override\n"
+    );
+
+    let force_copy = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--only",
+            "copy",
+            "--force",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(force_copy.status.success());
+    assert_eq!(
+        fs::read_to_string(ext_wt.join(".env")).unwrap(),
+        "MAIN_FLAG=hydrated_ok_42\n"
+    );
+
+    // 6. Worktree-local `init --agents-only` and `doctor` write & check inside `ext_wt` (NOT `main`!)
+    let init_wt = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "init",
+            "--agents-only",
+            "--force",
+            "--yes",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(init_wt.status.success());
+    assert!(
+        ext_wt.join(".agents/skills/runtree/SKILL.md").is_file(),
+        "init --agents-only must write SKILL.md inside the active linked worktree"
+    );
+    assert!(
+        !repo.join(".agents/skills/runtree/SKILL.md").exists(),
+        "init --agents-only inside a linked worktree must NOT dirty main!"
+    );
+
+    let doc_wt = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(doc_wt.status.success());
+    let doc_json: Value = serde_json::from_slice(&doc_wt.stdout).unwrap();
+    assert_eq!(doc_json["checks"]["agentSkill"]["exists"], true);
+    assert_eq!(doc_json["checks"]["agentSkill"]["inSync"], true);
+    assert!(
+        doc_json["checks"]["agentSkill"]["path"]
+            .as_str()
+            .unwrap()
+            .contains("feat-external"),
+        "doctor agentSkill.path must resolve to current worktree: {doc_json}"
+    );
+
+    // 7. Stop cleanly
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&ext_wt)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+}
+
+#[test]
+fn external_worktree_deletion_cleaned_by_wt_gc_with_safe_post_remove() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let post_remove_log = tmp.path().join("post_remove.log");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: gctest
+routing:
+  enabled: false
+worktree:
+  postRemove:
+    - "echo POST_REMOVE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
+services:
+  worker:
+    command: "sh -c 'echo WORKER_RUNNING && sleep 30'"
+environments:
+  local:
+    default: true
+    services: [worker]
+"#,
+            post_remove_log.display()
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let vanish_wt = tmp.path().join("feat-vanish");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/vanish",
+            vanish_wt.to_str().unwrap(),
+        ],
+    );
+
+    // Start service in `feat-vanish`
+    let start_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&vanish_wt)
+        .output()
+        .unwrap();
+    assert!(start_out.status.success());
+
+    // Simulate external harness deleting the worktree directory directly
+    fs::remove_dir_all(&vanish_wt).unwrap();
+
+    // 1. `wt gc --dry-run --json` detects the vanished worktree and its orphan panes
+    let gc_dry = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "gc",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(gc_dry.status.success());
+    let gc_dry_json: Value = serde_json::from_slice(&gc_dry.stdout).unwrap();
+    assert_eq!(gc_dry_json["dryRun"], true);
+    assert_eq!(gc_dry_json["cleanedCount"], 1);
+    assert_eq!(gc_dry_json["orphans"][0]["slug"], "feat-vanish");
+    assert!(gc_dry_json["orphans"][0]["orphanPanes"].as_u64().unwrap() >= 1);
+
+    // 2. Live `wt gc --prune-git --json` stops orphan panes, runs `postRemove`, frees slot, prunes git
+    let gc_run = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "gc",
+            "--prune-git",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        gc_run.status.success(),
+        "wt gc failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&gc_run.stdout),
+        String::from_utf8_lossy(&gc_run.stderr)
+    );
+    let gc_json: Value = serde_json::from_slice(&gc_run.stdout).unwrap();
+    assert_eq!(gc_json["cleanedCount"], 1);
+    assert_eq!(gc_json["gitPruned"], true);
+    assert!(gc_json["orphans"][0]["stoppedPanes"].as_u64().unwrap() >= 1);
+
+    let log_txt = fs::read_to_string(&post_remove_log).unwrap();
+    assert!(
+        log_txt.contains("POST_REMOVE:feat-vanish:feat_vanish:1"),
+        "expected postRemove hook with deleted worktree's slug/dbSlug/slot, got: {log_txt}"
+    );
+
+    // 3. Verify daemon has 0 panes left
+    let d_status = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "status",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(d_status.status.success());
+    let d_json: Value = serde_json::from_slice(&d_status.stdout).unwrap();
+    assert_eq!(d_json["daemon"]["paneCount"], 0);
+}
+
+#[test]
+fn global_user_config_merges_under_local_override_and_filters_disallowed_keys() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = free_port();
+    let yaml = format!(
+        r#"
+version: 1
+project: globalcfg
+routing:
+  enabled: true
+  port: {proxy_port}
+services:
+  api:
+    command: "echo api"
+    links:
+      db:
+        app: TablePlus
+        url: "postgresql://postgres:pw@127.0.0.1:5432/app"
+environments:
+  local:
+    default: true
+    services: [api]
+"#
+    );
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Global `~/.runtree/config.yaml` (inside `--state-dir`) sets personal `open` & `proxy`
+    // plus an unsupported `services` key that must be filtered out with a warning.
+    fs::write(
+        state_dir.join("config.yaml"),
+        r#"
+proxy:
+  enabled: true
+  url: "http://127.0.0.1:9090"
+  caCert: "~/.proxyman/proxyman-ca.pem"
+open:
+  apps:
+    TablePlus: none
+services:
+  rogue:
+    command: "echo rogue"
+"#,
+    )
+    .unwrap();
+
+    // 1. `doctor --json` sees userConfigPath, emits userConfigWarnings (for `services`),
+    //    and emits ZERO portabilityWarnings (because personal settings live in global config, not committed yaml!).
+    let doc_out = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stdout)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(
+        doc_json["checks"]["config"]["userConfigPath"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("config.yaml"),
+        "expected userConfigPath in doctor: {doc_json}"
+    );
+    assert_eq!(doc_json["checks"]["portabilityWarnings"], serde_json::json!([]));
+    assert!(
+        doc_json["checks"]["userConfigWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("services")),
+        "expected disallowed key warning: {doc_json}"
+    );
+
+    // 2. `start --dry-run --json` applies global proxy (with expanded tilde!) and does NOT inject `rogue` service
+    let dry1 = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(dry1.status.success());
+    let dry1_json: Value = serde_json::from_slice(&dry1.stdout).unwrap();
+    let svcs = dry1_json["services"].as_array().unwrap();
+    assert_eq!(svcs.len(), 1);
+    assert_eq!(svcs[0]["id"], "api");
+    let ca_env = svcs[0]["env"]["NODE_EXTRA_CA_CERTS"].as_str().unwrap_or("");
+    assert!(!ca_env.is_empty() && !ca_env.starts_with("~/"), "ca_env={ca_env}");
+
+    // 3. `runtree open db --json` honors `open.apps.TablePlus: none` -> exits 0 with `printOnly: true`!
+    let open_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "open",
+            "db",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        open_out.status.success(),
+        "open db failed: {}",
+        String::from_utf8_lossy(&open_out.stdout)
+    );
+    let open_json: Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(open_json["printOnly"], true);
+    assert_eq!(open_json["launched"], false);
+
+    // 4. Repo-local `runtree.local.yaml` overrides global `~/.runtree/config.yaml`!
+    fs::write(repo.join("runtree.local.yaml"), "proxy:\n  enabled: false\n").unwrap();
+    let dry2 = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(dry2.status.success());
+    let dry2_json: Value = serde_json::from_slice(&dry2.stdout).unwrap();
+    assert!(
+        dry2_json["services"][0]["env"]["HTTP_PROXY"].is_null(),
+        "runtree.local.yaml must override global proxy.enabled: {dry2_json}"
+    );
+}
+
+#[test]
+fn dual_mode_init_onboard_prompt_and_main_fresh_clone_wt_setup_from_example() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    // 1. Before `runtree.yaml` exists: `init --copy-prompt --json` returns `promptKind: "setup"`
+    let before = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "init",
+            "--copy-prompt",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(before.status.success());
+    let before_json: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before_json["promptKind"], "setup");
+
+    // 2. Commit `runtree.yaml` + `.env.example` (fresh clone has no `.env` yet)
+    fs::write(repo.join(".gitignore"), ".env\nbootstrap.marker\n").unwrap();
+    fs::write(repo.join(".env.example"), "LOCAL_FLAG=from-example\n").unwrap();
+    let proxy_port = free_port();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: freshclone
+routing:
+  enabled: true
+  port: {proxy_port}
+envFiles: [.env]
+services:
+  app:
+    command: "echo app"
+worktree:
+  copy: [".env"]
+  postCreate:
+    - "echo BOOTSTRAPPED > bootstrap.marker"
+environments:
+  local:
+    default: true
+    services: [app]
+"#
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 3. After `runtree.yaml` exists: `init --copy-prompt --json` switches to `promptKind: "onboard"`,
+    //    and `prompt onboard --json` also works directly!
+    let after = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "init",
+            "--copy-prompt",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(after.status.success());
+    let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after_json["promptKind"], "onboard");
+    let onboard_txt = after_json["prompt"].as_str().unwrap_or("");
+    assert!(onboard_txt.contains("Do NOT rewrite `runtree.yaml`"));
+    assert!(onboard_txt.contains(".env.example"));
+
+    let prompt_cmd = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "prompt",
+            "onboard",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(prompt_cmd.status.success());
+    let prompt_json: Value = serde_json::from_slice(&prompt_cmd.stdout).unwrap();
+    assert_eq!(prompt_json["kind"], "onboard");
+
+    // 4. `doctor --json` detects missing `.env` template AND emits `freshCloneHint`
+    let doc = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["checks"]["missingEnvTemplates"][".env"], ".env.example");
+    assert!(
+        doc_json["checks"]["freshCloneHint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runtree wt setup --from-example"),
+        "expected freshCloneHint in doctor: {doc_json}"
+    );
+
+    // 5. `wt setup --from-example --json` on `main` initializes `.env` from `.env.example` & runs `postCreate`!
+    let setup = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--from-example",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "wt setup --from-example failed: {}",
+        String::from_utf8_lossy(&setup.stdout)
+    );
+    let setup_json: Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(setup_json["status"], "hydrated");
+    assert_eq!(
+        setup_json["initializedFromExample"],
+        serde_json::json!([".env.example -> .env"])
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".env")).unwrap().trim(),
+        "LOCAL_FLAG=from-example"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("bootstrap.marker")).unwrap().trim(),
+        "BOOTSTRAPPED"
+    );
+
+    // 6. Second `wt setup --json` hits fast-path `already-hydrated`, and editing `.env` is NEVER overwritten
+    //    even with `--from-example --force`!
+    let setup_again = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(setup_again.status.success());
+    let again_json: Value = serde_json::from_slice(&setup_again.stdout).unwrap();
+    assert_eq!(again_json["status"], "already-hydrated");
+
+    fs::write(repo.join(".env"), "LOCAL_FLAG=user-edited\n").unwrap();
+    let setup_force = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--from-example",
+            "--force",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(setup_force.status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join(".env")).unwrap().trim(),
+        "LOCAL_FLAG=user-edited",
+        "existing .env must NEVER be overwritten by --from-example"
+    );
+}
+
+#[test]
+fn restart_enforces_confirmation_on_protected_environment() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: confirm-restart
+routing:
+  enabled: false
+services:
+  web:
+    command: "echo ok"
+environments:
+  staging:
+    default: true
+    confirm: true
+    services: [web]
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "restart",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "expected exit code 4 (CONFIRMATION_REQUIRED), got {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "CONFIRMATION_REQUIRED");
+}

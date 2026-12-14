@@ -1,0 +1,35 @@
+{
+  "name": "runtree",
+  "version": "0.1.0-alpha.1",
+  "description": "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI",
+  "license": "MIT",
+  "author": "Chandramohan Sudar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chandruscm/runtree.git"
+  },
+  "bin": {
+    "runtree": "./bin/runtree.js"
+  },
+  "files": [
+    "bin/runtree.js",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@runtree/darwin-arm64": "0.1.0-alpha.1",
+    "@runtree/darwin-x64": "0.1.0-alpha.1",
+    "@runtree/linux-x64": "0.1.0-alpha.1",
+    "@runtree/linux-arm64": "0.1.0-alpha.1"
+  },
+  "keywords": [
+    "runtree",
+    "worktree",
+    "git-worktree",
+    "local-dev",
+    "reverse-proxy",
+    "pty",
+    "tui",
+    "coding-agents",
+    "monorepo"
+  ]
+}

@@ -1,0 +1,408 @@
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
+
+use crate::paths::find_user_config_file;
+
+const CONFIG_FILENAMES: &[&str] = &[
+    "runtree.yaml",
+    "runtree.yml",
+    "runtree.jsonc",
+    "runtree.json",
+];
+
+const LOCAL_OVERRIDE_FILENAMES: &[&str] = &[
+    "runtree.local.yaml",
+    "runtree.local.yml",
+    "runtree.local.jsonc",
+    "runtree.local.json",
+];
+
+/// Top-level keys permitted inside the machine-wide user preferences file (`~/.runtree/config.yaml`).
+/// Strictly restricted to personal developer preferences so a global config can never inject
+/// services, environments, or tasks into unrelated repositories.
+const ALLOWED_USER_CONFIG_KEYS: &[&str] = &["routing", "proxy", "open"];
+
+static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s=:"'(,;])(/Users/[^/\s"'`]+|/home/[^/\s"'`]+|/opt/homebrew(?:/[^\s"'`]*)?|~/Library(?:/[^\s"'`]*)?)"#)
+        .expect("valid host path regex")
+});
+
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: RuntreeConfig,
+    pub config_path: PathBuf,
+    pub user_config_path: Option<PathBuf>,
+    pub local_override_path: Option<PathBuf>,
+    pub portability_warnings: Vec<String>,
+    pub user_config_warnings: Vec<String>,
+}
+
+pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
+    for name in CONFIG_FILENAMES {
+        let p = search_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_local_override(search_dir: &Path) -> Option<PathBuf> {
+    for name in LOCAL_OVERRIDE_FILENAMES {
+        let p = search_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
+    let content = fs::read_to_string(path).map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!("Failed to read {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "json" => serde_json::from_str::<Value>(&content).map_err(|e| {
+            RuntreeError::new(
+                "CONFIG_PARSE_ERROR",
+                format!("Failed to parse JSON {}: {e}", path.display()),
+                ExitCode::InvalidArgs,
+            )
+        }),
+        "jsonc" => json5::from_str::<Value>(&content).map_err(|e| {
+            RuntreeError::new(
+                "CONFIG_PARSE_ERROR",
+                format!("Failed to parse JSONC {}: {e}", path.display()),
+                ExitCode::InvalidArgs,
+            )
+        }),
+        _ => serde_yaml_ng::from_str::<Value>(&content).map_err(|e| {
+            RuntreeError::new(
+                "CONFIG_PARSE_ERROR",
+                format!("Failed to parse YAML {}: {e}", path.display()),
+                ExitCode::InvalidArgs,
+            )
+        }),
+    }
+}
+
+fn deep_merge(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if k == "__proto__" || k == "constructor" || k == "prototype" {
+                    continue;
+                }
+                if let Some(existing) = base_map.get_mut(&k) {
+                    deep_merge(existing, v);
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, overlay_val) => {
+            *base_slot = overlay_val;
+        }
+    }
+}
+
+fn filter_user_config_value(raw: Value, path: &Path) -> (Value, Vec<String>) {
+    let mut warnings = Vec::new();
+    match raw {
+        Value::Object(map) => {
+            let mut filtered = serde_json::Map::new();
+            let mut ignored_keys = Vec::new();
+            for (k, v) in map {
+                if ALLOWED_USER_CONFIG_KEYS.contains(&k.as_str()) {
+                    filtered.insert(k, v);
+                } else {
+                    ignored_keys.push(k);
+                }
+            }
+            if !ignored_keys.is_empty() {
+                ignored_keys.sort();
+                warnings.push(format!(
+                    "Global user config {} ignored unsupported key(s) [{}] — only personal preference sections ({}) are merged globally.",
+                    path.display(),
+                    ignored_keys.join(", "),
+                    ALLOWED_USER_CONFIG_KEYS.join(", ")
+                ));
+            }
+            (Value::Object(filtered), warnings)
+        }
+        Value::Null => (Value::Object(serde_json::Map::new()), warnings),
+        _ => {
+            warnings.push(format!(
+                "Global user config {} must be a YAML/JSON object with optional keys ({}); ignoring.",
+                path.display(),
+                ALLOWED_USER_CONFIG_KEYS.join(", ")
+            ));
+            (Value::Object(serde_json::Map::new()), warnings)
+        }
+    }
+}
+
+fn scan_value_for_host_paths(
+    val: &Value,
+    dotted_path: &str,
+    seen: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    match val {
+        Value::String(s) => {
+            for caps in HARDCODED_HOST_PATH_RE.captures_iter(s) {
+                let matched = caps[1].trim();
+                let key = format!("{dotted_path}:{matched}");
+                if seen.insert(key) {
+                    warnings.push(format!(
+                        "Committed config `{dotted_path}` contains machine-specific path \"{matched}\" — use repo-relative paths, `{{{{ worktree.path }}}}`, or move personal machine paths to `~/.runtree/config.yaml` / `runtree.local.yaml`."
+                    ));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let next = format!("{dotted_path}[{idx}]");
+                scan_value_for_host_paths(item, &next, seen, warnings);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "description" | "label") {
+                    continue;
+                }
+                let next = if dotted_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{dotted_path}.{k}")
+                };
+                scan_value_for_host_paths(v, &next, seen, warnings);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lints the raw committed `runtree.yaml` (before applying `~/.runtree/config.yaml` or
+/// gitignored `runtree.local.yaml`) for machine-specific settings that won't port cleanly
+/// to teammates cloning the repository on macOS, Linux, or WSL2.
+pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+
+    if let Some(obj) = committed.as_object() {
+        // 1. Personal intercepting proxy settings committed to repo
+        if let Some(proxy_obj) = obj.get("proxy").and_then(Value::as_object) {
+            let enabled = proxy_obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_ca = proxy_obj
+                .get("caCert")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if enabled || has_ca {
+                warnings.push(
+                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to `~/.runtree/config.yaml` (machine-wide) or gitignored `runtree.local.yaml` so teammates without an intercepting proxy aren't affected."
+                        .to_string(),
+                );
+            }
+        }
+
+        // 2. Non-default `routing.tld` (e.g. `test` for macOS Proxyman)
+        if let Some(tld) = obj
+            .get("routing")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("tld"))
+            .and_then(Value::as_str)
+        {
+            let trimmed = tld.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && trimmed != "localhost" {
+                warnings.push(format!(
+                    "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in `~/.runtree/config.yaml` or `runtree.local.yaml`."
+                ));
+            }
+        }
+
+        // 3. Personal `open:` overrides committed to repo
+        if obj.get("open").and_then(Value::as_object).is_some() {
+            warnings.push(
+                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml` so every developer keeps their own preferred apps."
+                    .to_string(),
+            );
+        }
+    }
+
+    // 4. Hardcoded user/OS paths anywhere in committed config
+    scan_value_for_host_paths(committed, "", &mut seen_paths, &mut warnings);
+    warnings
+}
+
+/// Loads `runtree.yaml` / `.jsonc` / `.json` from `worktree_dir` (falling back to `repo_root`),
+/// lints committed config portability, merges optional global `~/.runtree/config.*` (restricted
+/// to `routing`/`proxy`/`open`) and optional repo-local `runtree.local.*`, and validates the result.
+pub fn load_config(
+    worktree_dir: &Path,
+    repo_root: &Path,
+    explicit_path: Option<&Path>,
+) -> RuntreeResult<LoadedConfig> {
+    let config_path = if let Some(explicit) = explicit_path {
+        if !explicit.is_file() {
+            return Err(RuntreeError::new(
+                "CONFIG_NOT_FOUND",
+                format!("Config file not found: {}", explicit.display()),
+                ExitCode::NotFound,
+            ));
+        }
+        explicit.to_path_buf()
+    } else if let Some(p) = find_config_file(worktree_dir) {
+        p
+    } else if let Some(p) = find_config_file(repo_root) {
+        p
+    } else {
+        return Err(RuntreeError::new(
+            "CONFIG_NOT_FOUND",
+            format!(
+                "No runtree.yaml (or runtree.jsonc/runtree.json) found in {} or {}",
+                worktree_dir.display(),
+                repo_root.display()
+            ),
+            ExitCode::NotFound,
+        )
+        .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));
+    };
+
+    let mut raw = parse_config_value(&config_path)?;
+    let portability_warnings = lint_committed_config_portability(&raw);
+
+    // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
+    let user_config_path = find_user_config_file();
+    let mut user_config_warnings = Vec::new();
+    if let Some(ref user_path) = user_config_path {
+        let user_raw = parse_config_value(user_path)?;
+        let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
+        user_config_warnings.extend(warns);
+        deep_merge(&mut raw, filtered_user);
+    }
+
+    // Layer 3: optional repo-local gitignored override (`runtree.local.*` wins over global)
+    let local_override_path = find_local_override(worktree_dir)
+        .or_else(|| find_local_override(repo_root));
+
+    if let Some(ref ov_path) = local_override_path {
+        let ov_val = parse_config_value(ov_path)?;
+        deep_merge(&mut raw, ov_val);
+    }
+
+    let config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Invalid runtree config in {}: {e}", config_path.display()),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Run `runtree docs --schema` or `runtree docs` to inspect the valid configuration format.")
+    })?;
+
+    config.validate()?;
+
+    Ok(LoadedConfig {
+        config,
+        config_path,
+        user_config_path,
+        local_override_path,
+        portability_warnings,
+        user_config_warnings,
+    })
+}
+
+/// Parses a `.env` file into key/value pairs. Supports `export KEY=VAL`,
+/// single/double quoted values, inline comments for unquoted values, and `\n`/`\r`/`\t`.
+pub fn parse_dotenv_str(content: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if !is_valid_env_key(key) {
+            continue;
+        }
+        let val = raw_val.trim();
+        let parsed = if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            unescape_double_quoted_dotenv(&val[1..val.len() - 1])
+        } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+            val[1..val.len() - 1].to_string()
+        } else {
+            // Strip inline comments preceded by space or tab
+            let comment_idx = [" #", "\t#"]
+                .into_iter()
+                .filter_map(|pat| val.find(pat))
+                .min();
+            let without_comment = match comment_idx {
+                Some(idx) => &val[..idx],
+                None => val,
+            };
+            without_comment.trim().to_string()
+        };
+        map.insert(key.to_string(), parsed);
+    }
+    map
+}
+
+fn unescape_double_quoted_dotenv(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('$') => out.push('$'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn load_dotenv_file(path: &Path) -> BTreeMap<String, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => parse_dotenv_str(&content),
+        Err(_) => BTreeMap::new(),
+    }
+}

@@ -1,0 +1,1243 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::unistd::{Pid, getpgid, getpgrp};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+use runtree_core::cloud::default_interactive_shell;
+use runtree_core::framework::{LaunchCommand, build_launch_command};
+use runtree_core::process_probe::SystemProcessSnapshot;
+use runtree_protocol::{
+    CreateSplitRequest, ExitCode, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy, RouteInfo,
+    RpcPushEvent, RuntreeError, RuntreeResult, StartServiceRequest, StartServiceResponse,
+    StopServiceRequest, StopSignal,
+};
+
+use crate::proxy::ProxyManager;
+
+const MAX_REPLAY_BYTES: usize = 512 * 1024;
+const MAX_SHELL_REPLAY_BYTES: usize = 128 * 1024;
+const READ_BUF_BYTES: usize = 16 * 1024;
+const SCROLLBACK_LINES: usize = 5_000;
+
+struct ManagedPane {
+    info: PaneInfo,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    replay_ring: VecDeque<u8>,
+    max_replay_bytes: usize,
+    seq: u64,
+    stop_signal: StopSignal,
+    stop_timeout_ms: u64,
+    stop_requested: Arc<AtomicBool>,
+}
+
+type SpawnedPtyTuple = (
+    Box<dyn MasterPty + Send>,
+    Box<dyn Write + Send>,
+    Box<dyn Read + Send>,
+    Box<dyn portable_pty::Child + Send + Sync>,
+    Option<u32>,
+);
+
+fn is_fatal_boot_failure(exit_code: Option<i32>, recent_tail: &str) -> bool {
+    if matches!(exit_code, Some(126) | Some(127)) {
+        return true;
+    }
+    let lower = recent_tail.to_ascii_lowercase();
+    lower.contains("module_not_found")
+        || lower.contains("cannot find module")
+        || lower.contains("command not found")
+        || lower.contains("enoent")
+        || lower.contains("no such file or directory")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_child_pty(
+    launch: &LaunchCommand,
+    cwd: &str,
+    caller_path: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    cols: u16,
+    rows: u16,
+    service_id: &str,
+    name: &str,
+    display_cmd: &str,
+) -> RuntreeResult<SpawnedPtyTuple> {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| {
+            RuntreeError::new(
+                "PTY_OPEN_FAILED",
+                format!("Failed opening OS PTY for {service_id}/{name}: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+
+    let mut cmd = match launch {
+        LaunchCommand::Direct(argv) => {
+            let mut cb = CommandBuilder::new(&argv[0]);
+            if argv.len() > 1 {
+                cb.args(&argv[1..]);
+            }
+            cb
+        }
+        LaunchCommand::Shell(script) => {
+            let mut cb = CommandBuilder::new("/bin/sh");
+            cb.args(["-c", script]);
+            cb
+        }
+    };
+
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("FORCE_COLOR", "1");
+    // Apply invoking client's passthrough env & PATH first so explicit config/.env overrides always win.
+    for (k, v) in caller_env {
+        cmd.env(k, v);
+    }
+    if let Some(p) = caller_path {
+        cmd.env("PATH", p);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let child = pair.slave.spawn_command(cmd).map_err(|e| {
+        RuntreeError::new(
+            "PTY_SPAWN_FAILED",
+            format!("Failed spawning `{display_cmd}` in {cwd}: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+    drop(pair.slave);
+
+    let child_pid = child.process_id();
+    let reader = pair.master.try_clone_reader().map_err(|e| {
+        RuntreeError::new(
+            "PTY_READER_FAILED",
+            format!("Failed cloning PTY reader: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+    let writer = pair.master.take_writer().map_err(|e| {
+        RuntreeError::new(
+            "PTY_WRITER_FAILED",
+            format!("Failed taking PTY writer: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    Ok((pair.master, writer, reader, child, child_pid))
+}
+
+fn spawn_reader_thread(
+    mut reader: Box<dyn Read + Send>,
+    reader_pane: Arc<Mutex<ManagedPane>>,
+    reader_tx: broadcast::Sender<RpcPushEvent>,
+    reader_pane_id: String,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; READ_BUF_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    let seq = if let Ok(mut g) = reader_pane.lock() {
+                        g.push_output(chunk)
+                    } else {
+                        break;
+                    };
+                    // Skip base64 encoding & broadcast allocation when no clients are subscribed
+                    if reader_tx.receiver_count() > 0 {
+                        let _ = reader_tx.send(RpcPushEvent::PaneOutput {
+                            pane_id: reader_pane_id.clone(),
+                            seq,
+                            data_b64: B64.encode(chunk),
+                        });
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+impl ManagedPane {
+    fn push_output(&mut self, bytes: &[u8]) -> u64 {
+        let cap = self.max_replay_bytes;
+        if bytes.len() >= cap {
+            self.replay_ring.clear();
+            self.replay_ring.extend(&bytes[bytes.len() - cap..]);
+        } else {
+            let total = self.replay_ring.len() + bytes.len();
+            if total > cap {
+                self.replay_ring.drain(..(total - cap));
+            }
+            self.replay_ring.extend(bytes);
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn replay_bytes(&self) -> Vec<u8> {
+        let (a, b) = self.replay_ring.as_slices();
+        let mut buf = Vec::with_capacity(a.len() + b.len());
+        buf.extend_from_slice(a);
+        buf.extend_from_slice(b);
+        buf
+    }
+
+    fn snapshot(&self) -> PaneSnapshot {
+        let buf = self.replay_bytes();
+        PaneSnapshot {
+            pane: self.info.clone(),
+            replay_b64: B64.encode(&buf),
+            seq: self.seq,
+        }
+    }
+
+    /// Reads the trailing `lines` from this pane's bounded replay buffer.
+    /// When `strip_ansi` is true, renders through a transient `vt100::Parser` lazily on demand
+    /// (avoiding persistent multi-MB VT100 grids and continuous daemon CPU per pane).
+    fn read_logs(&self, max_lines: usize, strip_ansi: bool) -> String {
+        let raw = self.replay_bytes();
+        // If ring wrapped mid-UTF-8 codepoint, advance past leading continuation bytes (`10xxxxxx`).
+        let start_byte = raw
+            .iter()
+            .position(|&b| (b & 0xC0) != 0x80)
+            .unwrap_or(raw.len());
+        let slice = &raw[start_byte..];
+
+        if strip_ansi {
+            let rows = self.info.rows.max(4);
+            let cols = self.info.cols.max(10);
+            let sb_cap = max_lines.max(rows as usize).min(SCROLLBACK_LINES);
+            let mut parser = vt100::Parser::new(rows, cols, sb_cap);
+            parser.process(slice);
+
+            let rows_usize = rows as usize;
+            let mut collected: Vec<String> = Vec::new();
+            parser.screen_mut().set_scrollback(sb_cap);
+            let max_sb = parser.screen().scrollback();
+
+            if max_sb == 0 {
+                let text = parser.screen().contents();
+                collected.extend(text.lines().map(str::to_string));
+            } else {
+                // Only walk the trailing `max_lines` of scrollback instead of all 5,000 lines
+                let mut offset = max_sb.min(max_lines);
+                while offset > 0 {
+                    parser.screen_mut().set_scrollback(offset);
+                    let chunk = parser.screen().contents();
+                    let take = offset.min(rows_usize);
+                    for line in chunk.lines().take(take) {
+                        collected.push(line.to_string());
+                    }
+                    offset = offset.saturating_sub(rows_usize);
+                }
+                parser.screen_mut().set_scrollback(0);
+                let tail = parser.screen().contents();
+                collected.extend(tail.lines().map(str::to_string));
+            }
+
+            // Trim trailing blank rows from the fixed terminal screen height
+            while collected
+                .last()
+                .map(|l| l.trim().is_empty())
+                .unwrap_or(false)
+            {
+                collected.pop();
+            }
+
+            let start = collected.len().saturating_sub(max_lines);
+            collected[start..].join("\n")
+        } else {
+            // Preserve ANSI colors from the raw replay buffer, returning last `max_lines`
+            let text = String::from_utf8_lossy(slice);
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(max_lines);
+            lines[start..].join("\n")
+        }
+    }
+}
+
+pub struct PtyManager {
+    panes: Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
+    events_tx: broadcast::Sender<RpcPushEvent>,
+    proxy: Arc<ProxyManager>,
+    next_id: AtomicU64,
+}
+
+impl PtyManager {
+    pub fn new(proxy: Arc<ProxyManager>, events_tx: broadcast::Sender<RpcPushEvent>) -> Self {
+        Self {
+            panes: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+            proxy,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn alloc_pane_id(&self, deployment_id: &str, service_id: &str, name: &str) -> String {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("{deployment_id}::{service_id}::{name}#{n}")
+    }
+
+    pub fn list_panes(&self) -> Vec<PaneInfo> {
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = Vec::with_capacity(map.len());
+        for pane in map.values() {
+            if let Ok(guard) = pane.lock() {
+                out.push(guard.info.clone());
+            }
+        }
+        out.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+        out
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.panes.lock().expect("panes map lock").len()
+    }
+
+    /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
+    /// and registers its built-in reverse-proxy route if configured.
+    pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
+        // Stop any existing panes for this (deployment_id, service_id) first so restarts are clean
+        let existing_ids: Vec<String> = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.values()
+                .filter_map(|p| {
+                    let g = p.lock().ok()?;
+                    if g.info.deployment_id == req.deployment_id && g.info.service_id == req.service_id {
+                        Some(g.info.pane_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for pid in existing_ids {
+            let _ = self.stop_and_remove_pane(&pid, false).await;
+        }
+
+        // Allocate dynamic port & ensure built-in reverse proxy is listening if service is routed
+        let mut svc_env = req.env.clone();
+        let mut allocated_port: Option<u16> = None;
+        let mut registered_route: Option<RouteInfo> = None;
+
+        if let Some(ref route_spec) = req.route {
+            self.proxy
+                .ensure_listening(&runtree_protocol::EnsureProxyRequest {
+                    https: route_spec.https,
+                    port: route_spec.proxy_port,
+                    bind: route_spec.proxy_bind.clone(),
+                    tld: route_spec.proxy_tld.clone(),
+                    cert_path: route_spec.cert_path.clone(),
+                    key_path: route_spec.key_path.clone(),
+                })
+                .await?;
+
+            let target_port = match route_spec.app_port.or(route_spec.allocated_port) {
+                Some(fixed) => fixed,
+                None => self.proxy.allocate_port()?,
+            };
+            allocated_port = Some(target_port);
+
+            let port_var = route_spec.port_var.as_deref().unwrap_or("PORT");
+            let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
+            svc_env.insert(port_var.to_string(), target_port.to_string());
+            svc_env.insert(host_var.to_string(), "127.0.0.1".to_string());
+        }
+
+        let splits = if req.splits.is_empty() {
+            vec![
+                runtree_protocol::SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: req.cwd.clone(),
+                    command: Some(req.command.clone()),
+                    size_pct: Some(60),
+                },
+                runtree_protocol::SplitLaunchSpec {
+                    name: "shell".into(),
+                    kind: PaneKind::Shell,
+                    cwd: req.cwd.clone(),
+                    command: None,
+                    size_pct: Some(40),
+                },
+            ]
+        } else {
+            req.splits.clone()
+        };
+
+        let mut spawned_panes = Vec::new();
+        let mut runner_pane_id = String::new();
+        let mut runner_pid: Option<u32> = None;
+
+        let cols = req.cols.max(40);
+        let rows = req.rows.max(12);
+
+        for split in &splits {
+            let is_runner = split.kind == PaneKind::Runner;
+            let launch = if is_runner {
+                let raw_cmd = split.command.as_deref().unwrap_or(&req.command);
+                let inject = req.route.as_ref().map(|r| r.inject_flags).unwrap_or(false);
+                build_launch_command(
+                    raw_cmd,
+                    Some(std::path::Path::new(&split.cwd)),
+                    allocated_port,
+                    "127.0.0.1",
+                    inject,
+                )
+            } else if let Some(ref custom_cmd) = split.command {
+                build_launch_command(
+                    custom_cmd,
+                    Some(std::path::Path::new(&split.cwd)),
+                    None,
+                    "127.0.0.1",
+                    false,
+                )
+            } else {
+                LaunchCommand::Direct(vec![default_interactive_shell()])
+            };
+
+            let display_cmd = match &launch {
+                LaunchCommand::Direct(argv) => argv.join(" "),
+                LaunchCommand::Shell(s) => s.clone(),
+            };
+
+            let pane_info = self.spawn_pty_pane(
+                &req.deployment_id,
+                &req.repo_root,
+                &req.worktree_slug,
+                &req.worktree_path,
+                &req.env_name,
+                &req.service_id,
+                req.scope,
+                &split.name,
+                split.kind,
+                &split.cwd,
+                &display_cmd,
+                &launch,
+                req.caller_path.as_deref(),
+                &req.caller_env,
+                &svc_env,
+                req.stop_signal,
+                req.stop_timeout_ms,
+                if is_runner { req.restart } else { RestartPolicy::Never },
+                if is_runner { req.max_restarts } else { 0 },
+                if is_runner { req.allocated_ports.clone() } else { BTreeMap::new() },
+                cols,
+                rows,
+                split.size_pct,
+            )?;
+
+            if is_runner || runner_pane_id.is_empty() {
+                runner_pane_id = pane_info.pane_id.clone();
+                runner_pid = pane_info.pid;
+            }
+            spawned_panes.push(pane_info);
+        }
+
+        if let (Some(route_spec), Some(target_port)) = (&req.route, allocated_port) {
+            if route_spec.paths.is_empty() {
+                let route = RouteInfo {
+                    hostname: route_spec.hostname.clone(),
+                    path_prefix: None,
+                    url: route_spec.url.clone(),
+                    target_port,
+                    repo_root: req.repo_root.clone(),
+                    worktree_slug: req.worktree_slug.clone(),
+                    env_name: req.env_name.clone(),
+                    service_id: req.service_id.clone(),
+                    pane_id: Some(runner_pane_id.clone()),
+                    pid: runner_pid,
+                    https: route_spec.https,
+                    is_default_fallback: route_spec.is_default_fallback,
+                };
+                self.proxy.register_route(route.clone());
+                registered_route = Some(route);
+            } else {
+                for prefix in &route_spec.paths {
+                    let full_url = if prefix == "/" {
+                        route_spec.url.clone()
+                    } else {
+                        format!("{}{}", route_spec.url, prefix)
+                    };
+                    let route = RouteInfo {
+                        hostname: route_spec.hostname.clone(),
+                        path_prefix: Some(prefix.clone()),
+                        url: full_url,
+                        target_port,
+                        repo_root: req.repo_root.clone(),
+                        worktree_slug: req.worktree_slug.clone(),
+                        env_name: req.env_name.clone(),
+                        service_id: req.service_id.clone(),
+                        pane_id: Some(runner_pane_id.clone()),
+                        pid: runner_pid,
+                        https: route_spec.https,
+                        is_default_fallback: route_spec.is_default_fallback,
+                    };
+                    self.proxy.register_route(route.clone());
+                    if registered_route.is_none() {
+                        registered_route = Some(route);
+                    }
+                }
+            }
+            let _ = self.events_tx.send(RpcPushEvent::RoutesChanged);
+        }
+
+        Ok(StartServiceResponse {
+            panes: spawned_panes,
+            runner_pane_id,
+            allocated_port,
+            route: registered_route,
+        })
+    }
+
+    /// Spawns an additional dynamic split pane (typically an interactive `$SHELL`) inside an active service.
+    pub fn create_split(&self, req: CreateSplitRequest) -> RuntreeResult<PaneInfo> {
+        let (launch, kind) = if let Some(ref cmd) = req.command {
+            (
+                build_launch_command(
+                    cmd,
+                    Some(std::path::Path::new(&req.cwd)),
+                    None,
+                    "127.0.0.1",
+                    false,
+                ),
+                PaneKind::Custom,
+            )
+        } else {
+            (LaunchCommand::Direct(vec![default_interactive_shell()]), PaneKind::Shell)
+        };
+        let display_cmd = match &launch {
+            LaunchCommand::Direct(argv) => argv.join(" "),
+            LaunchCommand::Shell(s) => s.clone(),
+        };
+        self.spawn_pty_pane(
+            &req.deployment_id,
+            &req.repo_root,
+            &req.worktree_slug,
+            &req.worktree_path,
+            &req.env_name,
+            &req.service_id,
+            req.scope,
+            &req.name,
+            kind,
+            &req.cwd,
+            &display_cmd,
+            &launch,
+            req.caller_path.as_deref(),
+            &req.caller_env,
+            &req.env,
+            StopSignal::SIGTERM,
+            3_000,
+            RestartPolicy::Never,
+            0,
+            BTreeMap::new(),
+            req.cols.max(40),
+            req.rows.max(12),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pty_pane(
+        &self,
+        deployment_id: &str,
+        repo_root: &str,
+        worktree_slug: &str,
+        worktree_path: &str,
+        env_name: &str,
+        service_id: &str,
+        scope: runtree_protocol::ServiceScope,
+        name: &str,
+        kind: PaneKind,
+        cwd: &str,
+        display_cmd: &str,
+        launch: &LaunchCommand,
+        caller_path: Option<&str>,
+        caller_env: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
+        stop_signal: StopSignal,
+        stop_timeout_ms: u64,
+        restart_policy: RestartPolicy,
+        max_restarts: u32,
+        allocated_ports: BTreeMap<String, u16>,
+        cols: u16,
+        rows: u16,
+        size_pct: Option<u8>,
+    ) -> RuntreeResult<PaneInfo> {
+        let (master, writer, reader, child, child_pid) = spawn_child_pty(
+            launch,
+            cwd,
+            caller_path,
+            caller_env,
+            env,
+            cols,
+            rows,
+            service_id,
+            name,
+            display_cmd,
+        )?;
+
+        let pane_id = self.alloc_pane_id(deployment_id, service_id, name);
+        let info = PaneInfo {
+            pane_id: pane_id.clone(),
+            deployment_id: deployment_id.to_string(),
+            repo_root: repo_root.to_string(),
+            worktree_slug: worktree_slug.to_string(),
+            worktree_path: worktree_path.to_string(),
+            env_name: env_name.to_string(),
+            service_id: service_id.to_string(),
+            scope,
+            name: name.to_string(),
+            kind,
+            cwd: cwd.to_string(),
+            command: display_cmd.to_string(),
+            pid: child_pid,
+            running: true,
+            exit_code: None,
+            cols,
+            rows,
+            size_pct,
+            allocated_ports,
+        };
+
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let max_replay_bytes = if kind == PaneKind::Shell {
+            MAX_SHELL_REPLAY_BYTES
+        } else {
+            MAX_REPLAY_BYTES
+        };
+        let managed = Arc::new(Mutex::new(ManagedPane {
+            info: info.clone(),
+            master: Some(master),
+            writer: Some(writer),
+            replay_ring: VecDeque::with_capacity(16 * 1024),
+            max_replay_bytes,
+            seq: 0,
+            stop_signal,
+            stop_timeout_ms,
+            stop_requested: Arc::clone(&stop_requested),
+        }));
+
+        {
+            let mut map = self.panes.lock().expect("panes map lock");
+            map.insert(pane_id.clone(), Arc::clone(&managed));
+        }
+
+        let _ = self.events_tx.send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
+
+        spawn_reader_thread(
+            reader,
+            Arc::clone(&managed),
+            self.events_tx.clone(),
+            pane_id.clone(),
+        );
+
+        // Background child waiter thread -> exponential-backoff auto-restart OR instant fail-fast exit + route teardown
+        let waiter_pane = Arc::clone(&managed);
+        let waiter_tx = self.events_tx.clone();
+        let waiter_proxy = Arc::clone(&self.proxy);
+        let waiter_pane_id = pane_id.clone();
+        let restart_launch = launch.clone();
+        let restart_cwd = cwd.to_string();
+        let restart_caller_path = caller_path.map(str::to_string);
+        let restart_caller_env = caller_env.clone();
+        let restart_env = env.clone();
+        let restart_svc = service_id.to_string();
+        let restart_name = name.to_string();
+        let restart_display = display_cmd.to_string();
+        std::thread::spawn(move || {
+            const STABLE_BOOT_WINDOW: Duration = Duration::from_secs(2);
+            let mut current_child = child;
+            let mut attempts: u32 = 0;
+            let mut has_stabilized = false;
+            loop {
+                let started_at = Instant::now();
+                let status = current_child.wait();
+                let uptime = started_at.elapsed();
+                if uptime >= STABLE_BOOT_WINDOW {
+                    has_stabilized = true;
+                }
+                let exit_code = match status {
+                    Ok(st) => Some(st.exit_code() as i32),
+                    Err(_) => Some(1),
+                };
+
+                let intentional = stop_requested.load(Ordering::SeqCst);
+                let mut should_restart = !intentional
+                    && kind == PaneKind::Runner
+                    && match restart_policy {
+                        RestartPolicy::Never => false,
+                        RestartPolicy::OnFailure => exit_code.unwrap_or(1) != 0,
+                        RestartPolicy::Always => true,
+                    };
+
+                // Fail-fast guard: never burn backoff retries on deterministic startup failures
+                // (exit 126/127, fatal module/command errors, or crashes within 2s of initial launch).
+                if should_restart {
+                    let check_fatal = !has_stabilized || matches!(exit_code, Some(126) | Some(127));
+                    if check_fatal {
+                        // Brief pause so the PTY reader thread flushes final error lines
+                        std::thread::sleep(Duration::from_millis(40));
+                        let tail = waiter_pane
+                            .lock()
+                            .map(|g| g.read_logs(25, true))
+                            .unwrap_or_default();
+                        let fatal_reason = if is_fatal_boot_failure(exit_code, &tail) {
+                            Some(format!(
+                                "\r\n\x1b[31m[runtree] fatal startup error detected (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
+                                exit_code.unwrap_or(1)
+                            ))
+                        } else if !has_stabilized {
+                            Some(format!(
+                                "\r\n\x1b[31m[runtree] process exited within 2s of initial launch (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
+                                exit_code.unwrap_or(1)
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(notice) = fatal_reason {
+                            if let Ok(mut g) = waiter_pane.lock() {
+                                let seq = g.push_output(notice.as_bytes());
+                                let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                                    pane_id: waiter_pane_id.clone(),
+                                    seq,
+                                    data_b64: B64.encode(notice.as_bytes()),
+                                });
+                            }
+                            should_restart = false;
+                        }
+                    }
+                }
+
+                if should_restart {
+                    if uptime >= Duration::from_secs(30) {
+                        attempts = 0;
+                    }
+                    if attempts < max_restarts {
+                        attempts += 1;
+                        let backoff_ms = (500u64 << (attempts - 1).min(4)).min(8_000);
+                        let notice = format!(
+                            "\r\n\x1b[33m[runtree] process exited (code {}); restarting in {}ms (attempt {}/{})...\x1b[0m\r\n",
+                            exit_code.unwrap_or(1),
+                            backoff_ms,
+                            attempts,
+                            max_restarts
+                        );
+                        if let Ok(mut g) = waiter_pane.lock() {
+                            let seq = g.push_output(notice.as_bytes());
+                            let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                                pane_id: waiter_pane_id.clone(),
+                                seq,
+                                data_b64: B64.encode(notice.as_bytes()),
+                            });
+                        }
+
+                        // Interruptible backoff sleep so `runtree stop` exits immediately
+                        let mut waited = 0u64;
+                        while waited < backoff_ms && !stop_requested.load(Ordering::SeqCst) {
+                            let slice = (backoff_ms - waited).min(50);
+                            std::thread::sleep(Duration::from_millis(slice));
+                            waited += slice;
+                        }
+
+                        if !stop_requested.load(Ordering::SeqCst) {
+                            // Terminate any surviving processes in the previous child's process group
+                            // and close the old PTY master/writer BEFORE launching a replacement, so
+                            // auto-restart never leaves duplicate watchers (`nest --watch`, `vite`).
+                            let (cur_cols, cur_rows, old_pid_opt) = waiter_pane
+                                .lock()
+                                .map(|mut g| {
+                                    g.master = None;
+                                    g.writer = None;
+                                    (g.info.cols, g.info.rows, g.info.pid)
+                                })
+                                .unwrap_or((cols, rows, None));
+                            if let Some(old_pid) = old_pid_opt {
+                                cleanup_process_group_sync(old_pid);
+                            }
+                            if let Ok((new_master, new_writer, new_reader, new_child, new_pid)) =
+                                spawn_child_pty(
+                                    &restart_launch,
+                                    &restart_cwd,
+                                    restart_caller_path.as_deref(),
+                                    &restart_caller_env,
+                                    &restart_env,
+                                    cur_cols,
+                                    cur_rows,
+                                    &restart_svc,
+                                    &restart_name,
+                                    &restart_display,
+                                )
+                            {
+                                if let Ok(mut g) = waiter_pane.lock() {
+                                    g.master = Some(new_master);
+                                    g.writer = Some(new_writer);
+                                    g.info.pid = new_pid;
+                                    g.info.running = true;
+                                    g.info.exit_code = None;
+                                }
+                                spawn_reader_thread(
+                                    new_reader,
+                                    Arc::clone(&waiter_pane),
+                                    waiter_tx.clone(),
+                                    waiter_pane_id.clone(),
+                                );
+                                let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
+                                    pane_id: waiter_pane_id.clone(),
+                                    running: true,
+                                    pid: new_pid,
+                                    exit_code: None,
+                                });
+                                current_child = new_child;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let pid_opt = if let Ok(mut g) = waiter_pane.lock() {
+                    g.info.running = false;
+                    g.info.exit_code = exit_code;
+                    g.info.pid
+                } else {
+                    None
+                };
+                if kind == PaneKind::Runner {
+                    waiter_proxy.remove_route_by_pane(&waiter_pane_id);
+                    let _ = waiter_tx.send(RpcPushEvent::RoutesChanged);
+                }
+                let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
+                    pane_id: waiter_pane_id,
+                    running: false,
+                    pid: pid_opt,
+                    exit_code,
+                });
+                break;
+            }
+        });
+
+        Ok(info)
+    }
+
+    pub async fn stop_service(&self, req: &StopServiceRequest) -> RuntreeResult<()> {
+        let target_ids: Vec<String> = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.values()
+                .filter_map(|p| {
+                    let g = p.lock().ok()?;
+                    if g.info.deployment_id == req.deployment_id
+                        && g.info.service_id == req.service_id
+                    {
+                        Some(g.info.pane_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        // Stop all panes for this service (`runner` + companion `shell` splits) concurrently
+        let mut join_set = tokio::task::JoinSet::new();
+        for pane_id in target_ids {
+            let panes = Arc::clone(&self.panes);
+            let proxy = Arc::clone(&self.proxy);
+            let events_tx = self.events_tx.clone();
+            let force = req.force;
+            join_set.spawn(async move {
+                stop_and_remove_pane_inner(&panes, &proxy, &events_tx, &pane_id, force).await
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Err(e)) = res {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stop_and_remove_pane(&self, pane_id: &str, force: bool) -> RuntreeResult<()> {
+        stop_and_remove_pane_inner(&self.panes, &self.proxy, &self.events_tx, pane_id, force).await
+    }
+
+    pub async fn stop_all_panes(&self) {
+        let all_ids: Vec<String> = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.keys().cloned().collect()
+        };
+        let mut join_set = tokio::task::JoinSet::new();
+        for id in all_ids {
+            let panes = Arc::clone(&self.panes);
+            let proxy = Arc::clone(&self.proxy);
+            let events_tx = self.events_tx.clone();
+            join_set.spawn(async move {
+                let _ = stop_and_remove_pane_inner(&panes, &proxy, &events_tx, &id, false).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    pub fn send_input(&self, pane_id: &str, data_b64: &str) -> RuntreeResult<()> {
+        let bytes = B64.decode(data_b64).map_err(|e| {
+            RuntreeError::new("INVALID_BASE64", format!("Invalid base64 input: {e}"), ExitCode::InvalidArgs)
+        })?;
+        let pane_arc = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.get(pane_id).cloned()
+        }
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "PANE_NOT_FOUND",
+                format!("Pane \"{pane_id}\" not found"),
+                ExitCode::NotFound,
+            )
+        })?;
+
+        let mut guard = pane_arc.lock().expect("pane lock");
+        let Some(writer) = guard.writer.as_mut() else {
+            return Err(RuntreeError::new(
+                "PTY_CLOSED",
+                format!("Pane \"{pane_id}\" PTY is already closed"),
+                ExitCode::GeneralError,
+            ));
+        };
+        writer.write_all(&bytes).map_err(|e| {
+            RuntreeError::new(
+                "PTY_WRITE_ERROR",
+                format!("Failed writing to pane \"{pane_id}\": {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+        let _ = writer.flush();
+        Ok(())
+    }
+
+    pub fn resize_pane(&self, pane_id: &str, cols: u16, rows: u16) -> RuntreeResult<()> {
+        let cols = cols.max(10);
+        let rows = rows.max(4);
+        let pane_arc = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.get(pane_id).cloned()
+        }
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "PANE_NOT_FOUND",
+                format!("Pane \"{pane_id}\" not found"),
+                ExitCode::NotFound,
+            )
+        })?;
+
+        let mut guard = pane_arc.lock().expect("pane lock");
+        if guard.info.cols == cols && guard.info.rows == rows {
+            return Ok(());
+        }
+        if let Some(ref master) = guard.master {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        guard.info.cols = cols;
+        guard.info.rows = rows;
+        Ok(())
+    }
+
+    pub fn read_logs(&self, pane_id: &str, lines: usize, strip_ansi: bool) -> RuntreeResult<String> {
+        let pane_arc = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.get(pane_id).cloned()
+        }
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "PANE_NOT_FOUND",
+                format!("Pane \"{pane_id}\" not found"),
+                ExitCode::NotFound,
+            )
+        })?;
+
+        let guard = pane_arc.lock().expect("pane lock");
+        Ok(guard.read_logs(lines, strip_ansi))
+    }
+
+    pub fn snapshot_pane(&self, pane_id: &str) -> RuntreeResult<PaneSnapshot> {
+        let pane_arc = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.get(pane_id).cloned()
+        }
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "PANE_NOT_FOUND",
+                format!("Pane \"{pane_id}\" not found"),
+                ExitCode::NotFound,
+            )
+        })?;
+
+        let guard = pane_arc.lock().expect("pane lock");
+        Ok(guard.snapshot())
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    match kill(Pid::from_raw(pid as i32), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+fn pgid_has_members(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    match killpg(Pid::from_raw(pgid as i32), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+fn signal_process_tree(root_pid: u32, tracked_pids: &BTreeSet<u32>, sig: Signal) {
+    let my_pid = std::process::id();
+    let my_pgid = getpgrp().as_raw().max(0) as u32;
+
+    if root_pid > 1 && root_pid != my_pid && root_pid != my_pgid {
+        let _ = killpg(Pid::from_raw(root_pid as i32), sig);
+    }
+
+    let mut distinct_pgids: BTreeSet<u32> = BTreeSet::new();
+    for &p in tracked_pids {
+        if p <= 1 || p == my_pid {
+            continue;
+        }
+        if let Ok(pg) = getpgid(Some(Pid::from_raw(p as i32))) {
+            let pg_u32 = pg.as_raw().max(0) as u32;
+            if pg_u32 > 1 && pg_u32 != my_pgid && pg_u32 != root_pid {
+                distinct_pgids.insert(pg_u32);
+            }
+        }
+        let _ = kill(Pid::from_raw(p as i32), sig);
+    }
+    for pg in distinct_pgids {
+        let _ = killpg(Pid::from_raw(pg as i32), sig);
+    }
+}
+
+fn cleanup_process_group_sync(old_pid: u32) {
+    let my_pid = std::process::id();
+    let my_pgid = getpgrp().as_raw().max(0) as u32;
+    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
+        return;
+    }
+    let pgid = Pid::from_raw(old_pid as i32);
+    if !pgid_has_members(old_pid) {
+        return;
+    }
+    let _ = killpg(pgid, Signal::SIGTERM);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline && pgid_has_members(old_pid) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if pgid_has_members(old_pid) {
+        let _ = killpg(pgid, Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn tree_still_alive(
+    pane_arc: &Arc<Mutex<ManagedPane>>,
+    root_pid: u32,
+    tracked_pids: &BTreeSet<u32>,
+) -> bool {
+    let root_running = pane_arc.lock().map(|g| g.info.running).unwrap_or(false);
+    if root_running {
+        return true;
+    }
+    if pgid_has_members(root_pid) {
+        return true;
+    }
+    tracked_pids
+        .iter()
+        .any(|&p| p != root_pid && pid_is_alive(p))
+}
+
+async fn stop_and_remove_pane_inner(
+    panes: &Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
+    proxy: &Arc<ProxyManager>,
+    events_tx: &broadcast::Sender<RpcPushEvent>,
+    pane_id: &str,
+    force: bool,
+) -> RuntreeResult<()> {
+    let pane_arc = {
+        let map = panes.lock().expect("panes map lock");
+        map.get(pane_id).cloned()
+    };
+    let Some(pane_arc) = pane_arc else {
+        return Ok(());
+    };
+
+    let (pid_opt, stop_signal, stop_timeout_ms, was_running, kind) = {
+        let g = pane_arc.lock().expect("pane lock");
+        // Prevent crash auto-restart loop from firing while stopping intentionally
+        g.stop_requested.store(true, Ordering::SeqCst);
+        (
+            g.info.pid,
+            g.stop_signal,
+            g.stop_timeout_ms,
+            g.info.running,
+            g.info.kind,
+        )
+    };
+
+    if kind == PaneKind::Runner {
+        proxy.remove_route_by_pane(pane_id);
+        let _ = events_tx.send(RpcPushEvent::RoutesChanged);
+    }
+
+    if let Some(pid) = pid_opt {
+        if pid > 1 && (was_running || pgid_has_members(pid)) {
+            // Snapshot full descendant PID tree BEFORE signaling so grandchildren that survive
+            // `pnpm` exiting (and get reparented to PID 1) or changed process groups are still reaped!
+            let my_pid = std::process::id();
+            let mut tracked: BTreeSet<u32> =
+                tokio::task::spawn_blocking(move || SystemProcessSnapshot::capture_descendants(&[pid]))
+                    .await
+                    .unwrap_or_default();
+            tracked.insert(pid);
+            tracked.remove(&my_pid);
+            tracked.remove(&0);
+            tracked.remove(&1);
+
+            if force {
+                signal_process_tree(pid, &tracked, Signal::SIGKILL);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                while tokio::time::Instant::now() < deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } else if kind == PaneKind::Shell {
+                // Interactive shells (`zsh`/`bash`) ignore SIGTERM and SIGINT by POSIX design.
+                // Sending SIGHUP terminates an idle debug shell in <5ms instead of burning a 3.4s timeout.
+                signal_process_tree(pid, &tracked, Signal::SIGHUP);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                while tokio::time::Instant::now() < deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if tree_still_alive(&pane_arc, pid, &tracked) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
+                        }
+                    }
+                    signal_process_tree(pid, &tracked, Signal::SIGKILL);
+                }
+            } else {
+                let first_sig = match stop_signal {
+                    StopSignal::SIGINT => Signal::SIGINT,
+                    StopSignal::SIGTERM => Signal::SIGTERM,
+                };
+                signal_process_tree(pid, &tracked, first_sig);
+
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_millis(stop_timeout_ms.min(15_000));
+                while tokio::time::Instant::now() < deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+
+                if tree_still_alive(&pane_arc, pid, &tracked) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
+                        }
+                    }
+                    signal_process_tree(pid, &tracked, Signal::SIGTERM);
+                    let term_deadline =
+                        tokio::time::Instant::now() + Duration::from_millis(400);
+                    while tokio::time::Instant::now() < term_deadline
+                        && tree_still_alive(&pane_arc, pid, &tracked)
+                    {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                }
+                if tree_still_alive(&pane_arc, pid, &tracked) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
+                        }
+                    }
+                    signal_process_tree(pid, &tracked, Signal::SIGKILL);
+                    let kill_deadline =
+                        tokio::time::Instant::now() + Duration::from_millis(200);
+                    while tokio::time::Instant::now() < kill_deadline
+                        && tree_still_alive(&pane_arc, pid, &tracked)
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicitly close PTY master/writer FDs so reader threads exit cleanly with zero leaked FDs/RAM
+    if let Ok(mut g) = pane_arc.lock() {
+        g.master = None;
+        g.writer = None;
+    }
+
+    {
+        let mut map = panes.lock().expect("panes map lock");
+        map.remove(pane_id);
+    }
+    let _ = events_tx.send(RpcPushEvent::PaneRemoved {
+        pane_id: pane_id.to_string(),
+    });
+    Ok(())
+}

@@ -1,0 +1,457 @@
+use chrono::Utc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use runtree_protocol::{
+    DaemonInfo, DeploymentStatus, PaneInfo, PaneKind, RepoContext, RepoStatusSnapshot,
+    ResolvedDeployment, ResolvedService, RouteInfo, RuntreeConfig, RuntreeResult, ServiceOrigin,
+    ServiceRuntimeStatus, ServiceScope, ServiceState, WorktreeStatusGroup,
+};
+
+use crate::process_probe::{
+    SystemProcessSnapshot, matches_process_pattern, parse_tcp_port, tcp_probe_sync,
+};
+use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
+use crate::state::{load_shared_state, shared_service_key};
+
+/// Captures the full multi-worktree, multi-environment status snapshot for a repository,
+/// combining live daemon PTY panes, in-memory reverse-proxy routes, OS listeners,
+/// shared service ref-counts, and Docker port fallback.
+pub fn build_repo_status_snapshot(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: &Path,
+    daemon_info: Option<&DaemonInfo>,
+    panes: &[PaneInfo],
+    routes: &[RouteInfo],
+) -> RuntreeResult<RepoStatusSnapshot> {
+    let default_env = get_default_env_name(config);
+    let available_envs: Vec<String> = config.environments.keys().cloned().collect();
+    let needs_sys_probe = panes.iter().any(|p| p.running)
+        || config.services.values().any(|s| {
+            s.detect.is_some()
+                || (s.scope == ServiceScope::Shared
+                    && s.ready.as_ref().and_then(|r| r.tcp.as_ref()).is_some())
+        });
+    let sys_snap = if needs_sys_probe {
+        SystemProcessSnapshot::capture()
+    } else {
+        SystemProcessSnapshot::default()
+    };
+    let shared_state = load_shared_state().unwrap_or_default();
+
+    // Collect all PIDs managed by runtree PTYs (and their descendants) so we never misclassify them as external.
+    let managed_root_pids: Vec<u32> = panes
+        .iter()
+        .filter(|p| p.running)
+        .filter_map(|p| p.pid)
+        .collect();
+    let managed_pid_tree = sys_snap.collect_descendants(&managed_root_pids);
+
+    // Index panes by (deployment_id, service_id)
+    let mut panes_by_svc: BTreeMap<(String, String), Vec<PaneInfo>> = BTreeMap::new();
+    for p in panes {
+        panes_by_svc
+            .entry((p.deployment_id.clone(), p.service_id.clone()))
+            .or_default()
+            .push(p.clone());
+    }
+
+    // Index routes by (repo_root, worktree_slug, env_name, service_id) so multiple services
+    // sharing the same hostname via `route.paths` resolve their own ports & URLs accurately.
+    let mut routes_by_svc: BTreeMap<(String, String, String, String), RouteInfo> = BTreeMap::new();
+    for r in routes {
+        routes_by_svc
+            .entry((
+                r.repo_root.clone(),
+                r.worktree_slug.clone(),
+                r.env_name.clone(),
+                r.service_id.clone(),
+            ))
+            .or_insert_with(|| r.clone());
+    }
+
+    let mut worktree_groups = Vec::new();
+    let mut active_deployment_count = 0usize;
+
+    for wt in &ctx.worktrees {
+        // Decide which environments to surface for this worktree: always default_env,
+        // plus any other env that currently has managed panes for this worktree.
+        let mut envs_to_check: BTreeSet<String> = BTreeSet::new();
+        envs_to_check.insert(default_env.clone());
+        for p in panes {
+            if p.repo_root == ctx.repo_root && p.worktree_slug == wt.slug && p.running {
+                envs_to_check.insert(p.env_name.clone());
+            }
+        }
+
+        let mut deployments = Vec::new();
+        for env_name in envs_to_check {
+            if !config.environments.contains_key(&env_name) {
+                continue;
+            }
+            let resolved = resolve_deployment(
+                config,
+                wt,
+                &env_name,
+                &ctx.repo_root,
+                &ResolveOptions::default(),
+            )?;
+            let dep_status = evaluate_deployment_status(
+                &resolved,
+                &panes_by_svc,
+                &routes_by_svc,
+                &sys_snap,
+                &managed_pid_tree,
+                &shared_state.shared_owners,
+            );
+            if dep_status.active {
+                active_deployment_count += 1;
+            }
+            deployments.push(dep_status);
+        }
+
+        let has_active = deployments.iter().any(|d| d.active);
+        worktree_groups.push(WorktreeStatusGroup {
+            worktree: wt.clone(),
+            deployments,
+            has_active_deployments: has_active,
+        });
+    }
+
+    let proxy_url = daemon_info.and_then(|d| {
+        if d.proxy_listening {
+            let port = d.proxy_port.unwrap_or(config.routing.effective_port());
+            let scheme = if d.proxy_https { "https" } else { "http" };
+            let bind = d.proxy_bind.as_deref().unwrap_or("127.0.0.1");
+            Some(format!("{scheme}://{bind}:{port}"))
+        } else {
+            None
+        }
+    });
+
+    Ok(RepoStatusSnapshot {
+        project: config.project.clone(),
+        repo_root: ctx.repo_root.clone(),
+        config_path: config_path.to_string_lossy().to_string(),
+        default_env,
+        available_envs,
+        daemon_running: daemon_info.is_some(),
+        daemon_pid: daemon_info.map(|d| d.pid),
+        proxy_listening: daemon_info.map(|d| d.proxy_listening).unwrap_or(false),
+        proxy_url,
+        worktrees: worktree_groups,
+        active_deployment_count,
+        shared_owners: shared_state.shared_owners,
+        checked_at: Utc::now().to_rfc3339(),
+    })
+}
+
+pub fn evaluate_deployment_status(
+    resolved: &ResolvedDeployment,
+    panes_by_svc: &BTreeMap<(String, String), Vec<PaneInfo>>,
+    routes_by_svc: &BTreeMap<(String, String, String, String), RouteInfo>,
+    sys_snap: &SystemProcessSnapshot,
+    managed_pid_tree: &BTreeSet<u32>,
+    shared_owners_map: &BTreeMap<String, Vec<String>>,
+) -> DeploymentStatus {
+    let mut svc_statuses = Vec::new();
+    let mut running_count = 0usize;
+
+    for svc in &resolved.services {
+        let effective_dep_id = match svc.scope {
+            ServiceScope::Shared => resolved.shared_deployment_id.clone(),
+            ServiceScope::Worktree => resolved.deployment_id.clone(),
+        };
+        let status = evaluate_service_status(
+            resolved,
+            svc,
+            &effective_dep_id,
+            panes_by_svc,
+            routes_by_svc,
+            sys_snap,
+            managed_pid_tree,
+            shared_owners_map,
+        );
+        if matches!(status.state, ServiceState::Running | ServiceState::External) {
+            running_count += 1;
+        }
+        svc_statuses.push(status);
+    }
+
+    // A deployment counts as active if any worktree-scoped service is running/starting
+    // (or if all services are shared and at least one is managed by runtree for this owner).
+    let owner_tag = format!("{}@{}", resolved.worktree.slug, resolved.env_name);
+    let has_active_worktree_svc = svc_statuses.iter().any(|s| {
+        s.scope == ServiceScope::Worktree
+            && matches!(
+                s.state,
+                ServiceState::Running | ServiceState::Starting | ServiceState::External
+            )
+    });
+    let owns_active_shared = svc_statuses.iter().any(|s| {
+        s.scope == ServiceScope::Shared
+            && s.origin == ServiceOrigin::Runtree
+            && s.shared_owners
+                .as_ref()
+                .map(|owners| owners.iter().any(|o| o == &owner_tag))
+                .unwrap_or(false)
+    });
+    let active = has_active_worktree_svc || owns_active_shared;
+
+    DeploymentStatus {
+        worktree_slug: resolved.worktree.slug.clone(),
+        worktree_path: resolved.worktree.path.clone(),
+        branch: resolved.worktree.branch.clone(),
+        origin: resolved.worktree.origin,
+        is_main: resolved.worktree.is_main,
+        env_name: resolved.env_name.clone(),
+        active,
+        deployment_id: resolved.deployment_id.clone(),
+        running_count,
+        total_count: resolved.services.len(),
+        services: svc_statuses,
+        links: resolved.links.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_service_status(
+    resolved: &ResolvedDeployment,
+    svc: &ResolvedService,
+    effective_dep_id: &str,
+    panes_by_svc: &BTreeMap<(String, String), Vec<PaneInfo>>,
+    routes_by_svc: &BTreeMap<(String, String, String, String), RouteInfo>,
+    sys_snap: &SystemProcessSnapshot,
+    managed_pid_tree: &BTreeSet<u32>,
+    shared_owners_map: &BTreeMap<String, Vec<String>>,
+) -> ServiceRuntimeStatus {
+    let svc_panes = panes_by_svc
+        .get(&(effective_dep_id.to_string(), svc.id.clone()))
+        .cloned()
+        .unwrap_or_default();
+
+    let runner_pane = svc_panes
+        .iter()
+        .find(|p| p.kind == PaneKind::Runner)
+        .or_else(|| svc_panes.first());
+
+    let route_info = routes_by_svc.get(&(
+        resolved.repo_root.clone(),
+        resolved.worktree.slug.clone(),
+        resolved.env_name.clone(),
+        svc.id.clone(),
+    ));
+
+    let shared_owners = if svc.scope == ServiceScope::Shared {
+        let key = shared_service_key(&resolved.repo_root, &resolved.env_name, &svc.id);
+        shared_owners_map.get(&key).cloned()
+    } else {
+        None
+    };
+
+    // Signal 1: Managed by runtree-daemon PTY
+    if let Some(rp) = runner_pane {
+        if rp.running {
+            let mut port = route_info
+                .map(|r| r.target_port)
+                .or_else(|| rp.allocated_ports.values().next().copied());
+            if port.is_none() {
+                if let Some(pid) = rp.pid {
+                    port = sys_snap.find_listening_port_for_tree(pid);
+                }
+            }
+            // Docker Desktop / hypervisor fallback for managed services (e.g. `docker run -p 5432:5432`)
+            if port.is_none() {
+                let candidate_port = svc
+                    .detect
+                    .as_ref()
+                    .and_then(|d| d.port)
+                    .or_else(|| {
+                        svc.ready
+                            .as_ref()
+                            .and_then(|r| r.tcp.as_deref())
+                            .and_then(parse_tcp_port)
+                    });
+                if let Some(p) = candidate_port {
+                    let listening_on_host = sys_snap.listeners.iter().any(|l| l.port == p)
+                        || tcp_probe_sync(&format!("127.0.0.1:{p}"), 120);
+                    if listening_on_host {
+                        port = Some(p);
+                    }
+                }
+            }
+
+            return ServiceRuntimeStatus {
+                id: svc.id.clone(),
+                scope: svc.scope,
+                layout: svc.layout,
+                state: ServiceState::Running,
+                origin: ServiceOrigin::Runtree,
+                pid: rp.pid,
+                port,
+                url: route_info
+                    .map(|r| r.url.clone())
+                    .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
+                hostname: route_info
+                    .map(|r| r.hostname.clone())
+                    .or_else(|| svc.route.as_ref().map(|r| r.hostname.clone())),
+                deployment_id: effective_dep_id.to_string(),
+                panes: svc_panes,
+                external_command: None,
+                shared_owners,
+                links: svc.links.clone(),
+            };
+        }
+    }
+
+    // Signal 2 & 3: Detect externally started process (never matches our own managed PID tree)
+    if let Some((ext_pid, ext_port, ext_cmd)) =
+        detect_external_service(svc, sys_snap, managed_pid_tree)
+    {
+        return ServiceRuntimeStatus {
+            id: svc.id.clone(),
+            scope: svc.scope,
+            layout: svc.layout,
+            state: ServiceState::External,
+            origin: ServiceOrigin::External,
+            pid: ext_pid,
+            port: ext_port,
+            url: svc.route.as_ref().map(|r| r.url.clone()),
+            hostname: svc.route.as_ref().map(|r| r.hostname.clone()),
+            deployment_id: effective_dep_id.to_string(),
+            panes: svc_panes,
+            external_command: ext_cmd,
+            shared_owners,
+            links: svc.links.clone(),
+        };
+    }
+
+    // Stopped
+    ServiceRuntimeStatus {
+        id: svc.id.clone(),
+        scope: svc.scope,
+        layout: svc.layout,
+        state: ServiceState::Stopped,
+        origin: ServiceOrigin::None,
+        pid: None,
+        port: None,
+        url: svc.route.as_ref().map(|r| r.url.clone()),
+        hostname: svc.route.as_ref().map(|r| r.hostname.clone()),
+        deployment_id: effective_dep_id.to_string(),
+        panes: svc_panes,
+        external_command: None,
+        shared_owners,
+        links: svc.links.clone(),
+    }
+}
+
+fn is_container_hypervisor(cmd: &str, process_name: &str) -> bool {
+    let c = cmd.to_ascii_lowercase();
+    let p = process_name.to_ascii_lowercase();
+    [
+        "com.docker.backend",
+        "docker-proxy",
+        "orbstack",
+        "colima",
+        "limactl",
+        "vpnkit",
+        "gvproxy",
+        "podman",
+    ]
+    .iter()
+    .any(|needle| c.contains(needle) || p.contains(needle))
+}
+
+pub fn detect_external_service(
+    svc: &ResolvedService,
+    sys_snap: &SystemProcessSnapshot,
+    managed_pid_tree: &BTreeSet<u32>,
+) -> Option<(Option<u32>, Option<u16>, Option<String>)> {
+    let detect_port = svc
+        .detect
+        .as_ref()
+        .and_then(|d| d.port)
+        .or_else(|| {
+            if svc.scope == ServiceScope::Shared {
+                svc.ready
+                    .as_ref()
+                    .and_then(|r| r.tcp.as_deref())
+                    .and_then(parse_tcp_port)
+            } else {
+                None
+            }
+        });
+    let detect_proc = svc.detect.as_ref().and_then(|d| d.process.as_deref());
+    let match_cwd = svc
+        .detect
+        .as_ref()
+        .map(|d| d.match_cwd)
+        .unwrap_or(svc.scope == ServiceScope::Worktree);
+
+    // When a fixed listening port is configured (or inferred from `ready.tcp` on a shared service),
+    // `detect.process` acts strictly as a filter on the listener of that port — NEVER as an
+    // independent no-port fallback (which previously could false-match daemons like `com.docker.vmnetd`).
+    if let Some(port) = detect_port {
+        for listener in &sys_snap.listeners {
+            if listener.port != port || managed_pid_tree.contains(&listener.pid) {
+                continue;
+            }
+            let proc_info = sys_snap.processes.get(&listener.pid);
+            let cmd = proc_info
+                .map(|p| p.command.clone())
+                .unwrap_or_else(|| listener.process_name.clone());
+
+            let hypervisor = is_container_hypervisor(&cmd, &listener.process_name);
+
+            if let Some(pat) = detect_proc {
+                if !hypervisor && !matches_process_pattern(&cmd, pat) {
+                    continue;
+                }
+            }
+            if match_cwd && svc.scope == ServiceScope::Worktree {
+                let cwd_ok = proc_info
+                    .and_then(|p| p.cwd.as_deref())
+                    .map(|c| c == svc.cwd || c.starts_with(&format!("{}/", svc.cwd)))
+                    .unwrap_or(false);
+                if !cwd_ok {
+                    continue;
+                }
+            }
+            return Some((Some(listener.pid), Some(port), Some(cmd)));
+        }
+
+        // Fallback TCP check for shared services behind hypervisor/container NAT
+        if svc.scope == ServiceScope::Shared && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120) {
+            return Some((None, Some(port), Some(format!("external listener :{port}"))));
+        }
+        return None;
+    }
+
+    // Process-only detection (e.g. background queue workers without a listening TCP port):
+    // match by `detect.process` (+ `matchCwd`).
+    if let Some(pat) = detect_proc {
+        for proc_info in sys_snap.processes.values() {
+            if managed_pid_tree.contains(&proc_info.pid) {
+                continue;
+            }
+            if !matches_process_pattern(&proc_info.command, pat) {
+                continue;
+            }
+            if match_cwd {
+                let cwd_ok = proc_info
+                    .cwd
+                    .as_deref()
+                    .map(|c| c == svc.cwd || c.starts_with(&format!("{}/", svc.cwd)))
+                    .unwrap_or(false);
+                if !cwd_ok {
+                    continue;
+                }
+            }
+            let port = sys_snap.find_listening_port_for_tree(proc_info.pid);
+            return Some((Some(proc_info.pid), port, Some(proc_info.command.clone())));
+        }
+    }
+
+    None
+}

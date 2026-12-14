@@ -1,0 +1,149 @@
+pub mod config;
+pub mod exit_code;
+pub mod redact;
+pub mod rpc;
+pub mod status;
+
+pub use config::*;
+pub use exit_code::*;
+pub use redact::*;
+pub use rpc::*;
+pub use status::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parses_durations_accurately() {
+        assert_eq!(parse_duration_ms("250ms").unwrap(), 250);
+        assert_eq!(parse_duration_ms("20s").unwrap(), 20_000);
+        assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
+        assert!(parse_duration_ms("5h").is_err());
+        assert!(parse_duration_ms("abc").is_err());
+    }
+
+    #[test]
+    fn validates_env_keys_and_identifiers() {
+        assert!(is_valid_env_key("DATABASE_URL"));
+        assert!(is_valid_env_key("_PRIVATE"));
+        assert!(!is_valid_env_key("1BAD"));
+        assert!(!is_valid_env_key("FOO;rm -rf /"));
+        assert!(is_valid_identifier("api-v2.local"));
+        assert!(!is_valid_identifier("../escape"));
+    }
+
+    #[test]
+    fn redacts_secrets_in_env_and_text() {
+        let mut env = BTreeMap::new();
+        env.insert("APP_SECRET".to_string(), "super-secret".to_string());
+        env.insert("AWS_S3_ACCESS_KEY_ID".to_string(), "".to_string());
+        env.insert("JWT_TOKEN_EXPIRES_IN".to_string(), "30d".to_string());
+        env.insert("AUTH_CALLBACK_URL".to_string(), "http://app.localhost:1356/cb".to_string());
+        env.insert(
+            "AUTH_URL".to_string(),
+            "https://user:s3cr3t@auth.example.com".to_string(),
+        );
+        env.insert(
+            "DATABASE_URL".to_string(),
+            "postgres://admin:p4ssw0rd@127.0.0.1:5432/app".to_string(),
+        );
+        env.insert("PORT".to_string(), "3000".to_string());
+
+        let redacted = redact_env_map(&env, false);
+        assert_eq!(redacted.get("APP_SECRET").unwrap(), REDACTED);
+        assert_eq!(redacted.get("AWS_S3_ACCESS_KEY_ID").unwrap(), "");
+        assert_eq!(redacted.get("JWT_TOKEN_EXPIRES_IN").unwrap(), "30d");
+        assert_eq!(
+            redacted.get("AUTH_CALLBACK_URL").unwrap(),
+            "http://app.localhost:1356/cb"
+        );
+        assert_eq!(
+            redacted.get("AUTH_URL").unwrap(),
+            "https://user:***REDACTED***@auth.example.com"
+        );
+        assert_eq!(
+            redacted.get("DATABASE_URL").unwrap(),
+            "postgres://admin:***REDACTED***@127.0.0.1:5432/app"
+        );
+        assert_eq!(redacted.get("PORT").unwrap(), "3000");
+
+        let revealed = redact_env_map(&env, true);
+        assert_eq!(revealed.get("APP_SECRET").unwrap(), "super-secret");
+
+        let scrubbed = scrub_text("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload");
+        assert!(!scrubbed.contains("eyJhbGci"));
+        assert!(scrubbed.contains(REDACTED));
+
+        assert!(is_secret_key("SLACK_WEBHOOK_URL"));
+        assert!(is_secret_key("DISCORD_WEBHOOK_URL"));
+        // Split synthetic prefixes via `concat!` so static secret scanners do not false-positive on test fixtures.
+        let fake_input = concat!(
+            "pat=",
+            "github",
+            "_pat",
+            "_11FAKE00000000000000000000 ",
+            "stripe=",
+            "sk_",
+            "live",
+            "_00000000000000000000 ",
+            "gcp=",
+            "AI",
+            "za",
+            "00000000000000000000000000000000000 ",
+            "hook=https://",
+            "hooks.",
+            "slack.com/services/",
+            "T000/B000/FAKE0000",
+        );
+        let token_line = scrub_text(fake_input);
+        assert!(!token_line.contains("11FAKE"));
+        assert!(!token_line.contains("0000000000000000"));
+        assert!(!token_line.contains("FAKE0000"));
+    }
+
+    #[test]
+    fn validates_routing_port_project_slug_and_task_depends_on() {
+        let bad_port: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "routing": { "port": 0 },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_port.validate().is_err());
+
+        let bad_project: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "../escape",
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_project.validate().is_err());
+
+        let bad_task_dep: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": { "web": { "command": "echo hi" } },
+            "tasks": { "seed": { "command": "echo seed", "dependsOn": ["missing_db"] } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_task_dep.validate().is_err());
+    }
+
+    #[test]
+    fn generates_json_schema() {
+        let schema = build_runtree_json_schema();
+        let text = serde_json::to_string(&schema).unwrap();
+        assert!(text.contains("RuntreeConfig"));
+        assert!(text.contains("routing"));
+        assert!(text.contains("environments"));
+        assert!(text.contains("query"));
+        assert!(text.contains("pg_isready"));
+        assert!(text.contains("worktree.slug"));
+    }
+}

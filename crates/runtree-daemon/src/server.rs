@@ -1,0 +1,865 @@
+use chrono::Utc;
+use nix::fcntl::{Flock, FlockArg};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, broadcast, watch};
+
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 30;
+const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ALLOCATE_PORTS_COUNT: usize = 128;
+
+use runtree_core::config::load_config;
+use runtree_core::paths::{daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir};
+use runtree_core::state::{release_all_shared_owners_for_worktree, release_worktree_slot};
+use runtree_core::worktree_state::remove_worktree_state;
+use runtree_protocol::{
+    DaemonInfo, ExitCode, RpcMethod, RpcPushEvent, RpcRequest, RpcResponse, RpcResultData,
+    RuntreeError, RuntreeResult, ServerFrame, ServiceScope,
+};
+
+use crate::proxy::ProxyManager;
+use crate::pty_manager::PtyManager;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonMetaFile {
+    pub pid: u32,
+    pub version: String,
+    pub socket_path: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct LockEntry {
+    conn_id: u64,
+    op: String,
+    acquired_at: Instant,
+}
+
+/// Connection-scoped per-deployment operation lock manager inside `runtree-daemon`.
+/// Locks are automatically released when the holding client disconnects (EOF/crash),
+/// preventing stale lockfiles while eliminating `stop`/`start` race conditions.
+#[derive(Default)]
+pub struct OpLockManager {
+    locks: Mutex<HashMap<String, LockEntry>>,
+    notify: Notify,
+}
+
+impl OpLockManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn acquire(
+        &self,
+        conn_id: u64,
+        key: &str,
+        op: &str,
+        wait_ms: u64,
+    ) -> RuntreeResult<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let blocker = {
+                let mut guard = self.locks.lock().expect("op locks mutex");
+                match guard.get(key) {
+                    None => {
+                        guard.insert(
+                            key.to_string(),
+                            LockEntry {
+                                conn_id,
+                                op: op.to_string(),
+                                acquired_at: Instant::now(),
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Some(existing) if existing.conn_id == conn_id => {
+                        // Reentrant on the same connection
+                        return Ok(());
+                    }
+                    Some(existing) => (
+                        existing.op.clone(),
+                        existing.acquired_at.elapsed().as_millis() as u64,
+                    ),
+                }
+            };
+
+            let (holding_op, elapsed_ms) = blocker;
+            let now = tokio::time::Instant::now();
+            if wait_ms == 0 || now >= deadline {
+                let hint = if op == "stop" {
+                    "Wait for the in-flight operation to finish, or pass `--force` to stop immediately."
+                } else {
+                    "Wait for the in-flight operation to finish and re-run."
+                };
+                return Err(RuntreeError::new(
+                    "DEPLOYMENT_BUSY",
+                    format!(
+                        "Another `{holding_op}` operation is already in progress for \"{key}\" ({elapsed_ms}ms elapsed)"
+                    ),
+                    ExitCode::Conflict,
+                )
+                .with_detail("key", serde_json::json!(key))
+                .with_detail("holdingOp", serde_json::json!(holding_op))
+                .with_detail("elapsedMs", serde_json::json!(elapsed_ms))
+                .with_hint(hint));
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    pub fn release(&self, conn_id: u64, key: &str) {
+        let mut removed = false;
+        {
+            let mut guard = self.locks.lock().expect("op locks mutex");
+            if guard.get(key).map(|e| e.conn_id == conn_id).unwrap_or(false) {
+                guard.remove(key);
+                removed = true;
+            }
+        }
+        if removed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn release_all_for_conn(&self, conn_id: u64) {
+        let removed = {
+            let mut guard = self.locks.lock().expect("op locks mutex");
+            let before = guard.len();
+            guard.retain(|_, v| v.conn_id != conn_id);
+            guard.len() != before
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.locks
+            .lock()
+            .map(|guard| guard.is_empty())
+            .unwrap_or(true)
+    }
+}
+
+struct DaemonCtx {
+    version: String,
+    socket_path: PathBuf,
+    started_at: String,
+    proxy: Arc<ProxyManager>,
+    pty: Arc<PtyManager>,
+    locks: Arc<OpLockManager>,
+    events_tx: broadcast::Sender<RpcPushEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    teardown_done_rx: watch::Receiver<bool>,
+    active_connections: AtomicUsize,
+    last_activity: Mutex<Instant>,
+}
+
+impl DaemonCtx {
+    fn touch_activity(&self) {
+        if let Ok(mut g) = self.last_activity.lock() {
+            *g = Instant::now();
+        }
+    }
+}
+
+struct ActiveConnGuard {
+    ctx: Arc<DaemonCtx>,
+    conn_id: u64,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.ctx.locks.release_all_for_conn(self.conn_id);
+        self.ctx.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.ctx.touch_activity();
+    }
+}
+
+fn configured_idle_timeout() -> Duration {
+    match std::env::var("RUNTREE_DAEMON_IDLE_TIMEOUT_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        },
+        Err(_) => Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+    }
+}
+
+fn configured_watchdog_interval(idle_timeout: Duration) -> Duration {
+    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_WATCHDOG_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.clamp(100, 30_000));
+        }
+    }
+    if !idle_timeout.is_zero() && idle_timeout <= Duration::from_secs(5) {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+fn configured_reconcile_interval() -> Duration {
+    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_RECONCILE_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.clamp(100, 600_000));
+        }
+    }
+    Duration::from_secs(DEFAULT_RECONCILE_INTERVAL_SECS)
+}
+
+/// Scans active managed panes and cleans up any worktree whose directory no longer exists on disk
+/// (e.g. deleted externally by a coding agent UI or `rm -rf`).
+///
+/// Stops orphaned panes & proxy routes, releases shared-service ref-counts (stopping `runtree`-owned
+/// shared services when their ref-count reaches `0`), and releases worktree slots & stamps unless
+/// `worktree.postRemove` hooks are configured (in which case the stamp is preserved for `runtree wt gc`).
+pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
+    let panes = pty.list_panes();
+    if panes.is_empty() {
+        return 0;
+    }
+
+    let mut vanished: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    for p in &panes {
+        if p.scope == ServiceScope::Shared || p.worktree_path.is_empty() {
+            continue;
+        }
+        if !Path::new(&p.worktree_path).is_dir() {
+            vanished
+                .entry((
+                    p.repo_root.clone(),
+                    p.worktree_slug.clone(),
+                    p.worktree_path.clone(),
+                ))
+                .or_default()
+                .push(p.pane_id.clone());
+        }
+    }
+
+    if vanished.is_empty() {
+        return 0;
+    }
+
+    let mut stopped_total = 0usize;
+    for ((repo_root, wt_slug, wt_path), pane_ids) in vanished {
+        for pid in pane_ids {
+            if pty.stop_and_remove_pane(&pid, false).await.is_ok() {
+                stopped_total += 1;
+            }
+        }
+
+        if let Ok(affected) = release_all_shared_owners_for_worktree(&repo_root, &wt_slug) {
+            for (env_name, service_id, remaining) in affected {
+                if remaining.is_empty() {
+                    let shared_panes: Vec<String> = pty
+                        .list_panes()
+                        .into_iter()
+                        .filter(|p| {
+                            p.repo_root == repo_root
+                                && p.scope == ServiceScope::Shared
+                                && p.env_name == env_name
+                                && p.service_id == service_id
+                        })
+                        .map(|p| p.pane_id)
+                        .collect();
+                    for spid in shared_panes {
+                        if pty.stop_and_remove_pane(&spid, false).await.is_ok() {
+                            stopped_total += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_post_remove = load_config(Path::new(&repo_root), Path::new(&repo_root), None)
+            .map(|l| !l.config.worktree.post_remove.is_empty())
+            .unwrap_or(false);
+        if !has_post_remove {
+            release_worktree_slot(&repo_root, &wt_slug);
+            remove_worktree_state(&wt_path);
+        }
+    }
+
+    stopped_total
+}
+
+/// Runs the persistent `runtree` background PTY & reverse-proxy daemon on `~/.runtree/daemon.sock`.
+pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
+    let home = runtree_home_dir()?;
+    ensure_secure_dir(&home)?;
+
+    let sock_path = daemon_socket_path()?;
+    if let Some(parent) = sock_path.parent() {
+        ensure_secure_dir(parent)?;
+    }
+
+    // Acquire a non-blocking exclusive flock before touching `daemon.sock` so concurrent
+    // `connect_or_spawn()` races never unlink a live daemon's socket and orphan it.
+    let lock_path = sock_path.with_extension("lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            RuntreeError::new(
+                "DAEMON_LOCK_FAILED",
+                format!("Failed opening daemon lockfile {}: {e}", lock_path.display()),
+                ExitCode::GeneralError,
+            )
+        })?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    let _daemon_flock = match Flock::lock(lock_file, FlockArg::LockExclusiveNonblock) {
+        Ok(guard) => guard,
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+            // Another daemon already owns this state directory; exit cleanly without disrupting it.
+            return Ok(());
+        }
+        Err((_, e)) => {
+            return Err(RuntreeError::new(
+                "DAEMON_LOCK_FAILED",
+                format!("Failed acquiring daemon lockfile {}: {e}", lock_path.display()),
+                ExitCode::GeneralError,
+            ));
+        }
+    };
+
+    // Remove stale socket file if present (safe now that we exclusively own `daemon.lock`)
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    let listener = UnixListener::bind(&sock_path).map_err(|e| {
+        RuntreeError::new(
+            "DAEMON_BIND_FAILED",
+            format!("Failed to bind daemon socket {}: {e}", sock_path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    let bound_sock_id: Option<(u64, u64)> = fs::metadata(&sock_path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+
+    let started_at = Utc::now().to_rfc3339();
+    let meta = DaemonMetaFile {
+        pid: std::process::id(),
+        version: version.clone(),
+        socket_path: sock_path.to_string_lossy().to_string(),
+        started_at: started_at.clone(),
+    };
+    let meta_path = daemon_meta_path()?;
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(&meta_path, json);
+        let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+    }
+
+    let (events_tx, _) = broadcast::channel::<RpcPushEvent>(2048);
+    let proxy = Arc::new(ProxyManager::new());
+    let pty = Arc::new(PtyManager::new(Arc::clone(&proxy), events_tx.clone()));
+    let locks = Arc::new(OpLockManager::new());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (teardown_done_tx, teardown_done_rx) = watch::channel(false);
+    let next_conn_id = Arc::new(AtomicU64::new(1));
+
+    let ctx = Arc::new(DaemonCtx {
+        version,
+        socket_path: sock_path.clone(),
+        started_at,
+        proxy,
+        pty,
+        locks,
+        events_tx,
+        shutdown_tx: shutdown_tx.clone(),
+        teardown_done_rx,
+        active_connections: AtomicUsize::new(0),
+        last_activity: Mutex::new(Instant::now()),
+    });
+
+    // Listen for SIGINT / SIGTERM to shut down cleanly
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        let _ = sig_tx.send(true);
+    });
+
+    let idle_timeout = configured_idle_timeout();
+    let watchdog_period = configured_watchdog_interval(idle_timeout);
+    let reconcile_period = configured_reconcile_interval();
+    let mut last_reconcile = Instant::now();
+    let reconcile_running = Arc::new(AtomicBool::new(false));
+    let mut watchdog_tick = tokio::time::interval(watchdog_period);
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate initial tick
+    watchdog_tick.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = watchdog_tick.tick() => {
+                // 1. Socket-inode liveness watchdog: if our socket file was unlinked or replaced
+                // (e.g. TempDir removed or state dir wiped), exit immediately instead of running forever.
+                if let Some(expected_id) = bound_sock_id {
+                    let still_ours = fs::metadata(&sock_path)
+                        .ok()
+                        .map(|m| (m.dev(), m.ino()) == expected_id)
+                        .unwrap_or(false);
+                    if !still_ours {
+                        break;
+                    }
+                }
+
+                // 2. Deleted-worktree reconciler (single-flight, non-blocking):
+                // automatically stops orphaned panes & routes when a harness deletes a worktree externally.
+                if ctx.pty.pane_count() > 0
+                    && last_reconcile.elapsed() >= reconcile_period
+                    && !reconcile_running.swap(true, Ordering::SeqCst)
+                {
+                    last_reconcile = Instant::now();
+                    let rec_ctx = Arc::clone(&ctx);
+                    let rec_flag = Arc::clone(&reconcile_running);
+                    tokio::spawn(async move {
+                        let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty).await;
+                        if cleaned > 0 {
+                            rec_ctx.touch_activity();
+                        }
+                        rec_flag.store(false, Ordering::SeqCst);
+                    });
+                }
+
+                // 3. Idle auto-shutdown: exit cleanly when completely idle for `idle_timeout`.
+                if !idle_timeout.is_zero()
+                    && ctx.pty.pane_count() == 0
+                    && ctx.proxy.list_routes().is_empty()
+                    && ctx.active_connections.load(Ordering::Relaxed) == 0
+                    && ctx.locks.is_empty()
+                {
+                    let idle_for = ctx
+                        .last_activity
+                        .lock()
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default();
+                    if idle_for >= idle_timeout {
+                        break;
+                    }
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let conn_ctx = Arc::clone(&ctx);
+                        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        conn_ctx.active_connections.fetch_add(1, Ordering::Relaxed);
+                        conn_ctx.touch_activity();
+                        tokio::spawn(async move {
+                            handle_connection(stream, conn_ctx, conn_id).await;
+                        });
+                    }
+                    Err(_) => {
+                        // Back off on transient accept errors (e.g. EMFILE) to prevent 100% CPU spin
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // Graceful teardown: stop all child PTYs, close reverse proxy, remove socket + meta
+    drop(listener);
+    ctx.pty.stop_all_panes().await;
+    ctx.proxy.shutdown().await;
+    let sock_still_ours = bound_sock_id
+        .map(|expected_id| {
+            fs::metadata(&sock_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()) == expected_id)
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if sock_still_ours {
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_file(&meta_path);
+    }
+    let _ = teardown_done_tx.send(true);
+
+    Ok(())
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line_buf.is_empty() {
+                return Ok(None);
+            }
+            let raw = std::mem::take(line_buf);
+            return String::from_utf8(raw)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if line_buf.len() + pos > max_bytes {
+                line_buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "RPC frame exceeds maximum size",
+                ));
+            }
+            line_buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            let raw = std::mem::take(line_buf);
+            return String::from_utf8(raw)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        if line_buf.len() + available.len() > max_bytes {
+            line_buf.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RPC frame exceeds maximum size",
+            ));
+        }
+        let n = available.len();
+        line_buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+}
+
+async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64) {
+    let _conn_guard = ActiveConnGuard {
+        ctx: Arc::clone(&ctx),
+        conn_id,
+    };
+    let (reader_half, mut writer_half) = stream.into_split();
+    let mut reader = BufReader::new(reader_half);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut event_rx: Option<broadcast::Receiver<RpcPushEvent>> = None;
+    let mut filter_panes: HashSet<String> = HashSet::new();
+    let mut include_lifecycle = false;
+    let mut status_only = false;
+    let mut subscribed = false;
+    let mut teardown_rx = ctx.teardown_done_rx.clone();
+
+    loop {
+        if subscribed {
+            let rx = event_rx.as_mut().expect("event_rx set when subscribed");
+            tokio::select! {
+                _ = teardown_rx.changed() => {
+                    if *teardown_rx.borrow() {
+                        break;
+                    }
+                }
+                line_res = read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES) => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            ctx.touch_activity();
+                            if !process_client_line(
+                                &line,
+                                &ctx,
+                                conn_id,
+                                &mut writer_half,
+                                &mut subscribed,
+                                &mut event_rx,
+                                &mut filter_panes,
+                                &mut include_lifecycle,
+                                &mut status_only,
+                            ).await {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(push) => {
+                            let should_send = match &push {
+                                RpcPushEvent::PaneOutput { pane_id, .. } => {
+                                    if status_only {
+                                        false
+                                    } else {
+                                        filter_panes.is_empty() || filter_panes.contains(pane_id)
+                                    }
+                                }
+                                RpcPushEvent::PaneStatus { pane_id, .. }
+                                | RpcPushEvent::PaneRemoved { pane_id } => {
+                                    include_lifecycle
+                                        || filter_panes.is_empty()
+                                        || filter_panes.contains(pane_id)
+                                }
+                                RpcPushEvent::PaneAdded(info) => {
+                                    include_lifecycle
+                                        || filter_panes.is_empty()
+                                        || filter_panes.contains(&info.pane_id)
+                                }
+                                RpcPushEvent::RoutesChanged => true,
+                            };
+                            if should_send {
+                                match tokio::time::timeout(
+                                    SUBSCRIBER_WRITE_TIMEOUT,
+                                    write_frame(&mut writer_half, &ServerFrame::Event(push)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = teardown_rx.changed() => {
+                    if *teardown_rx.borrow() {
+                        break;
+                    }
+                }
+                line_res = read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES) => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            ctx.touch_activity();
+                            if !process_client_line(
+                                &line,
+                                &ctx,
+                                conn_id,
+                                &mut writer_half,
+                                &mut subscribed,
+                                &mut event_rx,
+                                &mut filter_panes,
+                                &mut include_lifecycle,
+                                &mut status_only,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn write_frame(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    frame: &ServerFrame,
+) -> std::io::Result<()> {
+    let mut json = serde_json::to_string(frame).unwrap_or_default();
+    json.push('\n');
+    writer.write_all(json.as_bytes()).await?;
+    writer.flush().await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_client_line(
+    line: &str,
+    ctx: &Arc<DaemonCtx>,
+    conn_id: u64,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    subscribed: &mut bool,
+    event_rx: &mut Option<broadcast::Receiver<RpcPushEvent>>,
+    filter_panes: &mut HashSet<String>,
+    include_lifecycle: &mut bool,
+    status_only: &mut bool,
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let req: RpcRequest = match serde_json::from_str(trimmed) {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = RpcResponse {
+                id: 0,
+                ok: false,
+                result: None,
+                error: Some(RuntreeError::new(
+                    "RPC_PARSE_ERROR",
+                    format!("Malformed RPC request: {e}"),
+                    ExitCode::InvalidArgs,
+                )),
+            };
+            let _ = write_frame(writer, &ServerFrame::Response(resp)).await;
+            return true;
+        }
+    };
+
+    let req_id = req.id;
+    let outcome: RuntreeResult<RpcResultData> = match req.method {
+        RpcMethod::Ping => {
+            let (proxy_listening, proxy_https, proxy_port, proxy_bind) = ctx.proxy.status().await;
+            Ok(RpcResultData::Pong(DaemonInfo {
+                pid: std::process::id(),
+                version: ctx.version.clone(),
+                socket_path: ctx.socket_path.to_string_lossy().to_string(),
+                started_at: ctx.started_at.clone(),
+                pane_count: ctx.pty.pane_count(),
+                route_count: ctx.proxy.list_routes().len(),
+                proxy_listening,
+                proxy_https,
+                proxy_port,
+                proxy_bind,
+            }))
+        }
+        RpcMethod::ListPanes => Ok(RpcResultData::Panes(ctx.pty.list_panes())),
+        RpcMethod::ListRoutes => Ok(RpcResultData::Routes(ctx.proxy.list_routes())),
+        RpcMethod::AllocatePorts { count } => {
+            if count == 0 || count > MAX_ALLOCATE_PORTS_COUNT {
+                Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    format!(
+                        "AllocatePorts count must be between 1 and {MAX_ALLOCATE_PORTS_COUNT} (got {count})"
+                    ),
+                    ExitCode::InvalidArgs,
+                ))
+            } else {
+                ctx.proxy
+                    .reserve_ports(count)
+                    .map(RpcResultData::AllocatedPorts)
+            }
+        }
+        RpcMethod::EnsureProxy(p_req) => ctx
+            .proxy
+            .ensure_listening(&p_req)
+            .await
+            .map(|(listening, https, port)| RpcResultData::ProxyReady {
+                listening,
+                https,
+                port,
+            }),
+        RpcMethod::StartService(s_req) => ctx
+            .pty
+            .start_service(*s_req)
+            .await
+            .map(RpcResultData::Started),
+        RpcMethod::StopService(stop_req) => ctx
+            .pty
+            .stop_service(&stop_req)
+            .await
+            .map(|()| RpcResultData::Ok),
+        RpcMethod::CreateSplit(split_req) => ctx
+            .pty
+            .create_split(*split_req)
+            .map(RpcResultData::Pane),
+        RpcMethod::ClosePane { pane_id } => ctx
+            .pty
+            .stop_and_remove_pane(&pane_id, false)
+            .await
+            .map(|()| RpcResultData::Ok),
+        RpcMethod::SendInput { pane_id, data_b64 } => ctx
+            .pty
+            .send_input(&pane_id, &data_b64)
+            .map(|()| RpcResultData::Ok),
+        RpcMethod::ResizePane {
+            pane_id,
+            cols,
+            rows,
+        } => ctx
+            .pty
+            .resize_pane(&pane_id, cols, rows)
+            .map(|()| RpcResultData::Ok),
+        RpcMethod::ReadLogs {
+            pane_id,
+            lines,
+            strip_ansi,
+        } => ctx
+            .pty
+            .read_logs(&pane_id, lines, strip_ansi)
+            .map(|content| RpcResultData::Logs { pane_id, content }),
+        RpcMethod::SnapshotPane { pane_id } => ctx
+            .pty
+            .snapshot_pane(&pane_id)
+            .map(RpcResultData::Snapshot),
+        RpcMethod::Subscribe {
+            pane_ids,
+            include_lifecycle: inc_lc,
+            status_only: st_only,
+        } => {
+            *filter_panes = pane_ids.into_iter().collect();
+            *include_lifecycle = inc_lc;
+            *status_only = st_only;
+            if event_rx.is_none() {
+                *event_rx = Some(ctx.events_tx.subscribe());
+            }
+            *subscribed = true;
+            Ok(RpcResultData::Ok)
+        }
+        RpcMethod::AcquireOpLock { key, op, wait_ms } => ctx
+            .locks
+            .acquire(conn_id, &key, &op, wait_ms)
+            .await
+            .map(|()| RpcResultData::Ok),
+        RpcMethod::ReleaseOpLock { key } => {
+            ctx.locks.release(conn_id, &key);
+            Ok(RpcResultData::Ok)
+        }
+        RpcMethod::Shutdown => {
+            let _ = ctx.shutdown_tx.send(true);
+            Ok(RpcResultData::Ok)
+        }
+    };
+
+    let resp = match outcome {
+        Ok(data) => RpcResponse {
+            id: req_id,
+            ok: true,
+            result: Some(data),
+            error: None,
+        },
+        Err(err) => RpcResponse {
+            id: req_id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        },
+    };
+
+    write_frame(writer, &ServerFrame::Response(resp))
+        .await
+        .is_ok()
+}

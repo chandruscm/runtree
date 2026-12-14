@@ -1,0 +1,471 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::{RestartPolicy, ServiceScope, SplitLayout, StopSignal};
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentOrigin {
+    Main,
+    Antigravity,
+    Claude,
+    Codex,
+    Cursor,
+    Git,
+}
+
+impl AgentOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Git => "git",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub slug: String,
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+    pub origin: AgentOrigin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoContext {
+    pub repo_root: String,
+    pub repo_name: String,
+    pub current_worktree_path: String,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub current_worktree: WorktreeInfo,
+    #[serde(default = "default_true")]
+    pub is_git_repo: bool,
+    /// True when git worktree metadata (e.g. `<main>/.git/worktrees/<slug>`) could not be read
+    /// due to sandbox/permission restrictions and `runtree` recovered worktree identity from `.git`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_sandbox_restricted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceState {
+    Running,
+    Starting,
+    External,
+    Unhealthy,
+    Stopped,
+}
+
+impl ServiceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Starting => "starting",
+            Self::External => "external",
+            Self::Unhealthy => "unhealthy",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceOrigin {
+    Runtree,
+    External,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneKind {
+    Runner,
+    Shell,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneInfo {
+    pub pane_id: String,
+    pub deployment_id: String,
+    pub repo_root: String,
+    pub worktree_slug: String,
+    pub worktree_path: String,
+    pub env_name: String,
+    pub service_id: String,
+    pub scope: ServiceScope,
+    pub name: String,
+    pub kind: PaneKind,
+    pub cwd: String,
+    pub command: String,
+    pub pid: Option<u32>,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocated_ports: BTreeMap<String, u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteInfo {
+    pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    pub url: String,
+    pub target_port: u16,
+    pub repo_root: String,
+    pub worktree_slug: String,
+    pub env_name: String,
+    pub service_id: String,
+    pub pane_id: Option<String>,
+    pub pid: Option<u32>,
+    pub https: bool,
+    #[serde(default)]
+    pub is_default_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedLink {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSplit {
+    pub name: String,
+    pub run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub cwd: String,
+    pub relative_cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedRouteSpec {
+    pub route_name: String,
+    pub hostname: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub is_default_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_url: Option<String>,
+    pub inject_flags: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_port: Option<u16>,
+    pub https: bool,
+    pub proxy_port: u16,
+    #[serde(default = "default_true")]
+    pub link: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedReadyCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_send: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_expect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_not_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_env: Option<BTreeMap<String, String>>,
+    pub status: u16,
+    pub timeout_ms: u64,
+    pub interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedVerifyCheck {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_is_json: bool,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_not_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedDetectRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    pub match_cwd: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedService {
+    pub id: String,
+    pub dir: String,
+    pub cwd: String,
+    pub command: String,
+    pub scope: ServiceScope,
+    pub layout: SplitLayout,
+    pub splits: Vec<ResolvedSplit>,
+    pub depends_on: Vec<String>,
+    pub before_start: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_ready: Vec<String>,
+    pub route: Option<ResolvedRouteSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_ports: BTreeMap<String, Option<u16>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocated_ports: BTreeMap<String, u16>,
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub explicit_env_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    pub inherit_env: bool,
+    pub ready: Option<ResolvedReadyCheck>,
+    pub detect: Option<ResolvedDetectRule>,
+    pub links: Vec<ResolvedLink>,
+    pub stop_signal: StopSignal,
+    pub stop_timeout_ms: u64,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default)]
+    pub max_restarts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_env_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedTask {
+    pub id: String,
+    pub dir: String,
+    pub cwd: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_from: Option<String>,
+    pub depends_on: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedDeployment {
+    pub project: String,
+    pub repo_root: String,
+    pub worktree: WorktreeInfo,
+    pub env_name: String,
+    pub is_default_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_description: Option<String>,
+    pub env_color: String,
+    pub confirm: bool,
+    pub deployment_id: String,
+    pub shared_deployment_id: String,
+    pub services: Vec<ResolvedService>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify: Vec<ResolvedVerifyCheck>,
+    pub links: Vec<ResolvedLink>,
+    pub link_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtree_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_env_files: Vec<String>,
+    /// Missing `.env` files that have a sibling example/template file (e.g. `".env" -> ".env.example"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_env_templates: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required_env_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_ca_cert: Option<String>,
+    pub routing_enabled: bool,
+    pub routing_https: bool,
+    pub routing_port: u16,
+    pub routing_bind: String,
+    pub routing_tld: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_cloud_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRuntimeStatus {
+    pub id: String,
+    pub scope: ServiceScope,
+    pub layout: SplitLayout,
+    pub state: ServiceState,
+    pub origin: ServiceOrigin,
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub url: Option<String>,
+    pub hostname: Option<String>,
+    pub deployment_id: String,
+    pub panes: Vec<PaneInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_owners: Option<Vec<String>>,
+    pub links: Vec<ResolvedLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentStatus {
+    pub worktree_slug: String,
+    pub worktree_path: String,
+    pub branch: Option<String>,
+    pub origin: AgentOrigin,
+    pub is_main: bool,
+    pub env_name: String,
+    pub active: bool,
+    pub deployment_id: String,
+    pub running_count: usize,
+    pub total_count: usize,
+    pub services: Vec<ServiceRuntimeStatus>,
+    pub links: Vec<ResolvedLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeStatusGroup {
+    pub worktree: WorktreeInfo,
+    pub deployments: Vec<DeploymentStatus>,
+    pub has_active_deployments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub version: String,
+    pub socket_path: String,
+    pub started_at: String,
+    pub pane_count: usize,
+    pub route_count: usize,
+    pub proxy_listening: bool,
+    pub proxy_https: bool,
+    pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_bind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStatusSnapshot {
+    pub project: String,
+    pub repo_root: String,
+    pub config_path: String,
+    pub default_env: String,
+    pub available_envs: Vec<String>,
+    pub daemon_running: bool,
+    pub daemon_pid: Option<u32>,
+    pub proxy_listening: bool,
+    pub proxy_url: Option<String>,
+    pub worktrees: Vec<WorktreeStatusGroup>,
+    pub active_deployment_count: usize,
+    pub shared_owners: BTreeMap<String, Vec<String>>,
+    pub checked_at: String,
+}

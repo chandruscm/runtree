@@ -1,0 +1,12 @@
+/target
+/dist-release
+/dist-all
+**/*.rs.bk
+.DS_Store
+runtree.local.yaml
+runtree.local.yml
+runtree.local.json
+runtree.local.jsonc
+packaging/npm/*/bin/runtree
+packaging/npm/*/bin/runtree.exe
+*.tgz

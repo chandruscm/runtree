@@ -1,0 +1,262 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::config::{RestartPolicy, ServiceScope, StopSignal};
+use crate::exit_code::RuntreeError;
+use crate::status::{DaemonInfo, PaneInfo, PaneKind, RouteInfo};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitLaunchSpec {
+    pub name: String,
+    pub kind: PaneKind,
+    pub cwd: String,
+    /// When `None`, launches the user's interactive `$SHELL`.
+    pub command: Option<String>,
+    pub size_pct: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRegistrationSpec {
+    pub hostname: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub url: String,
+    pub https: bool,
+    pub proxy_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_tld: Option<String>,
+    #[serde(default)]
+    pub is_default_fallback: bool,
+    pub inject_flags: bool,
+    pub port_var: Option<String>,
+    pub host_var: Option<String>,
+    pub app_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_port: Option<u16>,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartServiceRequest {
+    pub deployment_id: String,
+    pub repo_root: String,
+    pub worktree_slug: String,
+    pub worktree_path: String,
+    pub env_name: String,
+    pub service_id: String,
+    pub scope: ServiceScope,
+    pub cwd: String,
+    pub command: String,
+    pub env: BTreeMap<String, String>,
+    /// Invoking client's `PATH` forwarded across the persistent daemon boundary (applied before `env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_path: Option<String>,
+    /// Additional invoking client env vars (`envPassthrough`, `--env-passthrough`, or `inheritEnv`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_env: BTreeMap<String, String>,
+    pub splits: Vec<SplitLaunchSpec>,
+    pub route: Option<RouteRegistrationSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allocated_ports: BTreeMap<String, u16>,
+    pub stop_signal: StopSignal,
+    pub stop_timeout_ms: u64,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default)]
+    pub max_restarts: u32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartServiceResponse {
+    pub panes: Vec<PaneInfo>,
+    pub runner_pane_id: String,
+    pub allocated_port: Option<u16>,
+    pub route: Option<RouteInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopServiceRequest {
+    pub deployment_id: String,
+    pub service_id: String,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSplitRequest {
+    pub deployment_id: String,
+    pub repo_root: String,
+    pub worktree_slug: String,
+    pub worktree_path: String,
+    pub env_name: String,
+    pub service_id: String,
+    pub scope: ServiceScope,
+    pub name: String,
+    pub cwd: String,
+    pub command: Option<String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_env: BTreeMap<String, String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneSnapshot {
+    pub pane: PaneInfo,
+    /// Raw replay bytes (base64 encoded) sufficient to reconstruct the terminal screen + scrollback.
+    pub replay_b64: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureProxyRequest {
+    pub https: bool,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tld: Option<String>,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "camelCase")]
+pub enum RpcMethod {
+    Ping,
+    ListPanes,
+    ListRoutes,
+    AllocatePorts {
+        count: usize,
+    },
+    EnsureProxy(EnsureProxyRequest),
+    StartService(Box<StartServiceRequest>),
+    StopService(StopServiceRequest),
+    CreateSplit(Box<CreateSplitRequest>),
+    ClosePane {
+        pane_id: String,
+    },
+    SendInput {
+        pane_id: String,
+        data_b64: String,
+    },
+    ResizePane {
+        pane_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    ReadLogs {
+        pane_id: String,
+        lines: usize,
+        strip_ansi: bool,
+    },
+    SnapshotPane {
+        pane_id: String,
+    },
+    Subscribe {
+        /// Empty means subscribe to all panes & deployment events.
+        pane_ids: Vec<String>,
+        /// When true, lifecycle events (`PaneAdded`, `PaneRemoved`, `PaneStatus`, `RoutesChanged`)
+        /// are always delivered even when `pane_ids` restricts `PaneOutput` to specific panes.
+        #[serde(default)]
+        include_lifecycle: bool,
+        /// When true, suppress `PaneOutput` streaming entirely and deliver only status/lifecycle events.
+        #[serde(default)]
+        status_only: bool,
+    },
+    AcquireOpLock {
+        key: String,
+        op: String,
+        wait_ms: u64,
+    },
+    ReleaseOpLock {
+        key: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub method: RpcMethod,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "camelCase")]
+pub enum RpcResultData {
+    Pong(DaemonInfo),
+    Panes(Vec<PaneInfo>),
+    Routes(Vec<RouteInfo>),
+    AllocatedPorts(Vec<u16>),
+    ProxyReady {
+        listening: bool,
+        https: bool,
+        port: u16,
+    },
+    Started(StartServiceResponse),
+    Pane(PaneInfo),
+    Logs {
+        pane_id: String,
+        content: String,
+    },
+    Snapshot(PaneSnapshot),
+    Ok,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcResponse {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<RpcResultData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RuntreeError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum RpcPushEvent {
+    PaneOutput {
+        pane_id: String,
+        seq: u64,
+        data_b64: String,
+    },
+    PaneStatus {
+        pane_id: String,
+        running: bool,
+        pid: Option<u32>,
+        exit_code: Option<i32>,
+    },
+    PaneAdded(Box<PaneInfo>),
+    PaneRemoved {
+        pane_id: String,
+    },
+    RoutesChanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ServerFrame {
+    Response(RpcResponse),
+    Event(RpcPushEvent),
+}

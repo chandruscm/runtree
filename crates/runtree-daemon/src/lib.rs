@@ -1,0 +1,1799 @@
+pub mod client;
+pub mod orchestrator;
+pub mod port_allocator;
+pub mod probes;
+pub mod proxy;
+pub mod pty_manager;
+pub mod server;
+pub mod tls;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use http::StatusCode;
+    use runtree_protocol::{
+        EnsureProxyRequest, PaneKind, RestartPolicy, RouteInfo, ServiceScope, SplitLaunchSpec,
+        StartServiceRequest, StopSignal,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::broadcast;
+
+    async fn spawn_echo_http_server(body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if req_str.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let mut frame = [0u8; 256];
+                        if let Ok(rn) = stream.read(&mut frame).await {
+                            if rn > 0 {
+                                let _ = stream.write_all(&frame[..rn]).await;
+                            }
+                        }
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn ephemeral_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[tokio::test]
+    async fn builtin_proxy_routes_http_websockets_and_detects_loops() {
+        let upstream_a = spawn_echo_http_server("hello-main").await;
+        let upstream_b = spawn_echo_http_server("hello-feat").await;
+
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: None,
+                tld: None,
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "app.localhost".into(),
+            path_prefix: None,
+            url: format!("http://app.localhost:{proxy_port}"),
+            target_port: upstream_a,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        });
+        proxy.register_route(RouteInfo {
+            hostname: "feat.app.localhost".into(),
+            path_prefix: None,
+            url: format!("http://feat.app.localhost:{proxy_port}"),
+            target_port: upstream_b,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "feat".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: false,
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Route A
+        let r1 = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("app.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.text().await.unwrap(), "hello-main");
+
+        // Route B
+        let r2 = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("feat.app.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.text().await.unwrap(), "hello-feat");
+
+        // Loop detection (508)
+        let r_loop = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", "app.localhost")
+            .header("x-runtree-hops", "5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_loop.status(), StatusCode::LOOP_DETECTED);
+        let loop_text = r_loop.text().await.unwrap();
+        assert!(loop_text.contains("changeOrigin: true"));
+
+        // Unknown host (404 listing active routes)
+        let r_404 = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", "unknown.localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        // WebSocket transparent 101 upgrade + bidirectional echo
+        let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: app.localhost:{proxy_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        ws_stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws_stream.read(&mut resp_buf).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+
+        ws_stream.write_all(b"PING_WS_123").await.unwrap();
+        let mut echo_buf = [0u8; 64];
+        let en = ws_stream.read(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf[..en], b"PING_WS_123");
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pty_manager_spawns_runner_and_interactive_shell_splits() {
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-test-main-local".into(),
+                repo_root: "/tmp".into(),
+                worktree_slug: "main".into(),
+                worktree_path: "/tmp".into(),
+                env_name: "local".into(),
+                service_id: "demo".into(),
+                scope: ServiceScope::Worktree,
+                cwd: "/tmp".into(),
+                command: "echo RUNNER_BOOT_OK && sleep 10".into(),
+                env: BTreeMap::from([("DEMO_TOKEN".into(), "42".into())]),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![
+                    SplitLaunchSpec {
+                        name: "runner".into(),
+                        kind: PaneKind::Runner,
+                        cwd: "/tmp".into(),
+                        command: Some("echo RUNNER_BOOT_OK && sleep 10".into()),
+                        size_pct: Some(60),
+                    },
+                    SplitLaunchSpec {
+                        name: "shell".into(),
+                        kind: PaneKind::Shell,
+                        cwd: "/tmp".into(),
+                        command: Some("/bin/sh".into()),
+                        size_pct: Some(40),
+                    },
+                ],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 2_000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(started.panes.len(), 2);
+        let shell_pane = started
+            .panes
+            .iter()
+            .find(|p| p.kind == PaneKind::Shell)
+            .unwrap();
+
+        // Send interactive command into the debug shell PTY and verify pre-injected env var prints!
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        mgr.send_input(
+            &shell_pane.pane_id,
+            &B64.encode(b"echo SHELL_ENV=$DEMO_TOKEN\n"),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let runner_logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
+        assert!(runner_logs.contains("RUNNER_BOOT_OK"), "runner logs: {runner_logs}");
+
+        let shell_logs = mgr.read_logs(&shell_pane.pane_id, 50, true).unwrap();
+        assert!(shell_logs.contains("SHELL_ENV=42"), "shell logs: {shell_logs}");
+
+        mgr.stop_all_panes().await;
+        assert_eq!(mgr.pane_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pty_manager_auto_restarts_on_failure_and_stops_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("boot_count");
+        // Survives >2s initial boot stabilization window before crashing so auto-restart triggers
+        let script = format!(
+            "if [ ! -f '{m}' ]; then echo 1 > '{m}'; sleep 2.2; echo RUNTIME_CRASH; exit 1; else echo RECOVERED_OK; sleep 10; fi",
+            m = marker.display()
+        );
+
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-restart-main-local".into(),
+                repo_root: tmp.path().to_string_lossy().to_string(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().to_string(),
+                env_name: "local".into(),
+                service_id: "flaky".into(),
+                scope: ServiceScope::Worktree,
+                cwd: tmp.path().to_string_lossy().to_string(),
+                command: script.clone(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: tmp.path().to_string_lossy().to_string(),
+                    command: Some(script),
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 2_000,
+                restart: RestartPolicy::OnFailure,
+                max_restarts: 3,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+
+        // Wait up to 5s for 2.2s boot -> crash -> 500ms backoff -> second boot -> RECOVERED_OK
+        let mut recovered = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
+            if logs.contains("RUNTIME_CRASH") && logs.contains("RECOVERED_OK") {
+                recovered = true;
+                break;
+            }
+        }
+        let final_logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
+        assert!(recovered, "expected auto-restart recovery in logs: {final_logs}");
+        assert!(final_logs.contains("restarting in 500ms"));
+
+        // Intentional stop must terminate cleanly without respawning
+        mgr.stop_all_panes().await;
+        assert_eq!(mgr.pane_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pty_manager_fails_fast_on_initial_boot_crash_under_restart_on_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        let t0 = std::time::Instant::now();
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-failfast-main-local".into(),
+                repo_root: tmp.path().to_string_lossy().to_string(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().to_string(),
+                env_name: "local".into(),
+                service_id: "broken-shim".into(),
+                scope: ServiceScope::Worktree,
+                cwd: tmp.path().to_string_lossy().to_string(),
+                command: "echo 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' && exit 1".into(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: tmp.path().to_string_lossy().to_string(),
+                    command: Some(
+                        "echo 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' && exit 1"
+                            .into(),
+                    ),
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 2_000,
+                restart: RestartPolicy::OnFailure,
+                max_restarts: 5,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+
+        let mut exited = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(p) = mgr
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started.runner_pane_id)
+            {
+                if !p.running {
+                    exited = true;
+                    break;
+                }
+            }
+        }
+        assert!(exited, "expected fail-fast exit within 1s");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "fail-fast took too long: {:?}",
+            t0.elapsed()
+        );
+        let logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
+        assert!(
+            logs.contains("skipping auto-restart to fail fast"),
+            "expected fail-fast notice in logs: {logs}"
+        );
+        assert!(
+            !logs.contains("restarting in"),
+            "must not burn backoff retries on boot crash: {logs}"
+        );
+
+        mgr.stop_all_panes().await;
+    }
+
+    #[tokio::test]
+    async fn pty_manager_forwards_caller_path_and_env_with_config_precedence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let custom_bin_dir = tmp.path().join("custom-bin");
+        std::fs::create_dir_all(&custom_bin_dir).unwrap();
+        let custom_bin = custom_bin_dir.join("runtree-custom-tool");
+        std::fs::write(
+            &custom_bin,
+            "#!/bin/sh\necho TOOL_OK CALLER=$CALLER_FLAG OVER=$OVERRIDDEN\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&custom_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        let caller_path = format!(
+            "{}:{}",
+            custom_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+        );
+
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-path-main-local".into(),
+                repo_root: tmp.path().to_string_lossy().to_string(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().to_string(),
+                env_name: "local".into(),
+                service_id: "pathtest".into(),
+                scope: ServiceScope::Worktree,
+                cwd: tmp.path().to_string_lossy().to_string(),
+                command: "runtree-custom-tool".into(),
+                env: BTreeMap::from([("OVERRIDDEN".into(), "from_config".into())]),
+                caller_path: Some(caller_path),
+                caller_env: BTreeMap::from([
+                    ("CALLER_FLAG".into(), "from_caller".into()),
+                    ("OVERRIDDEN".into(), "from_caller".into()),
+                ]),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: tmp.path().to_string_lossy().to_string(),
+                    command: Some("runtree-custom-tool".into()),
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 2_000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+
+        let mut logs = String::new();
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
+            if logs.contains("TOOL_OK") {
+                break;
+            }
+        }
+        assert!(
+            logs.contains("TOOL_OK CALLER=from_caller OVER=from_config"),
+            "expected custom PATH executable + caller env + config precedence, got: {logs}"
+        );
+
+        mgr.stop_all_panes().await;
+    }
+
+    #[tokio::test]
+    async fn builtin_proxy_serves_https_with_dynamic_sni_certs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // SAFETY: isolated test home for CA cert generation
+        unsafe {
+            std::env::set_var("RUNTREE_HOME", tmp.path());
+        }
+        let upstream = spawn_echo_http_server("hello-tls-sni").await;
+        let proxy = proxy::ProxyManager::new();
+        let tls_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: true,
+                port: tls_port,
+                bind: None,
+                tld: None,
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "feat-tls.api.myapp.localhost".into(),
+            path_prefix: None,
+            url: format!("https://feat-tls.api.myapp.localhost:{tls_port}"),
+            target_port: upstream,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "feat-tls".into(),
+            env_name: "local".into(),
+            service_id: "api".into(),
+            pane_id: None,
+            pid: None,
+            https: true,
+            is_default_fallback: false,
+        });
+
+        let ca_pem = std::fs::read(tmp.path().join("tls/ca.pem")).unwrap();
+        let ca_cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(ca_cert)
+            .resolve(
+                "feat-tls.api.myapp.localhost",
+                std::net::SocketAddr::from(([127, 0, 0, 1], tls_port)),
+            )
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("https://feat-tls.api.myapp.localhost:{tls_port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "hello-tls-sni");
+
+        proxy.shutdown().await;
+        unsafe {
+            std::env::remove_var("RUNTREE_HOME");
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_proxy_longest_prefix_path_and_ws_routing() {
+        let frontend_port = spawn_echo_http_server("frontend-root").await;
+        let api_v1_port = spawn_echo_http_server("backend-api-v1").await;
+        let api_v2_port = spawn_echo_http_server("backend-api-v2").await;
+        let ws_port = spawn_echo_http_server("ws-server").await;
+
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: None,
+                tld: None,
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        let mk_route = |prefix: Option<&str>, svc: &str, target: u16| RouteInfo {
+            hostname: "samehost.localhost".into(),
+            path_prefix: prefix.map(str::to_string),
+            url: match prefix {
+                Some(p) => format!("http://samehost.localhost:{proxy_port}{p}"),
+                None => format!("http://samehost.localhost:{proxy_port}"),
+            },
+            target_port: target,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: svc.into(),
+            pane_id: Some(format!("pane-{svc}")),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        };
+
+        proxy.register_route(mk_route(None, "frontend", frontend_port));
+        proxy.register_route(mk_route(Some("/api"), "api-v1", api_v1_port));
+        proxy.register_route(mk_route(Some("/api/v2"), "api-v2", api_v2_port));
+        proxy.register_route(mk_route(Some("/ws"), "ws", ws_port));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |path: &str| {
+            client
+                .get(format!("http://127.0.0.1:{proxy_port}{path}"))
+                .header("host", format!("samehost.localhost:{proxy_port}"))
+                .send()
+        };
+
+        assert_eq!(get("/").await.unwrap().text().await.unwrap(), "frontend-root");
+        assert_eq!(get("/dashboard").await.unwrap().text().await.unwrap(), "frontend-root");
+        // Segment boundary: `/api-other` MUST NOT match `/api`!
+        assert_eq!(get("/api-other").await.unwrap().text().await.unwrap(), "frontend-root");
+        // Exact prefix + sub-path match `/api`
+        assert_eq!(get("/api").await.unwrap().text().await.unwrap(), "backend-api-v1");
+        assert_eq!(get("/api/health").await.unwrap().text().await.unwrap(), "backend-api-v1");
+        // Longest prefix wins for `/api/v2/*`
+        assert_eq!(get("/api/v2/items").await.unwrap().text().await.unwrap(), "backend-api-v2");
+
+        // Transparent WebSocket upgrade on `/ws/collab` routes to `ws` service
+        let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let upgrade_req = format!(
+            "GET /ws/collab?room=1 HTTP/1.1\r\nHost: samehost.localhost:{proxy_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        ws_stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws_stream.read(&mut resp_buf).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+        ws_stream.write_all(b"COLLAB_MSG").await.unwrap();
+        let mut echo_buf = [0u8; 64];
+        let en = ws_stream.read(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf[..en], b"COLLAB_MSG");
+
+        // Removing backend pane tears down its path route while keeping frontend alive
+        proxy.remove_route_by_pane("pane-api-v1");
+        assert_eq!(get("/api/health").await.unwrap().text().await.unwrap(), "frontend-root");
+
+        proxy.shutdown().await;
+    }
+
+    async fn spawn_header_echo_server(tag: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if req_str.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let mut frame = [0u8; 256];
+                        if let Ok(rn) = stream.read(&mut frame).await {
+                            if rn > 0 {
+                                let _ = stream.write_all(&frame[..rn]).await;
+                            }
+                        }
+                    } else {
+                        let mut host_hdr = "";
+                        let mut xfh = "";
+                        let mut xfp = "";
+                        for line in req_str.lines() {
+                            let lower = line.to_ascii_lowercase();
+                            if lower.starts_with("host:") {
+                                host_hdr = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                            } else if lower.starts_with("x-forwarded-host:") {
+                                xfh = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                            } else if lower.starts_with("x-forwarded-proto:") {
+                                xfp = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                            }
+                        }
+                        let body = format!("tag={tag}|host={host_hdr}|xfh={xfh}|xfp={xfp}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn builtin_proxy_external_cloud_host_fallback_and_host_rewrite() {
+        let fe_port = spawn_header_echo_server("frontend").await;
+        let api_port = spawn_header_echo_server("backend").await;
+
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: Some("0.0.0.0".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "cloudapp.localhost".into(),
+            path_prefix: None,
+            url: format!("https://{proxy_port}-sbx1.e2b.app"),
+            target_port: fe_port,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "frontend".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        });
+        proxy.register_route(RouteInfo {
+            hostname: "cloudapp.localhost".into(),
+            path_prefix: Some("/api".into()),
+            url: format!("https://{proxy_port}-sbx1.e2b.app/api"),
+            target_port: api_port,
+            repo_root: "/tmp/r".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "backend".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // External E2B preview domain -> hits frontend, rewrites Host to localhost:<fe_port>, preserves X-Forwarded-Proto: https!
+        let r_fe = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("{proxy_port}-sbx1.e2b.app"))
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_fe.status(), StatusCode::OK);
+        let fe_body = r_fe.text().await.unwrap();
+        assert_eq!(
+            fe_body,
+            format!("tag=frontend|host=localhost:{fe_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https")
+        );
+
+        // Same external cloud domain on `/api/health` -> hits backend directly!
+        let r_api = client
+            .get(format!("http://127.0.0.1:{proxy_port}/api/health"))
+            .header("host", format!("{proxy_port}-sbx1.e2b.app"))
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_api.status(), StatusCode::OK);
+        let api_body = r_api.text().await.unwrap();
+        assert_eq!(
+            api_body,
+            format!("tag=backend|host=localhost:{api_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https")
+        );
+
+        // Unknown `*.localhost` worktree hostname MUST still return 404 Not Found!
+        let r_404 = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", "stopped-branch.localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        // Transparent WebSocket upgrade over external Codespaces preview domain!
+        let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let upgrade_req = format!(
+            "GET /api/ws HTTP/1.1\r\nHost: my-cs-{proxy_port}.app.github.dev\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        ws_stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws_stream.read(&mut resp_buf).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+        ws_stream.write_all(b"CLOUD_WS_OK").await.unwrap();
+        let mut echo_buf = [0u8; 64];
+        let en = ws_stream.read(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf[..en], b"CLOUD_WS_OK");
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn probes_evaluate_json_dot_paths_body_assertions_and_verify_checks() {
+        let json_val = serde_json::json!({
+            "status": "ok",
+            "info": { "database": { "status": "up" } },
+            "checks": [{ "ok": true }]
+        });
+        assert_eq!(
+            probes::lookup_json_path(&json_val, "info.database.status"),
+            Some(&serde_json::json!("up"))
+        );
+        assert_eq!(
+            probes::lookup_json_path(&json_val, "checks.0.ok"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(probes::lookup_json_path(&json_val, "info.redis.status"), None);
+
+        let port = spawn_echo_http_server(
+            r#"{"status":"ok","info":{"database":{"status":"down"}},"msg":"Something went wrong"}"#,
+        )
+        .await;
+
+        let dep = runtree_protocol::ResolvedDeployment {
+            project: "verifytest".into(),
+            repo_root: "/tmp".into(),
+            worktree: runtree_protocol::WorktreeInfo {
+                path: "/tmp".into(),
+                head: "abc".into(),
+                branch: Some("main".into()),
+                slug: "main".into(),
+                is_main: true,
+                is_detached: false,
+                is_locked: false,
+                is_prunable: false,
+                origin: runtree_protocol::AgentOrigin::Main,
+            },
+            env_name: "local".into(),
+            is_default_env: true,
+            env_description: None,
+            env_color: "2E8B57".into(),
+            confirm: false,
+            deployment_id: "rt-verifytest-main-local".into(),
+            shared_deployment_id: "rt-verifytest-shared-local".into(),
+            services: vec![],
+            verify: vec![
+                runtree_protocol::ResolvedVerifyCheck {
+                    id: "json-ok".into(),
+                    description: None,
+                    http: Some(format!("http://127.0.0.1:{port}/health")),
+                    method: "GET".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_is_json: false,
+                    status: 200,
+                    body_contains: vec!["\"status\":\"ok\"".into()],
+                    body_not_contains: vec![],
+                    json: BTreeMap::from([("status".into(), serde_json::json!("ok"))]),
+                    command: None,
+                    shell: None,
+                    cwd: "/tmp".into(),
+                    env: BTreeMap::new(),
+                    timeout_ms: 5_000,
+                },
+                runtree_protocol::ResolvedVerifyCheck {
+                    id: "db-up".into(),
+                    description: None,
+                    http: Some(format!("http://127.0.0.1:{port}/health")),
+                    method: "GET".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_is_json: false,
+                    status: 200,
+                    body_contains: vec![],
+                    body_not_contains: vec![],
+                    json: BTreeMap::from([(
+                        "info.database.status".into(),
+                        serde_json::json!("up"),
+                    )]),
+                    command: None,
+                    shell: None,
+                    cwd: "/tmp".into(),
+                    env: BTreeMap::new(),
+                    timeout_ms: 5_000,
+                },
+                runtree_protocol::ResolvedVerifyCheck {
+                    id: "no-error-page".into(),
+                    description: None,
+                    http: Some(format!("http://127.0.0.1:{port}/")),
+                    method: "GET".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_is_json: false,
+                    status: 200,
+                    body_contains: vec![],
+                    body_not_contains: vec!["Something went wrong".into()],
+                    json: BTreeMap::new(),
+                    command: None,
+                    shell: None,
+                    cwd: "/tmp".into(),
+                    env: BTreeMap::new(),
+                    timeout_ms: 5_000,
+                },
+            ],
+            links: vec![],
+            link_warnings: vec![],
+            env_warnings: vec![],
+            detect_warnings: vec![],
+            config_warnings: vec![],
+            runtree_env: BTreeMap::new(),
+            missing_env_files: vec![],
+            missing_env_templates: BTreeMap::new(),
+            missing_required_env_files: vec![],
+            missing_required_env_vars: vec![],
+            proxy_url: None,
+            proxy_ca_cert: None,
+            routing_enabled: false,
+            routing_https: false,
+            routing_port: 1356,
+            routing_bind: "127.0.0.1".into(),
+            routing_tld: "localhost".into(),
+            routing_public_url: None,
+            detected_cloud_provider: None,
+            routing_cert: None,
+            routing_key: None,
+        };
+
+        let results = probes::run_verify_checks(&dep).await;
+        assert_eq!(results.len(), 3);
+        assert!(results[0].ok, "json-ok should pass: {:?}", results[0]);
+        assert!(!results[1].ok);
+        assert!(
+            results[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("info.database.status"),
+            "db-up error should cite failing JSON field: {:?}",
+            results[1]
+        );
+        assert!(!results[2].ok);
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("forbidden substring"),
+            "no-error-page error should cite forbidden substring: {:?}",
+            results[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn build_interpreter_command_runs_inline_python_and_bash_without_shell_quoting() {
+        let py_script = r#"
+import os
+msg = f"PY_INLINE_OK val={os.environ.get('TEST_VAL')} quotes='single' \"double\""
+print(msg)
+"#;
+        let out = probes::build_interpreter_command(Some("python3"), py_script)
+            .env("TEST_VAL", "42")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("PY_INLINE_OK val=42 quotes='single' \"double\""),
+            "got: {stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_send_expect_and_banner_ready_probes_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock Redis-style request/response server (`PING\r\n` -> `+PONG\r\n`)
+        let resp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resp_addr = resp_listener.local_addr().unwrap().to_string();
+        let resp_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = resp_listener.accept().await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("PING") {
+                            let _ = sock.write_all(b"+PONG\r\n").await;
+                        } else {
+                            let _ = sock.write_all(b"-ERR unknown command\r\n").await;
+                        }
+                    }
+                }
+            }
+        });
+
+        probes::check_tcp_ready_probe(&resp_addr, Some("PING\r\n"), Some("+PONG"))
+            .await
+            .expect("PING/+PONG probe should pass");
+
+        let bad = probes::check_tcp_ready_probe(&resp_addr, Some("NOPE\r\n"), Some("+PONG"))
+            .await
+            .unwrap_err();
+        assert!(
+            bad.contains("+PONG") && bad.contains("-ERR"),
+            "expected descriptive mismatch error, got: {bad}"
+        );
+        resp_task.abort();
+
+        // 2. Mock banner-only server (SMTP/NATS style — no `tcpSend`)
+        let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let banner_addr = banner_listener.local_addr().unwrap().to_string();
+        let banner_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = banner_listener.accept().await {
+                let _ = sock.write_all(b"220 mock-mailpit ESMTP\r\n").await;
+            }
+        });
+
+        probes::check_tcp_ready_probe(&banner_addr, None, Some("220 "))
+            .await
+            .expect("banner-only probe should pass");
+        banner_task.abort();
+    }
+
+    #[test]
+    fn extract_localhost_ports_from_logs_parses_vite_and_http_urls() {
+        let sample = "\
+  VITE v5.4.0  ready in 312 ms\n\
+  ➜  Local:   http://localhost:5173/\n\
+  ➜  Network: http://127.0.0.1:5173/\n\
+  API bound on http://0.0.0.0:3000/api and https://[::1]:8443/\n";
+        let ports = probes::extract_localhost_ports_from_logs(sample);
+        assert_eq!(ports, vec![5173, 3000, 8443]);
+    }
+
+    #[tokio::test]
+    async fn op_lock_manager_asymmetric_hybrid_and_disconnect_cleanup() {
+        let locks = Arc::new(server::OpLockManager::new());
+
+        // 1. Conn 1 holds a `start` lock
+        locks.acquire(1, "rt-demo-main-local", "start", 0).await.unwrap();
+
+        // 2. Conn 2 calling `stop` (`wait_ms: 0`) fails fast with DEPLOYMENT_BUSY (exit 5)
+        let stop_err = locks
+            .acquire(2, "rt-demo-main-local", "stop", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(stop_err.code, "DEPLOYMENT_BUSY");
+        assert_eq!(stop_err.exit_code, runtree_protocol::ExitCode::Conflict.as_i32());
+        assert_eq!(
+            stop_err.details.as_ref().and_then(|d| d.get("holdingOp")),
+            Some(&serde_json::json!("start"))
+        );
+
+        // 3. Conn 3 calling `start` (`wait_ms: 5000`) waits cleanly until Conn 1 disconnects (`release_all_for_conn`)
+        let locks_wait = Arc::clone(&locks);
+        let waiter = tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            locks_wait
+                .acquire(3, "rt-demo-main-local", "start", 5_000)
+                .await
+                .unwrap();
+            t0.elapsed()
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        locks.release_all_for_conn(1);
+
+        let waited = waiter.await.unwrap();
+        assert!(
+            waited >= Duration::from_millis(50) && waited < Duration::from_secs(2),
+            "waiter should resume immediately on release, elapsed={waited:?}"
+        );
+
+        locks.release(3, "rt-demo-main-local");
+    }
+
+    #[tokio::test]
+    async fn stop_service_with_idle_interactive_shell_completes_under_one_second() {
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        // Use the host's real interactive shell (e.g. /bin/zsh or /bin/bash) which ignores SIGTERM!
+        let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        mgr.start_service(StartServiceRequest {
+            deployment_id: "rt-faststop-main-local".into(),
+            repo_root: "/tmp".into(),
+            worktree_slug: "main".into(),
+            worktree_path: "/tmp".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            scope: ServiceScope::Worktree,
+            cwd: "/tmp".into(),
+            command: "sleep 30".into(),
+            env: BTreeMap::new(),
+            caller_path: None,
+            caller_env: BTreeMap::new(),
+            splits: vec![
+                SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: "/tmp".into(),
+                    command: Some("sleep 30".into()),
+                    size_pct: Some(60),
+                },
+                SplitLaunchSpec {
+                    name: "shell".into(),
+                    kind: PaneKind::Shell,
+                    cwd: "/tmp".into(),
+                    command: Some(shell_bin),
+                    size_pct: Some(40),
+                },
+            ],
+            route: None,
+            allocated_ports: BTreeMap::new(),
+            stop_signal: StopSignal::SIGTERM,
+            stop_timeout_ms: 4_000,
+            restart: RestartPolicy::Never,
+            max_restarts: 0,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t0 = std::time::Instant::now();
+        mgr.stop_service(&runtree_protocol::StopServiceRequest {
+            deployment_id: "rt-faststop-main-local".into(),
+            service_id: "web".into(),
+            force: false,
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(mgr.pane_count(), 0);
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "expected fast SIGHUP + concurrent pane stop (<1.5s), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_post_json_body_and_rich_json_matcher_operators() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let has_json_ct = raw.to_ascii_lowercase().contains("content-type: application/json");
+                    let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let resp_body = if raw.starts_with("POST /api/workspace")
+                        && has_json_ct
+                        && body_part.contains("\"probe\":\"v8\"")
+                    {
+                        r#"{"data":{"id":"ws-9f81a","name":"Docmost Dev","tags":["dev","local"],"empty":""}}"#
+                    } else {
+                        r#"{"error":"bad request"}"#
+                    };
+                    let status = if resp_body.contains("ws-9f81a") { "200 OK" } else { "400 Bad Request" };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mk_check = |id: &str, json_map: BTreeMap<String, serde_json::Value>| {
+            runtree_protocol::ResolvedVerifyCheck {
+                id: id.into(),
+                description: None,
+                http: Some(format!("http://127.0.0.1:{port}/api/workspace")),
+                method: "POST".into(),
+                headers: BTreeMap::new(),
+                body: Some(r#"{"probe":"v8"}"#.into()),
+                body_is_json: true,
+                status: 200,
+                body_contains: vec![],
+                body_not_contains: vec![],
+                json: json_map,
+                command: None,
+                shell: None,
+                cwd: "/tmp".into(),
+                env: BTreeMap::new(),
+                timeout_ms: 5_000,
+            }
+        };
+
+        let dep = runtree_protocol::ResolvedDeployment {
+            project: "v8verify".into(),
+            repo_root: "/tmp".into(),
+            worktree: runtree_protocol::WorktreeInfo {
+                path: "/tmp".into(),
+                head: "abc".into(),
+                branch: Some("main".into()),
+                slug: "main".into(),
+                is_main: true,
+                is_detached: false,
+                is_locked: false,
+                is_prunable: false,
+                origin: runtree_protocol::AgentOrigin::Main,
+            },
+            env_name: "local".into(),
+            is_default_env: true,
+            env_description: None,
+            env_color: "2E8B57".into(),
+            confirm: false,
+            deployment_id: "rt-v8verify-main-local".into(),
+            shared_deployment_id: "rt-v8verify-shared-local".into(),
+            services: vec![],
+            verify: vec![
+                mk_check(
+                    "matchers-pass",
+                    BTreeMap::from([
+                        ("data.id".into(), serde_json::json!({ "$exists": true, "$nonEmpty": true })),
+                        ("data.missing".into(), serde_json::json!({ "$exists": false })),
+                        ("data.name".into(), serde_json::json!({ "$contains": "Docmost", "$ne": "Broken" })),
+                        ("data.tags".into(), serde_json::json!({ "$contains": "local" })),
+                    ]),
+                ),
+                mk_check(
+                    "empty-fails",
+                    BTreeMap::from([("data.empty".into(), serde_json::json!({ "$nonEmpty": true }))]),
+                ),
+                mk_check(
+                    "ne-fails",
+                    BTreeMap::from([("data.name".into(), serde_json::json!({ "$ne": "Docmost Dev" }))]),
+                ),
+            ],
+            links: vec![],
+            link_warnings: vec![],
+            env_warnings: vec![],
+            detect_warnings: vec![],
+            config_warnings: vec![],
+            runtree_env: BTreeMap::new(),
+            missing_env_files: vec![],
+            missing_env_templates: BTreeMap::new(),
+            missing_required_env_files: vec![],
+            missing_required_env_vars: vec![],
+            proxy_url: None,
+            proxy_ca_cert: None,
+            routing_enabled: false,
+            routing_https: false,
+            routing_port: 1356,
+            routing_bind: "127.0.0.1".into(),
+            routing_tld: "localhost".into(),
+            routing_public_url: None,
+            detected_cloud_provider: None,
+            routing_cert: None,
+            routing_key: None,
+        };
+
+        let results = probes::run_verify_checks(&dep).await;
+        assert!(results[0].ok, "matchers-pass should pass: {:?}", results[0]);
+        assert!(!results[1].ok);
+        assert!(
+            results[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("$nonEmpty"),
+            "empty-fails error: {:?}",
+            results[1]
+        );
+        assert!(!results[2].ok);
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("$ne"),
+            "ne-fails error: {:?}",
+            results[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_stop_kills_grandchild_process_tree_and_lazy_read_logs_renders_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        // Spawn a subshell that starts a detached/background grandchild `sleep 60`,
+        // records its PID, and emits ANSI + `\r` spinner output to test lazy VT100 `read_logs`.
+        let cmd = format!(
+            "sh -c 'printf \"\\033[32mboot...\\r\\033[32mREADY_CLEAN\\033[0m\\n\"; (sleep 60) & echo $! > \"{}\"; wait'",
+            pid_file.display()
+        );
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-tree-main-local".into(),
+                repo_root: tmp.path().to_string_lossy().into(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().into(),
+                env_name: "local".into(),
+                service_id: "nested".into(),
+                scope: ServiceScope::Worktree,
+                cwd: tmp.path().to_string_lossy().into(),
+                command: cmd.clone(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "run".into(),
+                    kind: PaneKind::Runner,
+                    cwd: tmp.path().to_string_lossy().into(),
+                    command: Some(cmd),
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1500,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                cols: 100,
+                rows: 30,
+            })
+            .await
+            .unwrap();
+
+        let mut gc_pid: Option<u32> = None;
+        for _ in 0..40 {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file) {
+                if let Ok(p) = txt.trim().parse::<u32>() {
+                    gc_pid = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let gc_pid = gc_pid.expect("expected grandchild PID file to be written");
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid as i32), None).is_ok(),
+            "grandchild {gc_pid} should be alive before stop"
+        );
+
+        // Verify lazy VT100 `read_logs` works with both `strip_ansi: true` and `false`
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let plain_logs = mgr.read_logs(&started.runner_pane_id, 20, true).unwrap();
+        assert!(plain_logs.contains("READY_CLEAN"), "plain_logs={plain_logs:?}");
+        assert!(!plain_logs.contains("\x1b["), "plain logs must strip ANSI: {plain_logs:?}");
+        let raw_logs = mgr.read_logs(&started.runner_pane_id, 20, false).unwrap();
+        assert!(raw_logs.contains("\x1b[32m"), "raw logs must preserve ANSI: {raw_logs:?}");
+
+        // Stop pane -> BOTH runner and grandchild process must be terminated!
+        mgr.stop_and_remove_pane(&started.runner_pane_id, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid as i32), None).is_err(),
+            "grandchild PID {gc_pid} leaked after stop_and_remove_pane!"
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_task_kills_entire_process_group_without_leaking_children() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("task_gc.pid");
+        let task = runtree_protocol::ResolvedTask {
+            id: "hang".into(),
+            dir: ".".into(),
+            description: None,
+            cwd: tmp.path().to_string_lossy().into(),
+            shell: None,
+            file: None,
+            env_from: None,
+            command: format!("(sleep 60) & echo $! > \"{}\"; sleep 60", pid_file.display()),
+            env: BTreeMap::new(),
+            timeout_ms: 400,
+            depends_on: vec![],
+            confirm: false,
+        };
+
+        let started = std::time::Instant::now();
+        let res = orchestrator::execute_task(&task).await;
+        assert!(res.is_err(), "expected TASK_TIMEOUT");
+        assert_eq!(res.unwrap_err().code, "TASK_TIMEOUT");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        if let Ok(txt) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gc_pid) = txt.trim().parse::<u32>() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                assert!(
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid as i32), None)
+                        .is_err(),
+                    "timed-out task leaked grandchild PID {gc_pid}!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tls_sni_resolver_cache_is_bounded_at_256_entries() {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let ca = tls::LocalCa {
+            cert,
+            key_pair,
+            cert_path: std::path::PathBuf::from("/tmp/test-ca.pem"),
+            cert_der,
+        };
+        let resolver = tls::DynamicSniResolver::new(ca);
+
+        for i in 0..270 {
+            let host = format!("svc-{i}.localhost");
+            assert!(resolver.resolve_for_host(&host).is_some());
+        }
+        assert_eq!(
+            resolver.cached_len(),
+            256,
+            "DynamicSniResolver cache must stay capped at 256 entries"
+        );
+
+        // Overlong / malformed SNI falls back safely without panicking or exceeding cap
+        let huge = "a".repeat(500);
+        assert!(resolver.resolve_for_host(&huge).is_some());
+        assert_eq!(resolver.cached_len(), 256);
+    }
+
+    #[tokio::test]
+    async fn proxy_shutdown_cancels_active_websocket_tunnel() {
+        let upstream_port = spawn_echo_http_server("ws-cancel").await;
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: None,
+                tld: None,
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+        proxy.register_route(RouteInfo {
+            hostname: "wsclose.localhost".into(),
+            path_prefix: None,
+            url: format!("http://wsclose.localhost:{proxy_port}"),
+            target_port: upstream_port,
+            repo_root: "/tmp".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "app".into(),
+            pane_id: Some("pane-ws-1".into()),
+            pid: Some(1234),
+            https: false,
+            is_default_fallback: true,
+        });
+
+        let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\nHost: wsclose.localhost:{proxy_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        ws_stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws_stream.read(&mut resp_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("101 Switching Protocols"));
+
+        ws_stream.write_all(b"ALIVE").await.unwrap();
+        let mut echo = [0u8; 16];
+        let en = ws_stream.read(&mut echo).await.unwrap();
+        assert_eq!(&echo[..en], b"ALIVE");
+
+        // Shut down proxy -> active WebSocket tunnel must close cleanly rather than hang forever!
+        proxy.shutdown().await;
+        let mut eof_buf = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws_stream.read(&mut eof_buf)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+            "expected WebSocket tunnel to close on proxy shutdown, got: {closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_restart_terminates_previous_process_group_before_respawn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let first_gc_pid_file = tmp.path().join("first_gc.pid");
+        let second_marker = tmp.path().join("second_run.ok");
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(256);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        // First boot stays alive > 2s (past STABLE_BOOT_WINDOW), spawns a background grandchild
+        // `sleep 60` in the same process group, then crashes with exit 1.
+        // On auto-restart, `runtree` must kill that lingering grandchild before launching run #2.
+        let script = format!(
+            "if [ ! -f \"{p}\" ]; then (sleep 60) & echo $! > \"{p}\"; sleep 2.2; exit 1; else touch \"{m}\"; sleep 30; fi",
+            p = first_gc_pid_file.display(),
+            m = second_marker.display()
+        );
+        let cmd = format!("sh -c '{script}'");
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-restart-main-local".into(),
+                repo_root: tmp.path().to_string_lossy().into(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().into(),
+                env_name: "local".into(),
+                service_id: "flaky".into(),
+                scope: ServiceScope::Worktree,
+                cwd: tmp.path().to_string_lossy().into(),
+                command: cmd.clone(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "run".into(),
+                    kind: PaneKind::Runner,
+                    cwd: tmp.path().to_string_lossy().into(),
+                    command: Some(cmd),
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1500,
+                restart: RestartPolicy::OnFailure,
+                max_restarts: 3,
+                cols: 100,
+                rows: 30,
+            })
+            .await
+            .unwrap();
+
+        // Wait for run #2 marker (implies run #1 crashed after 2.2s + 500ms backoff + restart)
+        let mut restarted = false;
+        for _ in 0..80 {
+            if second_marker.is_file() {
+                restarted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(restarted, "expected service to auto-restart into run #2");
+
+        let old_gc_pid: u32 = std::fs::read_to_string(&first_gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(old_gc_pid as i32), None).is_err(),
+            "old grandchild PID {old_gc_pid} from run #1 must be dead after auto-restart!"
+        );
+
+        mgr.stop_and_remove_pane(&started.runner_pane_id, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_deleted_worktrees_stops_orphaned_panes_and_drops_routes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main_dir = tmp.path().join("main");
+        let vanished_wt = tmp.path().join("wt-vanished");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&vanished_wt).unwrap();
+
+        let proxy = Arc::new(proxy::ProxyManager::new());
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: None,
+                tld: None,
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        let (tx, _rx) = broadcast::channel(64);
+        let mgr = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
+
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-reconcile-wt-vanished-local".into(),
+                repo_root: main_dir.to_string_lossy().into(),
+                worktree_slug: "wt-vanished".into(),
+                worktree_path: vanished_wt.to_string_lossy().into(),
+                env_name: "local".into(),
+                service_id: "web".into(),
+                scope: ServiceScope::Worktree,
+                cwd: vanished_wt.to_string_lossy().into(),
+                command: "sleep 30".into(),
+                env: BTreeMap::new(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: vanished_wt.to_string_lossy().into(),
+                    command: Some("sleep 30".into()),
+                    size_pct: Some(100),
+                }],
+                route: Some(runtree_protocol::RouteRegistrationSpec {
+                    hostname: "wt-vanished.reconcile.localhost".into(),
+                    paths: vec![],
+                    url: format!("http://wt-vanished.reconcile.localhost:{proxy_port}"),
+                    https: false,
+                    proxy_port,
+                    proxy_bind: None,
+                    proxy_tld: None,
+                    is_default_fallback: false,
+                    inject_flags: false,
+                    port_var: None,
+                    host_var: None,
+                    app_port: None,
+                    allocated_port: None,
+                    cert_path: None,
+                    key_path: None,
+                }),
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1_500,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(mgr.pane_count(), 1);
+        assert_eq!(proxy.list_routes().len(), 1);
+        assert!(started.route.is_some());
+
+        // While the directory exists, reconciler must not touch it
+        assert_eq!(server::reconcile_deleted_worktrees(&mgr).await, 0);
+        assert_eq!(mgr.pane_count(), 1);
+
+        // Simulate external harness deleting the worktree folder directly
+        std::fs::remove_dir_all(&vanished_wt).unwrap();
+        let cleaned = server::reconcile_deleted_worktrees(&mgr).await;
+        assert_eq!(cleaned, 1, "reconciler should stop the vanished worktree pane");
+        assert_eq!(mgr.pane_count(), 0);
+        assert!(
+            proxy.list_routes().is_empty(),
+            "orphan route must be removed on reconciliation"
+        );
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_supports_ipv6_loopback_client_and_ipv6_only_upstream() {
+        // Bind an IPv6-only upstream HTTP server on `[::1]:0`; skip cleanly if host disables IPv6.
+        let Ok(v6_upstream) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let upstream_port = v6_upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = v6_upstream.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nv6-pong";
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp).await;
+                    });
+                }
+            }
+        });
+
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = proxy.allocate_port().unwrap();
+        proxy
+            .ensure_listening(&runtree_protocol::EnsureProxyRequest {
+                port: proxy_port,
+                https: false,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+        proxy.register_route(runtree_protocol::RouteInfo {
+            hostname: "v6app.localhost".into(),
+            path_prefix: None,
+            url: format!("http://v6app.localhost:{proxy_port}"),
+            target_port: upstream_port,
+            repo_root: "/tmp/v6".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 1. Client connects over IPv4 `127.0.0.1` -> proxy falls back to `[::1]` upstream!
+        let r_v4 = client
+            .get(format!("http://127.0.0.1:{proxy_port}/hello"))
+            .header("Host", format!("v6app.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v4.status(), 200);
+        assert_eq!(r_v4.text().await.unwrap(), "v6-pong");
+
+        // 2. Client connects over IPv6 `[::1]` -> dual-stack proxy accepts directly!
+        let r_v6 = client
+            .get(format!("http://[::1]:{proxy_port}/hello"))
+            .header("Host", format!("v6app.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_v6.status(), 200);
+        assert_eq!(r_v6.text().await.unwrap(), "v6-pong");
+
+        proxy.shutdown().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_rejects_dns_rebinding_hosts_while_allowing_localhost_ip_and_public_url() {
+        let fe_port = spawn_header_echo_server("loopback-fe").await;
+
+        let proxy = proxy::ProxyManager::new();
+        let proxy_port = ephemeral_port();
+        proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: proxy_port,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "safeapp.localhost".into(),
+            path_prefix: None,
+            url: "https://my-tunnel.trycloudflare.com".into(),
+            target_port: fe_port,
+            repo_root: "/tmp/safe".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Exact `.localhost` hostname works
+        let r_exact = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("safeapp.localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_exact.status(), StatusCode::OK);
+
+        // 2. Bare `localhost` and literal `127.0.0.1` fallback work
+        let r_local = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("localhost:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_local.status(), StatusCode::OK);
+
+        // 3. Explicitly registered `publicUrl` tunnel hostname works
+        let r_tunnel = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", "my-tunnel.trycloudflare.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tunnel.status(), StatusCode::OK);
+
+        // 4. Arbitrary external Host header (DNS-rebinding attack) MUST be rejected with 403 Forbidden!
+        let r_rebind = client
+            .get(format!("http://127.0.0.1:{proxy_port}/"))
+            .header("host", format!("evil-attacker.com:{proxy_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rebind.status(), StatusCode::FORBIDDEN);
+
+        proxy.shutdown().await;
+    }
+}

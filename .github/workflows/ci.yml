@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Typecheck & Clippy
+        run: cargo clippy --locked --workspace --all-targets
+
+      - name: Run full workspace test suite
+        run: cargo test --locked --workspace
+
+      - name: Verify JSON Schema is in sync
+        run: |
+          cargo run --locked --bin runtree -- docs --schema > /tmp/runtree.schema.json
+          diff -u schema/runtree.schema.json /tmp/runtree.schema.json
