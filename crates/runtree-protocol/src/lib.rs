@@ -291,5 +291,17 @@ mod tests {
             .unwrap();
             assert!(bad_clone.validate().is_err(), "expected invalid clone path: {bad_path}");
         }
+
+        // Age duration parser (`wt gc --stale`)
+        assert_eq!(parse_age_duration_secs("0s").unwrap(), 0);
+        assert_eq!(parse_age_duration_secs("45s").unwrap(), 45);
+        assert_eq!(parse_age_duration_secs("10m").unwrap(), 600);
+        assert_eq!(parse_age_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_age_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_age_duration_secs("2w").unwrap(), 1_209_600);
+        assert!(parse_age_duration_secs("").is_err());
+        assert!(parse_age_duration_secs("5y").is_err());
+        assert!(parse_age_duration_secs("-1d").is_err());
+        assert!(parse_age_duration_secs("abc").is_err());
     }
 }

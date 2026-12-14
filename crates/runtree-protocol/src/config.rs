@@ -30,6 +30,38 @@ pub fn is_valid_env_key(key: &str) -> bool {
     ENV_KEY_RE.is_match(key)
 }
 
+/// Parses a human age/retention duration string (`"30s"`, `"15m"`, `"24h"`, `"7d"`, `"2w"`) into seconds.
+pub fn parse_age_duration_secs(raw: &str) -> RuntreeResult<u64> {
+    let trimmed = raw.trim();
+    let (num_part, mult) = if let Some(s) = trimmed.strip_suffix('w') {
+        (s, 7 * 86_400u64)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60u64)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1u64)
+    } else {
+        return Err(RuntreeError::new(
+            "INVALID_DURATION",
+            format!(
+                "Invalid age duration \"{raw}\": expected suffix s, m, h, d, or w (e.g. 24h, 7d, 2w)"
+            ),
+            ExitCode::InvalidArgs,
+        ));
+    };
+    let val: u64 = num_part.parse().map_err(|_| {
+        RuntreeError::new(
+            "INVALID_DURATION",
+            format!("Invalid numeric age duration \"{raw}\""),
+            ExitCode::InvalidArgs,
+        )
+    })?;
+    Ok(val.saturating_mul(mult))
+}
+
 pub fn is_valid_identifier(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && IDENTIFIER_RE.is_match(id)
 }

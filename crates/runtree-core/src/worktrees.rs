@@ -16,7 +16,9 @@ use runtree_protocol::{
 };
 
 use crate::config::find_config_file;
-use crate::cow::{CowOutcome, cow_clone_file, cow_clone_tree_strict, is_same_filesystem};
+use crate::cow::{
+    CowOutcome, cow_clone_file, cow_clone_tree_strict, is_mountpoint, is_same_filesystem,
+};
 use crate::state::{get_or_assign_worktree_slot, release_worktree_slot};
 use crate::worktree_state::{
     WorktreeStateRecord, acquire_worktree_lock, compute_worktree_config_hash, fnv1a64_hex,
@@ -180,7 +182,135 @@ pub fn classify_agent_origin(path: &str, is_main: bool) -> AgentOrigin {
     if lower.contains("/.cursor/worktrees/") || lower.contains("/cursor-worktrees/") {
         return AgentOrigin::Cursor;
     }
+    if lower.contains("/.worktrunk/") || lower.contains("/worktrunk/") {
+        return AgentOrigin::Worktrunk;
+    }
+    if lower.contains("/.clove/") || lower.contains("/clove-clones/") {
+        return AgentOrigin::Clove;
+    }
     AgentOrigin::Git
+}
+
+/// Computes the age in seconds since a linked worktree was last active, using the most recent
+/// timestamp among its hydration record `completed_at`, `.git` file mtime, and directory mtime.
+pub fn inspect_worktree_activity_age_secs(
+    wt_path: &Path,
+    rec: Option<&WorktreeStateRecord>,
+) -> Option<u64> {
+    use std::time::SystemTime;
+
+    let now_unix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let mut latest_unix: Option<u64> = None;
+
+    if let Some(ts_str) = rec.and_then(|r| r.completed_at.as_deref()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_str) {
+            let secs = dt.timestamp().max(0) as u64;
+            latest_unix = Some(latest_unix.map_or(secs, |cur| cur.max(secs)));
+        }
+    }
+    for probe in [wt_path.join(".git"), wt_path.to_path_buf()] {
+        if let Ok(meta) = fs::metadata(&probe) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(d) = modified.duration_since(SystemTime::UNIX_EPOCH) {
+                    let secs = d.as_secs();
+                    latest_unix = Some(latest_unix.map_or(secs, |cur| cur.max(secs)));
+                }
+            }
+        }
+    }
+
+    latest_unix.map(|ts| now_unix.saturating_sub(ts))
+}
+
+/// Checks whether a worktree has a clean working tree (`git status --porcelain` empty)
+/// and whether it has any local unpushed/unmerged commits (returns `(is_clean, has_unpushed_commits)`).
+pub fn inspect_worktree_git_cleanliness(
+    wt_path: &Path,
+    main_repo_root: Option<&Path>,
+) -> (bool, bool) {
+    let is_clean = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(wt_path)
+        .output()
+        .map(|o| o.status.success() && o.stdout.iter().all(|b| b.is_ascii_whitespace()))
+        .unwrap_or(false);
+
+    // 1. Check upstream tracking branch first.
+    let upstream_check = Command::new("git")
+        .args(["rev-list", "--count", "@{u}..HEAD"])
+        .current_dir(wt_path)
+        .output();
+    let has_unpushed = match upstream_check {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .map(|n| n > 0)
+            .unwrap_or(true),
+        _ => {
+            // 2. If remote-tracking refs exist, check whether HEAD has commits not on any remote.
+            let has_remotes = Command::new("git")
+                .args(["for-each-ref", "--count=1", "refs/remotes"])
+                .current_dir(wt_path)
+                .output()
+                .map(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
+                .unwrap_or(false);
+
+            if has_remotes {
+                Command::new("git")
+                    .args(["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                    .current_dir(wt_path)
+                    .output()
+                    .map(|o| {
+                        if !o.status.success() {
+                            true
+                        } else {
+                            String::from_utf8_lossy(&o.stdout)
+                                .trim()
+                                .parse::<u64>()
+                                .map(|n| n > 0)
+                                .unwrap_or(true)
+                        }
+                    })
+                    .unwrap_or(true)
+            } else if let Some(main_root) = main_repo_root {
+                // 3. Purely local repo with no remotes: protect commits not yet reachable from main HEAD.
+                let main_head = Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(main_root)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match main_head {
+                    Some(base) => Command::new("git")
+                        .args(["rev-list", "--count", &format!("{base}..HEAD")])
+                        .current_dir(wt_path)
+                        .output()
+                        .map(|o| {
+                            if !o.status.success() {
+                                true
+                            } else {
+                                String::from_utf8_lossy(&o.stdout)
+                                    .trim()
+                                    .parse::<u64>()
+                                    .map(|n| n > 0)
+                                    .unwrap_or(true)
+                            }
+                        })
+                        .unwrap_or(true),
+                    None => true,
+                }
+            } else {
+                true
+            }
+        }
+    };
+
+    (is_clean, has_unpushed)
 }
 
 fn canonical_string(p: &Path) -> String {
@@ -2982,6 +3112,22 @@ pub fn remove_worktree(
             "Cannot remove the main repository worktree",
             ExitCode::InvalidArgs,
         ));
+    }
+    if !force && is_mountpoint(Path::new(&target.path)) {
+        return Err(RuntreeError::new(
+            "MOUNTED_WORKTREE_VOLUME",
+            format!(
+                "Worktree \"{}\" ({}) sits on a separate mounted filesystem volume",
+                target.slug, target.path
+            ),
+            ExitCode::Conflict,
+        )
+        .with_detail("worktree", serde_json::json!(target.slug))
+        .with_detail("path", serde_json::json!(target.path))
+        .with_hint(format!(
+            "Stop services with `runtree stop -w {}` and remove this worktree using the tool that mounted its volume (e.g. `clove rm`), or pass `--force` to remove anyway.",
+            target.slug
+        )));
     }
 
     let mut pre_remove_ran = Vec::new();

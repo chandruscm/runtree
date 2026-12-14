@@ -17,6 +17,7 @@ use std::process::{Command, ExitCode as StdExitCode};
 use runtree_core::clipboard::copy_to_clipboard;
 use runtree_core::cloud::{default_interactive_shell, detect_runtime_environment};
 use runtree_core::config::{find_config_file, load_config};
+use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{
     StatusSnapshotFilter, build_repo_status_snapshot, build_repo_status_snapshot_filtered,
     detect_external_service,
@@ -49,8 +50,9 @@ use runtree_core::worktree_state::{
 };
 use runtree_core::worktrees::{
     HydrateOptions, HydrateStepFilter, create_worktree, discover_repo_context,
-    find_missing_env_template_pairs, hydrate_worktree, prune_git_worktrees,
-    register_worktree_metadata, remove_worktree, resolve_worktree, run_post_remove_hooks,
+    find_missing_env_template_pairs, hydrate_worktree, inspect_worktree_activity_age_secs,
+    inspect_worktree_git_cleanliness, prune_git_worktrees, register_worktree_metadata,
+    remove_worktree, resolve_worktree, run_post_remove_hooks,
 };
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
 use runtree_daemon::orchestrator::{
@@ -64,7 +66,7 @@ use runtree_protocol::{
     DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode,
     RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig,
     ServiceScope, ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
-    parse_duration_ms, redact_env_map, scrub_text,
+    parse_age_duration_secs, parse_duration_ms, redact_env_map, scrub_text,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -439,7 +441,11 @@ enum Commands {
 #[derive(Subcommand, Debug)]
 enum WtCommands {
     /// List all git worktrees with agent-origin classification
-    List,
+    List {
+        /// Compute apparent and actual CoW-allocated disk usage per worktree (slower on large repos)
+        #[arg(long)]
+        disk: bool,
+    },
     /// Idempotently bootstrap `main` (fresh clone) or hydrate a linked worktree (copy gitignored files & run postCreate hooks)
     Setup {
         /// Re-copy existing files and re-run postCreate even if already hydrated
@@ -471,14 +477,20 @@ enum WtCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Clean up orphaned panes, proxy routes, slots, stamps, and `postRemove` hooks for externally deleted worktrees
+    /// Clean up orphaned panes, proxy routes, slots, stamps, `postRemove` hooks, and optional stale linked worktrees
     Gc {
-        /// Preview orphaned worktrees and cleanup actions without modifying state (exit 0)
+        /// Preview orphaned/stale worktrees and cleanup actions without modifying state (exit 0)
         #[arg(long)]
         dry_run: bool,
         /// Also run `git worktree prune` after cleaning up orphaned state
         #[arg(long)]
         prune_git: bool,
+        /// Also remove clean, inactive linked worktrees older than AGE (e.g. `24h`, `7d`, `2w`; skips active/dirty/unpushed unless --force)
+        #[arg(long, value_name = "AGE")]
+        stale: Option<String>,
+        /// Force removal of dirty, unpushed, mounted, or active stale worktrees when used with --stale
+        #[arg(short = 'f', long)]
+        force: bool,
     },
 }
 
@@ -5024,21 +5036,56 @@ async fn handle_wt_cmd(
     };
 
     match action {
-        WtCommands::List => {
+        WtCommands::List { disk } => {
             require_unrestricted_git("list")?;
             let mut hydration_by_slug: BTreeMap<String, String> = BTreeMap::new();
+            let mut hydrated_at_by_slug: BTreeMap<String, String> = BTreeMap::new();
+            let mut disk_by_slug: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            let mut total_apparent_bytes: u64 = 0;
+            let mut total_allocated_bytes: u64 = 0;
+
             for wt in &ctx.worktrees {
+                let rec = if !wt.is_main || disk {
+                    load_worktree_state(&wt.path)
+                } else {
+                    None
+                };
                 if !wt.is_main {
-                    if let Some(rec) = load_worktree_state(&wt.path) {
-                        hydration_by_slug.insert(wt.slug.clone(), rec.state);
+                    if let Some(ref r) = rec {
+                        hydration_by_slug.insert(wt.slug.clone(), r.state.clone());
                     }
+                }
+                if let Some(ts) = rec.as_ref().and_then(|r| r.completed_at.clone()) {
+                    hydrated_at_by_slug.insert(wt.slug.clone(), ts);
+                }
+                if disk {
+                    let (apparent, allocated) = if Path::new(&wt.path).is_dir() {
+                        disk_usage_bytes(Path::new(&wt.path))
+                    } else {
+                        (0, 0)
+                    };
+                    total_apparent_bytes = total_apparent_bytes.saturating_add(apparent);
+                    total_allocated_bytes = total_allocated_bytes.saturating_add(allocated);
+                    disk_by_slug.insert(
+                        wt.slug.clone(),
+                        json!({
+                            "apparentBytes": apparent,
+                            "allocatedBytes": allocated,
+                            "lastHydratedAt": hydrated_at_by_slug.get(&wt.slug),
+                        }),
+                    );
                 }
             }
             if should_emit_json(json_flag) {
                 let mut payload = json!({ "worktrees": ctx.worktrees });
-                if !hydration_by_slug.is_empty() {
-                    if let Some(map) = payload.as_object_mut() {
+                if let Some(map) = payload.as_object_mut() {
+                    if !hydration_by_slug.is_empty() {
                         map.insert("hydrationBySlug".into(), json!(hydration_by_slug));
+                    }
+                    if disk {
+                        map.insert("diskBySlug".into(), json!(disk_by_slug));
+                        map.insert("totalApparentBytes".into(), json!(total_apparent_bytes));
+                        map.insert("totalAllocatedBytes".into(), json!(total_allocated_bytes));
                     }
                 }
                 print_json_ok(payload, &[]);
@@ -5053,12 +5100,37 @@ async fn handle_wt_cmd(
                         .get(&wt.slug)
                         .map(|s| format!(" ({s})"))
                         .unwrap_or_default();
+                    let disk_col = if disk {
+                        let d = disk_by_slug.get(&wt.slug);
+                        let apparent = d
+                            .and_then(|v| v["apparentBytes"].as_u64())
+                            .unwrap_or(0);
+                        let allocated = d
+                            .and_then(|v| v["allocatedBytes"].as_u64())
+                            .unwrap_or(0);
+                        format!(
+                            "  [{:>9} / {:>9} on disk]",
+                            format_bytes_human(apparent),
+                            format_bytes_human(allocated)
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{cur} {:<24} [{:<11}] {}{}",
+                        "{cur} {:<24} [{:<11}] {}{}{}",
                         wt.slug,
                         wt.origin.as_str(),
                         wt.path,
-                        hyd
+                        hyd,
+                        disk_col
+                    );
+                }
+                if disk && !ctx.worktrees.is_empty() {
+                    println!(
+                        "Total across {} worktree(s): {} apparent / {} allocated on disk",
+                        ctx.worktrees.len(),
+                        format_bytes_human(total_apparent_bytes),
+                        format_bytes_human(total_allocated_bytes)
                     );
                 }
             }
@@ -5292,8 +5364,17 @@ async fn handle_wt_cmd(
             }
             Ok(ExitCode::Ok)
         }
-        WtCommands::Gc { dry_run, prune_git } => {
+        WtCommands::Gc {
+            dry_run,
+            prune_git,
+            stale,
+            force,
+        } => {
             require_unrestricted_git("gc")?;
+            let stale_threshold_secs = match stale.as_deref() {
+                Some(raw) => Some(parse_age_duration_secs(raw)?),
+                None => None,
+            };
             let loaded_cfg = load_config(&wt_path, &repo_root, explicit_cfg).ok();
 
             let live_slugs: std::collections::BTreeSet<String> = ctx
@@ -5463,6 +5544,137 @@ async fn handle_wt_cmd(
                 }));
             }
 
+            // 4. Optional stale linked-worktree sweep (`--stale <AGE>`)
+            let mut stale_candidates: Vec<serde_json::Value> = Vec::new();
+            let mut stale_removed: Vec<serde_json::Value> = Vec::new();
+            let mut stale_skipped: Vec<serde_json::Value> = Vec::new();
+            let mut reclaimed_bytes: u64 = 0;
+            let mut reclaimed_apparent_bytes: u64 = 0;
+
+            if let Some(threshold_secs) = stale_threshold_secs {
+                let main_root_path = Path::new(&ctx.repo_root);
+                for wt in &ctx.worktrees {
+                    if wt.is_main || !Path::new(&wt.path).is_dir() {
+                        continue;
+                    }
+                    let state_rec = load_worktree_state(&wt.path);
+                    let age_secs =
+                        inspect_worktree_activity_age_secs(Path::new(&wt.path), state_rec.as_ref())
+                            .unwrap_or(0);
+                    if age_secs < threshold_secs {
+                        continue;
+                    }
+
+                    if wt.path == ctx.current_worktree_path && !force {
+                        stale_skipped.push(json!({
+                            "slug": wt.slug,
+                            "path": wt.path,
+                            "ageSecs": age_secs,
+                            "reason": "current-worktree",
+                        }));
+                        continue;
+                    }
+
+                    let active_panes: Vec<String> = all_panes
+                        .iter()
+                        .filter(|p| {
+                            p.repo_root == ctx.repo_root
+                                && p.scope != ServiceScope::Shared
+                                && p.worktree_slug == wt.slug
+                        })
+                        .map(|p| p.pane_id.clone())
+                        .collect();
+                    if !active_panes.is_empty() && !force {
+                        stale_skipped.push(json!({
+                            "slug": wt.slug,
+                            "path": wt.path,
+                            "ageSecs": age_secs,
+                            "reason": "active-services",
+                            "activePanes": active_panes.len(),
+                        }));
+                        continue;
+                    }
+
+                    let (is_clean, has_unpushed) =
+                        inspect_worktree_git_cleanliness(Path::new(&wt.path), Some(main_root_path));
+                    if !force && !is_clean {
+                        stale_skipped.push(json!({
+                            "slug": wt.slug,
+                            "path": wt.path,
+                            "ageSecs": age_secs,
+                            "reason": "dirty-working-tree",
+                        }));
+                        continue;
+                    }
+                    if !force && has_unpushed {
+                        stale_skipped.push(json!({
+                            "slug": wt.slug,
+                            "path": wt.path,
+                            "ageSecs": age_secs,
+                            "reason": "unpushed-commits",
+                        }));
+                        continue;
+                    }
+
+                    let (apparent_bytes, allocated_bytes) = disk_usage_bytes(Path::new(&wt.path));
+                    if dry_run {
+                        let would_run_pre_remove = loaded_cfg
+                            .as_ref()
+                            .map(|l| l.config.worktree.pre_remove.clone())
+                            .unwrap_or_default();
+                        stale_candidates.push(json!({
+                            "slug": wt.slug,
+                            "path": wt.path,
+                            "ageSecs": age_secs,
+                            "apparentBytes": apparent_bytes,
+                            "allocatedBytes": allocated_bytes,
+                            "isClean": is_clean,
+                            "hasUnpushedCommits": has_unpushed,
+                            "wouldRunPreRemove": would_run_pre_remove,
+                        }));
+                        continue;
+                    }
+
+                    if !active_panes.is_empty() {
+                        if let Some(ref mut client) = daemon_client {
+                            for pid in &active_panes {
+                                let _ = client.close_pane(pid).await;
+                            }
+                        }
+                    }
+
+                    match remove_worktree(
+                        ctx,
+                        loaded_cfg.as_ref().map(|l| &l.config),
+                        wt,
+                        force,
+                    ) {
+                        Ok(pre_remove_ran) => {
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(allocated_bytes);
+                            reclaimed_apparent_bytes =
+                                reclaimed_apparent_bytes.saturating_add(apparent_bytes);
+                            stale_removed.push(json!({
+                                "slug": wt.slug,
+                                "path": wt.path,
+                                "ageSecs": age_secs,
+                                "apparentBytes": apparent_bytes,
+                                "allocatedBytes": allocated_bytes,
+                                "preRemoveRan": pre_remove_ran,
+                            }));
+                        }
+                        Err(err) => {
+                            stale_skipped.push(json!({
+                                "slug": wt.slug,
+                                "path": wt.path,
+                                "ageSecs": age_secs,
+                                "reason": err.code,
+                                "message": err.message,
+                            }));
+                        }
+                    }
+                }
+            }
+
             let mut git_pruned = false;
             if prune_git && !dry_run {
                 prune_git_worktrees(&repo_root)?;
@@ -5470,52 +5682,137 @@ async fn handle_wt_cmd(
             }
 
             if should_emit_json(json_flag) {
-                print_json_ok(
-                    json!({
-                        "dryRun": dry_run,
-                        "cleanedCount": cleaned_reports.len(),
-                        "orphans": cleaned_reports,
-                        "gitPruned": git_pruned,
-                    }),
-                    &[],
-                );
-            } else if !quiet {
-                if cleaned_reports.is_empty() {
-                    println!(
-                        "No orphaned worktree state found{}.",
-                        if git_pruned { " (ran `git worktree prune`)" } else { "" }
-                    );
-                } else if dry_run {
-                    println!(
-                        "Dry run — found {} orphaned worktree(s) to clean:",
-                        cleaned_reports.len()
-                    );
-                    for rep in &cleaned_reports {
-                        println!(
-                            "  • {} (slot {}, {} orphan pane(s))",
-                            rep["slug"].as_str().unwrap_or("?"),
-                            rep["slot"].as_u64().unwrap_or(0),
-                            rep["orphanPanes"].as_u64().unwrap_or(0)
+                let mut payload = json!({
+                    "dryRun": dry_run,
+                    "cleanedCount": cleaned_reports.len(),
+                    "orphans": cleaned_reports,
+                    "gitPruned": git_pruned,
+                });
+                if let Some(threshold_secs) = stale_threshold_secs {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("staleThresholdSecs".into(), json!(threshold_secs));
+                        map.insert("staleCandidates".into(), json!(stale_candidates));
+                        map.insert("staleRemoved".into(), json!(stale_removed));
+                        map.insert("staleSkipped".into(), json!(stale_skipped));
+                        map.insert("reclaimedBytes".into(), json!(reclaimed_bytes));
+                        map.insert(
+                            "reclaimedApparentBytes".into(),
+                            json!(reclaimed_apparent_bytes),
                         );
                     }
-                } else {
+                }
+                print_json_ok(payload, &[]);
+            } else if !quiet {
+                let has_stale_activity = !stale_candidates.is_empty()
+                    || !stale_removed.is_empty()
+                    || !stale_skipped.is_empty();
+                if cleaned_reports.is_empty() && !has_stale_activity {
                     println!(
-                        "✓ Cleaned {} orphaned worktree(s){}:",
-                        cleaned_reports.len(),
-                        if git_pruned { " and ran `git worktree prune`" } else { "" }
+                        "No orphaned{} worktree state found{}.",
+                        if stale_threshold_secs.is_some() {
+                            " or stale"
+                        } else {
+                            ""
+                        },
+                        if git_pruned {
+                            " (ran `git worktree prune`)"
+                        } else {
+                            ""
+                        }
                     );
-                    for rep in &cleaned_reports {
+                } else {
+                    if !cleaned_reports.is_empty() {
+                        if dry_run {
+                            println!(
+                                "Dry run — found {} orphaned worktree(s) to clean:",
+                                cleaned_reports.len()
+                            );
+                            for rep in &cleaned_reports {
+                                println!(
+                                    "  • {} (slot {}, {} orphan pane(s))",
+                                    rep["slug"].as_str().unwrap_or("?"),
+                                    rep["slot"].as_u64().unwrap_or(0),
+                                    rep["orphanPanes"].as_u64().unwrap_or(0)
+                                );
+                            }
+                        } else {
+                            println!(
+                                "✓ Cleaned {} orphaned worktree(s){}:",
+                                cleaned_reports.len(),
+                                if git_pruned {
+                                    " and ran `git worktree prune`"
+                                } else {
+                                    ""
+                                }
+                            );
+                            for rep in &cleaned_reports {
+                                println!(
+                                    "  • {} (stopped {} pane(s), released slot {})",
+                                    rep["slug"].as_str().unwrap_or("?"),
+                                    rep["stoppedPanes"].as_u64().unwrap_or(0),
+                                    rep["slotReleased"].as_u64().unwrap_or(0)
+                                );
+                            }
+                        }
+                    }
+                    if dry_run && !stale_candidates.is_empty() {
                         println!(
-                            "  • {} (stopped {} pane(s), released slot {})",
-                            rep["slug"].as_str().unwrap_or("?"),
-                            rep["stoppedPanes"].as_u64().unwrap_or(0),
-                            rep["slotReleased"].as_u64().unwrap_or(0)
+                            "Dry run — found {} stale worktree(s) eligible for removal:",
+                            stale_candidates.len()
                         );
+                        for cand in &stale_candidates {
+                            println!(
+                                "  • {} ({} / {} on disk)",
+                                cand["slug"].as_str().unwrap_or("?"),
+                                format_bytes_human(cand["apparentBytes"].as_u64().unwrap_or(0)),
+                                format_bytes_human(cand["allocatedBytes"].as_u64().unwrap_or(0))
+                            );
+                        }
+                    } else if !stale_removed.is_empty() {
+                        println!(
+                            "✓ Removed {} stale worktree(s) (reclaimed {} on disk / {} apparent):",
+                            stale_removed.len(),
+                            format_bytes_human(reclaimed_bytes),
+                            format_bytes_human(reclaimed_apparent_bytes)
+                        );
+                        for rem in &stale_removed {
+                            println!(
+                                "  • {} ({})",
+                                rem["slug"].as_str().unwrap_or("?"),
+                                rem["path"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    if !stale_skipped.is_empty() {
+                        println!("Skipped {} stale worktree(s):", stale_skipped.len());
+                        for skip in &stale_skipped {
+                            println!(
+                                "  • {} ({})",
+                                skip["slug"].as_str().unwrap_or("?"),
+                                skip["reason"].as_str().unwrap_or("protected")
+                            );
+                        }
                     }
                 }
             }
             Ok(ExitCode::Ok)
         }
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

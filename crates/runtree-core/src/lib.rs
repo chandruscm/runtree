@@ -3340,4 +3340,74 @@ environments:
             assert!(res_diff.post_create_skipped_by_clone.is_empty());
         });
     }
+
+    #[test]
+    fn agent_origin_worktrunk_clove_and_git_cleanliness_work() {
+        use std::process::Command;
+
+        assert_eq!(
+            worktrees::classify_agent_origin("/Users/dev/.worktrunk/repo/feat-a", false),
+            AgentOrigin::Worktrunk
+        );
+        assert_eq!(
+            worktrees::classify_agent_origin("/Users/dev/.clove/repo/feat-b", false),
+            AgentOrigin::Clove
+        );
+        assert_eq!(
+            worktrees::classify_agent_origin("/Users/dev/clove-clones/feat-c", false),
+            AgentOrigin::Clove
+        );
+        assert_eq!(AgentOrigin::Worktrunk.as_str(), "worktrunk");
+        assert_eq!(AgentOrigin::Clove.as_str(), "clove");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let main_dir = tmp.path().join("repo");
+        fs::create_dir_all(&main_dir).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&main_dir, &["init", "-b", "main"]);
+        run_git(&main_dir, &["config", "user.name", "Test"]);
+        run_git(&main_dir, &["config", "user.email", "test@example.com"]);
+        fs::write(main_dir.join("README.md"), "hello\n").unwrap();
+        run_git(&main_dir, &["add", "."]);
+        run_git(&main_dir, &["commit", "-m", "init"]);
+
+        let wt_clean = tmp.path().join("wt-clean");
+        run_git(
+            &main_dir,
+            &["worktree", "add", "-b", "feat-clean", wt_clean.to_str().unwrap()],
+        );
+        // Clean worktree with 0 commits ahead of main -> clean & not unpushed
+        assert_eq!(
+            worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
+            (true, false)
+        );
+        assert!(worktrees::inspect_worktree_activity_age_secs(&wt_clean, None).is_some());
+
+        // Dirty file -> clean == false
+        fs::write(wt_clean.join("dirty.txt"), "untracked").unwrap();
+        assert_eq!(
+            worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
+            (false, false)
+        );
+
+        // Committing on branch ahead of main -> clean == true, has_unpushed == true
+        run_git(&wt_clean, &["add", "dirty.txt"]);
+        run_git(&wt_clean, &["commit", "-m", "local unpushed"]);
+        assert_eq!(
+            worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
+            (true, true)
+        );
+    }
 }

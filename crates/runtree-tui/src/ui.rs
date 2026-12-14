@@ -253,6 +253,8 @@ fn origin_badge(origin: AgentOrigin) -> &'static str {
         AgentOrigin::Claude => " [cl]",
         AgentOrigin::Codex => " [cx]",
         AgentOrigin::Cursor => " [cu]",
+        AgentOrigin::Worktrunk => " [wt]",
+        AgentOrigin::Clove => " [cv]",
         AgentOrigin::Git => "",
     }
 }

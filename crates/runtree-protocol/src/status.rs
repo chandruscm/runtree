@@ -15,6 +15,8 @@ pub enum AgentOrigin {
     Claude,
     Codex,
     Cursor,
+    Worktrunk,
+    Clove,
     Git,
 }
 
@@ -26,6 +28,8 @@ impl AgentOrigin {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
+            Self::Worktrunk => "worktrunk",
+            Self::Clove => "clove",
             Self::Git => "git",
         }
     }
