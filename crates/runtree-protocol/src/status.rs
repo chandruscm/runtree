@@ -480,6 +480,8 @@ pub struct ResolvedDeployment {
     pub missing_required_env_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_required_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_env_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

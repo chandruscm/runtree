@@ -1153,6 +1153,7 @@ environments:
                 color: None,
                 services: vec!["web".into()],
                 env_files: vec![],
+                env_command: None,
                 env: BTreeMap::new(),
                 env_json: BTreeMap::new(),
                 env_json_patch: BTreeMap::new(),
@@ -3576,5 +3577,98 @@ environments:
             runtree_protocol::ServiceState::Unhealthy
         );
         assert_eq!(snap_unhealthy.services[0].restart_count, 1);
+    }
+
+    #[test]
+    fn env_command_parsing_precedence_env_json_patch_and_redaction_work() {
+        use runtree_protocol::{EnvCommandFormat, RuntreeConfig, redact_env_map};
+        use std::collections::BTreeMap;
+
+        // 1. Auto/JSON/Dotenv parsing
+        let json_out = r#"{"API_SECRET":"top-secret-42","PORT_NUM":8080,"ENABLED":true,"BACKEND_URLS":{"eu":"https://old.example","us":"https://us.example"}}"#;
+        let parsed_json =
+            config::parse_env_command_output(json_out, EnvCommandFormat::Auto).unwrap();
+        assert_eq!(parsed_json.get("API_SECRET").unwrap(), "top-secret-42");
+        assert_eq!(parsed_json.get("PORT_NUM").unwrap(), "8080");
+        assert_eq!(parsed_json.get("ENABLED").unwrap(), "true");
+        let parsed_urls: serde_json::Value =
+            serde_json::from_str(parsed_json.get("BACKEND_URLS").unwrap()).unwrap();
+        assert_eq!(parsed_urls["us"], "https://us.example");
+
+        let dotenv_out = "export FOO=from_cmd\nBAR=\"hello world\"\n# comment\n";
+        let parsed_dotenv =
+            config::parse_env_command_output(dotenv_out, EnvCommandFormat::Auto).unwrap();
+        assert_eq!(parsed_dotenv.get("FOO").unwrap(), "from_cmd");
+        assert_eq!(parsed_dotenv.get("BAR").unwrap(), "hello world");
+
+        assert!(config::parse_env_command_output("[1,2,3]", EnvCommandFormat::Json).is_err());
+
+        // 2. Full precedence: envFiles < envCommand < env: / envJsonPatch:
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".env"), "SHARED_KEY=from_file\nFILE_ONLY=keep\n").unwrap();
+        let yaml = r#"
+version: 1
+project: envcmddemo
+envFiles: [.env]
+services:
+  api:
+    command: npm start
+    route: true
+    env:
+      EXPLICIT_WIN: "from_yaml"
+      SHARED_KEY: "from_yaml_override"
+    envJsonPatch:
+      BACKEND_URLS:
+        eu: "{{ origin }}"
+environments:
+  local:
+    default: true
+    services: [api]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: tmp.path().to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut cmd_values = BTreeMap::new();
+        let mut root_vals = parsed_json.clone();
+        root_vals.insert("SHARED_KEY".into(), "from_env_command".into());
+        root_vals.insert("CMD_ONLY".into(), "from_secret_mgr".into());
+        cmd_values.insert(resolver::ENV_CMD_SCOPE_ROOT.to_string(), root_vals);
+
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                env_command_values: cmd_values,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let api_env = &resolved.services[0].env;
+        assert_eq!(api_env.get("FILE_ONLY").unwrap(), "keep");
+        assert_eq!(api_env.get("CMD_ONLY").unwrap(), "from_secret_mgr");
+        assert_eq!(api_env.get("SHARED_KEY").unwrap(), "from_yaml_override");
+        assert_eq!(api_env.get("API_SECRET").unwrap(), "top-secret-42");
+
+        // `envJsonPatch` patched ONLY `eu` while preserving `us` fetched from `envCommand`!
+        let patched_urls: serde_json::Value =
+            serde_json::from_str(api_env.get("BACKEND_URLS").unwrap()).unwrap();
+        assert_eq!(patched_urls["eu"], "http://envcmddemo.localhost:1356");
+        assert_eq!(patched_urls["us"], "https://us.example");
+
+        // Secret redaction scrubs values fetched via envCommand
+        let redacted = redact_env_map(api_env, false);
+        assert_ne!(redacted.get("API_SECRET").unwrap(), "top-secret-42");
     }
 }

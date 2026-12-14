@@ -6,7 +6,8 @@ use tokio::process::Command;
 use runtree_core::detector::build_repo_status_snapshot;
 use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
-    ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
+    ENV_CMD_SCOPE_ROOT, ResolveOptions, contains_unallocated_port, env_cmd_scope_env,
+    env_cmd_scope_override, env_cmd_scope_service, resolve_deployment, resolve_task,
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
@@ -95,6 +96,149 @@ pub struct StartOptions {
     pub env_passthrough: Vec<String>,
     /// Emit concise progress notes on stderr when waiting on locks (interactive human mode).
     pub show_progress: bool,
+    /// Force bypassing daemon RAM cache for `envCommand:` entries (`--refresh-env`).
+    pub refresh_env: bool,
+}
+
+/// Evaluates all `envCommand:` entries active for `(config, worktree, env_name)` across
+/// root, environment, enabled services, and environment overrides.
+/// Uses the daemon's RAM-only cache when a `daemon_client` is provided, falling back to
+/// direct in-process execution with zero plaintext secret files written to disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_env_commands_for_config(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    refresh: bool,
+    allow_missing: bool,
+    mut daemon_client: Option<&mut DaemonClient>,
+) -> RuntreeResult<(BTreeMap<String, BTreeMap<String, String>>, Vec<String>)> {
+    let Some(env_cfg) = config.environments.get(env_name) else {
+        return Ok((BTreeMap::new(), Vec::new()));
+    };
+
+    let wt_path = Path::new(&worktree.path);
+    let root_path = Path::new(repo_root);
+    let mut specs: Vec<(String, String, String, &runtree_protocol::EnvCommandConfig)> = Vec::new();
+
+    if let Some(ref ec) = config.env_command {
+        specs.push((
+            ENV_CMD_SCOPE_ROOT.to_string(),
+            "envCommand".to_string(),
+            worktree.path.clone(),
+            ec,
+        ));
+    }
+    if let Some(ref ec) = env_cfg.env_command {
+        specs.push((
+            env_cmd_scope_env(env_name),
+            format!("environments.{env_name}.envCommand"),
+            worktree.path.clone(),
+            ec,
+        ));
+    }
+    for svc_id in &env_cfg.services {
+        let Some(base_svc) = config.services.get(svc_id) else {
+            continue;
+        };
+        let base_root = match base_svc.scope {
+            ServiceScope::Shared => root_path,
+            ServiceScope::Worktree => wt_path,
+        };
+        let svc_cwd = if base_svc.dir == "." {
+            base_root.to_string_lossy().to_string()
+        } else {
+            base_root.join(&base_svc.dir).to_string_lossy().to_string()
+        };
+        if let Some(ref ec) = base_svc.env_command {
+            specs.push((
+                env_cmd_scope_service(svc_id),
+                format!("services.{svc_id}.envCommand"),
+                svc_cwd.clone(),
+                ec,
+            ));
+        }
+        if let Some(ec) = env_cfg
+            .service_overrides
+            .get(svc_id)
+            .and_then(|o| o.env_command.as_ref())
+        {
+            specs.push((
+                env_cmd_scope_override(env_name, svc_id),
+                format!("environments.{env_name}.serviceOverrides.{svc_id}.envCommand"),
+                svc_cwd,
+                ec,
+            ));
+        }
+    }
+
+    if specs.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+
+    let caller_path = std::env::var("PATH").ok();
+    let caller_env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    for (scope_key, label, cwd, ec) in specs {
+        let ttl_ms = runtree_protocol::parse_duration_ms(ec.ttl())?;
+        let timeout_ms = runtree_protocol::parse_duration_ms(ec.timeout())?;
+        // Share RAM cache across sibling worktrees unless the command references worktree-specific context
+        let wt_part = if ec.command().contains("worktree") || ec.command().contains("PWD") {
+            worktree.slug.as_str()
+        } else {
+            "*"
+        };
+        let cache_key = format!("{repo_root}::{wt_part}::{env_name}::{scope_key}::{}", ec.command());
+
+        let eval_res = if let Some(client) = daemon_client.as_deref_mut() {
+            client
+                .eval_env_command(
+                    cache_key,
+                    ec.command().to_string(),
+                    ec.shell().map(str::to_string),
+                    cwd,
+                    ec.format(),
+                    ttl_ms,
+                    timeout_ms,
+                    refresh,
+                    caller_path.clone(),
+                    caller_env.clone(),
+                    ec.hint().map(str::to_string),
+                )
+                .await
+                .map(|(vars, _cached, _fetched)| vars)
+        } else {
+            crate::probes::eval_env_command_direct(
+                ec.command(),
+                ec.shell(),
+                &cwd,
+                ec.format(),
+                timeout_ms,
+                caller_path.as_deref(),
+                &caller_env,
+                ec.hint(),
+            )
+            .await
+        };
+
+        match eval_res {
+            Ok(vars) => {
+                out.insert(scope_key, vars);
+            }
+            Err(err) => {
+                if allow_missing || !ec.is_required() {
+                    missing.push(format!("{label}: {}", err.message));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok((out, missing))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -430,6 +574,7 @@ pub async fn start_deployment(
         &ctx.repo_root,
         &ResolveOptions {
             proxy_override: opts.proxy_override,
+            allow_missing_required_env: true,
             ..Default::default()
         },
     )?;
@@ -468,6 +613,17 @@ pub async fn start_deployment(
     )
     .await?;
 
+    let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+        config,
+        &ctx.repo_root,
+        worktree,
+        env_name,
+        opts.refresh_env,
+        false,
+        Some(&mut client),
+    )
+    .await?;
+
     let resolved = resolve_deployment(
         config,
         worktree,
@@ -479,6 +635,8 @@ pub async fn start_deployment(
             allocated_named_ports,
             worktree_slot: None,
             allow_missing_required_env: false,
+            env_command_values,
+            missing_env_commands,
         },
     )?;
 
@@ -792,12 +950,41 @@ pub async fn restart_service_or_deployment(
     services: &[String],
     wait_ready: bool,
 ) -> RuntreeResult<StartDeploymentResult> {
+    restart_service_or_deployment_with_refresh(
+        ctx,
+        config,
+        config_path,
+        worktree,
+        env_name,
+        services,
+        wait_ready,
+        false,
+    )
+    .await
+}
+
+/// Restarts specific service(s) (or entire deployment when `services` is empty),
+/// optionally bypassing the daemon RAM cache for `envCommand:` entries (`refresh_env`).
+#[allow(clippy::too_many_arguments)]
+pub async fn restart_service_or_deployment_with_refresh(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: &Path,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    services: &[String],
+    wait_ready: bool,
+    refresh_env: bool,
+) -> RuntreeResult<StartDeploymentResult> {
     let initial = resolve_deployment(
         config,
         worktree,
         env_name,
         &ctx.repo_root,
-        &ResolveOptions::default(),
+        &ResolveOptions {
+            allow_missing_required_env: true,
+            ..Default::default()
+        },
     )?;
     let mut client = DaemonClient::connect_or_spawn().await?;
 
@@ -825,6 +1012,16 @@ pub async fn restart_service_or_deployment(
             &wanted,
         )
         .await?;
+        let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+            config,
+            &ctx.repo_root,
+            worktree,
+            env_name,
+            refresh_env,
+            false,
+            Some(&mut client),
+        )
+        .await?;
         let resolved = resolve_deployment(
             config,
             worktree,
@@ -833,6 +1030,8 @@ pub async fn restart_service_or_deployment(
             &ResolveOptions {
                 allocated_ports,
                 allocated_named_ports,
+                env_command_values,
+                missing_env_commands,
                 ..Default::default()
             },
         )?;
@@ -998,6 +1197,7 @@ pub async fn restart_service_or_deployment(
             services: vec![],
             env_passthrough: vec![],
             show_progress: false,
+            refresh_env,
         },
     )
     .await
@@ -1018,7 +1218,10 @@ pub async fn stop_deployment(
         worktree,
         env_name,
         &ctx.repo_root,
-        &ResolveOptions::default(),
+        &ResolveOptions {
+            allow_missing_required_env: true,
+            ..Default::default()
+        },
     )?;
 
     let Some(mut client) = DaemonClient::try_connect().await? else {

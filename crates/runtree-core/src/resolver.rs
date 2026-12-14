@@ -89,6 +89,20 @@ pub fn extract_live_allocated_ports(
     (route_ports, named_ports)
 }
 
+pub const ENV_CMD_SCOPE_ROOT: &str = "root";
+
+pub fn env_cmd_scope_env(env_name: &str) -> String {
+    format!("env:{env_name}")
+}
+
+pub fn env_cmd_scope_service(svc_id: &str) -> String {
+    format!("service:{svc_id}")
+}
+
+pub fn env_cmd_scope_override(env_name: &str, svc_id: &str) -> String {
+    format!("override:{env_name}:{svc_id}")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
     pub proxy_override: Option<bool>,
@@ -102,6 +116,10 @@ pub struct ResolveOptions {
     /// When `true` (used by `start --dry-run --allow-missing-env`), tolerate missing `required: true`
     /// envFiles and unset `${VAR:?}` variables, recording them on `ResolvedDeployment` instead of failing.
     pub allow_missing_required_env: bool,
+    /// Pre-evaluated `envCommand:` outputs keyed by scope (`"root"`, `"env:<name>"`, `"service:<id>"`, `"override:<env>:<id>"`).
+    pub env_command_values: BTreeMap<String, BTreeMap<String, String>>,
+    /// Scope labels of `envCommand:` entries that failed while `allow_missing_required_env` was active (or `required: false`).
+    pub missing_env_commands: Vec<String>,
 }
 
 /// Returns the default environment name (marked `default: true`, or `"local"`, or first env).
@@ -1171,6 +1189,9 @@ pub fn resolve_deployment(
         &mut missing_required_env_files,
         &mut missing_env_templates,
     )?;
+    if let Some(root_cmd_vars) = options.env_command_values.get(ENV_CMD_SCOPE_ROOT) {
+        env_base.extend(root_cmd_vars.clone());
+    }
     let (env_level_files, env_level_missing) = resolve_env_files(
         wt_path,
         root_path,
@@ -1182,6 +1203,9 @@ pub fn resolve_deployment(
     )?;
     env_base.extend(env_level_files);
     env_missing_files.extend(env_level_missing);
+    if let Some(env_cmd_vars) = options.env_command_values.get(&env_cmd_scope_env(env_name)) {
+        env_base.extend(env_cmd_vars.clone());
+    }
 
     let mut base_explicit_keys: BTreeSet<String> = BTreeSet::new();
     let mut insert_base_explicit = |map: &mut BTreeMap<String, String>, k: String, v: String| {
@@ -1449,10 +1473,24 @@ pub fn resolve_deployment(
             missing_env_templates.insert(display_rel.0, display_rel.1);
         }
 
-        // Apply per-service `envExclude` before applying explicit service/override `env:` maps
+        // Apply per-service `envExclude` before applying service-owned `envCommand` & explicit `env:` maps
         if !base_svc.env_exclude.is_empty() {
             svc_env.retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
             svc_explicit_keys.retain(|k| !matches_env_exclude(k, &base_svc.env_exclude));
+        }
+
+        // Apply service-level and environment-override `envCommand:` layers (after envFiles/envExclude, before explicit env/envJson/envJsonPatch)
+        if let Some(svc_cmd_vars) = options
+            .env_command_values
+            .get(&env_cmd_scope_service(svc_id))
+        {
+            svc_env.extend(svc_cmd_vars.clone());
+        }
+        if let Some(ov_cmd_vars) = options
+            .env_command_values
+            .get(&env_cmd_scope_override(env_name, svc_id))
+        {
+            svc_env.extend(ov_cmd_vars.clone());
         }
 
         // Warn when `environments.<env>.env` sets a key that `services.<id>.env` will silently shadow
@@ -2316,6 +2354,7 @@ pub fn resolve_deployment(
         missing_env_templates,
         missing_required_env_files: missing_required_env_files.into_iter().collect(),
         missing_required_env_vars,
+        missing_env_commands: options.missing_env_commands.clone(),
         proxy_url,
         proxy_ca_cert,
         routing_enabled: config.routing.enabled,

@@ -156,6 +156,82 @@ impl OpLockManager {
     }
 }
 
+const MAX_ENV_COMMAND_CACHE_ENTRIES: usize = 64;
+
+struct CachedEnvEntry {
+    vars: std::collections::BTreeMap<String, String>,
+    fetched_at: String,
+    expires_at: Instant,
+    inserted_at: Instant,
+}
+
+/// Strictly RAM-only bounded cache for `envCommand:` outputs.
+/// Never serialized to disk; automatically purged when the daemon shuts down.
+pub(crate) struct EnvCommandCache {
+    entries: Mutex<HashMap<String, CachedEnvEntry>>,
+}
+
+impl EnvCommandCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<(std::collections::BTreeMap<String, String>, String)> {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().ok()?;
+        if let Some(entry) = guard.get(key) {
+            if now < entry.expires_at {
+                return Some((entry.vars.clone(), entry.fetched_at.clone()));
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    pub(crate) fn insert(
+        &self,
+        key: String,
+        vars: std::collections::BTreeMap<String, String>,
+        fetched_at: String,
+        ttl_ms: u64,
+    ) {
+        if ttl_ms == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        guard.retain(|_, v| now < v.expires_at);
+        if guard.len() >= MAX_ENV_COMMAND_CACHE_ENTRIES && !guard.contains_key(&key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            CachedEnvEntry {
+                vars,
+                fetched_at,
+                expires_at: now + Duration::from_millis(ttl_ms),
+                inserted_at: now,
+            },
+        );
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+}
+
 struct DaemonCtx {
     version: String,
     socket_path: PathBuf,
@@ -163,6 +239,7 @@ struct DaemonCtx {
     proxy: Arc<ProxyManager>,
     pty: Arc<PtyManager>,
     locks: Arc<OpLockManager>,
+    env_cache: Arc<EnvCommandCache>,
     events_tx: broadcast::Sender<RpcPushEvent>,
     shutdown_tx: watch::Sender<bool>,
     teardown_done_rx: watch::Receiver<bool>,
@@ -374,6 +451,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     let proxy = Arc::new(ProxyManager::new());
     let pty = Arc::new(PtyManager::new(Arc::clone(&proxy), events_tx.clone()));
     let locks = Arc::new(OpLockManager::new());
+    let env_cache = Arc::new(EnvCommandCache::new());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (teardown_done_tx, teardown_done_rx) = watch::channel(false);
     let next_conn_id = Arc::new(AtomicU64::new(1));
@@ -385,6 +463,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         proxy,
         pty,
         locks,
+        env_cache,
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
         teardown_done_rx,
@@ -839,7 +918,65 @@ async fn process_client_line(
             ctx.locks.release(conn_id, &key);
             Ok(RpcResultData::Ok)
         }
+        RpcMethod::EvalEnvCommand {
+            cache_key,
+            command,
+            shell,
+            cwd,
+            format,
+            ttl_ms,
+            timeout_ms,
+            refresh,
+            caller_path,
+            caller_env,
+            hint,
+        } => {
+            if !refresh && ttl_ms > 0 {
+                if let Some((vars, fetched_at)) = ctx.env_cache.get(&cache_key) {
+                    return write_frame(
+                        writer,
+                        &ServerFrame::Response(RpcResponse {
+                            id: req_id,
+                            ok: true,
+                            result: Some(RpcResultData::EnvCommandResult {
+                                vars,
+                                cached: true,
+                                fetched_at,
+                            }),
+                            error: None,
+                        }),
+                    )
+                    .await
+                    .is_ok();
+                }
+            }
+            match crate::probes::eval_env_command_direct(
+                &command,
+                shell.as_deref(),
+                &cwd,
+                format,
+                timeout_ms,
+                caller_path.as_deref(),
+                &caller_env,
+                hint.as_deref(),
+            )
+            .await
+            {
+                Ok(vars) => {
+                    let fetched_at = Utc::now().to_rfc3339();
+                    ctx.env_cache
+                        .insert(cache_key, vars.clone(), fetched_at.clone(), ttl_ms);
+                    Ok(RpcResultData::EnvCommandResult {
+                        vars,
+                        cached: false,
+                        fetched_at,
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
         RpcMethod::Shutdown => {
+            ctx.env_cache.clear();
             let _ = ctx.shutdown_tx.send(true);
             Ok(RpcResultData::Ok)
         }

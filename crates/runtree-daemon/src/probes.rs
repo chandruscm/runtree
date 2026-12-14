@@ -958,6 +958,91 @@ async fn run_probe_command(
     }
 }
 
+/// Evaluates an `envCommand:` dynamic environment bootstrap command directly in-process
+/// (never writing secrets to disk and never echoing stdout on error).
+#[allow(clippy::too_many_arguments)]
+pub async fn eval_env_command_direct(
+    command: &str,
+    shell: Option<&str>,
+    cwd: &str,
+    format: runtree_protocol::EnvCommandFormat,
+    timeout_ms: u64,
+    caller_path: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+    hint: Option<&str>,
+) -> RuntreeResult<BTreeMap<String, String>> {
+    let mut cmd = build_interpreter_command(shell, command);
+    cmd.current_dir(cwd);
+    for (k, v) in caller_env {
+        cmd.env(k, v);
+    }
+    if let Some(p) = caller_path {
+        cmd.env("PATH", p);
+    }
+    let timeout = Duration::from_millis(timeout_ms.max(200));
+    match run_command_with_timeout(cmd, timeout).await {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            runtree_core::config::parse_env_command_output(&stdout, format)
+        }
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(1);
+            let stderr_clean: String = scrub_text(String::from_utf8_lossy(&out.stderr).trim())
+                .chars()
+                .take(240)
+                .collect();
+            let mut err = RuntreeError::new(
+                "ENV_COMMAND_FAILED",
+                if stderr_clean.is_empty() {
+                    format!(
+                        "envCommand `{}` exited with status {code}",
+                        scrub_text(command)
+                    )
+                } else {
+                    format!(
+                        "envCommand `{}` exited with status {code}: {stderr_clean}",
+                        scrub_text(command)
+                    )
+                },
+                ExitCode::InvalidArgs,
+            );
+            if let Some(h) = hint {
+                err = err.with_hint(h.to_string());
+            } else {
+                err = err.with_hint(
+                    "Verify your secret/config CLI is installed and authenticated (or pass `--dry-run --allow-missing-env` to preview structure without fetching secrets).",
+                );
+            }
+            Err(err)
+        }
+        Err(CommandTimeoutError::TimedOut) => {
+            let mut err = RuntreeError::new(
+                "ENV_COMMAND_TIMEOUT",
+                format!(
+                    "envCommand `{}` timed out after {}ms",
+                    scrub_text(command),
+                    timeout_ms
+                ),
+                ExitCode::GeneralError,
+            );
+            if let Some(h) = hint {
+                err = err.with_hint(h.to_string());
+            }
+            Err(err)
+        }
+        Err(CommandTimeoutError::Spawn(e)) => Err(RuntreeError::new(
+            "ENV_COMMAND_FAILED",
+            format!("Failed spawning envCommand: {e}"),
+            ExitCode::InvalidArgs,
+        )),
+        Err(CommandTimeoutError::Wait(e)) => Err(RuntreeError::new(
+            "ENV_COMMAND_FAILED",
+            format!("Failed waiting for envCommand: {e}"),
+            ExitCode::GeneralError,
+        )),
+    }
+}
+
 /// Executes a declarative prerequisite command check with caller environment,
 /// process-group timeout reaping, and secret-scrubbed failure diagnostics.
 pub async fn run_prerequisite_command(

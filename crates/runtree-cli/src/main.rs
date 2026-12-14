@@ -56,8 +56,9 @@ use runtree_core::worktrees::{
 };
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, execute_task, restart_service_or_deployment, start_deployment,
-    stop_all_deployments, stop_deployment,
+    StartOptions, StopOptions, execute_task, resolve_env_commands_for_config,
+    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments,
+    stop_deployment,
 };
 use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
@@ -209,6 +210,9 @@ enum Commands {
         /// Forward additional environment variable(s) from the invoking shell into services (repeatable)
         #[arg(long = "env-passthrough", value_name = "VAR")]
         env_passthrough: Vec<String>,
+        /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
+        #[arg(long)]
+        refresh_env: bool,
     },
 
     /// Stop a running worktree deployment, specific service(s), or all deployments (--all)
@@ -238,6 +242,9 @@ enum Commands {
         /// Auto-confirm environments marked with `confirm: true`
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
+        #[arg(long)]
+        refresh_env: bool,
     },
 
     /// Show live 4-signal status, ports, and proxy routes across worktrees and environments
@@ -291,6 +298,9 @@ enum Commands {
         /// Override or add environment variable(s) for this task run (`KEY=VAL`, repeatable)
         #[arg(long = "set", value_name = "KEY=VAL")]
         set_env: Vec<String>,
+        /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
+        #[arg(long)]
+        refresh_env: bool,
     },
 
     /// Focus a service in the TUI or attach directly via raw PTY passthrough (--raw)
@@ -338,6 +348,9 @@ enum Commands {
         /// Reveal secret values unredacted
         #[arg(long)]
         reveal: bool,
+        /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
+        #[arg(long)]
+        refresh_env: bool,
     },
 
     /// Scaffold runtree config in the repo root and optionally add coding-agent skill & AGENTS.md snippet
@@ -583,6 +596,7 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "verify" | "verifyconfig" | "verifycheck" => "VerifyCheckConfig",
         "link" | "linkconfig" | "links" => "LinkTarget",
         "envfile" | "envfiles" | "envfileconfig" => "EnvFileEntry",
+        "envcommand" | "envcommandconfig" => "EnvCommandConfig",
         "proxy" => "ProxyConfig",
         "split" | "splits" => "SplitConfig",
         "prerequisite" | "prerequisites" | "prereq" | "prereqs" => "PrerequisiteCheckConfig",
@@ -960,6 +974,27 @@ async fn live_allocated_ports(
     extract_live_allocated_ports(config, repo_root, worktree_slug, env_name, &panes, &routes)
 }
 
+async fn eval_env_commands_cli(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    wt: &WorktreeInfo,
+    env: &str,
+    refresh: bool,
+    allow_missing: bool,
+) -> RuntreeResult<(BTreeMap<String, BTreeMap<String, String>>, Vec<String>)> {
+    let mut daemon_opt = DaemonClient::try_connect().await.ok().flatten();
+    resolve_env_commands_for_config(
+        config,
+        repo_root,
+        wt,
+        env,
+        refresh,
+        allow_missing,
+        daemon_opt.as_mut(),
+    )
+    .await
+}
+
 fn pick_service_interactively(
     resolved: &ResolvedDeployment,
     prompt_msg: &str,
@@ -1216,6 +1251,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             proxy,
             foreground,
             env_passthrough,
+            refresh_env,
         }) => {
             if allow_missing_env && !dry_run {
                 return Err(RuntreeError::new(
@@ -1297,6 +1333,20 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 None
             };
 
+            let (env_cmd_values, missing_env_cmds) = if dry_run {
+                eval_env_commands_cli(
+                    &loaded.config,
+                    &ctx.repo_root,
+                    &wt,
+                    &env,
+                    refresh_env,
+                    allow_missing_env,
+                )
+                .await?
+            } else {
+                (BTreeMap::new(), Vec::new())
+            };
+
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -1304,7 +1354,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ctx.repo_root,
                 &ResolveOptions {
                     proxy_override: if proxy { Some(true) } else { None },
-                    allow_missing_required_env: dry_run && allow_missing_env,
+                    allow_missing_required_env: if dry_run { allow_missing_env } else { true },
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
             )?;
@@ -1532,6 +1584,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     if allow_missing_env
                         || !resolved.missing_required_env_files.is_empty()
                         || !resolved.missing_required_env_vars.is_empty()
+                        || !resolved.missing_env_commands.is_empty()
                     {
                         if let Some(map) = payload.as_object_mut() {
                             map.insert(
@@ -1542,6 +1595,12 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                                 "missingRequiredEnvVars".into(),
                                 json!(resolved.missing_required_env_vars),
                             );
+                            if !resolved.missing_env_commands.is_empty() {
+                                map.insert(
+                                    "missingEnvCommands".into(),
+                                    json!(resolved.missing_env_commands),
+                                );
+                            }
                         }
                     }
                     if compact {
@@ -1613,6 +1672,12 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                         println!(
                             "  missing required env vars (tolerated by --allow-missing-env): {}",
                             resolved.missing_required_env_vars.join(", ")
+                        );
+                    }
+                    if !resolved.missing_env_commands.is_empty() {
+                        println!(
+                            "  envCommand skipped/failed: {}",
+                            resolved.missing_env_commands.join("; ")
                         );
                     }
                     for s in &resolved.services {
@@ -1727,6 +1792,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     services: services.clone(),
                     env_passthrough: env_passthrough.clone(),
                     show_progress: !should_emit_json(g_json) && !g_quiet,
+                    refresh_env,
                 },
             )
             .await
@@ -1947,6 +2013,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             services,
             no_wait,
             yes,
+            refresh_env,
         }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let wt = resolve_worktree(&ctx, g_wt)?;
@@ -1991,7 +2058,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             } else {
                 None
             };
-            let res = restart_service_or_deployment(
+            let res = restart_service_or_deployment_with_refresh(
                 &ctx,
                 &loaded.config,
                 &loaded.config_path,
@@ -1999,6 +2066,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &env,
                 &services,
                 !no_wait,
+                refresh_env,
             )
             .await?;
             if should_emit_json(g_json) {
@@ -2057,6 +2125,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let (live_route_ports, live_named_ports) =
                 live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (env_cmd_values, missing_env_cmds) =
+                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, false, false)
+                    .await?;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -2065,6 +2136,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ResolveOptions {
                     allocated_ports: live_route_ports,
                     allocated_named_ports: live_named_ports,
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
             )?;
@@ -2162,6 +2235,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             dry_run,
             yes,
             set_env,
+            refresh_env,
         }) => {
             let mut env_overrides: BTreeMap<String, String> = BTreeMap::new();
             for pair in &set_env {
@@ -2188,6 +2262,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let (live_route_ports, live_named_ports) =
                 live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (env_cmd_values, missing_env_cmds) =
+                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
+                    .await?;
             let resolved_dep = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -2196,6 +2273,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ResolveOptions {
                     allocated_ports: live_route_ports,
                     allocated_named_ports: live_named_ports,
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
             )?;
@@ -2424,6 +2503,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let (live_route_ports, live_named_ports) =
                 live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (env_cmd_values, missing_env_cmds) =
+                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, false, false)
+                    .await?;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -2432,6 +2514,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ResolveOptions {
                     allocated_ports: live_route_ports,
                     allocated_named_ports: live_named_ports,
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
             )?;
@@ -2759,6 +2843,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             service,
             format,
             reveal,
+            refresh_env,
         }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let wt = resolve_worktree(&ctx, g_wt)?;
@@ -2767,6 +2852,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let (live_route_ports, live_named_ports) =
                 live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (env_cmd_values, missing_env_cmds) =
+                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
+                    .await?;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -2775,6 +2863,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ResolveOptions {
                     allocated_ports: live_route_ports,
                     allocated_named_ports: live_named_ports,
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
             )?;

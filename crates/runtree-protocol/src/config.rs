@@ -176,6 +176,14 @@ fn default_prereq_timeout() -> String {
     "10s".to_string()
 }
 
+fn default_env_command_ttl() -> String {
+    "15m".to_string()
+}
+
+fn default_env_command_timeout() -> String {
+    "15s".to_string()
+}
+
 fn is_default_route_mode(m: &RouteMode) -> bool {
     *m == RouteMode::Proxy
 }
@@ -411,6 +419,104 @@ impl EnvFileEntry {
         match self {
             Self::Path(_) => false,
             Self::Detailed(obj) => obj.required,
+        }
+    }
+}
+
+/// Output format produced by an `envCommand:` secret/config bootstrap command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvCommandFormat {
+    /// Detect JSON object when trimmed stdout starts with `{`, otherwise parse as dotenv `KEY=VALUE` lines (default).
+    #[default]
+    Auto,
+    /// Parse stdout as a flat JSON object (`{"KEY": "VAL", ...}`; nested objects/arrays are compact-JSON serialized for `envJsonPatch:`).
+    Json,
+    /// Parse stdout as dotenv `KEY=VALUE` lines (`export ` prefix and quotes supported).
+    Dotenv,
+}
+
+/// Detailed dynamic environment bootstrap command (`envCommand:`) cached strictly in daemon RAM (never written to disk).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvCommandObject {
+    /// Shell command or inline script that prints environment variables to stdout (e.g. `"doppler secrets download --no-file --format json"` or `"aws secretsmanager get-secret-value ..."`).
+    pub command: String,
+    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Output parser format (`auto` default | `json` | `dotenv`).
+    #[serde(default)]
+    pub format: EnvCommandFormat,
+    /// In-memory daemon cache TTL (e.g. `"15m"`, `"5m"`, `"0s"` to disable caching; default `"15m"`). Stored in daemon RAM only; cleared on `runtree daemon stop` or bypassed with `--refresh-env`.
+    #[serde(default = "default_env_command_ttl")]
+    pub ttl: String,
+    /// Command execution timeout (default `"15s"`).
+    #[serde(default = "default_env_command_timeout")]
+    pub timeout: String,
+    /// When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).
+    #[serde(default = "default_true")]
+    pub required: bool,
+    /// Optional actionable hint shown if the command fails (e.g. `"Run `doppler login` or `aws sso login`"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, hint }`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EnvCommandConfig {
+    Command(String),
+    Object(EnvCommandObject),
+}
+
+impl EnvCommandConfig {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Command(s) => s.as_str(),
+            Self::Object(o) => o.command.as_str(),
+        }
+    }
+
+    pub fn shell(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.shell.as_deref(),
+        }
+    }
+
+    pub fn format(&self) -> EnvCommandFormat {
+        match self {
+            Self::Command(_) => EnvCommandFormat::Auto,
+            Self::Object(o) => o.format,
+        }
+    }
+
+    pub fn ttl(&self) -> &str {
+        match self {
+            Self::Command(_) => "15m",
+            Self::Object(o) => o.ttl.as_str(),
+        }
+    }
+
+    pub fn timeout(&self) -> &str {
+        match self {
+            Self::Command(_) => "15s",
+            Self::Object(o) => o.timeout.as_str(),
+        }
+    }
+
+    pub fn is_required(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Object(o) => o.required,
+        }
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.hint.as_deref(),
         }
     }
 }
@@ -684,6 +790,9 @@ pub struct ServiceConfig {
     /// Optional `.env` files loaded for this service (plain path string or `{ path, required: true }`).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
+    /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_command: Option<EnvCommandConfig>,
     /// Optional env var names or trailing-wildcard prefixes (e.g. `DATABASE_URL`, `POSTGRES_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_exclude: Vec<String>,
@@ -733,6 +842,8 @@ pub struct ServiceOverrideConfig {
     pub env_json_patch: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_files: Option<Vec<EnvFileEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_command: Option<EnvCommandConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<ServiceRouteConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -820,6 +931,9 @@ pub struct EnvironmentConfig {
     /// Environment-wide `.env` files loaded in order (later files override earlier ones; use `{ path: ".env.staging", required: true }` to fail fast if absent).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
+    /// Optional dynamic environment command evaluated for this environment after `envFiles` (cached strictly in daemon RAM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_command: Option<EnvCommandConfig>,
     /// Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -1132,6 +1246,9 @@ pub struct RuntreeConfig {
     /// Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_files: Vec<EnvFileEntry>,
+    /// Optional global dynamic environment command (e.g. Doppler, 1Password, AWS Secrets Manager) evaluated after `envFiles` and cached strictly in daemon RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_command: Option<EnvCommandConfig>,
     /// Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -1252,6 +1369,9 @@ impl RuntreeConfig {
         validate_json_env_keys(&self.env_json, "envJson")?;
         validate_json_env_keys(&self.env_json_patch, "envJsonPatch")?;
         validate_env_files(&self.env_files, "envFiles")?;
+        if let Some(ref ec) = self.env_command {
+            validate_env_command(ec, "envCommand")?;
+        }
         parse_duration_ms(&self.worktree.setup_timeout)?;
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
             let trimmed = rel.trim();
@@ -1334,6 +1454,9 @@ impl RuntreeConfig {
                 &format!("services.{svc_id}.envJsonPatch"),
             )?;
             validate_env_files(&svc.env_files, &format!("services.{svc_id}.envFiles"))?;
+            if let Some(ref ec) = svc.env_command {
+                validate_env_command(ec, &format!("services.{svc_id}.envCommand"))?;
+            }
             for key in &svc.env_passthrough {
                 if !is_valid_env_key(key) {
                     return Err(RuntreeError::new(
@@ -1566,6 +1689,9 @@ impl RuntreeConfig {
                 &format!("environments.{env_name}.envJsonPatch"),
             )?;
             validate_env_files(&env_cfg.env_files, &format!("environments.{env_name}.envFiles"))?;
+            if let Some(ref ec) = env_cfg.env_command {
+                validate_env_command(ec, &format!("environments.{env_name}.envCommand"))?;
+            }
             for svc_id in &env_cfg.services {
                 if !self.services.contains_key(svc_id) {
                     return Err(RuntreeError::new(
@@ -1607,6 +1733,12 @@ impl RuntreeConfig {
                     validate_env_files(
                         ov_files,
                         &format!("environments.{env_name}.serviceOverrides.{svc_id}.envFiles"),
+                    )?;
+                }
+                if let Some(ref ec) = ov.env_command {
+                    validate_env_command(
+                        ec,
+                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envCommand"),
                     )?;
                 }
                 if let Some(ready) = &ov.ready {
@@ -1793,6 +1925,26 @@ fn validate_env_files(files: &[EnvFileEntry], path: &str) -> RuntreeResult<()> {
                 ExitCode::InvalidArgs,
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()> {
+    if cfg.command().trim().is_empty() {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.command cannot be empty"),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    parse_duration_ms(cfg.ttl())?;
+    let timeout_ms = parse_duration_ms(cfg.timeout())?;
+    if timeout_ms < 200 {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.timeout must be at least \"200ms\" (got \"{}\")", cfg.timeout()),
+            ExitCode::InvalidArgs,
+        ));
     }
     Ok(())
 }

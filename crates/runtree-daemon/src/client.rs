@@ -408,6 +408,50 @@ impl DaemonClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn eval_env_command(
+        &mut self,
+        cache_key: String,
+        command: String,
+        shell: Option<String>,
+        cwd: String,
+        format: runtree_protocol::EnvCommandFormat,
+        ttl_ms: u64,
+        timeout_ms: u64,
+        refresh: bool,
+        caller_path: Option<String>,
+        caller_env: std::collections::BTreeMap<String, String>,
+        hint: Option<String>,
+    ) -> RuntreeResult<(std::collections::BTreeMap<String, String>, bool, String)> {
+        match self
+            .call(RpcMethod::EvalEnvCommand {
+                cache_key,
+                command,
+                shell,
+                cwd,
+                format,
+                ttl_ms,
+                timeout_ms,
+                refresh,
+                caller_path,
+                caller_env,
+                hint,
+            })
+            .await?
+        {
+            RpcResultData::EnvCommandResult {
+                vars,
+                cached,
+                fetched_at,
+            } => Ok((vars, cached, fetched_at)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected evalEnvCommand reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
     pub async fn shutdown(&mut self) -> RuntreeResult<()> {
         let _ = self.call(RpcMethod::Shutdown).await?;
         // Wait briefly for the daemon to finish tearing down panes/proxy and close our socket cleanly.

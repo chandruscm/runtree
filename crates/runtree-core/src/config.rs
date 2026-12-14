@@ -422,3 +422,63 @@ pub fn load_dotenv_file(path: &Path) -> BTreeMap<String, String> {
         Err(_) => BTreeMap::new(),
     }
 }
+
+/// Parses stdout emitted by an `envCommand:` dynamic secret/config command according to `format`:
+/// - `Json`: parses a top-level JSON object (stringifying numbers/booleans and compact-JSON encoding
+///   nested objects/arrays so `envJsonPatch:` works seamlessly on top).
+/// - `Dotenv`: parses `KEY=VALUE` lines via `parse_dotenv_str`.
+/// - `Auto`: uses `Json` when trimmed stdout starts with `{`, otherwise `Dotenv`.
+pub fn parse_env_command_output(
+    stdout: &str,
+    format: runtree_protocol::EnvCommandFormat,
+) -> RuntreeResult<BTreeMap<String, String>> {
+    use runtree_protocol::EnvCommandFormat;
+
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let use_json = match format {
+        EnvCommandFormat::Json => true,
+        EnvCommandFormat::Dotenv => false,
+        EnvCommandFormat::Auto => trimmed.starts_with('{'),
+    };
+
+    if !use_json {
+        return Ok(parse_dotenv_str(stdout));
+    }
+
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+        RuntreeError::new(
+            "ENV_COMMAND_PARSE_ERROR",
+            format!("envCommand output is not valid JSON: {e}"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Ensure the command prints a flat JSON object (`{\"KEY\": \"VAL\"}`), or set `format: dotenv` if it outputs `KEY=VALUE` lines.")
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(RuntreeError::new(
+            "ENV_COMMAND_PARSE_ERROR",
+            "envCommand JSON output must be a top-level JSON object ({\"KEY\": \"VALUE\"})",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Wrap or transform the output into a key-value JSON object, e.g. with `jq` or `shell: node`."));
+    };
+
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        if !is_valid_env_key(k) {
+            continue;
+        }
+        let s = match v {
+            Value::Null => String::new(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            Value::Array(_) | Value::Object(_) => serde_json::to_string(v).unwrap_or_default(),
+        };
+        out.insert(k.clone(), s);
+    }
+    Ok(out)
+}

@@ -895,6 +895,7 @@ mod tests {
             missing_env_templates: BTreeMap::new(),
             missing_required_env_files: vec![],
             missing_required_env_vars: vec![],
+            missing_env_commands: vec![],
             proxy_url: None,
             proxy_ca_cert: None,
             routing_enabled: false,
@@ -1235,6 +1236,7 @@ print(msg)
             missing_env_templates: BTreeMap::new(),
             missing_required_env_files: vec![],
             missing_required_env_vars: vec![],
+            missing_env_commands: vec![],
             proxy_url: None,
             proxy_ca_cert: None,
             routing_enabled: false,
@@ -2209,5 +2211,66 @@ print(msg)
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn env_command_ram_cache_and_direct_eval_never_leak_stdout_or_write_disk() {
+        use crate::server::EnvCommandCache;
+        use runtree_protocol::EnvCommandFormat;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+
+        // 1. Direct evaluation parses JSON and dotenv cleanly
+        let json_vars = probes::eval_env_command_direct(
+            r#"printf '{"DB_PASS":"s3cr3t","REGION":"eu"}'"#,
+            None,
+            &cwd,
+            EnvCommandFormat::Auto,
+            5_000,
+            std::env::var("PATH").ok().as_deref(),
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(json_vars.get("DB_PASS").unwrap(), "s3cr3t");
+        assert_eq!(json_vars.get("REGION").unwrap(), "eu");
+
+        // 2. Failing command scrubs stderr and NEVER echoes partial stdout secrets!
+        let err = probes::eval_env_command_direct(
+            r#"echo "TOP_SECRET_STDOUT=leaked_value_999"; echo "auth expired" >&2; exit 1"#,
+            None,
+            &cwd,
+            EnvCommandFormat::Dotenv,
+            5_000,
+            std::env::var("PATH").ok().as_deref(),
+            &BTreeMap::new(),
+            Some("run my-cli login"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "ENV_COMMAND_FAILED");
+        assert!(!err.message.contains("leaked_value_999"), "stdout must never leak on error: {}", err.message);
+        assert!(err.message.contains("auth expired"));
+        assert_eq!(err.hint.as_deref(), Some("run my-cli login"));
+
+        // 3. RAM-only cache: hit, TTL expiry, 0ms non-caching, clear, and zero files created in cwd
+        let cache = EnvCommandCache::new();
+        cache.insert("k1".into(), json_vars.clone(), "2026-12-14T20:00:00Z".into(), 60_000);
+        let (hit, ts) = cache.get("k1").expect("expected RAM cache hit");
+        assert_eq!(hit.get("DB_PASS").unwrap(), "s3cr3t");
+        assert_eq!(ts, "2026-12-14T20:00:00Z");
+
+        cache.insert("k-nocache".into(), json_vars.clone(), "now".into(), 0);
+        assert!(cache.get("k-nocache").is_none(), "ttl=0 must not cache");
+
+        cache.insert("k-short".into(), json_vars.clone(), "now".into(), 60);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(cache.get("k-short").is_none(), "expired entry must be evicted");
+
+        cache.clear();
+        assert!(cache.get("k1").is_none());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "must write zero files to disk");
     }
 }

@@ -386,5 +386,53 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_health_failures.validate().is_err());
+
+        // Dynamic `envCommand:` validation
+        let valid_env_cmd: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "envCommand": "doppler secrets download --no-file --format json",
+            "services": {
+                "api": {
+                    "command": "npm start",
+                    "envCommand": {
+                        "command": "aws secretsmanager get-secret-value --secret-id dev",
+                        "format": "json",
+                        "ttl": "10m",
+                        "timeout": "10s",
+                        "required": false,
+                        "hint": "aws sso login"
+                    }
+                }
+            },
+            "environments": {
+                "local": {
+                    "services": ["api"],
+                    "envCommand": { "command": "echo FOO=bar", "format": "dotenv", "ttl": "0s" }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid_env_cmd.validate().is_ok());
+
+        let bad_env_cmd_empty: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "envCommand": "   ",
+            "services": { "api": { "command": "npm start" } },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_env_cmd_empty.validate().is_err());
+
+        let bad_env_cmd_timeout: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "envCommand": { "command": "echo A=1", "timeout": "50ms" },
+            "services": { "api": { "command": "npm start" } },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_env_cmd_timeout.validate().is_err());
     }
 }

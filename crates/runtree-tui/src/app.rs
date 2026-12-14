@@ -1129,6 +1129,7 @@ fn launch_start(
                 services: vec![],
                 env_passthrough: vec![],
                 show_progress: false,
+                refresh_env: false,
             },
         )
         .await

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::config::{RestartPolicy, RouteMode, ServiceScope, StopSignal};
+use crate::config::{EnvCommandFormat, RestartPolicy, RouteMode, ServiceScope, StopSignal};
 use crate::exit_code::RuntreeError;
 use crate::status::{
     DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
@@ -197,6 +197,25 @@ pub enum RpcMethod {
     ReleaseOpLock {
         key: String,
     },
+    EvalEnvCommand {
+        cache_key: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<String>,
+        cwd: String,
+        #[serde(default)]
+        format: EnvCommandFormat,
+        ttl_ms: u64,
+        timeout_ms: u64,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_path: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        caller_env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
     Shutdown,
 }
 
@@ -227,6 +246,11 @@ pub enum RpcResultData {
         content: String,
     },
     Snapshot(PaneSnapshot),
+    EnvCommandResult {
+        vars: BTreeMap<String, String>,
+        cached: bool,
+        fetched_at: String,
+    },
     Ok,
 }
 
