@@ -128,6 +128,10 @@ fn default_verify_timeout() -> String {
     "15s".to_string()
 }
 
+fn default_prereq_timeout() -> String {
+    "10s".to_string()
+}
+
 fn is_default_route_mode(m: &RouteMode) -> bool {
     *m == RouteMode::Proxy
 }
@@ -734,6 +738,45 @@ pub struct OpenPreferencesConfig {
     pub apps: BTreeMap<String, String>,
 }
 
+/// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PrerequisiteCheckConfig {
+    /// Short human-readable description shown in `runtree doctor --services`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Shell command or inline script that must exit 0 (runs with caller `PATH`/env; output is scrubbed and only shown on failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Hostname that must resolve via OS DNS (e.g. `"local.condens.io"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).
+    #[serde(default)]
+    pub expect_loopback: bool,
+    /// Optional list of environment names where this check applies (empty = all environments).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
+    /// Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_if_reused: Option<String>,
+    /// Actionable remediation hint shown when this check fails (e.g. `"aws sso login --profile production"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Maximum runtime for `command` checks (default `"10s"`).
+    #[serde(default = "default_prereq_timeout")]
+    pub timeout: String,
+    /// When `true` (default), failure marks `runtree doctor --services` unhealthy (`ok: false`). Set `false` for advisory warnings.
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
 /// Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -931,6 +974,9 @@ pub struct RuntreeConfig {
     /// Worktree creation/removal automation hooks.
     #[serde(default)]
     pub worktree: WorktreeHooksConfig,
+    /// Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prerequisites: BTreeMap<String, PrerequisiteCheckConfig>,
     /// Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_files: Vec<EnvFileEntry>,
@@ -1307,6 +1353,16 @@ impl RuntreeConfig {
             validate_verify_check(check_id, check, &self.services, &format!("verify.{check_id}"))?;
         }
 
+        for (prereq_id, prereq) in &self.prerequisites {
+            validate_prerequisite_check(
+                prereq_id,
+                prereq,
+                &self.services,
+                &self.environments,
+                &format!("prerequisites.{prereq_id}"),
+            )?;
+        }
+
         for (env_name, env_cfg) in &self.environments {
             if !is_valid_identifier(env_name) {
                 return Err(RuntreeError::new(
@@ -1454,6 +1510,82 @@ fn validate_json_env_keys(env: &BTreeMap<String, Value>, path: &str) -> RuntreeR
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_prerequisite_check(
+    prereq_id: &str,
+    prereq: &PrerequisiteCheckConfig,
+    services: &BTreeMap<String, ServiceConfig>,
+    environments: &BTreeMap<String, EnvironmentConfig>,
+    path: &str,
+) -> RuntreeResult<()> {
+    if !is_valid_identifier(prereq_id) {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Invalid prerequisite ID \"{prereq_id}\""),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    let has_cmd = prereq
+        .command
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_file = prereq
+        .file
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_host = prereq
+        .host
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_cmd && !has_file && !has_host {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path} must specify at least one of \"command\", \"file\", or \"host\""),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    if prereq.expect_loopback && !has_host {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.expectLoopback requires \"host\" to be configured"),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    if let Some(ref host) = prereq.host {
+        if !is_valid_direct_host(host) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid host \"{host}\" at {path}.host: expected a hostname without scheme, port, or path"
+                ),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    if let Some(ref svc_id) = prereq.skip_if_reused {
+        if !services.contains_key(svc_id) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("{path}.skipIfReused references unknown service \"{svc_id}\""),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    for env_name in &prereq.environments {
+        if !environments.contains_key(env_name) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("{path}.environments references unknown environment \"{env_name}\""),
+                ExitCode::InvalidArgs,
+            ));
+        }
+    }
+    parse_duration_ms(&prereq.timeout)?;
     Ok(())
 }
 

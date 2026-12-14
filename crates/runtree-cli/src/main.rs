@@ -26,7 +26,7 @@ use runtree_core::framework::{
     ServicePreflightResult, check_service_binary_preflight_with_external, preview_dry_run_command,
 };
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
-use runtree_core::paths::project_user_config_path_hint;
+use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{build_debug_prompt, build_onboard_prompt, build_setup_prompt};
 use runtree_core::resolver::{
@@ -55,14 +55,14 @@ use runtree_daemon::orchestrator::{
     StartOptions, StopOptions, execute_task, restart_service_or_deployment, start_deployment,
     stop_all_deployments, stop_deployment,
 };
-use runtree_daemon::probes::run_verify_checks;
+use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
     DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode,
     RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig,
     ServiceScope, ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
-    redact_env_map, scrub_text,
+    parse_duration_ms, redact_env_map, scrub_text,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -569,6 +569,7 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "envfile" | "envfiles" | "envfileconfig" => "EnvFileEntry",
         "proxy" => "ProxyConfig",
         "split" | "splits" => "SplitConfig",
+        "prerequisite" | "prerequisites" | "prereq" | "prereqs" => "PrerequisiteCheckConfig",
         "routemode" => "RouteMode",
         "routeprotocol" => "RouteProtocol",
         _ => raw.trim(),
@@ -4045,6 +4046,153 @@ async fn handle_prompt_cmd(
     Ok(ExitCode::Ok)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrerequisiteCheckResult {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// `"ok"` | `"skipped"` | `"failed"` | `"warning"`
+    status: String,
+    ok: bool,
+    required: bool,
+    duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+async fn evaluate_prerequisites(
+    config: &RuntreeConfig,
+    wt_path: &Path,
+    repo_root: &Path,
+    target_env: &str,
+    external_reused_services: &std::collections::BTreeSet<String>,
+) -> Vec<PrerequisiteCheckResult> {
+    let mut results = Vec::new();
+    let wt_path_str = wt_path.to_string_lossy().to_string();
+
+    for (id, prereq) in &config.prerequisites {
+        if !prereq.environments.is_empty()
+            && !prereq.environments.iter().any(|e| e == target_env)
+        {
+            continue;
+        }
+        let started = std::time::Instant::now();
+
+        if let Some(ref skip_svc) = prereq.skip_if_reused {
+            if external_reused_services.contains(skip_svc) {
+                results.push(PrerequisiteCheckResult {
+                    id: id.clone(),
+                    description: prereq.description.clone(),
+                    status: "skipped".to_string(),
+                    ok: true,
+                    required: prereq.required,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                    hint: Some(format!(
+                        "Skipped because service \"{skip_svc}\" is already running externally."
+                    )),
+                });
+                continue;
+            }
+        }
+
+        let mut failure_err: Option<String> = None;
+        let mut fallback_hint: Option<String> = None;
+
+        if let Some(ref raw_file) = prereq.file {
+            let expanded = expand_tilde_path(raw_file);
+            let p = Path::new(&expanded);
+            let exists = if p.is_absolute() {
+                p.exists()
+            } else {
+                wt_path.join(p).exists() || repo_root.join(p).exists()
+            };
+            if !exists {
+                failure_err = Some(format!("Required path \"{raw_file}\" not found"));
+            }
+        }
+
+        if failure_err.is_none() {
+            if let Some(ref raw_host) = prereq.host {
+                let host = raw_host.trim();
+                match (host, 0u16).to_socket_addrs() {
+                    Ok(addrs) => {
+                        let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+                        if ips.is_empty() {
+                            failure_err = Some(format!("Hostname \"{host}\" resolved to no addresses"));
+                            fallback_hint =
+                                Some(format!("Add `127.0.0.1 {host}` to `/etc/hosts` or configure local DNS."));
+                        } else if prereq.expect_loopback && !ips.iter().any(|ip| ip.is_loopback()) {
+                            let joined: Vec<String> = ips.iter().map(ToString::to_string).collect();
+                            failure_err = Some(format!(
+                                "Hostname \"{host}\" resolved to [{}], expected loopback (127.0.0.1 / ::1)",
+                                joined.join(", ")
+                            ));
+                            fallback_hint =
+                                Some(format!("Point `{host}` to `127.0.0.1` in `/etc/hosts`."));
+                        }
+                    }
+                    Err(e) => {
+                        failure_err = Some(format!("Hostname \"{host}\" did not resolve via OS DNS ({e})"));
+                        fallback_hint =
+                            Some(format!("Add `127.0.0.1 {host}` to `/etc/hosts` or configure local DNS."));
+                    }
+                }
+            }
+        }
+
+        if failure_err.is_none() {
+            if let Some(ref cmd_str) = prereq.command {
+                let timeout_ms = parse_duration_ms(&prereq.timeout).unwrap_or(10_000);
+                if let Err(err_msg) = run_prerequisite_command(
+                    cmd_str,
+                    prereq.shell.as_deref(),
+                    &wt_path_str,
+                    std::time::Duration::from_millis(timeout_ms),
+                )
+                .await
+                {
+                    failure_err = Some(err_msg);
+                }
+            }
+        }
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Some(err_msg) = failure_err {
+            results.push(PrerequisiteCheckResult {
+                id: id.clone(),
+                description: prereq.description.clone(),
+                status: if prereq.required {
+                    "failed".to_string()
+                } else {
+                    "warning".to_string()
+                },
+                ok: false,
+                required: prereq.required,
+                duration_ms,
+                error: Some(err_msg),
+                hint: prereq.hint.clone().or(fallback_hint),
+            });
+        } else {
+            results.push(PrerequisiteCheckResult {
+                id: id.clone(),
+                description: prereq.description.clone(),
+                status: "ok".to_string(),
+                ok: true,
+                required: prereq.required,
+                duration_ms,
+                error: None,
+                hint: None,
+            });
+        }
+    }
+
+    results
+}
+
 async fn handle_doctor_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
@@ -4096,6 +4244,7 @@ async fn handle_doctor_cmd(
         proxy_port_conflict,
         proxy_permission_denied,
         mut service_checks,
+        prereq_checks,
         service_check_env,
         wildcard_dns_ok,
         wildcard_dns_note,
@@ -4180,6 +4329,8 @@ async fn handle_doctor_cmd(
                 .map(|r| r.missing_env_templates.clone())
                 .unwrap_or_else(|| find_missing_env_template_pairs(&loaded.config, Path::new(&target_wt.path)));
 
+            let mut external_reused_services: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             let svc_preflights: Option<Vec<ServicePreflightResult>> = if check_services {
                 let caller_path = std::env::var("PATH").ok();
                 let empty_managed = std::collections::BTreeSet::new();
@@ -4192,10 +4343,13 @@ async fn handle_doctor_cmd(
                                 .map(|svc| {
                                     let ext_desc = if svc.scope == ServiceScope::Shared {
                                         detect_external_service(svc, &proc_probe_snap, &empty_managed)
-                                            .map(|(_, port, cmd)| match (port, cmd) {
-                                                (Some(p), Some(c)) => format!("external {c} on :{p}"),
-                                                (Some(p), None) => format!("external listener on :{p}"),
-                                                _ => "external process".to_string(),
+                                            .map(|(_, port, cmd)| {
+                                                external_reused_services.insert(svc.id.clone());
+                                                match (port, cmd) {
+                                                    (Some(p), Some(c)) => format!("external {c} on :{p}"),
+                                                    (Some(p), None) => format!("external listener on :{p}"),
+                                                    _ => "external process".to_string(),
+                                                }
                                             })
                                     } else {
                                         None
@@ -4212,6 +4366,21 @@ async fn handle_doctor_cmd(
                                 .collect()
                         })
                         .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+
+            let prereq_results = if check_services && !loaded.config.prerequisites.is_empty() {
+                Some(
+                    evaluate_prerequisites(
+                        &loaded.config,
+                        Path::new(&target_wt.path),
+                        &repo_root,
+                        &target_env,
+                        &external_reused_services,
+                    )
+                    .await,
                 )
             } else {
                 None
@@ -4363,6 +4532,7 @@ async fn handle_doctor_cmd(
                 port_conflict,
                 perm_denied,
                 svc_preflights,
+                prereq_results,
                 Some(target_env),
                 dns_ok,
                 dns_note,
@@ -4394,6 +4564,7 @@ async fn handle_doctor_cmd(
             json!({ "checked": false }),
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -4479,7 +4650,12 @@ async fn handle_doctor_cmd(
         .as_ref()
         .map(|list| list.iter().all(|s| s.ok || s.sandbox_restricted))
         .unwrap_or(true);
-    let healthy = config_ok && target_env_ok && !proxy_port_conflict && services_all_ok;
+    let prereqs_all_ok = prereq_checks
+        .as_ref()
+        .map(|list| list.iter().all(|p| p.ok || !p.required))
+        .unwrap_or(true);
+    let healthy =
+        config_ok && target_env_ok && !proxy_port_conflict && services_all_ok && prereqs_all_ok;
 
     if should_emit_json(json_flag) {
         let mut checks_obj = json!({
@@ -4535,6 +4711,11 @@ async fn handle_doctor_cmd(
         if let Some(ref svc_list) = service_checks {
             if let Some(map) = checks_obj.as_object_mut() {
                 map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
+            }
+        }
+        if let Some(ref prereq_list) = prereq_checks {
+            if let Some(map) = checks_obj.as_object_mut() {
+                map.insert("prerequisites".into(), serde_json::to_value(prereq_list).unwrap());
             }
         }
         print_json_status(
@@ -4666,6 +4847,30 @@ async fn handle_doctor_cmd(
                         s.service,
                         s.error.as_deref().unwrap_or("binary check failed")
                     );
+                }
+            }
+        }
+        if let Some(ref prereq_list) = prereq_checks {
+            println!("  prerequisites:");
+            for p in prereq_list {
+                if p.status == "skipped" {
+                    println!(
+                        "    ○ {:<14} skipped ({})",
+                        p.id,
+                        p.hint.as_deref().unwrap_or("reused external service")
+                    );
+                } else if p.ok {
+                    println!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
+                } else {
+                    let icon = if p.required { "✖" } else { "!" };
+                    println!(
+                        "    {icon} {:<14} {}",
+                        p.id,
+                        p.error.as_deref().unwrap_or("prerequisite check failed")
+                    );
+                    if let Some(ref hint) = p.hint {
+                        println!("        hint: {hint}");
+                    }
                 }
             }
         }

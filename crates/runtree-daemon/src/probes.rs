@@ -913,6 +913,40 @@ async fn run_probe_command(
     }
 }
 
+/// Executes a declarative prerequisite command check with caller environment,
+/// process-group timeout reaping, and secret-scrubbed failure diagnostics.
+pub async fn run_prerequisite_command(
+    cmd_str: &str,
+    shell: Option<&str>,
+    cwd: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut cmd = build_interpreter_command(shell, cmd_str);
+    cmd.current_dir(cwd);
+    match run_command_with_timeout(cmd, timeout).await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(1);
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let snippet: String = scrub_text(combined.trim()).chars().take(200).collect();
+            if snippet.is_empty() {
+                Err(format!("command exited with code {code}"))
+            } else {
+                Err(format!("command exited with code {code}: {snippet}"))
+            }
+        }
+        Err(CommandTimeoutError::Spawn(e)) => Err(format!("Failed spawning prerequisite command: {e}")),
+        Err(CommandTimeoutError::Wait(e)) => Err(format!("prerequisite command wait error: {e}")),
+        Err(CommandTimeoutError::TimedOut) => {
+            Err(format!("command timed out after {}ms", timeout.as_millis()))
+        }
+    }
+}
+
 /// Runs all configured post-start `verify:` smoke checks for a resolved deployment.
 pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheckResult> {
     let default_hostname = resolved

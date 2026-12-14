@@ -146,12 +146,13 @@ mod tests {
         assert!(text.contains("pg_isready"));
         assert!(text.contains("worktree.slug"));
         assert!(text.contains("RouteMode"));
+        assert!(text.contains("PrerequisiteCheckConfig"));
         assert!(text.contains("envJsonPatch"));
     }
 
     #[test]
-    fn validates_direct_mode_routes_and_rejects_conflicts() {
-        // Valid direct mode config with custom host and entry path
+    fn validates_direct_mode_routes_env_json_and_prerequisites() {
+        // Valid direct mode config with custom host, path, envJson, envJsonPatch, and prerequisites
         let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "condens",
@@ -159,6 +160,11 @@ mod tests {
                 "mode": "direct",
                 "https": true,
                 "host": "local.condens.io"
+            },
+            "prerequisites": {
+                "cert": { "file": "certs/local.pem", "hint": "Generate local TLS cert" },
+                "dns": { "host": "local.condens.io", "expectLoopback": true },
+                "node": { "command": "node --version", "environments": ["local"] }
             },
             "services": {
                 "webapp": {
@@ -234,5 +240,27 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_env_json_key.validate().is_err());
+
+        // Invalid: prerequisite with zero checks
+        let empty_prereq: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "prerequisites": { "empty": { "hint": "nothing configured" } },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(empty_prereq.validate().is_err());
+
+        // Invalid: prerequisite referencing unknown service in skipIfReused
+        let bad_prereq_svc: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "prerequisites": { "aws": { "command": "aws --version", "skipIfReused": "missing_svc" } },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(bad_prereq_svc.validate().is_err());
     }
 }

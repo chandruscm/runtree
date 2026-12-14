@@ -541,6 +541,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
             post_create: post_create_hooks,
             ..WorktreeHooksConfig::default()
         },
+        prerequisites: BTreeMap::new(),
         env_files: vec![],
         env: BTreeMap::new(),
         env_json: BTreeMap::new(),
