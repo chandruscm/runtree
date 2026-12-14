@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
 
-use crate::paths::find_user_config_file;
+use crate::paths::{find_project_user_config_file, find_user_config_file};
 
 const CONFIG_FILENAMES: &[&str] = &[
     "runtree.yaml",
@@ -38,6 +38,7 @@ pub struct LoadedConfig {
     pub config: RuntreeConfig,
     pub config_path: PathBuf,
     pub user_config_path: Option<PathBuf>,
+    pub project_override_path: Option<PathBuf>,
     pub local_override_path: Option<PathBuf>,
     pub portability_warnings: Vec<String>,
     pub user_config_warnings: Vec<String>,
@@ -172,7 +173,7 @@ fn scan_value_for_host_paths(
                 let key = format!("{dotted_path}:{matched}");
                 if seen.insert(key) {
                     warnings.push(format!(
-                        "Committed config `{dotted_path}` contains machine-specific path \"{matched}\" — use repo-relative paths, `{{{{ worktree.path }}}}`, or move personal machine paths to `~/.runtree/config.yaml` / `runtree.local.yaml`."
+                        "Committed config `{dotted_path}` contains machine-specific path \"{matched}\" — use repo-relative paths, `{{{{ worktree.path }}}}`, or move personal machine paths to `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`."
                     ));
                 }
             }
@@ -221,31 +222,37 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
                 .unwrap_or(false);
             if enabled || has_ca {
                 warnings.push(
-                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to `~/.runtree/config.yaml` (machine-wide) or gitignored `runtree.local.yaml` so teammates without an intercepting proxy aren't affected."
+                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to `~/.runtree/config.yaml` (machine-wide) or `~/.runtree/projects/<hash>/config.yaml` (per-repo, no `.gitignore` needed) so teammates without an intercepting proxy aren't affected."
                         .to_string(),
                 );
             }
         }
 
-        // 2. Non-default `routing.tld` (e.g. `test` for macOS Proxyman)
-        if let Some(tld) = obj
-            .get("routing")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("tld"))
+        // 2. Non-default `routing.tld` (e.g. `test` for macOS Proxyman; skip in `routing.mode: direct`)
+        let routing_obj = obj.get("routing").and_then(Value::as_object);
+        let is_direct_mode = routing_obj
+            .and_then(|r| r.get("mode"))
             .and_then(Value::as_str)
-        {
-            let trimmed = tld.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() && trimmed != "localhost" {
-                warnings.push(format!(
-                    "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in `~/.runtree/config.yaml` or `runtree.local.yaml`."
-                ));
+            .map(|m| m.eq_ignore_ascii_case("direct"))
+            .unwrap_or(false);
+        if !is_direct_mode {
+            if let Some(tld) = routing_obj
+                .and_then(|r| r.get("tld"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = tld.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() && trimmed != "localhost" {
+                    warnings.push(format!(
+                        "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`."
+                    ));
+                }
             }
         }
 
         // 3. Personal `open:` overrides committed to repo
         if obj.get("open").and_then(Value::as_object).is_some() {
             warnings.push(
-                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml` so every developer keeps their own preferred apps."
+                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` so every developer keeps their own preferred apps."
                     .to_string(),
             );
         }
@@ -303,7 +310,15 @@ pub fn load_config(
         deep_merge(&mut raw, filtered_user);
     }
 
-    // Layer 3: optional repo-local gitignored override (`runtree.local.*` wins over global)
+    // Layer 3: optional out-of-tree per-repository personal override (`~/.runtree/projects/<hash>/config.*`)
+    // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
+    let project_override_path = find_project_user_config_file(repo_root);
+    if let Some(ref proj_ov_path) = project_override_path {
+        let proj_ov_val = parse_config_value(proj_ov_path)?;
+        deep_merge(&mut raw, proj_ov_val);
+    }
+
+    // Layer 4: optional repo-local gitignored override (`runtree.local.*` wins if present)
     let local_override_path = find_local_override(worktree_dir)
         .or_else(|| find_local_override(repo_root));
 
@@ -327,6 +342,7 @@ pub fn load_config(
         config,
         config_path,
         user_config_path,
+        project_override_path,
         local_override_path,
         portability_warnings,
         user_config_warnings,

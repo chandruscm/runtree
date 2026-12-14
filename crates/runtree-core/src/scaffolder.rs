@@ -580,7 +580,7 @@ pub fn render_starter_yaml(config: &RuntreeConfig) -> String {
     format!(
         "# yaml-language-server: $schema={HOSTED_SCHEMA_URL}\n\
          # runtree configuration — run `runtree start` or `runtree` (TUI) to manage worktrees & environments.\n\
-         # Put personal/local overrides in gitignored `runtree.local.yaml`.\n\
+         # Personal overrides live out-of-tree in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` (no `.gitignore` edits required).\n\
          {body}"
     )
 }

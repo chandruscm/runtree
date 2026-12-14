@@ -326,9 +326,30 @@ environments:
     assert!(init_dry_txt.contains("AGENTS.md"));
     assert!(!fresh.join("runtree.jsonc").exists());
 
-    // 8. init --yes --agents creates runtree.yaml, .gitignore, .agents/skills/runtree/SKILL.md, AGENTS.md
+    // 8a. Default `init --yes --json` creates ONLY `runtree.yaml` (strict single-file default: no .gitignore, no agent docs)
+    let init_default = Command::new(runtree_bin())
+        .args(["init", "--yes", "--json"])
+        .current_dir(&fresh)
+        .output()
+        .unwrap();
+    assert!(init_default.status.success());
+    assert!(fresh.join("runtree.yaml").is_file());
+    assert!(
+        !fresh.join(".gitignore").exists(),
+        "default init must NOT modify or create .gitignore"
+    );
+    assert!(
+        !fresh.join(".agents/skills/runtree/SKILL.md").exists(),
+        "default init must NOT create agent docs without --agents"
+    );
+    assert!(
+        !fresh.join("AGENTS.md").exists(),
+        "default init must NOT create AGENTS.md without --agents"
+    );
+
+    // 8b. Explicit `--gitignore --agents --force` creates .gitignore, SKILL.md, and AGENTS.md
     let init_real = Command::new(runtree_bin())
-        .args(["init", "--yes", "--agents", "--json"])
+        .args(["init", "--yes", "--gitignore", "--agents", "--force", "--json"])
         .current_dir(&fresh)
         .output()
         .unwrap();

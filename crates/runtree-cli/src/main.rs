@@ -23,6 +23,7 @@ use runtree_core::framework::{
     ServicePreflightResult, check_service_binary_preflight_with_external, preview_dry_run_command,
 };
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
+use runtree_core::paths::project_user_config_path_hint;
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{build_debug_prompt, build_onboard_prompt, build_setup_prompt};
 use runtree_core::resolver::{
@@ -336,6 +337,9 @@ enum Commands {
         /// Only generate/update coding-agent skill files from existing config
         #[arg(long)]
         agents_only: bool,
+        /// Also append `runtree.local.*` patterns to `.gitignore` (opt-in; personal overrides work out-of-tree under `~/.runtree/projects/` with zero `.gitignore` changes)
+        #[arg(long)]
+        gitignore: bool,
         /// Preview files that would be created without writing (exit 0)
         #[arg(long)]
         dry_run: bool,
@@ -1120,6 +1124,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 if answer == Some(true) {
                     return handle_init_cmd(
                         &ctx, None, None, false, false, false, false, false, false, false, false,
+                        false,
                     )
                     .await;
                 }
@@ -1150,6 +1155,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             agents,
             no_agents,
             agents_only,
+            gitignore,
             dry_run,
             copy_prompt,
         }) => {
@@ -1162,6 +1168,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 agents,
                 no_agents,
                 agents_only,
+                gitignore,
                 dry_run,
                 copy_prompt,
                 g_json,
@@ -3163,6 +3170,7 @@ async fn handle_init_cmd(
     agents_flag: bool,
     no_agents_flag: bool,
     mut agents_only: bool,
+    gitignore_flag: bool,
     dry_run: bool,
     copy_prompt: bool,
     json_flag: bool,
@@ -3460,8 +3468,8 @@ async fn handle_init_cmd(
         false
     } else if interactive {
         let answer = prompts::confirm(
-            "Add coding-agent skill (.agents/skills/runtree/SKILL.md) and AGENTS.md snippet?",
-            true,
+            "Also add optional coding-agent files (.agents/skills/runtree/SKILL.md and AGENTS.md)? (skip for single-file runtree.yaml)",
+            false,
         )
         .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?;
         let Some(confirmed) = answer else {
@@ -3530,6 +3538,9 @@ async fn handle_init_cmd(
     let mut planned_files: Vec<String> = Vec::new();
     if let Some(ref p) = config_path_to_write {
         planned_files.push(p.to_string_lossy().to_string());
+        if gitignore_flag {
+            planned_files.push(wt_path.join(".gitignore").to_string_lossy().to_string());
+        }
     }
     if include_agents {
         planned_files.push(skill_file_path(&wt_path).to_string_lossy().to_string());
@@ -3580,17 +3591,19 @@ async fn handle_init_cmd(
         })?;
         written_files.push(target_cfg.to_string_lossy().to_string());
 
-        let (gi_updated, _) = ensure_gitignore_entries(
-            &wt_path,
-            &[
-                "runtree.local.yaml",
-                "runtree.local.yml",
-                "runtree.local.json",
-                "runtree.local.jsonc",
-            ],
-        );
-        if gi_updated {
-            written_files.push(wt_path.join(".gitignore").to_string_lossy().to_string());
+        if gitignore_flag {
+            let (gi_updated, _) = ensure_gitignore_entries(
+                &wt_path,
+                &[
+                    "runtree.local.yaml",
+                    "runtree.local.yml",
+                    "runtree.local.json",
+                    "runtree.local.jsonc",
+                ],
+            );
+            if gi_updated {
+                written_files.push(wt_path.join(".gitignore").to_string_lossy().to_string());
+            }
         }
     }
 
@@ -3666,9 +3679,16 @@ async fn handle_init_cmd(
                     }
                 }
             }
+            let proj_override_hint = project_user_config_path_hint(&repo_root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.runtree/projects/<hash>/config.yaml".to_string());
             println!("\nVersion control:");
-            println!("  Commit:     runtree.yaml, AGENTS.md, .agents/skills/runtree/SKILL.md");
-            println!("  Gitignored: runtree.local.*");
+            if include_agents {
+                println!("  Commit:             runtree.yaml, AGENTS.md, .agents/skills/runtree/SKILL.md");
+            } else {
+                println!("  Commit:             runtree.yaml (only repository file created)");
+            }
+            println!("  Personal overrides: ~/.runtree/config.yaml or {proj_override_hint} (no .gitignore changes needed)");
             println!("\nNext: run `runtree start` or `runtree` to open the TUI.");
         }
     }
@@ -3829,6 +3849,7 @@ async fn handle_doctor_cmd(
         config_ok,
         config_path_str,
         user_config_path_str,
+        project_override_path_str,
         local_override_path_str,
         config_err,
         link_warnings,
@@ -4069,6 +4090,9 @@ async fn handle_doctor_cmd(
                     .user_config_path
                     .map(|p| p.to_string_lossy().to_string()),
                 loaded
+                    .project_override_path
+                    .map(|p| p.to_string_lossy().to_string()),
+                loaded
                     .local_override_path
                     .map(|p| p.to_string_lossy().to_string()),
                 None,
@@ -4110,6 +4134,7 @@ async fn handle_doctor_cmd(
             find_config_file(&wt_path)
                 .or_else(|| find_config_file(&repo_root))
                 .map(|p| p.to_string_lossy().to_string()),
+            None,
             None,
             None,
             Some(e.message),
@@ -4250,6 +4275,7 @@ async fn handle_doctor_cmd(
                 "ok": config_ok,
                 "path": config_path_str,
                 "userConfigPath": user_config_path_str,
+                "projectOverridePath": project_override_path_str,
                 "localOverridePath": local_override_path_str,
                 "error": config_err,
             },
@@ -4364,6 +4390,9 @@ async fn handle_doctor_cmd(
         );
         if let Some(ref uc) = user_config_path_str {
             println!("  ✓ user config: {uc}");
+        }
+        if let Some(ref po) = project_override_path_str {
+            println!("  ✓ project override: {po}");
         }
         if let Some(ref lc) = local_override_path_str {
             println!("  ✓ local override: {lc}");

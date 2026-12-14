@@ -167,6 +167,36 @@ pub fn find_user_config_file() -> Option<PathBuf> {
     None
 }
 
+/// Directory storing out-of-tree per-repository personal override configs (`~/.runtree/projects/`).
+pub fn projects_config_dir() -> RuntreeResult<PathBuf> {
+    Ok(runtree_home_dir()?.join("projects"))
+}
+
+/// Returns the deterministic out-of-tree per-repository config directory (`~/.runtree/projects/<hash>`).
+pub fn project_config_dir_for_repo(repo_root: &Path) -> RuntreeResult<PathBuf> {
+    let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let hash = crate::worktree_state::fnv1a64_hex(&canon.to_string_lossy());
+    Ok(projects_config_dir()?.join(hash))
+}
+
+/// Returns the preferred path (`~/.runtree/projects/<hash>/config.yaml`) for out-of-tree per-repo overrides.
+pub fn project_user_config_path_hint(repo_root: &Path) -> Option<PathBuf> {
+    Some(project_config_dir_for_repo(repo_root).ok()?.join("config.yaml"))
+}
+
+/// Finds an existing out-of-tree per-repository personal override file
+/// (`~/.runtree/projects/<hash>/config.{yaml,yml,jsonc,json}`), avoiding any `.gitignore` edits.
+pub fn find_project_user_config_file(repo_root: &Path) -> Option<PathBuf> {
+    let dir = project_config_dir_for_repo(repo_root).ok()?;
+    for name in USER_CONFIG_FILENAMES {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Expands a leading `~` or `~/...` against the current user's home directory.
 /// Leaves non-tilde paths untouched.
 pub fn expand_tilde_path(raw: &str) -> String {
