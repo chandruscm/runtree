@@ -35,7 +35,9 @@ struct RefreshCoordinator {
 
 use runtree_core::detector::build_repo_status_snapshot;
 use runtree_core::opener::open_link_target;
-use runtree_core::resolver::{ResolveOptions, resolve_deployment, resolve_task};
+use runtree_core::resolver::{
+    ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
+};
 use runtree_core::worktrees::{
     HydrateOptions, create_worktree, discover_repo_context, hydrate_worktree,
     register_worktree_metadata,
@@ -1595,34 +1597,49 @@ fn handle_modal_key(
                 KeyCode::Enter => {
                     *modal = ActiveModal::None;
                     if let Some(link) = links.get(selected) {
-                        match open_link_target(&link.url, link.app.as_deref()) {
-                            Ok(runtree_core::opener::OpenOutcome::Launched) => {
-                                *status_message = format!("Opened {} ({})", link.id, link.url);
-                            }
-                            Ok(runtree_core::opener::OpenOutcome::HeadlessFallback) => {
-                                *status_message = format!("Headless — open {}: {}", link.id, link.url);
-                            }
-                            Ok(runtree_core::opener::OpenOutcome::PrintOnly) => {
-                                let copied = runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok();
-                                *status_message = if copied {
-                                    format!("Copied {} URL to clipboard: {}", link.id, link.url)
-                                } else {
-                                    format!("{}: {}", link.id, link.url)
-                                };
-                            }
-                            Ok(runtree_core::opener::OpenOutcome::AppFallback { requested_app, .. }) => {
-                                let copied = runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok();
-                                let app_note = requested_app
-                                    .map(|a| format!("{a} unavailable — "))
-                                    .unwrap_or_default();
-                                *status_message = if copied {
-                                    format!("{app_note}copied {} URL: {}", link.id, link.url)
-                                } else {
-                                    format!("{app_note}{}: {}", link.id, link.url)
-                                };
-                            }
-                            Err(e) => {
-                                *status_message = format!("Open failed: {}", e.message);
+                        if contains_unallocated_port(&link.url) {
+                            *status_message = format!(
+                                "Start service before opening {} (dynamic port not allocated yet)",
+                                link.id
+                            );
+                        } else {
+                            match open_link_target(&link.url, link.app.as_deref()) {
+                                Ok(runtree_core::opener::OpenOutcome::Launched) => {
+                                    *status_message = format!("Opened {} ({})", link.id, link.url);
+                                }
+                                Ok(runtree_core::opener::OpenOutcome::HeadlessFallback) => {
+                                    *status_message =
+                                        format!("Headless — open {}: {}", link.id, link.url);
+                                }
+                                Ok(runtree_core::opener::OpenOutcome::PrintOnly) => {
+                                    let copied =
+                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
+                                            .is_ok();
+                                    *status_message = if copied {
+                                        format!("Copied {} URL to clipboard: {}", link.id, link.url)
+                                    } else {
+                                        format!("{}: {}", link.id, link.url)
+                                    };
+                                }
+                                Ok(runtree_core::opener::OpenOutcome::AppFallback {
+                                    requested_app,
+                                    ..
+                                }) => {
+                                    let copied =
+                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
+                                            .is_ok();
+                                    let app_note = requested_app
+                                        .map(|a| format!("{a} unavailable — "))
+                                        .unwrap_or_default();
+                                    *status_message = if copied {
+                                        format!("{app_note}copied {} URL: {}", link.id, link.url)
+                                    } else {
+                                        format!("{app_note}{}: {}", link.id, link.url)
+                                    };
+                                }
+                                Err(e) => {
+                                    *status_message = format!("Open failed: {}", e.message);
+                                }
                             }
                         }
                     }

@@ -2850,4 +2850,124 @@ environments:
             "unexpected routing.tld warning in direct mode: {warnings:?}"
         );
     }
+
+    #[test]
+    fn extract_live_allocated_ports_and_filtered_status_resolve_links() {
+        use runtree_protocol::{PaneInfo, PaneKind, RuntreeConfig, ServiceScope};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new().unwrap();
+        let yaml = r#"
+version: 1
+project: liveports
+routing:
+  enabled: false
+services:
+  webapp:
+    command: "npm run dev -- --port {{ ports.https }}"
+    ports: [https]
+    links:
+      app: "https://local.example.io:{{ ports.https }}/app"
+environments:
+  local:
+    services: [webapp]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let repo_root = dir.path().to_string_lossy().to_string();
+        let wt_a = WorktreeInfo {
+            path: repo_root.clone(),
+            head: "aaa".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let wt_b = WorktreeInfo {
+            path: format!("{repo_root}-b"),
+            head: "bbb".into(),
+            branch: Some("feat-b".into()),
+            slug: "feat-b".into(),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Git,
+        };
+
+        let mut named_ports = BTreeMap::new();
+        named_ports.insert("https".into(), 4342u16);
+        let pane = PaneInfo {
+            pane_id: "p1".into(),
+            deployment_id: "rt-liveports-main-local".into(),
+            repo_root: repo_root.clone(),
+            worktree_slug: "main".into(),
+            worktree_path: repo_root.clone(),
+            env_name: "local".into(),
+            service_id: "webapp".into(),
+            scope: ServiceScope::Worktree,
+            name: "runner".into(),
+            kind: PaneKind::Runner,
+            cwd: repo_root.clone(),
+            command: "npm run dev".into(),
+            pid: Some(std::process::id()),
+            running: true,
+            exit_code: None,
+            cols: 80,
+            rows: 24,
+            size_pct: Some(100),
+            route_port: None,
+            allocated_ports: named_ports,
+        };
+
+        let (route_ports, named_map) = resolver::extract_live_allocated_ports(
+            &cfg,
+            &repo_root,
+            "main",
+            "local",
+            std::slice::from_ref(&pane),
+            &[],
+        );
+        assert!(route_ports.is_empty());
+        assert_eq!(
+            named_map.get(&("webapp".to_string(), "https".to_string())),
+            Some(&4342)
+        );
+
+        // Filtered snapshot only resolves `main`, resolves live named-port link (no `<allocated-port>`), and sets port
+        let ctx = runtree_protocol::RepoContext {
+            repo_root: repo_root.clone(),
+            repo_name: "liveports".into(),
+            current_worktree_path: repo_root.clone(),
+            current_worktree: wt_a.clone(),
+            worktrees: vec![wt_a, wt_b],
+            is_git_repo: true,
+            git_sandbox_restricted: false,
+        };
+        let filter = detector::StatusSnapshotFilter {
+            worktree_slug: Some("main".into()),
+            env_name: Some("local".into()),
+            active_only: false,
+        };
+        let snap = detector::build_repo_status_snapshot_filtered(
+            &ctx,
+            &cfg,
+            &dir.path().join("runtree.yaml"),
+            None,
+            &[pane],
+            &[],
+            &filter,
+        )
+        .unwrap();
+        assert_eq!(snap.worktrees.len(), 1);
+        assert_eq!(snap.worktrees[0].worktree.slug, "main");
+        let dep = &snap.worktrees[0].deployments[0];
+        let svc = &dep.services[0];
+        assert_eq!(svc.port, Some(4342));
+        assert_eq!(svc.allocated_ports.get("https"), Some(&4342));
+        assert_eq!(svc.links[0].url, "https://local.example.io:4342/app");
+        assert!(!resolver::contains_unallocated_port(&svc.links[0].url));
+    }
 }

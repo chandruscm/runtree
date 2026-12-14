@@ -17,7 +17,10 @@ use std::process::{Command, ExitCode as StdExitCode};
 use runtree_core::clipboard::copy_to_clipboard;
 use runtree_core::cloud::{default_interactive_shell, detect_runtime_environment};
 use runtree_core::config::{find_config_file, load_config};
-use runtree_core::detector::{build_repo_status_snapshot, detect_external_service};
+use runtree_core::detector::{
+    StatusSnapshotFilter, build_repo_status_snapshot, build_repo_status_snapshot_filtered,
+    detect_external_service,
+};
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
 use runtree_core::framework::{
     ServicePreflightResult, check_service_binary_preflight_with_external, preview_dry_run_command,
@@ -27,7 +30,8 @@ use runtree_core::paths::project_user_config_path_hint;
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{build_debug_prompt, build_onboard_prompt, build_setup_prompt};
 use runtree_core::resolver::{
-    ResolveOptions, get_default_env_name, resolve_deployment, resolve_task_with_overrides,
+    ResolveOptions, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
+    resolve_deployment, resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
     ConfigFormat, detect_starter_config, ensure_gitignore_entries, serialize_starter_config,
@@ -55,9 +59,10 @@ use runtree_daemon::probes::run_verify_checks;
 use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
-    ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode, RpcPushEvent, RuntreeConfig,
-    RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig, ServiceScope, ServiceState,
-    WorktreeInfo, build_runtree_json_schema, is_valid_env_key, redact_env_map, scrub_text,
+    DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode,
+    RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig,
+    ServiceScope, ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
+    redact_env_map, scrub_text,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -79,7 +84,7 @@ Core Workflow:
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
   restart [SERVICES...]  Restart stack (re-runs hooks) or service(s)   [alias: rs]
   verify                 Run post-start `verify:` smoke checks against the active stack
-  status                 Live status, ports & proxy routes (--routes)  [aliases: ps, ls]
+  status                 Live status, ports & routes (--compact, --active, --routes) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
 
@@ -236,6 +241,12 @@ enum Commands {
         /// Also print the active reverse-proxy routing table
         #[arg(long)]
         routes: bool,
+        /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, port, url } }`)
+        #[arg(long)]
+        compact: bool,
+        /// Show only active worktrees/deployments with running or external services
+        #[arg(long)]
+        active: bool,
     },
 
     /// Run configured post-start `verify:` smoke checks against the active deployment
@@ -303,6 +314,13 @@ enum Commands {
         /// List available links without opening
         #[arg(long)]
         list: bool,
+    },
+
+    /// Print a live resolved URL for a service or link (or list all live URLs)
+    #[command(alias = "urls")]
+    Url {
+        /// Optional service or link ID (prints bare URL to stdout unless `--json` is passed)
+        target: Option<String>,
     },
 
     /// Inspect resolved environment variables (secrets redacted by default)
@@ -909,52 +927,20 @@ fn is_tty_interactive(json_flag: bool) -> bool {
 }
 
 /// Reads currently active proxy routes AND runner panes from the daemon (if running) so commands like
-/// `runtree env`, `runtree run`, and `runtree shell` expose live `RUNTREE_PORT_*`,
-/// `RUNTREE_PORT_<SVC>_<NAME>`, and `RUNTREE_INTERNAL_URL_*` values.
+/// `runtree open`, `runtree url`, `runtree env`, `runtree run`, `runtree shell`, and `runtree verify`
+/// all share one live port resolution path via `runtree_core::resolver::extract_live_allocated_ports`.
 async fn live_allocated_ports(
     repo_root: &str,
     worktree_slug: &str,
     env_name: &str,
     config: &RuntreeConfig,
 ) -> (BTreeMap<String, u16>, BTreeMap<(String, String), u16>) {
-    let mut route_ports = BTreeMap::new();
-    let mut named_ports = BTreeMap::new();
     let Ok(Some(mut client)) = DaemonClient::try_connect().await else {
-        return (route_ports, named_ports);
+        return (BTreeMap::new(), BTreeMap::new());
     };
-    if let Ok(routes) = client.list_routes().await {
-        for r in routes {
-            if r.repo_root != repo_root || r.env_name != env_name {
-                continue;
-            }
-            let is_shared = config
-                .services
-                .get(&r.service_id)
-                .map(|s| s.scope == ServiceScope::Shared)
-                .unwrap_or(false);
-            if is_shared || r.worktree_slug == worktree_slug {
-                route_ports.entry(r.service_id).or_insert(r.target_port);
-            }
-        }
-    }
-    if let Ok(panes) = client.list_panes().await {
-        for p in panes {
-            if !p.running || p.kind != PaneKind::Runner || p.repo_root != repo_root || p.env_name != env_name {
-                continue;
-            }
-            let is_shared = config
-                .services
-                .get(&p.service_id)
-                .map(|s| s.scope == ServiceScope::Shared)
-                .unwrap_or(false);
-            if is_shared || p.worktree_slug == worktree_slug {
-                for (pname, port) in p.allocated_ports {
-                    named_ports.entry((p.service_id.clone(), pname)).or_insert(port);
-                }
-            }
-        }
-    }
-    (route_ports, named_ports)
+    let routes = client.list_routes().await.unwrap_or_default();
+    let panes = client.list_panes().await.unwrap_or_default();
+    extract_live_allocated_ports(config, repo_root, worktree_slug, env_name, &panes, &routes)
 }
 
 fn pick_service_interactively(
@@ -1107,6 +1093,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     &loaded.config_path,
                     g_wt,
                     g_env,
+                    false,
+                    false,
                     false,
                     true,
                 )
@@ -1772,9 +1760,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
 
             let mut next_actions: Vec<String> = vec![
                 "runtree".to_string(),
-                format!("runtree status -w {} --json", wt.slug),
+                format!("runtree status -w {} --compact --json", wt.slug),
             ];
-            for link in resolved.links.iter().take(3) {
+            for link in res.links.iter().take(3) {
                 next_actions.push(format!("runtree open {}", link.id));
             }
 
@@ -2267,7 +2255,11 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Status { routes }) => {
+        Some(Commands::Status {
+            routes,
+            compact,
+            active,
+        }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             handle_status_cmd(
                 &ctx,
@@ -2276,6 +2268,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 g_wt,
                 g_env,
                 routes,
+                compact,
+                active,
                 g_json,
             )
             .await
@@ -2436,12 +2430,18 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let (live_route_ports, live_named_ports) =
+                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
                 &env,
                 &ctx.repo_root,
-                &ResolveOptions::default(),
+                &ResolveOptions {
+                    allocated_ports: live_route_ports,
+                    allocated_named_ports: live_named_ports,
+                    ..Default::default()
+                },
             )?;
 
             if list || (target.is_none() && !is_tty_interactive(g_json)) {
@@ -2509,6 +2509,19 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     )
                     .with_hint(format!("Available links: {}", ids.join(", ")))
                 })?;
+            if contains_unallocated_port(&link.url) {
+                let svc_label = link.service_id.as_deref().unwrap_or(&link.id);
+                return Err(RuntreeError::new(
+                    "SERVICE_NOT_RUNNING",
+                    format!(
+                        "Cannot open link \"{}\": dynamic port is not allocated yet (start \"{svc_label}\" first)",
+                        link.id
+                    ),
+                    ExitCode::NotFound,
+                )
+                .with_detail("link", json!(link))
+                .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug)));
+            }
             let outcome = open_link_target(&link.url, link.app.as_deref())?;
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
@@ -2568,6 +2581,127 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                             "  Tip: set your preferred client in `~/.runtree/config.yaml` (e.g. `open: {{ schemes: {{ postgresql: DBeaver }} }}` or `\"none\"`)."
                         );
                     }
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Some(Commands::Url { target }) => {
+            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
+            let wt = resolve_worktree(&ctx, g_wt)?;
+            let env = g_env
+                .map(str::to_string)
+                .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let (live_route_ports, live_named_ports) =
+                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let resolved = resolve_deployment(
+                &loaded.config,
+                &wt,
+                &env,
+                &ctx.repo_root,
+                &ResolveOptions {
+                    allocated_ports: live_route_ports,
+                    allocated_named_ports: live_named_ports,
+                    ..Default::default()
+                },
+            )?;
+
+            // Collect unified lookup table: links + routed services (including `route.link: false`)
+            let mut entries: BTreeMap<String, (String, Option<String>, Option<String>)> =
+                BTreeMap::new();
+            for s in &resolved.services {
+                if let Some(ref r) = s.route {
+                    entries.insert(
+                        s.id.clone(),
+                        (r.url.clone(), Some(r.origin.clone()), Some(s.id.clone())),
+                    );
+                }
+            }
+            for l in &resolved.links {
+                let svc_origin = l.service_id.as_deref().and_then(|sid| {
+                    resolved
+                        .services
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .and_then(|s| s.route.as_ref().map(|r| r.origin.clone()))
+                });
+                entries.insert(
+                    l.id.clone(),
+                    (l.url.clone(), svc_origin, l.service_id.clone()),
+                );
+            }
+
+            if let Some(target_id) = target {
+                let (url, origin, svc_id) = entries.get(&target_id).ok_or_else(|| {
+                    let avail: Vec<&str> = entries.keys().map(String::as_str).collect();
+                    RuntreeError::new(
+                        "LINK_NOT_FOUND",
+                        format!("No URL or link found for \"{target_id}\""),
+                        ExitCode::NotFound,
+                    )
+                    .with_hint(if avail.is_empty() {
+                        "No routed services or links are configured in this environment.".to_string()
+                    } else {
+                        format!("Available targets: {}", avail.join(", "))
+                    })
+                })?;
+                if contains_unallocated_port(url) {
+                    let svc_label = svc_id.as_deref().unwrap_or(&target_id);
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_RUNNING",
+                        format!(
+                            "Cannot resolve live URL for \"{target_id}\": dynamic port is not allocated yet (start \"{svc_label}\" first)"
+                        ),
+                        ExitCode::NotFound,
+                    )
+                    .with_detail("target", json!(target_id))
+                    .with_detail("urlTemplate", json!(url))
+                    .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug)));
+                }
+                if g_json {
+                    print_json_ok(
+                        json!({
+                            "worktree": wt.slug,
+                            "env": env,
+                            "id": target_id,
+                            "url": url,
+                            "origin": origin,
+                        }),
+                        &[],
+                    );
+                } else {
+                    println!("{url}");
+                }
+                return Ok(ExitCode::Ok);
+            }
+
+            if should_emit_json(g_json) {
+                let mut urls_map = BTreeMap::new();
+                let mut origins_map = BTreeMap::new();
+                let mut unresolved = Vec::new();
+                for (id, (url, origin, _)) in &entries {
+                    if contains_unallocated_port(url) {
+                        unresolved.push(id.clone());
+                    }
+                    urls_map.insert(id.clone(), url.clone());
+                    if let Some(orig) = origin {
+                        origins_map.insert(id.clone(), orig.clone());
+                    }
+                }
+                print_json_ok(
+                    json!({
+                        "worktree": wt.slug,
+                        "env": env,
+                        "urls": urls_map,
+                        "origins": origins_map,
+                        "unresolved": unresolved,
+                    }),
+                    &[],
+                );
+            } else if entries.is_empty() {
+                println!("No URLs or links configured for {} ({}).", wt.slug, env);
+            } else {
+                for (id, (url, _, _)) in &entries {
+                    println!("  {id:<18} {url}");
                 }
             }
             Ok(ExitCode::Ok)
@@ -2770,6 +2904,48 @@ async fn handle_daemon_cmd(
     }
 }
 
+fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
+    let mut services_map = serde_json::Map::new();
+    for svc in &dep.services {
+        let mut s_obj = serde_json::Map::new();
+        s_obj.insert("state".into(), json!(svc.state));
+        s_obj.insert("origin".into(), json!(svc.origin));
+        if let Some(port) = svc.port {
+            s_obj.insert("port".into(), json!(port));
+        }
+        if !svc.allocated_ports.is_empty() {
+            s_obj.insert("ports".into(), json!(svc.allocated_ports));
+        }
+        if let Some(ref url) = svc.url {
+            s_obj.insert("url".into(), json!(url));
+        }
+        if let Some(ref origin_url) = svc.origin_url {
+            if svc.url.as_deref() != Some(origin_url.as_str()) {
+                s_obj.insert("originUrl".into(), json!(origin_url));
+            }
+        }
+        if let Some(pid) = svc.pid {
+            s_obj.insert("pid".into(), json!(pid));
+        }
+        services_map.insert(svc.id.clone(), serde_json::Value::Object(s_obj));
+    }
+    let compact_links: Vec<serde_json::Value> = dep
+        .links
+        .iter()
+        .map(|l| json!({ "id": l.id, "url": l.url }))
+        .collect();
+    json!({
+        "worktree": dep.worktree_slug,
+        "env": dep.env_name,
+        "active": dep.active,
+        "runningCount": dep.running_count,
+        "totalCount": dep.total_count,
+        "services": serde_json::Value::Object(services_map),
+        "links": compact_links,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_status_cmd(
     ctx: &RepoContext,
     config: &RuntreeConfig,
@@ -2777,8 +2953,15 @@ async fn handle_status_cmd(
     worktree_filter: Option<&str>,
     env_filter: Option<&str>,
     show_routes: bool,
+    compact: bool,
+    active_only: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
+    let resolved_wt_slug = match worktree_filter {
+        Some(wt_sel) => Some(resolve_worktree(ctx, Some(wt_sel))?.slug),
+        None => None,
+    };
+
     let (info, panes, routes) = match DaemonClient::try_connect().await? {
         Some(mut c) => {
             let info = c.ping().await.ok();
@@ -2789,19 +2972,19 @@ async fn handle_status_cmd(
         None => (None, vec![], vec![]),
     };
 
-    let mut snap =
-        build_repo_status_snapshot(ctx, config, config_path, info.as_ref(), &panes, &routes)?;
-
-    if let Some(wt_sel) = worktree_filter {
-        let target = resolve_worktree(ctx, Some(wt_sel))?;
-        snap.worktrees.retain(|w| w.worktree.slug == target.slug);
-    }
-    if let Some(env) = env_filter {
-        for wg in &mut snap.worktrees {
-            wg.deployments.retain(|d| d.env_name == env);
-            wg.has_active_deployments = wg.deployments.iter().any(|d| d.active);
-        }
-    }
+    let snap = build_repo_status_snapshot_filtered(
+        ctx,
+        config,
+        config_path,
+        info.as_ref(),
+        &panes,
+        &routes,
+        &StatusSnapshotFilter {
+            worktree_slug: resolved_wt_slug,
+            env_name: env_filter.map(str::to_string),
+            active_only,
+        },
+    )?;
 
     let repo_routes: Vec<_> = routes
         .into_iter()
@@ -2809,11 +2992,48 @@ async fn handle_status_cmd(
         .collect();
 
     if should_emit_json(json_flag) {
-        let mut val = serde_json::to_value(&snap).unwrap();
-        if let serde_json::Value::Object(ref mut map) = val {
-            map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
+        if compact {
+            let flat_deps: Vec<&DeploymentStatus> = snap
+                .worktrees
+                .iter()
+                .flat_map(|w| w.deployments.iter())
+                .collect();
+            let mut payload = if flat_deps.len() == 1 {
+                let d = flat_deps[0];
+                let mut obj = build_compact_deployment_json(d)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                obj.insert("compact".into(), json!(true));
+                obj.insert("project".into(), json!(snap.project));
+                obj.insert("daemonRunning".into(), json!(snap.daemon_running));
+                serde_json::Value::Object(obj)
+            } else {
+                let list: Vec<serde_json::Value> = flat_deps
+                    .iter()
+                    .map(|d| build_compact_deployment_json(d))
+                    .collect();
+                json!({
+                    "compact": true,
+                    "project": snap.project,
+                    "daemonRunning": snap.daemon_running,
+                    "activeDeploymentCount": snap.active_deployment_count,
+                    "deployments": list,
+                })
+            };
+            if show_routes {
+                if let serde_json::Value::Object(ref mut map) = payload {
+                    map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
+                }
+            }
+            print_json_ok(payload, &[]);
+        } else {
+            let mut val = serde_json::to_value(&snap).unwrap();
+            if let serde_json::Value::Object(ref mut map) = val {
+                map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
+            }
+            print_json_ok(val, &[]);
         }
-        print_json_ok(val, &[]);
     } else {
         println!(
             "runtree · {}  [daemon: {} | proxy: {}]",
@@ -3738,13 +3958,18 @@ async fn handle_prompt_cmd(
                 ),
                 None => (None, vec![], vec![]),
             };
-            let snap = build_repo_status_snapshot(
+            let snap = build_repo_status_snapshot_filtered(
                 ctx,
                 &loaded.config,
                 &loaded.config_path,
                 info.as_ref(),
                 &panes,
                 &routes,
+                &StatusSnapshotFilter {
+                    worktree_slug: Some(wt.slug.clone()),
+                    env_name: Some(env.clone()),
+                    active_only: false,
+                },
             )?;
             let status_json = serde_json::to_string_pretty(&snap).unwrap_or_default();
 

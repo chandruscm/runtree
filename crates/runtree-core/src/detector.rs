@@ -11,8 +11,19 @@ use runtree_protocol::{
 use crate::process_probe::{
     SystemProcessSnapshot, matches_process_pattern, parse_tcp_port, tcp_probe_sync,
 };
-use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
+use crate::resolver::{
+    ResolveOptions, extract_live_allocated_ports, get_default_env_name, resolve_deployment,
+};
 use crate::state::{load_shared_state, shared_service_key};
+
+/// Optional pre-filter applied before resolving worktrees/deployments inside
+/// `build_repo_status_snapshot_filtered` (avoids resolving inactive worktrees in large repos).
+#[derive(Debug, Clone, Default)]
+pub struct StatusSnapshotFilter {
+    pub worktree_slug: Option<String>,
+    pub env_name: Option<String>,
+    pub active_only: bool,
+}
 
 /// Captures the full multi-worktree, multi-environment status snapshot for a repository,
 /// combining live daemon PTY panes, in-memory reverse-proxy routes, OS listeners,
@@ -24,6 +35,29 @@ pub fn build_repo_status_snapshot(
     daemon_info: Option<&DaemonInfo>,
     panes: &[PaneInfo],
     routes: &[RouteInfo],
+) -> RuntreeResult<RepoStatusSnapshot> {
+    build_repo_status_snapshot_filtered(
+        ctx,
+        config,
+        config_path,
+        daemon_info,
+        panes,
+        routes,
+        &StatusSnapshotFilter::default(),
+    )
+}
+
+/// Filtered variant of `build_repo_status_snapshot` that prunes worktrees and environments
+/// BEFORE calling `resolve_deployment`, and injects live allocated route & named ports from
+/// `panes`/`routes` so `status`, `open`, `url`, and TUI links always resolve to real ports.
+pub fn build_repo_status_snapshot_filtered(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: &Path,
+    daemon_info: Option<&DaemonInfo>,
+    panes: &[PaneInfo],
+    routes: &[RouteInfo],
+    filter: &StatusSnapshotFilter,
 ) -> RuntreeResult<RepoStatusSnapshot> {
     let default_env = get_default_env_name(config);
     let available_envs: Vec<String> = config.environments.keys().cloned().collect();
@@ -75,13 +109,22 @@ pub fn build_repo_status_snapshot(
     let mut active_deployment_count = 0usize;
 
     for wt in &ctx.worktrees {
-        // Decide which environments to surface for this worktree: always default_env,
-        // plus any other env that currently has managed panes for this worktree.
+        if let Some(ref wanted_slug) = filter.worktree_slug {
+            if wt.slug != *wanted_slug {
+                continue;
+            }
+        }
+        // Decide which environments to surface for this worktree: explicit filter if set,
+        // otherwise default_env plus any other env with active managed panes for this worktree.
         let mut envs_to_check: BTreeSet<String> = BTreeSet::new();
-        envs_to_check.insert(default_env.clone());
-        for p in panes {
-            if p.repo_root == ctx.repo_root && p.worktree_slug == wt.slug && p.running {
-                envs_to_check.insert(p.env_name.clone());
+        if let Some(ref wanted_env) = filter.env_name {
+            envs_to_check.insert(wanted_env.clone());
+        } else {
+            envs_to_check.insert(default_env.clone());
+            for p in panes {
+                if p.repo_root == ctx.repo_root && p.worktree_slug == wt.slug && p.running {
+                    envs_to_check.insert(p.env_name.clone());
+                }
             }
         }
 
@@ -90,12 +133,24 @@ pub fn build_repo_status_snapshot(
             if !config.environments.contains_key(&env_name) {
                 continue;
             }
+            let (live_route_ports, live_named_ports) = extract_live_allocated_ports(
+                config,
+                &ctx.repo_root,
+                &wt.slug,
+                &env_name,
+                panes,
+                routes,
+            );
             let resolved = resolve_deployment(
                 config,
                 wt,
                 &env_name,
                 &ctx.repo_root,
-                &ResolveOptions::default(),
+                &ResolveOptions {
+                    allocated_ports: live_route_ports,
+                    allocated_named_ports: live_named_ports,
+                    ..Default::default()
+                },
             )?;
             let dep_status = evaluate_deployment_status(
                 &resolved,
@@ -108,10 +163,15 @@ pub fn build_repo_status_snapshot(
             if dep_status.active {
                 active_deployment_count += 1;
             }
-            deployments.push(dep_status);
+            if !filter.active_only || dep_status.active {
+                deployments.push(dep_status);
+            }
         }
 
         let has_active = deployments.iter().any(|d| d.active);
+        if filter.active_only && deployments.is_empty() {
+            continue;
+        }
         worktree_groups.push(WorktreeStatusGroup {
             worktree: wt.clone(),
             deployments,
@@ -255,6 +315,7 @@ fn evaluate_service_status(
         if rp.running {
             let mut port = route_info
                 .map(|r| r.target_port)
+                .or(rp.route_port)
                 .or_else(|| rp.allocated_ports.values().next().copied());
             if port.is_none() {
                 if let Some(pid) = rp.pid {
@@ -282,6 +343,12 @@ fn evaluate_service_status(
                 }
             }
 
+            let live_named_ports = if !rp.allocated_ports.is_empty() {
+                rp.allocated_ports.clone()
+            } else {
+                svc.allocated_ports.clone()
+            };
+
             return ServiceRuntimeStatus {
                 id: svc.id.clone(),
                 scope: svc.scope,
@@ -290,7 +357,7 @@ fn evaluate_service_status(
                 origin: ServiceOrigin::Runtree,
                 pid: rp.pid,
                 port,
-                allocated_ports: rp.allocated_ports.clone(),
+                allocated_ports: live_named_ports,
                 url: route_info
                     .map(|r| r.url.clone())
                     .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
@@ -319,7 +386,7 @@ fn evaluate_service_status(
             origin: ServiceOrigin::External,
             pid: ext_pid,
             port: ext_port,
-            allocated_ports: BTreeMap::new(),
+            allocated_ports: svc.allocated_ports.clone(),
             url: svc.route.as_ref().map(|r| r.url.clone()),
             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
             hostname: svc.route.as_ref().map(|r| r.hostname.clone()),

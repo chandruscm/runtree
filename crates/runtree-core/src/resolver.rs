@@ -5,11 +5,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use runtree_protocol::{
-    EnvFileEntry, ExitCode, LinkTarget, OpenPreferencesConfig, ResolvedDeployment,
-    ResolvedDetectRule, ResolvedLink, ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService,
-    ResolvedSplit, ResolvedTask, ResolvedVerifyCheck, RouteMode, RouteProtocol, RuntreeConfig,
-    RuntreeError, RuntreeResult, ServiceConfig, ServiceRouteConfig, ServiceScope,
-    VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
+    EnvFileEntry, ExitCode, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
+    ResolvedDeployment, ResolvedDetectRule, ResolvedLink, ResolvedReadyCheck, ResolvedRouteSpec,
+    ResolvedService, ResolvedSplit, ResolvedTask, ResolvedVerifyCheck, RouteInfo, RouteMode,
+    RouteProtocol, RuntreeConfig, RuntreeError, RuntreeResult, ServiceConfig, ServiceRouteConfig,
+    ServiceScope, VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::cloud::detect_runtime_environment;
@@ -30,6 +30,62 @@ pub const ALLOCATED_PORT_PLACEHOLDER: &str = "<allocated-port>";
 /// Returns `true` if `value` still contains an unresolved dynamic port placeholder (`<allocated-port>`).
 pub fn contains_unallocated_port(value: &str) -> bool {
     value.contains(ALLOCATED_PORT_PLACEHOLDER)
+}
+
+/// Extracts currently allocated HTTP/direct route ports and named TCP ports from live daemon
+/// `panes` and `routes` for a single `(repo_root, worktree_slug, env_name)` deployment,
+/// respecting `ServiceScope::Shared` vs `ServiceScope::Worktree`.
+pub fn extract_live_allocated_ports(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree_slug: &str,
+    env_name: &str,
+    panes: &[PaneInfo],
+    routes: &[RouteInfo],
+) -> (BTreeMap<String, u16>, BTreeMap<(String, String), u16>) {
+    let mut route_ports = BTreeMap::new();
+    let mut named_ports = BTreeMap::new();
+
+    for r in routes {
+        if r.repo_root != repo_root || r.env_name != env_name {
+            continue;
+        }
+        let is_shared = config
+            .services
+            .get(&r.service_id)
+            .map(|s| s.scope == ServiceScope::Shared)
+            .unwrap_or(false);
+        if is_shared || r.worktree_slug == worktree_slug {
+            route_ports.entry(r.service_id.clone()).or_insert(r.target_port);
+        }
+    }
+
+    for p in panes {
+        if !p.running
+            || p.kind != PaneKind::Runner
+            || p.repo_root != repo_root
+            || p.env_name != env_name
+        {
+            continue;
+        }
+        let is_shared = config
+            .services
+            .get(&p.service_id)
+            .map(|s| s.scope == ServiceScope::Shared)
+            .unwrap_or(false);
+        if is_shared || p.worktree_slug == worktree_slug {
+            if let Some(rp) = p.route_port {
+                route_ports.entry(p.service_id.clone()).or_insert(rp);
+            }
+            for (pname, port) in &p.allocated_ports {
+                named_ports
+                    .entry((p.service_id.clone(), pname.clone()))
+                    .or_insert(*port);
+            }
+        }
+    }
+
+    (route_ports, named_ports)
 }
 
 #[derive(Debug, Clone, Default)]
