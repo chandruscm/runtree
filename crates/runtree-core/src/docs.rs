@@ -112,7 +112,9 @@ const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Esca
   - When `interpolate: true` (default): escape literal `${VAR}` (e.g. JS template literals or bash parameter expansions) as **`$${VAR}`** so `runtree` does not treat it as `${VAR:-fallback}`.
   - When **`interpolate: false`** (on `tasks.<id>`, `ready:`, or `verify.<id>`): `{{ ... }}` and `${...}` expansion is completely disabled — write `${VAR}` directly and **never** write `$${VAR}` (which would leave a literal `$$` in your script; `doctor` & `--dry-run` warn on this).
   - External script files (`tasks.<id>.file`) remain supported when truly needed.
-- **Scratch Testing (`--set 'KEY=VAL'`):** Pass repeatable `--set 'KEY=VAL'` (always single-quote in `zsh` when URLs contain `?`!) to `runtree run <task>` (e.g. `runtree run ensure-db --set 'DATABASE_URL=postgresql://.../scratch_db?schema=public' --json`) to test idempotent DB tasks against a throwaway target."#;
+- **Scratch Testing (`--set 'KEY=VAL'`) & Ad-Hoc Commands (`runtree exec`):**
+  - Pass repeatable `--set 'KEY=VAL'` (always single-quote in `zsh` when URLs contain `?`!) to `runtree run <task>` (e.g. `runtree run ensure-db --set 'DATABASE_URL=postgresql://.../scratch_db?schema=public' --json`) to test idempotent DB tasks against a throwaway target.
+  - Run any one-off command inside a service's or worktree's exact resolved directory, live ports, `envCommand`, and env without defining a task via **`runtree exec [-s <service>] [--cwd <dir>] [--shell <interp>] [--set KEY=VAL] [--timeout <dur>] -- <cmd...>`** (alias `x`). Streams stdio directly and preserves exact child exit codes by default; pass explicit `--json` for structured, secret-redacted `stdout`/`stderr` capture."#;
 
 const WORKTREES_SECTION: &str = r#"## Per-Worktree Hydration, Isolation & External Cleanup (`worktrees`)
 
@@ -188,6 +190,7 @@ Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`
 | `runtree url [target]` | Print a live resolved service/link URL (plain text for scripts like `curl "$(runtree url api)/health"`, or `--json` for structured output; lists all live URLs when target omitted) |
 | `runtree logs [service] [-n\|--tail 80] [-f]` | Read or follow logs (`--plain` raw ANSI-stripped text even when piped, `--grep <pattern>`, `--pane <name>`) |
 | `runtree run [task] [--set 'KEY=VAL'] [--dry-run] [--refresh-env]` | Execute a one-shot task under `tasks:` (or inspect resolved command & redacted env via `--dry-run --json`; quote URLs containing `?` in zsh) |
+| `runtree exec [-s svc] [--cwd dir] [--shell interp] [--set 'K=V'] -- <cmd...>` *(alias: `x`)* | Run any ad-hoc command inside a service's or worktree's resolved CWD, live ports & env (passthrough stdio + exact child exit code by default; `--json` for captured redacted output) |
 | `runtree attach [service] [--raw]` | Focus service in TUI or raw direct PTY attach (`Ctrl+\` detaches) |
 | `runtree shell [service]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
 | `runtree open [link]` | Open browser URL or native app link with live resolved ports (fails with `SERVICE_NOT_RUNNING` if dynamic port not allocated yet; `--list`) |

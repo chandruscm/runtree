@@ -6,11 +6,11 @@ use std::sync::LazyLock;
 
 use runtree_protocol::{
     EnvFileEntry, ExitCode, HealthAction, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
-    ResolvedDeployment, ResolvedDetectRule, ResolvedHealthCheck, ResolvedLink, ResolvedReadyCheck,
-    ResolvedRouteSpec, ResolvedService, ResolvedSplit, ResolvedTask, ResolvedVerifyCheck,
-    RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError, RuntreeResult,
-    ServiceConfig, ServiceHealthConfig, ServiceRouteConfig, ServiceScope, VerifyCheckConfig,
-    WorktreeInfo, parse_duration_ms,
+    ResolvedDeployment, ResolvedDetectRule, ResolvedExec, ResolvedHealthCheck, ResolvedLink,
+    ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService, ResolvedSplit, ResolvedTask,
+    ResolvedVerifyCheck, RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError,
+    RuntreeResult, ServiceConfig, ServiceHealthConfig, ServiceRouteConfig, ServiceScope,
+    VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::cloud::detect_runtime_environment;
@@ -514,7 +514,7 @@ impl<'a> TemplateCtx<'a> {
 
 const ESCAPED_DOLLAR_BRACE: &str = "\x00RUNTREE_ESC_DOLLAR_BRACE\x00";
 
-fn matches_env_exclude(key: &str, patterns: &[String]) -> bool {
+pub fn matches_env_exclude(key: &str, patterns: &[String]) -> bool {
     for raw in patterns {
         let pat = raw.trim();
         if pat.is_empty() {
@@ -2357,6 +2357,7 @@ pub fn resolve_deployment(
         detect_warnings,
         config_warnings,
         runtree_env,
+        env: env_resolved,
         missing_env_files: env_missing_files,
         missing_env_templates,
         missing_required_env_files: missing_required_env_files.into_iter().collect(),
@@ -2574,5 +2575,103 @@ pub fn resolve_task_with_overrides(
         env: env_map,
         timeout_ms,
         confirm: task_cfg.confirm.unwrap_or(deployment.confirm),
+    })
+}
+
+/// Resolves an ad-hoc `runtree exec` command target against a resolved deployment:
+/// - With `service_id: Some(id)`: targets that service's `cwd`, full resolved `env`, and `envExclude`.
+/// - With `service_id: None`: targets the worktree root (`deployment.worktree.path`) with deployment-level
+///   resolved `env` (root + environment `envFiles`/`envCommand`/`env`/`envJson`/`envJsonPatch` + `RUNTREE_*`).
+/// - Applies optional `--cwd` override (relative to worktree root, or absolute) and `--set KEY=VAL` overrides last.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_exec_target(
+    config: &RuntreeConfig,
+    deployment: &ResolvedDeployment,
+    service_id: Option<&str>,
+    cwd_override: Option<&str>,
+    shell: Option<String>,
+    command: Vec<String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> RuntreeResult<ResolvedExec> {
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            "No command provided to `runtree exec`",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Pass a command after `--`, e.g. `runtree exec -s api -- pytest` or `runtree exec -- env`.",
+        ));
+    }
+
+    let (resolved_svc_id, default_cwd, mut env_map, env_exclude) = match service_id {
+        Some(id) => {
+            let svc = deployment
+                .services
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| {
+                    let available: Vec<&str> =
+                        deployment.services.iter().map(|s| s.id.as_str()).collect();
+                    RuntreeError::new(
+                        "SERVICE_NOT_FOUND",
+                        format!(
+                            "Service \"{id}\" is not enabled in environment \"{}\"",
+                            deployment.env_name
+                        ),
+                        ExitCode::NotFound,
+                    )
+                    .with_hint(if available.is_empty() {
+                        "No services are enabled in this environment.".to_string()
+                    } else {
+                        format!("Enabled services in \"{}\": {}", deployment.env_name, available.join(", "))
+                    })
+                })?;
+            let excl = config
+                .services
+                .get(id)
+                .map(|s| s.env_exclude.clone())
+                .unwrap_or_default();
+            (Some(svc.id.clone()), svc.cwd.clone(), svc.env.clone(), excl)
+        }
+        None => (
+            None,
+            deployment.worktree.path.clone(),
+            deployment.env.clone(),
+            Vec::new(),
+        ),
+    };
+
+    let cwd = match cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_string_lossy().to_string()
+            } else {
+                Path::new(&deployment.worktree.path)
+                    .join(p)
+                    .to_string_lossy()
+                    .to_string()
+            }
+        }
+        None => default_cwd,
+    };
+
+    for (k, v) in env_overrides {
+        env_map.insert(k.clone(), v.clone());
+    }
+
+    let normalized_shell = shell
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(ResolvedExec {
+        service_id: resolved_svc_id,
+        cwd,
+        command,
+        shell: normalized_shell,
+        env: env_map,
+        env_exclude,
+        confirm: deployment.confirm,
     })
 }

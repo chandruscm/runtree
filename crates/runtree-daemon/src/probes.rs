@@ -823,12 +823,42 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) ->
     collected
 }
 
-fn kill_child_process_group(pid: u32, sig: Signal) {
+pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
     let my_pid = std::process::id();
     let my_pgid = getpgrp().as_raw().max(0) as u32;
     if pid > 1 && pid != my_pid && pid != my_pgid {
         let _ = killpg(Pid::from_raw(pid as i32), sig);
     }
+}
+
+/// Builds a `tokio::process::Command` for an ad-hoc `runtree exec` invocation:
+/// - Uses direct argv execution when `exec.shell` is `None`, or `build_interpreter_command` when set.
+/// - Sets `cwd`, strips host-shell vars matching `exec.env_exclude`, and applies `exec.env` on top.
+pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Command {
+    let mut cmd = if let Some(ref interp) = exec.shell {
+        let script = if exec.command.len() == 1 {
+            exec.command[0].clone()
+        } else {
+            exec.command.join(" ")
+        };
+        build_interpreter_command(Some(interp.as_str()), &script)
+    } else {
+        let mut c = Command::new(&exec.command[0]);
+        if exec.command.len() > 1 {
+            c.args(&exec.command[1..]);
+        }
+        c
+    };
+    cmd.current_dir(&exec.cwd);
+    if !exec.env_exclude.is_empty() {
+        for (host_key, _) in std::env::vars() {
+            if runtree_core::resolver::matches_env_exclude(&host_key, &exec.env_exclude) {
+                cmd.env_remove(&host_key);
+            }
+        }
+    }
+    cmd.envs(&exec.env);
+    cmd
 }
 
 /// Spawns `cmd` in its own Unix process group with `kill_on_drop(true)` and bounded output capture.

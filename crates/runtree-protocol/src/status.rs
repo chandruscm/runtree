@@ -448,6 +448,17 @@ pub struct ResolvedTask {
     pub confirm: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedExec {
+    pub service_id: Option<String>,
+    pub cwd: String,
+    pub command: Vec<String>,
+    pub shell: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub env_exclude: Vec<String>,
+    pub confirm: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedDeployment {
@@ -475,6 +486,10 @@ pub struct ResolvedDeployment {
     pub config_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runtree_env: BTreeMap<String, String>,
+    /// Deployment-level resolved environment (root + environment `envFiles`, `envCommand`, `env`, `envJson`, `envJsonPatch`, proxy/CA, `RUNTREE_*`).
+    /// Never serialized to prevent accidental exposure of unredacted secrets.
+    #[serde(skip)]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_env_files: Vec<String>,
     /// Missing `.env` files that have a sibling example/template file (e.g. `".env" -> ".env.example"`).

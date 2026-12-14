@@ -146,6 +146,7 @@ Run `runtree docs` or `runtree docs --schema` for the full offline reference.
 | `runtree logs [service] [-f]` | Read or follow redacted logs (`-n/--tail`, `--plain`, `--grep <pattern>`, `--pane`) |
 | `runtree verify` | Run post-start `verify:` smoke checks against the active deployment |
 | `runtree run [task]` | Run a one-shot task defined under `tasks:` (`--set KEY=VAL`) |
+| `runtree exec [-s service] -- <cmd...>` | Run any ad-hoc command in a service's or worktree's resolved CWD, live ports & env (alias: `x`; `--shell`, `--set`, `--timeout`, `--json`) |
 | `runtree open [link]` | Open a routed URL or native app link (`--list`) |
 | `runtree shell [service]` | Open `$SHELL` in a service directory with its resolved environment |
 | `runtree env [service]` | Print resolved environment variables (secrets redacted unless `--reveal`; `--refresh-env` refreshes `envCommand` cache) |

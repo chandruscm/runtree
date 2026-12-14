@@ -396,6 +396,10 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     if feat.has_tasks {
         cmd_lines.push("- **Run one-shot tasks:** `runtree run <task> --json`".to_string());
     }
+    cmd_lines.push(
+        "- **Run an ad-hoc command in a service's resolved CWD & env:** `runtree exec -s <service> -- <cmd...>` (pass `--json` for captured/redacted stdout+stderr, `--shell sh` for pipes/env expansion)"
+            .to_string(),
+    );
     if feat.has_worktree_hooks || feat.has_env_files {
         cmd_lines.push(
             "- **Prepare a worktree without booting servers:** `runtree wt setup --json`".to_string(),

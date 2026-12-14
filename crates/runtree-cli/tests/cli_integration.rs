@@ -5587,3 +5587,337 @@ environments:
         .unwrap();
     assert!(stop_all.status.success());
 }
+
+#[test]
+fn e2e_exec_adhoc_service_and_deployment_commands() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let runtree_home = tmp.path().join("runtree-home");
+    let repo = tmp.path().join("exec-repo");
+    fs::create_dir_all(repo.join("apps/api")).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("apps/api/server.py"),
+        r#"import http.server, os
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: execapp
+routing:
+  port: {proxy_port}
+envCommand:
+  format: json
+  ttl: 10m
+  command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
+env:
+  ROOT_ENV_VAR: "root_hello"
+services:
+  api:
+    dir: apps/api
+    command: python3 server.py
+    route: true
+    envExclude: [BLOCKED_VAR]
+    env:
+      SERVICE_TAG: "api-svc"
+    envJsonPatch:
+      REGIONS:
+        eu: "{{{{ origin }}}}"
+    ready:
+      http: "{{{{ internalUrl }}}}/"
+      timeout: 15s
+environments:
+  local:
+    default: true
+    env:
+      ENV_SCOPE_VAR: "local-only"
+      BLOCKED_VAR: "must-not-leak-to-api"
+    services: [api]
+  staging:
+    confirm: true
+    services: [api]
+"#
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // Start `api` so live route port is allocated and `envCommand` is warm in daemon RAM cache
+    let start = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stdout)
+    );
+    let start_v: Value = serde_json::from_slice(&start.stdout).unwrap();
+    let live_port = start_v["services"][0]["allocatedPort"].as_u64().unwrap();
+
+    // 1. Passthrough mode (`-s api`, no `--json`): streams raw stdout (even when piped!), runs in `apps/api`,
+    //    injects live RUNTREE_PORT_API, envCommand, envJsonPatch, --set override, and strips host+env `envExclude`.
+    let pass_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-s",
+            "api",
+            "--set",
+            "CLI_OVERRIDE=yes123",
+            "--",
+            "python3",
+            "-c",
+            r#"import json, os; print(json.dumps({
+                "cwd": os.path.basename(os.getcwd()),
+                "port": os.environ.get("RUNTREE_PORT_API"),
+                "secret": os.environ.get("API_SECRET"),
+                "regions": json.loads(os.environ.get("REGIONS", "{}")),
+                "cli": os.environ.get("CLI_OVERRIDE"),
+                "blocked": os.environ.get("BLOCKED_VAR"),
+                "tag": os.environ.get("SERVICE_TAG"),
+            }))"#,
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .env("BLOCKED_VAR", "from-host-shell")
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "exec passthrough failed: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_v: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_v["cwd"], "api");
+    assert_eq!(pass_v["port"], live_port.to_string());
+    assert_eq!(pass_v["secret"], "top-secret-exec");
+    assert_eq!(pass_v["regions"]["us"], "https://us.example");
+    assert_eq!(
+        pass_v["regions"]["eu"],
+        format!("http://execapp.localhost:{proxy_port}")
+    );
+    assert_eq!(pass_v["cli"], "yes123");
+    assert!(pass_v["blocked"].is_null(), "envExclude must strip both inherited & host BLOCKED_VAR");
+    assert_eq!(pass_v["tag"], "api-svc");
+
+    // 2. Passthrough preserves exact non-zero child exit code (42) with zero spurious wrapper output
+    let exit_42 = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "x",
+            "-s",
+            "api",
+            "--",
+            "python3",
+            "-c",
+            "import sys; print('raw-line'); sys.exit(42)",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(exit_42.status.code(), Some(42));
+    assert_eq!(String::from_utf8_lossy(&exit_42.stdout).trim(), "raw-line");
+
+    // 3. `--shell sh` expands resolved env vars & pipes; omitted `-s` runs in worktree root with deployment env
+    let root_shell = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--shell",
+            "sh",
+            "--",
+            "printf '%s|%s|%s' \"$(basename \"$PWD\")\" \"$ENV_SCOPE_VAR\" \"$RUNTREE_PORT_API\"",
+        ])
+        .current_dir(repo.join("apps/api"))
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(root_shell.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&root_shell.stdout),
+        format!("exec-repo|local-only|{live_port}")
+    );
+
+    // 4. Explicit `--json` captures & scrubs stdout/stderr separately, and returns exit 7 EXEC_FAILED on failure
+    let json_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--json",
+            "-s",
+            "api",
+            "--shell",
+            "sh",
+            "--",
+            "echo 'DATABASE_URL=postgres://u:mysecretpw@127.0.0.1:5432/db'; echo 'err-note' >&2",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(json_ok.status.success());
+    let json_ok_v: Value = serde_json::from_slice(&json_ok.stdout).unwrap();
+    assert_eq!(json_ok_v["ok"], true);
+    assert_eq!(json_ok_v["service"], "api");
+    assert_eq!(json_ok_v["exitCode"], 0);
+    assert!(!json_ok_v["stdout"].as_str().unwrap().contains("mysecretpw"));
+    assert_eq!(json_ok_v["stderr"], "err-note");
+
+    let json_fail = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--json",
+            "-s",
+            "api",
+            "--shell",
+            "sh",
+            "--",
+            "echo 'bad-stderr' >&2; exit 5",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(json_fail.status.code(), Some(7));
+    let json_fail_v: Value = serde_json::from_slice(&json_fail.stdout).unwrap();
+    assert_eq!(json_fail_v["ok"], false);
+    assert_eq!(json_fail_v["error"]["code"], "EXEC_FAILED");
+    assert_eq!(json_fail_v["error"]["details"]["processExitCode"], 5);
+    assert_eq!(json_fail_v["error"]["details"]["stderr"], "bad-stderr");
+
+    // 5. Protected staging env enforces `confirm: true` (exit 4) unless `--yes` or `--dry-run` is passed
+    let stg_blocked = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-e",
+            "staging",
+            "-s",
+            "api",
+            "--",
+            "echo",
+            "nope",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(stg_blocked.status.code(), Some(4));
+
+    let stg_dry = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-e",
+            "staging",
+            "-s",
+            "api",
+            "--dry-run",
+            "--json",
+            "--",
+            "echo",
+            "preview",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stg_dry.status.success());
+    let dry_v: Value = serde_json::from_slice(&stg_dry.stdout).unwrap();
+    assert_eq!(dry_v["dryRun"], true);
+    assert_eq!(dry_v["confirmRequired"], true);
+    assert_ne!(dry_v["variables"]["API_SECRET"], "top-secret-exec");
+
+    let stg_yes = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-e",
+            "staging",
+            "-s",
+            "api",
+            "--yes",
+            "--",
+            "echo",
+            "confirmed",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stg_yes.status.success());
+    assert_eq!(String::from_utf8_lossy(&stg_yes.stdout).trim(), "confirmed");
+
+    // 6. `--timeout` kills slow child process group and returns EXEC_TIMEOUT (exit 6)
+    let to_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-s",
+            "api",
+            "--timeout",
+            "200ms",
+            "--",
+            "sleep",
+            "10",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(to_out.status.code(), Some(6));
+    let to_v: Value = serde_json::from_slice(&to_out.stdout).unwrap();
+    assert_eq!(to_v["error"]["code"], "EXEC_TIMEOUT");
+
+    // Clean shutdown
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+}

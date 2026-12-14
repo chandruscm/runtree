@@ -897,6 +897,7 @@ mod tests {
             detect_warnings: vec![],
             config_warnings: vec![],
             runtree_env: BTreeMap::new(),
+            env: BTreeMap::new(),
             missing_env_files: vec![],
             missing_env_templates: BTreeMap::new(),
             missing_required_env_files: vec![],
@@ -1238,6 +1239,7 @@ print(msg)
             detect_warnings: vec![],
             config_warnings: vec![],
             runtree_env: BTreeMap::new(),
+            env: BTreeMap::new(),
             missing_env_files: vec![],
             missing_env_templates: BTreeMap::new(),
             missing_required_env_files: vec![],
@@ -2407,5 +2409,86 @@ print(msg)
 
         proxy.shutdown().await;
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_adhoc_passthrough_and_captured_handle_exit_codes_redaction_and_timeouts() {
+        use runtree_protocol::ResolvedExec;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+
+        // 1. Passthrough preserves exact non-zero exit code (42)
+        let exec_42 = ResolvedExec {
+            service_id: Some("api".into()),
+            cwd: cwd.clone(),
+            command: vec!["python3".into(), "-c".into(), "import sys; sys.exit(42)".into()],
+            shell: None,
+            env: BTreeMap::new(),
+            env_exclude: vec![],
+            confirm: false,
+        };
+        let code = orchestrator::execute_adhoc_passthrough(&exec_42, None)
+            .await
+            .unwrap();
+        assert_eq!(code, 42);
+
+        // 2. Captured mode runs via `--shell`, separates stdout/stderr, and redacts secrets
+        let exec_cap = ResolvedExec {
+            service_id: Some("api".into()),
+            cwd: cwd.clone(),
+            command: vec![
+                "echo \"DATABASE_URL=postgres://admin:supersecretpass@127.0.0.1:5432/app\"; echo \"warn: ok\" >&2".into(),
+            ],
+            shell: Some("sh".into()),
+            env: BTreeMap::from([("CUSTOM_GREETING".into(), "hello".into())]),
+            env_exclude: vec![],
+            confirm: false,
+        };
+        let res = orchestrator::execute_adhoc_captured(&exec_cap, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            !res.stdout.contains("supersecretpass"),
+            "captured stdout must scrub credentials: {}",
+            res.stdout
+        );
+        assert!(res.stderr.contains("warn: ok"));
+
+        // 3. Captured non-zero exit returns EXEC_FAILED (exit 7) with processExitCode + stderr
+        let exec_fail = ResolvedExec {
+            service_id: Some("api".into()),
+            cwd: cwd.clone(),
+            command: vec!["echo boom >&2; exit 3".into()],
+            shell: Some("sh".into()),
+            env: BTreeMap::new(),
+            env_exclude: vec![],
+            confirm: false,
+        };
+        let fail_err = orchestrator::execute_adhoc_captured(&exec_fail, 5_000)
+            .await
+            .unwrap_err();
+        assert_eq!(fail_err.code, "EXEC_FAILED");
+        assert_eq!(fail_err.exit_code, runtree_protocol::ExitCode::ServiceExited.as_i32());
+        let details = fail_err.details.unwrap();
+        assert_eq!(details["processExitCode"], 3);
+        assert!(details["stderr"].as_str().unwrap().contains("boom"));
+
+        // 4. Timeout reaps child process group cleanly (both passthrough and captured)
+        let exec_slow = ResolvedExec {
+            service_id: None,
+            cwd,
+            command: vec!["sleep".into(), "20".into()],
+            shell: None,
+            env: BTreeMap::new(),
+            env_exclude: vec![],
+            confirm: false,
+        };
+        let to_err = orchestrator::execute_adhoc_passthrough(&exec_slow, Some(150))
+            .await
+            .unwrap_err();
+        assert_eq!(to_err.code, "EXEC_TIMEOUT");
+        assert_eq!(to_err.exit_code, runtree_protocol::ExitCode::ReadyTimeout.as_i32());
     }
 }

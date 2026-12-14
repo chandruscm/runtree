@@ -34,7 +34,7 @@ use runtree_core::prompt::{
 };
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
-    resolve_deployment, resolve_task_with_overrides,
+    resolve_deployment, resolve_exec_target, resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
     ConfigFormat, detect_starter_config, ensure_gitignore_entries, serialize_starter_config,
@@ -56,9 +56,9 @@ use runtree_core::worktrees::{
 };
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, execute_task, resolve_env_commands_for_config,
-    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments,
-    stop_deployment,
+    StartOptions, StopOptions, execute_adhoc_captured, execute_adhoc_passthrough, execute_task,
+    resolve_env_commands_for_config, restart_service_or_deployment_with_refresh, start_deployment,
+    stop_all_deployments, stop_deployment,
 };
 use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
@@ -92,6 +92,7 @@ Core Workflow:
   status                 Live status, ports & routes (--compact, --active, --routes) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
+  exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
 
 Interactive & Inspection:
   (no command)           Launch full-screen 60fps interactive split-pane TUI
@@ -301,6 +302,38 @@ enum Commands {
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
         #[arg(long)]
         refresh_env: bool,
+    },
+
+    /// Run an ad-hoc command inside a service's or worktree's resolved CWD, live ports, and env
+    #[command(alias = "x")]
+    Exec {
+        /// Target service ID (inherits service CWD & env; omit for worktree root + environment-wide env)
+        #[arg(short = 's', long = "service")]
+        service: Option<String>,
+        /// Override working directory (relative to worktree root, or absolute path)
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Execute command through an interpreter (e.g. `sh`, `bash`, `python3`, `node --input-type=module`)
+        #[arg(long, value_name = "INTERPRETER")]
+        shell: Option<String>,
+        /// Override or add environment variable(s) for this execution (`KEY=VAL`, repeatable)
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        set_env: Vec<String>,
+        /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
+        #[arg(long)]
+        refresh_env: bool,
+        /// Optional execution timeout (e.g. `30s`, `2m`; defaults to unlimited in passthrough mode, `5m` in --json mode)
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        /// Preview resolved CWD, command, and redacted env without executing (exit 0; never requires --yes)
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm execution against protected environments (`confirm: true`)
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Command and arguments to execute (place after `--` when passing flags to the command)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
 
     /// Focus a service in the TUI or attach directly via raw PTY passthrough (--raw)
@@ -543,7 +576,7 @@ fn main() -> StdExitCode {
     let rt = tokio::runtime::Runtime::new().expect("failed to initialize tokio runtime");
     let code = rt.block_on(async move {
         match run_cli(cli).await {
-            Ok(exit_code) => exit_code.as_i32(),
+            Ok(exit_code) => exit_code,
             Err(err) => print_error(&err, should_emit_json(json_flag)),
         }
     });
@@ -1034,7 +1067,206 @@ fn pick_service_interactively(
     Ok(resolved.services.first().map(|s| s.id.clone()))
 }
 
-async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
+async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
+    if let Some(Commands::Exec {
+        service,
+        cwd,
+        shell,
+        set_env,
+        refresh_env,
+        timeout,
+        dry_run,
+        yes,
+        command,
+    }) = cli.command
+    {
+        return handle_exec_cmd(
+            cli.config.as_deref(),
+            cli.worktree.as_deref(),
+            cli.env_name.as_deref(),
+            cli.json,
+            cli.quiet,
+            service.as_deref(),
+            cwd.as_deref(),
+            shell,
+            &set_env,
+            refresh_env,
+            timeout.as_deref(),
+            dry_run,
+            yes,
+            command,
+        )
+        .await;
+    }
+    run_cli_semantic(cli).await.map(ExitCode::as_i32)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_exec_cmd(
+    g_cfg: Option<&Path>,
+    g_wt: Option<&str>,
+    g_env: Option<&str>,
+    g_json: bool,
+    g_quiet: bool,
+    service: Option<&str>,
+    cwd_override: Option<&str>,
+    shell: Option<String>,
+    set_env: &[String],
+    refresh_env: bool,
+    timeout: Option<&str>,
+    dry_run: bool,
+    yes: bool,
+    command: Vec<String>,
+) -> RuntreeResult<i32> {
+    let mut env_overrides: BTreeMap<String, String> = BTreeMap::new();
+    for pair in set_env {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(RuntreeError::new(
+                "INVALID_ENV_OVERRIDE",
+                format!("Invalid --set \"{pair}\": expected KEY=VAL"),
+                ExitCode::InvalidArgs,
+            ));
+        };
+        if !is_valid_env_key(k) {
+            return Err(RuntreeError::new(
+                "INVALID_ENV_OVERRIDE",
+                format!("Invalid env key \"{k}\" in --set \"{pair}\""),
+                ExitCode::InvalidArgs,
+            ));
+        }
+        env_overrides.insert(k.to_string(), v.to_string());
+    }
+
+    let timeout_ms = match timeout {
+        Some(raw) => {
+            let ms = parse_duration_ms(raw)?;
+            if ms == 0 {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    "`--timeout` must be greater than 0 (e.g. `30s`, `2m`)",
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            Some(ms)
+        }
+        None => None,
+    };
+
+    let proc_cwd = std::env::current_dir()
+        .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
+    let ctx = discover_repo_context(&proc_cwd)?;
+    let wt_path = PathBuf::from(&ctx.current_worktree_path);
+    let repo_root = PathBuf::from(&ctx.repo_root);
+    let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
+    let wt = resolve_worktree(&ctx, g_wt)?;
+    let env = g_env
+        .map(str::to_string)
+        .unwrap_or_else(|| get_default_env_name(&loaded.config));
+
+    let (live_route_ports, live_named_ports) =
+        live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+    let (env_cmd_values, missing_env_cmds) =
+        eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
+            .await?;
+    let resolved_dep = resolve_deployment(
+        &loaded.config,
+        &wt,
+        &env,
+        &ctx.repo_root,
+        &ResolveOptions {
+            allocated_ports: live_route_ports,
+            allocated_named_ports: live_named_ports,
+            env_command_values: env_cmd_values,
+            missing_env_commands: missing_env_cmds,
+            ..Default::default()
+        },
+    )?;
+
+    let resolved_exec = resolve_exec_target(
+        &loaded.config,
+        &resolved_dep,
+        service,
+        cwd_override,
+        shell,
+        command,
+        &env_overrides,
+    )?;
+
+    if dry_run {
+        if should_emit_json(g_json) {
+            print_json_ok(
+                json!({
+                    "dryRun": true,
+                    "worktree": wt.slug,
+                    "env": env,
+                    "service": resolved_exec.service_id,
+                    "cwd": resolved_exec.cwd,
+                    "command": resolved_exec.command,
+                    "shell": resolved_exec.shell,
+                    "confirmRequired": resolved_exec.confirm,
+                    "variables": redact_env_map(&resolved_exec.env, false),
+                }),
+                &[],
+            );
+        } else if !g_quiet {
+            let scope_label = resolved_exec
+                .service_id
+                .as_deref()
+                .map(|s| format!("service `{s}`"))
+                .unwrap_or_else(|| "worktree root".to_string());
+            let shell_note = resolved_exec
+                .shell
+                .as_deref()
+                .map(|s| format!(" via `{s}`"))
+                .unwrap_or_default();
+            println!(
+                "Dry run exec ({scope_label}) in {} ({env}){shell_note}: `{}`",
+                resolved_exec.cwd,
+                resolved_exec.command.join(" ")
+            );
+        }
+        return Ok(ExitCode::Ok.as_i32());
+    }
+
+    if resolved_exec.confirm && !yes {
+        return Err(RuntreeError::new(
+            "CONFIRMATION_REQUIRED",
+            format!(
+                "Environment \"{env}\" has confirm: true. Pass --yes to confirm executing an ad-hoc command against this target."
+            ),
+            ExitCode::ConfirmationRequired,
+        )
+        .with_hint(format!(
+            "Re-run with `runtree exec -w {} -e {env} --yes ...`.",
+            wt.slug
+        )));
+    }
+
+    if g_json {
+        let effective_timeout = timeout_ms.unwrap_or(5 * 60 * 1_000);
+        let res = execute_adhoc_captured(&resolved_exec, effective_timeout).await?;
+        print_json_ok(
+            json!({
+                "worktree": wt.slug,
+                "env": env,
+                "service": res.service,
+                "cwd": res.cwd,
+                "command": res.command,
+                "shell": res.shell,
+                "exitCode": res.exit_code,
+                "durationMs": res.duration_ms,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+            }),
+            &[],
+        );
+        Ok(ExitCode::Ok.as_i32())
+    } else {
+        execute_adhoc_passthrough(&resolved_exec, timeout_ms).await
+    }
+}
+
+async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
     let cwd = std::env::current_dir()
         .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
 
@@ -2230,6 +2462,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             }
             Ok(ExitCode::Ok)
         }
+        Some(Commands::Exec { .. }) => unreachable!("handled in run_cli"),
         Some(Commands::Run {
             task,
             dry_run,

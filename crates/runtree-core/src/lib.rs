@@ -3752,4 +3752,195 @@ environments:
         assert!(dops.contains("Browser Cookie Scope (Direct Mode)"));
         assert!(dops.contains("local.condens.io"));
     }
+
+    #[test]
+    fn resolve_exec_target_supports_service_deployment_cwd_and_overrides() {
+        use runtree_protocol::RuntreeConfig;
+        use std::collections::BTreeMap;
+
+        let yaml = r#"
+version: 1
+project: execdemo
+env:
+  ROOT_SHARED: "root_val"
+services:
+  api:
+    dir: apps/api
+    command: python3 -m http.server
+    route: true
+    envExclude: [EXCLUDED_SECRET, HOST_DROP_*]
+    env:
+      SERVICE_ONLY: "api_val"
+      OVERRIDE_ME: "from_svc"
+    envJsonPatch:
+      REGIONS:
+        eu: "{{ origin }}"
+  web:
+    dir: apps/web
+    command: npm run dev
+environments:
+  local:
+    default: true
+    env:
+      ENV_VAR: "local_val"
+      EXCLUDED_SECRET: "should_not_reach_api"
+    services: [api, web]
+  staging:
+    confirm: true
+    services: [api]
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: "/tmp/execdemo".into(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+
+        let mut live_ports = BTreeMap::new();
+        live_ports.insert("api".into(), 4321u16);
+        let mut cmd_vals = BTreeMap::new();
+        cmd_vals.insert(
+            resolver::ENV_CMD_SCOPE_ROOT.to_string(),
+            BTreeMap::from([(
+                "REGIONS".to_string(),
+                r#"{"eu":"https://old","us":"https://us"}"#.to_string(),
+            )]),
+        );
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            "/tmp/execdemo",
+            &resolver::ResolveOptions {
+                allocated_ports: live_ports,
+                env_command_values: cmd_vals,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Service-targeted exec inherits service CWD, live ports, envJsonPatch, envExclude, and --set overrides
+        let mut overrides = BTreeMap::new();
+        overrides.insert("OVERRIDE_ME".into(), "from_cli_set".into());
+        let exec_api = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            Some("api"),
+            None,
+            None,
+            vec!["pytest".into(), "-q".into()],
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(exec_api.service_id.as_deref(), Some("api"));
+        assert_eq!(exec_api.cwd, "/tmp/execdemo/apps/api");
+        assert_eq!(exec_api.env.get("SERVICE_ONLY").unwrap(), "api_val");
+        assert_eq!(exec_api.env.get("OVERRIDE_ME").unwrap(), "from_cli_set");
+        assert_eq!(exec_api.env.get("RUNTREE_PORT_API").unwrap(), "4321");
+        assert!(!exec_api.env.contains_key("EXCLUDED_SECRET"));
+        assert_eq!(exec_api.env_exclude, vec!["EXCLUDED_SECRET", "HOST_DROP_*"]);
+        let reg: serde_json::Value =
+            serde_json::from_str(exec_api.env.get("REGIONS").unwrap()).unwrap();
+        assert_eq!(reg["us"], "https://us");
+        assert_eq!(reg["eu"], "http://execdemo.localhost:1356");
+        assert!(!exec_api.confirm);
+
+        // 2. Deployment-level exec (no -s) runs at worktree root with deployment env & RUNTREE_*
+        let exec_root = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            None,
+            None,
+            Some("sh".into()),
+            vec!["echo $ENV_VAR".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(exec_root.service_id.is_none());
+        assert_eq!(exec_root.cwd, "/tmp/execdemo");
+        assert_eq!(exec_root.shell.as_deref(), Some("sh"));
+        assert_eq!(exec_root.env.get("ROOT_SHARED").unwrap(), "root_val");
+        assert_eq!(exec_root.env.get("ENV_VAR").unwrap(), "local_val");
+        assert_eq!(exec_root.env.get("RUNTREE_PORT_API").unwrap(), "4321");
+        assert!(!exec_root.env.contains_key("SERVICE_ONLY"));
+
+        // 3. Relative and absolute --cwd overrides
+        let exec_rel_cwd = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            Some("api"),
+            Some("scripts"),
+            None,
+            vec!["ls".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exec_rel_cwd.cwd, "/tmp/execdemo/scripts");
+
+        let exec_abs_cwd = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            None,
+            Some("/var/tmp"),
+            None,
+            vec!["pwd".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(exec_abs_cwd.cwd, "/var/tmp");
+
+        // 4. Protected staging env propagates confirm = true
+        let resolved_stg = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "staging",
+            "/tmp/execdemo",
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        let exec_stg = resolver::resolve_exec_target(
+            &cfg,
+            &resolved_stg,
+            Some("api"),
+            None,
+            None,
+            vec!["echo".into(), "hi".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(exec_stg.confirm);
+
+        // 5. Validation errors: unknown service & empty command
+        let err_svc = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            Some("missing"),
+            None,
+            None,
+            vec!["echo".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err_svc.code, "SERVICE_NOT_FOUND");
+        assert!(err_svc.hint.unwrap_or_default().contains("api"));
+
+        let err_cmd = resolver::resolve_exec_target(
+            &cfg,
+            &resolved,
+            None,
+            None,
+            None,
+            vec![],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err_cmd.code, "INVALID_ARGS");
+    }
 }

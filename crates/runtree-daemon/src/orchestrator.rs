@@ -11,16 +11,17 @@ use runtree_core::resolver::{
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
-    EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedLink,
-    ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig, RuntreeError,
-    RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
+    EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
+    ResolvedLink, ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig,
+    RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
     StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_text,
 };
 
 use crate::client::DaemonClient;
 use crate::probes::{
-    CommandTimeoutError, ReadyProbeContext, VerifyCheckResult, build_interpreter_command,
-    run_command_with_timeout, run_verify_checks, wait_for_service_ready,
+    CommandTimeoutError, ReadyProbeContext, VerifyCheckResult, build_exec_command,
+    build_interpreter_command, kill_child_process_group, run_command_with_timeout,
+    run_verify_checks, wait_for_service_ready,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -56,6 +57,21 @@ pub struct TaskExecutionResult {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub output: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub cwd: String,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -447,6 +463,164 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
         exit_code: code,
         duration_ms,
         output: scrubbed,
+    })
+}
+
+fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
+/// Runs an ad-hoc `runtree exec` command with inherited stdin/stdout/stderr (transparent passthrough,
+/// preserving TTY colors, interactivity, pipe composability, and exact child exit codes `0..255`).
+/// When `timeout_ms` is `Some`, spawns in its own process group and reaps the full tree on timeout.
+pub async fn execute_adhoc_passthrough(
+    exec: &ResolvedExec,
+    timeout_ms: Option<u64>,
+) -> RuntreeResult<i32> {
+    let mut cmd = build_exec_command(exec);
+    let display_cmd = exec.command.join(" ");
+
+    match timeout_ms {
+        None => {
+            let status = cmd.status().await.map_err(|e| {
+                RuntreeError::new(
+                    "EXEC_SPAWN_FAILED",
+                    format!("Failed to execute `{display_cmd}` in {}: {e}", exec.cwd),
+                    ExitCode::GeneralError,
+                )
+                .with_hint(
+                    "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
+                )
+            })?;
+            Ok(exit_status_to_code(status))
+        }
+        Some(ms) => {
+            cmd.kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let mut child = cmd.spawn().map_err(|e| {
+                RuntreeError::new(
+                    "EXEC_SPAWN_FAILED",
+                    format!("Failed to execute `{display_cmd}` in {}: {e}", exec.cwd),
+                    ExitCode::GeneralError,
+                )
+                .with_hint(
+                    "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
+                )
+            })?;
+            let child_pid = child.id();
+            match tokio::time::timeout(Duration::from_millis(ms), child.wait()).await {
+                Ok(Ok(status)) => Ok(exit_status_to_code(status)),
+                Ok(Err(e)) => Err(RuntreeError::new(
+                    "EXEC_WAIT_ERROR",
+                    format!("Failed waiting on `{display_cmd}`: {e}"),
+                    ExitCode::GeneralError,
+                )),
+                Err(_) => {
+                    if let Some(pid) = child_pid {
+                        kill_child_process_group(pid, nix::sys::signal::Signal::SIGTERM);
+                    }
+                    let exited = matches!(
+                        tokio::time::timeout(Duration::from_millis(200), child.wait()).await,
+                        Ok(Ok(_))
+                    );
+                    if !exited {
+                        if let Some(pid) = child_pid {
+                            kill_child_process_group(pid, nix::sys::signal::Signal::SIGKILL);
+                        }
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    Err(RuntreeError::new(
+                        "EXEC_TIMEOUT",
+                        format!("Command `{display_cmd}` timed out after {ms}ms"),
+                        ExitCode::ReadyTimeout,
+                    )
+                    .with_detail("command", serde_json::json!(exec.command))
+                    .with_detail("cwd", serde_json::json!(exec.cwd))
+                    .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 5m`) if this command is expected to run longer."))
+                }
+            }
+        }
+    }
+}
+
+/// Runs an ad-hoc `runtree exec --json` command capturing bounded, secret-scrubbed `stdout` and `stderr`
+/// separately, reaping the full child process group on timeout.
+pub async fn execute_adhoc_captured(
+    exec: &ResolvedExec,
+    timeout_ms: u64,
+) -> RuntreeResult<ExecResult> {
+    let started = std::time::Instant::now();
+    let cmd = build_exec_command(exec);
+    let display_cmd = exec.command.join(" ");
+
+    let output = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
+        .await
+        .map_err(|e| match e {
+            CommandTimeoutError::Spawn(err) => RuntreeError::new(
+                "EXEC_SPAWN_FAILED",
+                format!("Failed to execute `{display_cmd}` in {}: {err}", exec.cwd),
+                ExitCode::GeneralError,
+            )
+            .with_hint(
+                "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
+            ),
+            CommandTimeoutError::TimedOut => RuntreeError::new(
+                "EXEC_TIMEOUT",
+                format!("Command `{display_cmd}` timed out after {timeout_ms}ms"),
+                ExitCode::ReadyTimeout,
+            )
+            .with_detail("command", serde_json::json!(exec.command))
+            .with_detail("cwd", serde_json::json!(exec.cwd))
+            .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 10m`) if this command is expected to run longer."),
+            CommandTimeoutError::Wait(err) => RuntreeError::new(
+                "EXEC_WAIT_ERROR",
+                format!("Failed waiting on `{display_cmd}`: {err}"),
+                ExitCode::GeneralError,
+            ),
+        })?;
+
+    let stdout_clean = scrub_text(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
+    let stderr_clean = scrub_text(String::from_utf8_lossy(&output.stderr).trim_end_matches('\n'));
+    let code = exit_status_to_code(output.status);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if !output.status.success() {
+        return Err(RuntreeError::new(
+            "EXEC_FAILED",
+            format!("Command `{display_cmd}` exited with code {code}"),
+            ExitCode::ServiceExited,
+        )
+        .with_detail("service", serde_json::json!(exec.service_id))
+        .with_detail("cwd", serde_json::json!(exec.cwd))
+        .with_detail("command", serde_json::json!(exec.command))
+        .with_detail("shell", serde_json::json!(exec.shell))
+        .with_detail("processExitCode", serde_json::json!(code))
+        .with_detail("durationMs", serde_json::json!(duration_ms))
+        .with_detail("stdout", serde_json::json!(stdout_clean))
+        .with_detail("stderr", serde_json::json!(stderr_clean)));
+    }
+
+    Ok(ExecResult {
+        service: exec.service_id.clone(),
+        cwd: exec.cwd.clone(),
+        command: exec.command.clone(),
+        shell: exec.shell.clone(),
+        exit_code: code,
+        duration_ms,
+        stdout: stdout_clean,
+        stderr: stderr_clean,
     })
 }
 
