@@ -96,6 +96,10 @@ pub struct WorktreeStateRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copied: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_skipped_unsupported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlinked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_existing: Vec<String>,

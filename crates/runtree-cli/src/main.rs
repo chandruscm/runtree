@@ -448,7 +448,7 @@ enum WtCommands {
         /// Initialize missing `.env` files from sibling `.env.example` / `.env.sample` / `.env.template` (never overwrites existing files)
         #[arg(long)]
         from_example: bool,
-        /// Run only a single phase: copy | symlink | postCreate
+        /// Run only a single phase: copy | clone | symlink | postCreate
         #[arg(long, value_name = "STEP")]
         only: Option<String>,
         /// Preview what would be copied/run without modifying files (exit 0)
@@ -1560,12 +1560,14 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     );
                     if let Some(ref setup) = wt_setup_result {
                         if !setup.would_copy.is_empty()
+                            || !setup.would_clone.is_empty()
                             || !setup.would_symlink.is_empty()
                             || !setup.would_run_post_create.is_empty()
                         {
                             println!(
-                                "  worktree setup (auto-hydrate on start): copy={:?}, symlink={:?}, postCreate={} cmd(s)",
+                                "  worktree setup (auto-hydrate on start): copy={:?}, clone={:?}, symlink={:?}, postCreate={} cmd(s)",
                                 setup.would_copy,
+                                setup.would_clone,
                                 setup.would_symlink,
                                 setup.would_run_post_create.len()
                             );
@@ -1790,11 +1792,26 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 );
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
+                        let clone_note = if !setup.cloned.is_empty() {
+                            format!(", {} CoW-cloned", setup.cloned.len())
+                        } else {
+                            String::new()
+                        };
+                        let skipped_note = if !setup.post_create_skipped_by_clone.is_empty() {
+                            format!(
+                                " ({} skipped via clone)",
+                                setup.post_create_skipped_by_clone.len()
+                            )
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  ✓ worktree setup ({} copied, {} symlinked, {} postCreate · {}ms)",
+                            "  ✓ worktree setup ({} copied{}, {} symlinked, {} postCreate{} · {}ms)",
                             setup.copied.len(),
+                            clone_note,
                             setup.symlinked.len(),
                             setup.post_create_ran.len(),
+                            skipped_note,
                             setup.duration_ms
                         );
                         for d in &setup.post_create_details {
@@ -1986,11 +2003,26 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 println!("Restarted {} ({})", res.worktree_slug, res.env_name);
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
+                        let clone_note = if !setup.cloned.is_empty() {
+                            format!(", {} CoW-cloned", setup.cloned.len())
+                        } else {
+                            String::new()
+                        };
+                        let skipped_note = if !setup.post_create_skipped_by_clone.is_empty() {
+                            format!(
+                                " ({} skipped via clone)",
+                                setup.post_create_skipped_by_clone.len()
+                            )
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  ✓ worktree setup ({} copied, {} symlinked, {} postCreate · {}ms)",
+                            "  ✓ worktree setup ({} copied{}, {} symlinked, {} postCreate{} · {}ms)",
                             setup.copied.len(),
+                            clone_note,
                             setup.symlinked.len(),
                             setup.post_create_ran.len(),
+                            skipped_note,
                             setup.duration_ms
                         );
                     }
@@ -5100,6 +5132,9 @@ async fn handle_wt_cmd(
                                 res.would_copy.join(", ")
                             );
                         }
+                        if !res.would_clone.is_empty() {
+                            println!("  would CoW-clone: {}", res.would_clone.join(", "));
+                        }
                         if !res.would_symlink.is_empty() {
                             println!("  would symlink: {}", res.would_symlink.join(", "));
                         }
@@ -5111,6 +5146,12 @@ async fn handle_wt_cmd(
                         }
                         for cmd in &res.would_run_post_create {
                             println!("  would run postCreate: `{cmd}`");
+                        }
+                        for cmd in &res.post_create_skipped_by_clone {
+                            println!("  would skip postCreate (seeded by clone): `{cmd}`");
+                        }
+                        for w in &res.warnings {
+                            println!("  ⚠ warning: {w}");
                         }
                     }
                     _ => {
@@ -5127,6 +5168,15 @@ async fn handle_wt_cmd(
                         if !res.copied.is_empty() {
                             println!("  copied ({}): {}", res.copy_source, res.copied.join(", "));
                         }
+                        if !res.cloned.is_empty() {
+                            println!("  CoW-cloned: {}", res.cloned.join(", "));
+                        }
+                        if !res.clone_skipped_unsupported.is_empty() {
+                            println!(
+                                "  clone skipped (non-CoW FS): {}",
+                                res.clone_skipped_unsupported.join(", ")
+                            );
+                        }
                         if !res.symlinked.is_empty() {
                             println!("  symlinked: {}", res.symlinked.join(", "));
                         }
@@ -5135,6 +5185,9 @@ async fn handle_wt_cmd(
                         }
                         if !res.missing_sources.is_empty() {
                             println!("  missing in main: {}", res.missing_sources.join(", "));
+                        }
+                        for cmd in &res.post_create_skipped_by_clone {
+                            println!("  ✓ postCreate skipped (seeded by clone): `{cmd}`");
                         }
                         if !res.post_create_details.is_empty() {
                             for d in &res.post_create_details {
@@ -5186,8 +5239,10 @@ async fn handle_wt_cmd(
                     json!({
                         "worktree": created.worktree,
                         "copied": created.copied,
+                        "cloned": created.cloned,
                         "symlinked": created.symlinked,
                         "postCreateRan": created.post_create_ran,
+                        "postCreateSkippedByClone": created.post_create_skipped_by_clone,
                     }),
                     &[format!("runtree start -w {}", created.worktree.slug)],
                 );

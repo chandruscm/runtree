@@ -861,6 +861,9 @@ pub struct PostCreateHookObject {
     /// Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub inject_flags: bool,
+    /// When `true` (default), skip running this hook on initial linked-worktree hydration if a matching `worktree.clone:` directory was CoW-cloned from `main` and all watched `inputs` match `main`'s file hashes. Set `false` to always execute this hook.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub skip_on_clone: bool,
 }
 
 /// Accepts either a plain shell command string (`"pnpm install --frozen-lockfile"`) or `{ command, inputs, injectFlags }`.
@@ -894,6 +897,13 @@ impl PostCreateHook {
             Self::Object(o) => o.inject_flags,
         }
     }
+
+    pub fn skip_on_clone(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Object(o) => o.skip_on_clone,
+        }
+    }
 }
 
 /// Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),
@@ -913,10 +923,13 @@ pub struct WorktreeHooksConfig {
         skip_serializing_if = "is_default_worktree_setup_timeout"
     )]
     pub setup_timeout: String,
-    /// Repo-relative gitignored files or dirs copied from the main worktree into linked worktrees (e.g. `[".env", "backend/.env"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.
+    /// Repo-relative gitignored files or dirs copied (using OS Copy-on-Write when available, falling back to regular copy) from the main worktree into linked worktrees (e.g. `[".env", "backend/.env"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy: Vec<String>,
-    /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `postCreate` instead).
+    /// Repo-relative heavy dependency or build-cache directories (e.g. `["node_modules", "backend/node_modules", ".next/cache"]`) seeded strictly via OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with zero initial disk duplication. Skipped cleanly (never byte-copied) on non-CoW filesystems like `ext4` or cross-volume mounts, falling back to `postCreate`. Avoid Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone: Vec<String>,
+    /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
     /// Shell commands (or `{ command, inputs, injectFlags }` objects) executed sequentially after copy/symlink and re-run selectively when watched lockfile/config `inputs` change (e.g. `pnpm install --frozen-lockfile`, `uv sync --frozen`). Supports `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}`.
@@ -937,6 +950,7 @@ impl Default for WorktreeHooksConfig {
             auto_hydrate: true,
             setup_timeout: default_worktree_setup_timeout(),
             copy: Vec::new(),
+            clone: Vec::new(),
             symlink: Vec::new(),
             post_create: Vec::new(),
             pre_remove: Vec::new(),
@@ -1104,6 +1118,27 @@ impl RuntreeConfig {
         validate_json_env_keys(&self.env_json_patch, "envJsonPatch")?;
         validate_env_files(&self.env_files, "envFiles")?;
         parse_duration_ms(&self.worktree.setup_timeout)?;
+        for (idx, rel) in self.worktree.clone.iter().enumerate() {
+            let trimmed = rel.trim();
+            let p = std::path::Path::new(trimmed);
+            let is_git_meta = trimmed == ".git"
+                || trimmed.starts_with(".git/")
+                || trimmed.starts_with("./.git/");
+            if trimmed.is_empty()
+                || is_git_meta
+                || p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "worktree.clone[{idx}] path \"{rel}\" must be a relative path inside the repository (not `.git`, no leading `/` or `..`)"
+                    ),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+        }
         for (idx, hook) in self.worktree.post_create.iter().enumerate() {
             if hook.command().trim().is_empty() {
                 return Err(RuntreeError::new(

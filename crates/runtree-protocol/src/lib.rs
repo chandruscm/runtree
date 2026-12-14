@@ -262,5 +262,34 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_prereq_svc.validate().is_err());
+
+        // Valid & invalid worktree.clone paths
+        let valid_clone: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "worktree": {
+                "clone": ["node_modules", "backend/node_modules"],
+                "postCreate": [
+                    { "command": "npm ci", "skipOnClone": true },
+                    { "command": "node scripts/init.js", "skipOnClone": false }
+                ]
+            },
+            "services": { "web": { "command": "echo hi" } },
+            "environments": { "local": { "services": ["web"] } }
+        }))
+        .unwrap();
+        assert!(valid_clone.validate().is_ok());
+
+        for bad_path in ["../escape", "/abs/path", ".git", ".git/objects", ""] {
+            let bad_clone: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "demo",
+                "worktree": { "clone": [bad_path] },
+                "services": { "web": { "command": "echo hi" } },
+                "environments": { "local": { "services": ["web"] } }
+            }))
+            .unwrap();
+            assert!(bad_clone.validate().is_err(), "expected invalid clone path: {bad_path}");
+        }
     }
 }

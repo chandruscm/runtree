@@ -4,8 +4,34 @@ use std::path::{Path, PathBuf};
 
 use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_test_home<F, R>(dir: &Path, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.to_path_buf()));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    f()
+}
+
 /// Returns the root state directory (`~/.runtree` or parent of `RUNTREE_DAEMON_SOCKET` if overridden).
 pub fn runtree_home_dir() -> RuntreeResult<PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = TEST_HOME_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Ok(p);
+    }
     if let Ok(sock) = std::env::var("RUNTREE_DAEMON_SOCKET") {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {

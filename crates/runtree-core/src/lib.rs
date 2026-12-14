@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod cloud;
 pub mod config;
+pub mod cow;
 pub mod detector;
 pub mod docs;
 pub mod framework;
@@ -3174,5 +3175,169 @@ environments:
         assert!(operate.contains("Authenticate with AWS SSO before starting."));
         assert!(operate.contains("runtree status -w current --compact --json"));
         assert!(operate.contains("runtree url <service>"));
+    }
+
+    #[test]
+    fn cow_clone_primitives_and_lockfile_parity_skip_work() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src_tree");
+        let dst_dir = tmp.path().join("dst_tree");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::write(src_dir.join("sub/pkg.js"), "export const x = 42;\n").unwrap();
+        std::os::unix::fs::symlink("../sub/pkg.js", src_dir.join("sub/link.js")).unwrap();
+
+        assert!(cow::is_same_filesystem(&src_dir, tmp.path()));
+        assert!(!cow::is_mountpoint(&src_dir));
+
+        let outcome = cow::cow_clone_tree_strict(&src_dir, &dst_dir).unwrap();
+        let (apparent, allocated) = cow::disk_usage_bytes(&src_dir);
+        assert!(apparent >= 21, "apparent={apparent}");
+        assert!(allocated > 0 || apparent > 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(outcome, cow::CowOutcome::Cloned, "macOS APFS must CoW-clone");
+            assert_eq!(
+                fs::read_to_string(dst_dir.join("sub/pkg.js")).unwrap(),
+                "export const x = 42;\n"
+            );
+            // Mutating destination must NOT affect source (true Copy-on-Write isolation!)
+            fs::write(dst_dir.join("sub/pkg.js"), "export const x = 99;\n").unwrap();
+            assert_eq!(
+                fs::read_to_string(src_dir.join("sub/pkg.js")).unwrap(),
+                "export const x = 42;\n"
+            );
+        }
+
+        // Now test full `hydrate_worktree` with `worktree.clone` + lockfile-parity skip + drift detection!
+        let main_dir = tmp.path().join("repo-main");
+        let wt_same = tmp.path().join("repo-wt-same");
+        let wt_diff = tmp.path().join("repo-wt-diff");
+        let hook_marker_same = wt_same.join("install_ran.txt");
+        let hook_marker_diff = wt_diff.join("install_ran.txt");
+        for d in [&main_dir, &wt_same, &wt_diff] {
+            fs::create_dir_all(d.join("backend")).unwrap();
+        }
+        // Main has warm `backend/node_modules` and `backend/package-lock.json`
+        fs::create_dir_all(main_dir.join("backend/node_modules/pkg")).unwrap();
+        fs::write(main_dir.join("backend/node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+        fs::write(main_dir.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#).unwrap();
+        // `wt_same` has identical lockfile; `wt_diff` has modified lockfile!
+        fs::write(wt_same.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#).unwrap();
+        fs::write(wt_diff.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":2}"#).unwrap();
+
+        let yaml = r#"
+version: 1
+project: cowtest
+worktree:
+  clone:
+    - backend/node_modules
+    - backend/.venv
+  postCreate:
+    - command: "echo RAN >> install_ran.txt"
+      inputs: ["backend/package-lock.json"]
+    - command: "echo ALWAYS >> always_ran.txt"
+      inputs: ["backend/package-lock.json"]
+      skipOnClone: false
+services:
+  api:
+    command: "echo ok"
+environments:
+  local:
+    default: true
+    services: [api]
+"#;
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let make_wt = |path: &std::path::Path, slug: &str, is_main: bool| WorktreeInfo {
+            path: path.to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some(slug.into()),
+            slug: slug.into(),
+            is_main,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: if is_main { AgentOrigin::Main } else { AgentOrigin::Git },
+        };
+        let wt_m = make_wt(&main_dir, "main", true);
+        let wt_s = make_wt(&wt_same, "feat-same", false);
+        let wt_d = make_wt(&wt_diff, "feat-diff", false);
+        let ctx = runtree_protocol::RepoContext {
+            repo_root: main_dir.to_string_lossy().to_string(),
+            repo_name: "cowtest".into(),
+            current_worktree_path: wt_s.path.clone(),
+            current_worktree: wt_s.clone(),
+            worktrees: vec![wt_m, wt_s.clone(), wt_d.clone()],
+            is_git_repo: true,
+            git_sandbox_restricted: false,
+        };
+
+        let test_home = tmp.path().join("runtree_home");
+        paths::with_test_home(&test_home, || {
+            let res_same = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_s,
+                &worktrees::HydrateOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                res_same.warnings.iter().any(|w| w.contains(".venv")),
+                "expected .venv clone warning: {:?}",
+                res_same.warnings
+            );
+            // `skipOnClone: false` hook ALWAYS runs
+            assert!(wt_same.join("always_ran.txt").is_file());
+            if outcome == cow::CowOutcome::Cloned {
+                assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
+                assert!(
+                    wt_same.join("backend/node_modules/pkg/index.js").is_file(),
+                    "cloned node_modules must exist in wt_same"
+                );
+                assert!(
+                    !hook_marker_same.exists(),
+                    "matching lockfile + CoW clone must skip install hook: {:?}",
+                    res_same
+                );
+                assert_eq!(res_same.post_create_skipped_by_clone.len(), 1);
+
+                // Mutating lockfile in `wt_same` afterward MUST trigger drift re-run!
+                fs::write(
+                    wt_same.join("backend/package-lock.json"),
+                    r#"{"lockfileVersion":3,"v":99}"#,
+                )
+                .unwrap();
+                let res_drift = worktrees::hydrate_worktree(
+                    &ctx,
+                    &cfg,
+                    None,
+                    &wt_s,
+                    &worktrees::HydrateOptions::default(),
+                )
+                .unwrap();
+                assert!(
+                    hook_marker_same.exists(),
+                    "lockfile drift after seeded clone must re-run install"
+                );
+                assert_eq!(res_drift.post_create_details[0].reason, "inputs-changed");
+            }
+
+            // `wt_diff` has different lockfile from main -> install hook MUST run even after CoW clone!
+            let res_diff = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_d,
+                &worktrees::HydrateOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                hook_marker_diff.exists(),
+                "different lockfile must run postCreate even after CoW clone: {:?}",
+                res_diff
+            );
+            assert!(res_diff.post_create_skipped_by_clone.is_empty());
+        });
     }
 }

@@ -16,6 +16,7 @@ use runtree_protocol::{
 };
 
 use crate::config::find_config_file;
+use crate::cow::{CowOutcome, cow_clone_file, cow_clone_tree_strict, is_same_filesystem};
 use crate::state::{get_or_assign_worktree_slot, release_worktree_slot};
 use crate::worktree_state::{
     WorktreeStateRecord, acquire_worktree_lock, compute_worktree_config_hash, fnv1a64_hex,
@@ -693,11 +694,18 @@ fn copy_recursive(src_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()
             fs::create_dir_all(parent)?;
         }
         if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-            if dst_meta.file_type().is_symlink() {
+            if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                fs::remove_dir_all(dst)?;
+            } else {
                 fs::remove_file(dst)?;
             }
         }
-        fs::copy(src, dst)?;
+        match cow_clone_file(src, dst)? {
+            CowOutcome::Cloned => {}
+            CowOutcome::Unsupported => {
+                fs::copy(src, dst)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1042,6 +1050,7 @@ fn run_shell_hook_with_timeout(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HydrateStepFilter {
     Copy,
+    Clone,
     Symlink,
     PostCreate,
 }
@@ -1050,10 +1059,11 @@ impl HydrateStepFilter {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "copy" => Ok(Self::Copy),
+            "clone" => Ok(Self::Clone),
             "symlink" => Ok(Self::Symlink),
             "postcreate" | "post-create" | "post_create" => Ok(Self::PostCreate),
             other => Err(format!(
-                "Invalid --only step \"{other}\"; expected copy, symlink, or postCreate"
+                "Invalid --only step \"{other}\"; expected copy, clone, symlink, or postCreate"
             )),
         }
     }
@@ -1101,6 +1111,10 @@ pub struct WorktreeHydrateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copied: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_skipped_unsupported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initialized_from_example: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlinked: Vec<String>,
@@ -1111,11 +1125,15 @@ pub struct WorktreeHydrateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create_ran: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_create_skipped_by_clone: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create_details: Vec<PostCreateHookRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_copy: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_clone: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_init_from_example: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1628,12 +1646,41 @@ pub fn find_missing_env_template_pairs(
     pairs
 }
 
+fn is_venv_clone_path(rel: &str) -> bool {
+    let trimmed = rel.trim().trim_end_matches('/');
+    let last = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(last.as_str(), ".venv" | "venv" | ".virtualenv")
+}
+
+fn rel_parent_dir(rel: &str) -> &str {
+    let clean = rel.trim().trim_start_matches("./").trim_end_matches('/');
+    match clean.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+fn clone_matches_hook_inputs(cloned_paths: &BTreeSet<String>, tracked_inputs: &[String]) -> bool {
+    if cloned_paths.is_empty() || tracked_inputs.is_empty() {
+        return false;
+    }
+    let cloned_dirs: BTreeSet<&str> = cloned_paths.iter().map(|p| rel_parent_dir(p)).collect();
+    tracked_inputs
+        .iter()
+        .any(|inp| cloned_dirs.contains(rel_parent_dir(inp)))
+}
+
 fn check_copy_symlink_fresh(
     rec: &WorktreeStateRecord,
     wt_dir: &Path,
     main_repo_root: &Path,
     is_main: bool,
     copy_entries: &[String],
+    clone_entries: &[String],
     symlink_entries: &[String],
 ) -> bool {
     if rec.state != "ready" {
@@ -1648,6 +1695,19 @@ fn check_copy_symlink_fresh(
             resolve_confined_path(wt_dir, rel),
         ) {
             if src.exists() && !dst.exists() {
+                return false;
+            }
+        }
+    }
+    for rel in clone_entries {
+        if rec.clone_skipped_unsupported.contains(rel) {
+            continue;
+        }
+        if let (Ok(src), Ok(dst)) = (
+            resolve_confined_path(main_repo_root, rel),
+            resolve_confined_path(wt_dir, rel),
+        ) {
+            if src.exists() && !dst.exists() && is_same_filesystem(&src, wt_dir) {
                 return false;
             }
         }
@@ -1677,13 +1737,17 @@ struct PreparedPostCreateHook {
     changed_inputs: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_post_create_plan(
     config: &RuntreeConfig,
     wt: &WorktreeInfo,
     wt_dir: &Path,
+    main_repo_root: &Path,
     slot: u32,
     repo_root: &str,
     existing_rec: Option<&WorktreeStateRecord>,
+    main_state: Option<&WorktreeStateRecord>,
+    seeded_clones: &BTreeSet<String>,
     force: bool,
 ) -> RuntreeResult<Vec<PreparedPostCreateHook>> {
     let mut plan = Vec::with_capacity(config.worktree.post_create.len());
@@ -1712,7 +1776,7 @@ fn build_post_create_plan(
             fnv1a64_hex(&format!("{effective_cmd}\n--inputs--\n{inputs_agg}"))
         );
 
-        let (should_run, reason, changed_inputs) = if force {
+        let (mut should_run, mut reason, changed_inputs) = if force {
             (true, "forced".to_string(), Vec::new())
         } else if let Some(rec) = existing_rec.filter(|r| r.state == "ready") {
             match rec.post_create_hashes.get(&key) {
@@ -1750,6 +1814,43 @@ fn build_post_create_plan(
         } else {
             (true, "initial".to_string(), Vec::new())
         };
+
+        // Skip initial install hook if a matching `worktree.clone:` dir was CoW-cloned from `main`
+        // AND every watched input file hash in this worktree matches `main` (and `main` is not known stale/failed).
+        if should_run
+            && !force
+            && !wt.is_main
+            && reason == "initial"
+            && hook.skip_on_clone()
+            && clone_matches_hook_inputs(seeded_clones, &tracked_inputs)
+        {
+            let has_present_input = per_file_hashes
+                .values()
+                .any(|v| v.starts_with("present:"));
+            let main_known_bad = main_state
+                .map(|ms| {
+                    if ms.state == "failed" {
+                        return true;
+                    }
+                    if ms.state == "ready" {
+                        if let Some(prev_main_inputs) = ms.post_create_input_hashes.get(&key) {
+                            let (_, cur_main_inputs) =
+                                hash_worktree_input_files(main_repo_root, &tracked_inputs);
+                            return *prev_main_inputs != cur_main_inputs;
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if has_present_input && !main_known_bad {
+                let (_, main_file_hashes) =
+                    hash_worktree_input_files(main_repo_root, &tracked_inputs);
+                if main_file_hashes == per_file_hashes {
+                    should_run = false;
+                    reason = "seeded-by-clone".to_string();
+                }
+            }
+        }
 
         plan.push(PreparedPostCreateHook {
             key,
@@ -1796,6 +1897,8 @@ pub fn register_worktree_metadata(
         completed_at: Some(WorktreeStateRecord::now_rfc3339()),
         duration_ms: 0,
         copied: vec![],
+        cloned: vec![],
+        clone_skipped_unsupported: vec![],
         symlinked: vec![],
         skipped_existing: vec![],
         missing_sources: vec![],
@@ -1834,11 +1937,16 @@ pub fn hydrate_worktree(
             }
         };
 
-    // Never copy/symlink `main` onto itself; on `main` we run optional `--from-example` + selective `postCreate`.
+    // Never copy/clone/symlink `main` onto itself; on `main` we run optional `--from-example` + selective `postCreate`.
     let effective_copy_entries: Vec<String> = if wt.is_main {
         Vec::new()
     } else {
         copy_entries
+    };
+    let effective_clone_entries: Vec<String> = if wt.is_main {
+        Vec::new()
+    } else {
+        config.worktree.clone.clone()
     };
     let effective_symlink_entries: Vec<String> = if wt.is_main {
         Vec::new()
@@ -1852,6 +1960,7 @@ pub fn hydrate_worktree(
     };
 
     if effective_copy_entries.is_empty()
+        && effective_clone_entries.is_empty()
         && effective_symlink_entries.is_empty()
         && missing_example_pairs.is_empty()
         && config.worktree.post_create.is_empty()
@@ -1871,14 +1980,18 @@ pub fn hydrate_worktree(
             copy_source: copy_source.into(),
             hydrated: true,
             copied: vec![],
+            cloned: vec![],
+            clone_skipped_unsupported: vec![],
             initialized_from_example: vec![],
             symlinked: vec![],
             skipped_existing: vec![],
             missing_sources: vec![],
             post_create_ran: vec![],
+            post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
             warnings: vec![],
             would_copy: vec![],
+            would_clone: vec![],
             would_init_from_example: vec![],
             would_symlink: vec![],
             would_run_post_create: vec![],
@@ -1891,19 +2004,16 @@ pub fn hydrate_worktree(
     let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
 
     let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
+    let run_clone = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Clone);
     let run_symlink = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Symlink);
     let run_post = opts.only.is_none() || opts.only == Some(HydrateStepFilter::PostCreate);
 
     let pre_lock_rec = load_worktree_state(&wt.path);
-    let pre_plan = build_post_create_plan(
-        config,
-        wt,
-        wt_dir,
-        slot,
-        &ctx.repo_root,
-        pre_lock_rec.as_ref(),
-        opts.force,
-    )?;
+    let main_state_rec = if wt.is_main {
+        None
+    } else {
+        load_worktree_state(&ctx.repo_root)
+    };
     let pre_copy_fresh = pre_lock_rec
         .as_ref()
         .map(|r| {
@@ -1913,20 +2023,63 @@ pub fn hydrate_worktree(
                 main_repo_root,
                 wt.is_main,
                 &effective_copy_entries,
+                &effective_clone_entries,
                 &effective_symlink_entries,
             )
         })
         .unwrap_or(false);
+
+    // Simulate which `worktree.clone` entries would CoW-clone for dry-run preview & fast-path check
+    let mut simulated_clones: BTreeSet<String> = BTreeSet::new();
+    if run_clone && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
+        for rel in &effective_clone_entries {
+            if let (Ok(src), Ok(dst)) = (
+                resolve_confined_path(main_repo_root, rel),
+                resolve_confined_path(wt_dir, rel),
+            ) {
+                if src.exists()
+                    && (!dst.exists() || opts.force)
+                    && is_same_filesystem(&src, wt_dir)
+                {
+                    simulated_clones.insert(rel.clone());
+                }
+            }
+        }
+    }
+
+    let pre_plan = build_post_create_plan(
+        config,
+        wt,
+        wt_dir,
+        main_repo_root,
+        slot,
+        &ctx.repo_root,
+        pre_lock_rec.as_ref(),
+        main_state_rec.as_ref(),
+        &simulated_clones,
+        opts.force,
+    )?;
     let pre_post_fresh = pre_plan.iter().all(|h| !h.should_run);
     let pre_all_fresh = pre_copy_fresh && pre_post_fresh && missing_example_pairs.is_empty();
 
     if opts.dry_run {
         let mut would_copy = Vec::new();
+        let mut would_clone = Vec::new();
         let mut would_init_from_example = Vec::new();
         let mut would_symlink = Vec::new();
         let mut skipped_existing = Vec::new();
         let mut missing_sources = Vec::new();
         let mut would_run_post_create = Vec::new();
+        let mut post_create_skipped_by_clone = Vec::new();
+        let mut dry_warnings = Vec::new();
+
+        for rel in &effective_clone_entries {
+            if is_venv_clone_path(rel) {
+                dry_warnings.push(format!(
+                    "worktree.clone entry \"{rel}\" looks like a Python virtualenv — cloned .venv shebangs still point to the main worktree path; prefer `uv sync --frozen` in `worktree.postCreate` instead."
+                ));
+            }
+        }
 
         if !(pre_all_fresh && !opts.force && opts.only.is_none()) {
             if run_copy && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Copy) || !missing_example_pairs.is_empty()) {
@@ -1942,6 +2095,19 @@ pub fn hydrate_worktree(
                         skipped_existing.push(rel.clone());
                     } else {
                         would_copy.push(rel.clone());
+                    }
+                }
+            }
+            if run_clone && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
+                for rel in &effective_clone_entries {
+                    let src = resolve_confined_path(main_repo_root, rel)?;
+                    let dst = resolve_confined_path(wt_dir, rel)?;
+                    if !src.exists() {
+                        missing_sources.push(rel.clone());
+                    } else if dst.exists() && !opts.force {
+                        skipped_existing.push(rel.clone());
+                    } else if is_same_filesystem(&src, wt_dir) {
+                        would_clone.push(rel.clone());
                     }
                 }
             }
@@ -1962,6 +2128,8 @@ pub fn hydrate_worktree(
                 for h in &pre_plan {
                     if h.should_run || opts.only == Some(HydrateStepFilter::PostCreate) {
                         would_run_post_create.push(h.effective_cmd.clone());
+                    } else if h.reason == "seeded-by-clone" {
+                        post_create_skipped_by_clone.push(h.rendered_cmd.clone());
                     }
                 }
             }
@@ -1974,14 +2142,18 @@ pub fn hydrate_worktree(
             copy_source: copy_source.into(),
             hydrated: pre_all_fresh,
             copied: vec![],
+            cloned: vec![],
+            clone_skipped_unsupported: vec![],
             initialized_from_example: vec![],
             symlinked: vec![],
             skipped_existing,
             missing_sources,
             post_create_ran: vec![],
+            post_create_skipped_by_clone,
             post_create_details: vec![],
-            warnings: vec![],
+            warnings: dry_warnings,
             would_copy,
+            would_clone,
             would_init_from_example,
             would_symlink,
             would_run_post_create,
@@ -1998,14 +2170,18 @@ pub fn hydrate_worktree(
             copy_source: copy_source.into(),
             hydrated: true,
             copied: vec![],
+            cloned: vec![],
+            clone_skipped_unsupported: vec![],
             initialized_from_example: vec![],
             symlinked: vec![],
             skipped_existing: vec![],
             missing_sources: vec![],
             post_create_ran: vec![],
+            post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
             warnings: vec![],
             would_copy: vec![],
+            would_clone: vec![],
             would_init_from_example: vec![],
             would_symlink: vec![],
             would_run_post_create: vec![],
@@ -2022,15 +2198,6 @@ pub fn hydrate_worktree(
         BTreeMap::new()
     };
     let locked_rec = load_worktree_state(&wt.path);
-    let post_plan = build_post_create_plan(
-        config,
-        wt,
-        wt_dir,
-        slot,
-        &ctx.repo_root,
-        locked_rec.as_ref(),
-        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
-    )?;
     let copy_fresh = locked_rec
         .as_ref()
         .map(|r| {
@@ -2040,11 +2207,25 @@ pub fn hydrate_worktree(
                 main_repo_root,
                 wt.is_main,
                 &effective_copy_entries,
+                &effective_clone_entries,
                 &effective_symlink_entries,
             )
         })
         .unwrap_or(false);
-    let post_fresh = post_plan.iter().all(|h| !h.should_run);
+    let empty_clones = BTreeSet::new();
+    let pre_locked_post_plan = build_post_create_plan(
+        config,
+        wt,
+        wt_dir,
+        main_repo_root,
+        slot,
+        &ctx.repo_root,
+        locked_rec.as_ref(),
+        main_state_rec.as_ref(),
+        &empty_clones,
+        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
+    )?;
+    let post_fresh = pre_locked_post_plan.iter().all(|h| !h.should_run);
 
     if !opts.force && opts.only.is_none() && copy_fresh && post_fresh && missing_example_pairs.is_empty() {
         return Ok(WorktreeHydrateResult {
@@ -2054,14 +2235,18 @@ pub fn hydrate_worktree(
             copy_source: copy_source.into(),
             hydrated: true,
             copied: vec![],
+            cloned: vec![],
+            clone_skipped_unsupported: vec![],
             initialized_from_example: vec![],
             symlinked: vec![],
             skipped_existing: vec![],
             missing_sources: vec![],
             post_create_ran: vec![],
+            post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
             warnings: vec![],
             would_copy: vec![],
+            would_clone: vec![],
             would_init_from_example: vec![],
             would_symlink: vec![],
             would_run_post_create: vec![],
@@ -2070,11 +2255,15 @@ pub fn hydrate_worktree(
     }
 
     let mut copied = Vec::new();
+    let mut cloned = Vec::new();
+    let mut clone_skipped_unsupported = Vec::new();
+    let mut seeded_clones: BTreeSet<String> = BTreeSet::new();
     let mut initialized_from_example = Vec::new();
     let mut symlinked = Vec::new();
     let mut skipped_existing = Vec::new();
     let mut missing_sources = Vec::new();
     let mut post_create_ran = Vec::new();
+    let mut post_create_skipped_by_clone = Vec::new();
     let mut post_create_details = Vec::new();
     let mut warnings = Vec::new();
 
@@ -2145,6 +2334,88 @@ pub fn hydrate_worktree(
         }
     }
 
+    if run_clone && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
+        for rel in &effective_clone_entries {
+            if is_venv_clone_path(rel) {
+                warnings.push(format!(
+                    "worktree.clone entry \"{rel}\" looks like a Python virtualenv — cloned .venv shebangs still point to the main worktree path; prefer `uv sync --frozen` in `worktree.postCreate` instead."
+                ));
+            }
+            let src = resolve_confined_path(main_repo_root, rel)?;
+            let dst = resolve_confined_path(wt_dir, rel)?;
+            match fs::symlink_metadata(&src) {
+                Ok(_) => {
+                    if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+                        if !opts.force {
+                            skipped_existing.push(rel.clone());
+                            continue;
+                        }
+                        if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                            let _ = fs::remove_dir_all(&dst);
+                        } else {
+                            let _ = fs::remove_file(&dst);
+                        }
+                    }
+                    if opts.show_progress {
+                        eprintln!("  CoW-cloning {rel} from main worktree...");
+                    }
+                    match cow_clone_tree_strict(&src, &dst) {
+                        Ok(CowOutcome::Cloned) => {
+                            cloned.push(rel.clone());
+                            seeded_clones.insert(rel.clone());
+                        }
+                        Ok(CowOutcome::Unsupported) => {
+                            clone_skipped_unsupported.push(rel.clone());
+                            warnings.push(format!(
+                                "Skipped worktree.clone \"{rel}\" (filesystem does not support Copy-on-Write or spans volumes); falling back to postCreate."
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            return Err(RuntreeError::new(
+                                "SANDBOX_PERMISSION_DENIED",
+                                format!(
+                                    "Cannot CoW-clone {rel} from main worktree {} ({e})",
+                                    main_repo_root.display()
+                                ),
+                                ExitCode::GeneralError,
+                            )
+                            .with_detail("sandboxRestricted", serde_json::json!(true))
+                            .with_detail("mainRepoRoot", serde_json::json!(ctx.repo_root))
+                            .with_hint(
+                                "Running inside a sandbox? Re-run unsandboxed so runtree can CoW-clone from the main worktree.",
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(RuntreeError::new(
+                                "HOOK_CLONE_ERROR",
+                                format!("Failed CoW-cloning {rel} into worktree: {e}"),
+                                ExitCode::GeneralError,
+                            ));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(RuntreeError::new(
+                        "SANDBOX_PERMISSION_DENIED",
+                        format!(
+                            "Cannot read {rel} from main worktree {} ({e})",
+                            main_repo_root.display()
+                        ),
+                        ExitCode::GeneralError,
+                    )
+                    .with_detail("sandboxRestricted", serde_json::json!(true))
+                    .with_detail("mainRepoRoot", serde_json::json!(ctx.repo_root))
+                    .with_hint(
+                        "Running inside a sandbox? Re-run unsandboxed so runtree can CoW-clone from the main worktree.",
+                    ));
+                }
+                Err(_) => {
+                    missing_sources.push(rel.clone());
+                }
+            }
+        }
+    }
+
     if run_symlink && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Symlink)) {
         for rel in &effective_symlink_entries {
             let src = resolve_confined_path(main_repo_root, rel)?;
@@ -2196,6 +2467,19 @@ pub fn hydrate_worktree(
         }
     }
 
+    let post_plan = build_post_create_plan(
+        config,
+        wt,
+        wt_dir,
+        main_repo_root,
+        slot,
+        &ctx.repo_root,
+        locked_rec.as_ref(),
+        main_state_rec.as_ref(),
+        &seeded_clones,
+        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
+    )?;
+
     let mut next_post_hashes: BTreeMap<String, String> = locked_rec
         .as_ref()
         .map(|r| r.post_create_hashes.clone())
@@ -2216,6 +2500,9 @@ pub fn hydrate_worktree(
             if !h.should_run {
                 next_post_hashes.insert(h.key.clone(), h.composite_hash.clone());
                 next_input_hashes.insert(h.key.clone(), h.per_file_hashes.clone());
+                if h.reason == "seeded-by-clone" {
+                    post_create_skipped_by_clone.push(h.rendered_cmd.clone());
+                }
                 continue;
             }
             if opts.show_progress {
@@ -2254,6 +2541,8 @@ pub fn hydrate_worktree(
                         completed_at: Some(WorktreeStateRecord::now_rfc3339()),
                         duration_ms: started.elapsed().as_millis() as u64,
                         copied: copied.clone(),
+                        cloned: cloned.clone(),
+                        clone_skipped_unsupported: clone_skipped_unsupported.clone(),
                         symlinked: symlinked.clone(),
                         skipped_existing: skipped_existing.clone(),
                         missing_sources: missing_sources.clone(),
@@ -2286,6 +2575,8 @@ pub fn hydrate_worktree(
                     completed_at: Some(WorktreeStateRecord::now_rfc3339()),
                     duration_ms: started.elapsed().as_millis() as u64,
                     copied: copied.clone(),
+                    cloned: cloned.clone(),
+                    clone_skipped_unsupported: clone_skipped_unsupported.clone(),
                     symlinked: symlinked.clone(),
                     skipped_existing: skipped_existing.clone(),
                     missing_sources: missing_sources.clone(),
@@ -2333,6 +2624,8 @@ pub fn hydrate_worktree(
                         completed_at: Some(WorktreeStateRecord::now_rfc3339()),
                         duration_ms: started.elapsed().as_millis() as u64,
                         copied: copied.clone(),
+                        cloned: cloned.clone(),
+                        clone_skipped_unsupported: clone_skipped_unsupported.clone(),
                         symlinked: symlinked.clone(),
                         skipped_existing: skipped_existing.clone(),
                         missing_sources: missing_sources.clone(),
@@ -2404,6 +2697,8 @@ pub fn hydrate_worktree(
             completed_at: Some(WorktreeStateRecord::now_rfc3339()),
             duration_ms,
             copied: copied.clone(),
+            cloned: cloned.clone(),
+            clone_skipped_unsupported: clone_skipped_unsupported.clone(),
             symlinked: symlinked.clone(),
             skipped_existing: skipped_existing.clone(),
             missing_sources: missing_sources.clone(),
@@ -2422,14 +2717,18 @@ pub fn hydrate_worktree(
         copy_source: copy_source.into(),
         hydrated: opts.only.is_none() || wt.is_main,
         copied,
+        cloned,
+        clone_skipped_unsupported,
         initialized_from_example,
         symlinked,
         skipped_existing,
         missing_sources,
         post_create_ran,
+        post_create_skipped_by_clone,
         post_create_details,
         warnings,
         would_copy: vec![],
+        would_clone: vec![],
         would_init_from_example: vec![],
         would_symlink: vec![],
         would_run_post_create: vec![],
@@ -2512,8 +2811,10 @@ pub fn prune_git_worktrees(repo_root: &Path) -> RuntreeResult<()> {
 pub struct CreatedWorktree {
     pub worktree: WorktreeInfo,
     pub copied: Vec<String>,
+    pub cloned: Vec<String>,
     pub symlinked: Vec<String>,
     pub post_create_ran: Vec<String>,
+    pub post_create_skipped_by_clone: Vec<String>,
 }
 
 /// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine.
@@ -2638,7 +2939,7 @@ pub fn create_worktree(
         config_path,
         &wt,
         &HydrateOptions {
-            force: true,
+            force: false,
             only: None,
             dry_run: false,
             show_progress: false,
@@ -2650,8 +2951,10 @@ pub fn create_worktree(
     Ok(CreatedWorktree {
         worktree: wt,
         copied: hydrated.copied,
+        cloned: hydrated.cloned,
         symlinked: hydrated.symlinked,
         post_create_ran: hydrated.post_create_ran,
+        post_create_skipped_by_clone: hydrated.post_create_skipped_by_clone,
     })
 }
 
