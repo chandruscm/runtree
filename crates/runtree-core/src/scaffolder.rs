@@ -5,8 +5,8 @@ use std::path::Path;
 
 use runtree_protocol::{
     DetectRuleConfig, EnvFileEntry, EnvironmentConfig, LinkTarget, LinkTargetObject,
-    ReadyCheckConfig, RestartPolicy, RoutingGlobalConfig, RuntreeConfig, ServiceConfig,
-    ServiceRouteConfig, ServiceRouteObject, ServiceScope, SplitLayout, StopSignal,
+    PostCreateHook, ReadyCheckConfig, RestartPolicy, RoutingGlobalConfig, RuntreeConfig,
+    ServiceConfig, ServiceRouteConfig, ServiceRouteObject, ServiceScope, SplitLayout, StopSignal,
     WorktreeHooksConfig,
 };
 
@@ -487,10 +487,10 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
         }
     }
 
-    let mut post_create_hooks = Vec::new();
+    let mut post_create_hooks: Vec<PostCreateHook> = Vec::new();
     let root_has_js_lock = dir_has_js_lockfile(repo_root);
     if let Some(root_install) = detect_dir_lockfile_install(repo_root, None) {
-        post_create_hooks.push(root_install);
+        post_create_hooks.push(PostCreateHook::Command(root_install));
     }
     for rel_dir in &detected_service_dirs {
         let sub_path = repo_root.join(rel_dir);
@@ -498,8 +498,9 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
             || (!root_has_js_lock && dir_has_js_lockfile(&sub_path))
         {
             if let Some(cmd) = detect_dir_lockfile_install(&sub_path, Some(rel_dir)) {
-                if !post_create_hooks.contains(&cmd) {
-                    post_create_hooks.push(cmd);
+                let entry = PostCreateHook::Command(cmd);
+                if !post_create_hooks.contains(&entry) {
+                    post_create_hooks.push(entry);
                 }
             }
         }

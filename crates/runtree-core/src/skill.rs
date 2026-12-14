@@ -87,7 +87,7 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
             "Linked worktrees created by any coding agent or `git worktree add` are isolated automatically by `runtree start` (if `.worktreeinclude` exists, gitignored files are copied automatically).".to_string()
         } else if config.worktree.auto_hydrate {
             format!(
-                "On first `runtree start` in any linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading `.env` files (stamped out-of-tree under `~/.runtree/worktrees/`).",
+                "On first `runtree start` in any linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading `.env` files — and on every `runtree start` / full `runtree restart` (including `main`), checks lockfile/config hashes in `<2ms` and re-runs affected `postCreate` hooks after `git pull` / `git merge` (stamped out-of-tree under `~/.runtree/worktrees/`).",
                 parts.join(" and ")
             )
         } else {

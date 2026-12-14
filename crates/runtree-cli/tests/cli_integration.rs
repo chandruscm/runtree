@@ -1192,7 +1192,30 @@ environments:
     }
     let live_port = live_db_port.expect("expected live allocated TCP port for pgmock");
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    for _ in 0..30 {
+        let logs_out = Command::new(runtree_bin())
+            .args([
+                "logs",
+                "worker",
+                "-w",
+                "feat-auth-db",
+                "-e",
+                "local",
+                "--plain",
+            ])
+            .current_dir(&repo)
+            .env("RUNTREE_HOME", &home)
+            .env("RUNTREE_DAEMON_SOCKET", &sock)
+            .output()
+            .unwrap();
+        if logs_out.status.success()
+            && String::from_utf8_lossy(&logs_out.stdout).contains("WORKER_DB=")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = Command::new("kill")
         .args(["-TERM", &fg_child.id().to_string()])
         .status();
@@ -3903,4 +3926,294 @@ environments:
     );
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["error"]["code"], "CONFIRMATION_REQUIRED");
+}
+
+#[test]
+fn post_create_lockfile_drift_on_main_noninteractive_pnpm_and_prompt_abort_detection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let fake_bin = tmp.path().join("fake-bin");
+    let hook_log = tmp.path().join("post_create_runs.log");
+    fs::create_dir_all(repo.join("frontend")).unwrap();
+    fs::create_dir_all(repo.join("backend")).unwrap();
+    fs::create_dir_all(repo.join("prisma")).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    // Fake `pnpm` reproducing pnpm@9's exact non-TTY exit-0 interactive purge abort when
+    // `frontend/.npmrc` sets `public-hoist-pattern` without `--config.confirmModulesPurge=false`.
+    let pnpm_script = fake_bin.join("pnpm");
+    fs::write(
+        &pnpm_script,
+        format!(
+            r#"#!/bin/sh
+echo "PNPM:$*|DL=$COREPACK_ENABLE_DOWNLOAD_PROMPT|PIN=$COREPACK_ENABLE_AUTO_PIN|YES=$npm_config_yes|PIP=$PIP_NO_INPUT" >> '{}'
+if [ -f "frontend/.npmrc" ] && grep -q "public-hoist-pattern" "frontend/.npmrc"; then
+  case "$*" in
+    *--config.confirmModulesPurge=false*)
+      mkdir -p frontend/node_modules
+      echo "PURGED_AND_INSTALLED" > frontend/node_modules/.installed
+      exit 0
+      ;;
+    *)
+      printf '? The modules directory at "frontend/node_modules" will be removed and reinstalled from scratch. Proceed? (Y/n) ‣ true\nAborted.\n'
+      exit 0
+      ;;
+  esac
+fi
+mkdir -p frontend/node_modules
+echo "INSTALLED_INITIAL" > frontend/node_modules/.installed
+exit 0
+"#,
+            hook_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pnpm_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let uv_script = fake_bin.join("uv");
+    fs::write(
+        &uv_script,
+        format!(
+            "#!/bin/sh\necho \"UV:$*\" >> '{}'\nexit 0\n",
+            hook_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&uv_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    fs::write(repo.join(".gitignore"), "frontend/node_modules/\n").unwrap();
+    fs::write(repo.join("frontend/pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(repo.join("backend/uv.lock"), "version = 1\n").unwrap();
+    fs::write(repo.join("backend/pyproject.toml"), "[project]\nname = \"api\"\n").unwrap();
+    fs::write(repo.join("prisma/schema.prisma"), "model User { id Int @id }\n").unwrap();
+
+    let base_yaml = format!(
+        r#"
+version: 1
+project: heylio
+routing:
+  enabled: false
+worktree:
+  postCreate:
+    - "pnpm --dir frontend install --frozen-lockfile"
+    - "uv sync --frozen --directory backend"
+    - command: "echo CODEGEN >> '{}'"
+      inputs: ["prisma/schema.prisma"]
+services:
+  app:
+    command: "sh -c 'echo APP_READY && sleep 30'"
+environments:
+  local:
+    default: true
+    services: [app]
+"#,
+        hook_log.display()
+    );
+    fs::write(repo.join("runtree.yaml"), &base_yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 1. Initial `runtree start` on `main` runs all 3 `postCreate` hooks with non-interactive flags/env
+    let start1 = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert!(
+        start1.status.success(),
+        "start1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start1.stdout),
+        String::from_utf8_lossy(&start1.stderr)
+    );
+    let s1_json: Value = serde_json::from_slice(&start1.stdout).unwrap();
+    assert_eq!(s1_json["worktreeSetup"]["status"], "hydrated");
+    let details1 = s1_json["worktreeSetup"]["postCreateDetails"]
+        .as_array()
+        .unwrap();
+    assert_eq!(details1.len(), 3);
+    assert_eq!(details1[0]["reason"], "initial");
+    assert_eq!(
+        details1[0]["effectiveCommand"],
+        "pnpm --config.confirmModulesPurge=false --dir frontend install --frozen-lockfile"
+    );
+
+    let log1 = fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        log1.contains("PNPM:--config.confirmModulesPurge=false --dir frontend install --frozen-lockfile|DL=0|PIN=0|YES=true|PIP=1"),
+        "expected injected pnpm flag + non-interactive env vars, got:\n{log1}"
+    );
+    assert!(log1.contains("UV:sync --frozen --directory backend"));
+    assert!(log1.contains("CODEGEN"));
+    assert_eq!(log1.lines().count(), 3);
+
+    // 2. Second `runtree start` on `main` with unchanged lockfiles hits `<2ms` cache (`already-hydrated`)
+    let start2 = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert!(start2.status.success());
+    let s2_json: Value = serde_json::from_slice(&start2.stdout).unwrap();
+    assert_eq!(s2_json["worktreeSetup"]["status"], "already-hydrated");
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap().lines().count(),
+        3,
+        "no hooks should re-run when lockfiles and .npmrc are unchanged"
+    );
+
+    // 3. Simulate `git pull` adding `frontend/.npmrc` with `public-hoist-pattern[]=pdfjs-dist` on `main`:
+    //    `runtree start` detects `frontend/.npmrc` drift, re-runs ONLY the `pnpm` hook (skipping `uv` & `CODEGEN`),
+    //    and succeeds cleanly because `--config.confirmModulesPurge=false` suppresses pnpm's non-TTY abort!
+    fs::write(
+        repo.join("frontend/.npmrc"),
+        "public-hoist-pattern[]=pdfjs-dist\n",
+    )
+    .unwrap();
+    let start3 = Command::new(runtree_bin())
+        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .current_dir(&repo)
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert!(
+        start3.status.success(),
+        "start3 after .npmrc drift failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start3.stdout),
+        String::from_utf8_lossy(&start3.stderr)
+    );
+    let s3_json: Value = serde_json::from_slice(&start3.stdout).unwrap();
+    assert_eq!(s3_json["worktreeSetup"]["status"], "hydrated");
+    assert_eq!(
+        s3_json["worktreeSetup"]["postCreateRan"],
+        serde_json::json!(["pnpm --dir frontend install --frozen-lockfile"])
+    );
+    let details3 = s3_json["worktreeSetup"]["postCreateDetails"]
+        .as_array()
+        .unwrap();
+    assert_eq!(details3.len(), 1);
+    assert_eq!(details3[0]["reason"], "inputs-changed");
+    assert_eq!(
+        details3[0]["changedInputs"],
+        serde_json::json!(["frontend/.npmrc"])
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("frontend/node_modules/.installed"))
+            .unwrap()
+            .trim(),
+        "PURGED_AND_INSTALLED"
+    );
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap().lines().count(),
+        4,
+        "only the single drifted pnpm hook should have executed"
+    );
+
+    // 4. Edit `prisma/schema.prisma` and run full `runtree restart --json`:
+    //    re-runs ONLY the structured `inputs: ["prisma/schema.prisma"]` hook!
+    fs::write(
+        repo.join("prisma/schema.prisma"),
+        "model User { id Int @id\n email String }\n",
+    )
+    .unwrap();
+    let restart_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "restart",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert!(
+        restart_out.status.success(),
+        "restart failed: {}",
+        String::from_utf8_lossy(&restart_out.stdout)
+    );
+    let rs_json: Value = serde_json::from_slice(&restart_out.stdout).unwrap();
+    assert_eq!(rs_json["worktreeSetup"]["status"], "hydrated");
+    let rs_details = rs_json["worktreeSetup"]["postCreateDetails"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rs_details.len(), 1);
+    assert_eq!(rs_details[0]["reason"], "inputs-changed");
+    assert_eq!(
+        rs_details[0]["changedInputs"],
+        serde_json::json!(["prisma/schema.prisma"])
+    );
+    assert_eq!(fs::read_to_string(&hook_log).unwrap().lines().count(), 5);
+
+    // 5. If `injectFlags: false` opts out of `--config.confirmModulesPurge=false` and a tool silently
+    //    exits `0` after aborting an interactive `(Y/n)` prompt on `/dev/null`, `runtree` catches it
+    //    and fails fast with `POST_CREATE_INTERACTIVE_ABORT` (exit code 7)!
+    let opt_out_yaml = r#"
+version: 1
+project: heylio
+routing:
+  enabled: false
+worktree:
+  postCreate:
+    - command: "pnpm --dir frontend install --frozen-lockfile"
+      injectFlags: false
+services:
+  app:
+    command: "echo ok"
+environments:
+  local:
+    default: true
+    services: [app]
+"#;
+    fs::write(repo.join("runtree.yaml"), opt_out_yaml).unwrap();
+    let abort_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--force",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        abort_out.status.code(),
+        Some(7),
+        "expected exit code 7 on silent interactive prompt abort, got {:?}: {}",
+        abort_out.status.code(),
+        String::from_utf8_lossy(&abort_out.stdout)
+    );
+    let abort_json: Value = serde_json::from_slice(&abort_out.stdout).unwrap();
+    assert_eq!(
+        abort_json["error"]["code"],
+        "POST_CREATE_INTERACTIVE_ABORT"
+    );
+
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
 }

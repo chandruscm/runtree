@@ -1,8 +1,10 @@
 use chrono::Utc;
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use runtree_protocol::{AgentOrigin, ExitCode, RuntreeError, RuntreeResult, WorktreeHooksConfig};
 
@@ -13,12 +15,47 @@ use crate::paths::{
 
 /// Computes a deterministic 64-bit FNV-1a hex digest (`16` lowercase hex chars).
 pub fn fnv1a64_hex(input: &str) -> String {
+    fnv1a64_bytes_hex(input.as_bytes())
+}
+
+/// Computes a deterministic 64-bit FNV-1a hex digest over raw bytes (`16` lowercase hex chars).
+pub fn fnv1a64_bytes_hex(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in input.as_bytes() {
+    for b in bytes {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+/// Computes deterministic per-file FNV-1a digests (`rel_path -> "present:<len>:<hex>" | "absent"`)
+/// for a list of repo-relative input paths inside `wt_dir`, along with a combined aggregate digest.
+/// Creating, modifying, or deleting any watched file immediately alters its digest.
+pub fn hash_worktree_input_files(
+    wt_dir: &Path,
+    rel_paths: &[String],
+) -> (String, BTreeMap<String, String>) {
+    let mut per_file = BTreeMap::new();
+    for raw in rel_paths {
+        let rel = raw.trim().trim_start_matches("./").to_string();
+        if rel.is_empty() || per_file.contains_key(&rel) {
+            continue;
+        }
+        let full = wt_dir.join(&rel);
+        let digest = match fs::read(&full) {
+            Ok(bytes) => format!("present:{}:{}", bytes.len(), fnv1a64_bytes_hex(&bytes)),
+            Err(_) => "absent".to_string(),
+        };
+        per_file.insert(rel, digest);
+    }
+    let mut combined = String::new();
+    for (k, v) in &per_file {
+        combined.push_str(k);
+        combined.push('=');
+        combined.push_str(v);
+        combined.push('\n');
+    }
+    (format!("fnv1a64:{}", fnv1a64_hex(&combined)), per_file)
 }
 
 /// Computes a stable hash of only the worktree hydration configuration (and optional `.worktreeinclude`
@@ -66,6 +103,13 @@ pub struct WorktreeStateRecord {
     pub missing_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create_ran: Vec<String>,
+    /// Per-hook composite hash (`"<idx>:<raw_cmd>" -> "fnv1a64:..."`) covering effective command + input digests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_create_hashes: BTreeMap<String, String>,
+    /// Per-hook per-input file digests (`"<idx>:<raw_cmd>" -> { "<rel_path>": "present:..." | "absent" }`)
+    /// so `runtree` can report the exact changed lockfile/config path(s) when re-running a hook.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_create_input_hashes: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

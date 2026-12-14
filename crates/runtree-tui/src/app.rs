@@ -1053,7 +1053,7 @@ fn launch_start(
     *busy_label = Some(format!("Starting {} ({})...", wt_c.slug, env_c));
     *status_message = format!("Starting {} ({})...", wt_c.slug, env_c);
     tokio::spawn(async move {
-        if !wt_c.is_main && cfg_c.worktree.auto_hydrate {
+        if cfg_c.worktree.auto_hydrate {
             let h_ctx = ctx_c.clone();
             let h_cfg = cfg_c.clone();
             let h_path = path_c.clone();

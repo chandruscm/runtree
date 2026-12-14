@@ -727,6 +727,54 @@ impl RoutingGlobalConfig {
 }
 
 /// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
+/// Structured `worktree.postCreate` hook with optional input files for automatic lockfile-drift re-runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PostCreateHookObject {
+    /// Shell command executed inside the worktree root.
+    pub command: String,
+    /// Optional repo-relative file paths (e.g. `["frontend/pnpm-lock.yaml", "frontend/.npmrc"]`) hashed to detect lockfile/config drift across `git pull` or branch switches. When omitted, `runtree` infers lockfiles and config files automatically across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`, `bundle`, `go`, and `composer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
+    /// Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub inject_flags: bool,
+}
+
+/// Accepts either a plain shell command string (`"pnpm install --frozen-lockfile"`) or `{ command, inputs, injectFlags }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PostCreateHook {
+    /// Plain shell command executed in the worktree (lockfile inputs are inferred automatically for known package managers).
+    Command(String),
+    /// Structured `postCreate` hook with optional explicit `inputs` and `injectFlags` toggle.
+    Object(PostCreateHookObject),
+}
+
+impl PostCreateHook {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Command(s) => s.as_str(),
+            Self::Object(o) => o.command.as_str(),
+        }
+    }
+
+    pub fn inputs(&self) -> Option<&[String]> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.inputs.as_deref(),
+        }
+    }
+
+    pub fn inject_flags(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Object(o) => o.inject_flags,
+        }
+    }
+}
+
+/// Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),
 /// `runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -734,7 +782,7 @@ pub struct WorktreeHooksConfig {
     /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_dir: Option<String>,
-    /// Automatically hydrate unhydrated linked worktrees on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
+    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose lockfile/config inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
     /// Per-command timeout for `postCreate` hooks (default `"5m"`).
@@ -749,9 +797,9 @@ pub struct WorktreeHooksConfig {
     /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `postCreate` instead).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands executed sequentially inside a newly created or unhydrated linked worktree after copy/symlink (e.g. `pnpm install --frozen-lockfile`, `uv sync --frozen`). Supports `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}`.
+    /// Shell commands (or `{ command, inputs, injectFlags }` objects) executed sequentially after copy/symlink and re-run selectively when watched lockfile/config `inputs` change (e.g. `pnpm install --frozen-lockfile`, `uv sync --frozen`). Supports `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create: Vec<String>,
+    pub post_create: Vec<PostCreateHook>,
     /// Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
@@ -909,6 +957,34 @@ impl RuntreeConfig {
         validate_env_keys(&self.env, "env")?;
         validate_env_files(&self.env_files, "envFiles")?;
         parse_duration_ms(&self.worktree.setup_timeout)?;
+        for (idx, hook) in self.worktree.post_create.iter().enumerate() {
+            if hook.command().trim().is_empty() {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("worktree.postCreate[{idx}] command cannot be empty"),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            if let Some(inputs) = hook.inputs() {
+                for inp in inputs {
+                    let trimmed = inp.trim();
+                    let p = std::path::Path::new(trimmed);
+                    if trimmed.is_empty()
+                        || p.is_absolute()
+                        || p.components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "worktree.postCreate[{idx}] input \"{inp}\" must be a non-empty relative path inside the repository (no leading `/` or `..`)"
+                            ),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
+                }
+            }
+        }
         for key in &self.env_passthrough {
             if !is_valid_env_key(key) {
                 return Err(RuntreeError::new(

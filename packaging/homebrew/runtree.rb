@@ -1,7 +1,7 @@
 class Runtree < Formula
   desc "Worktree-aware local stack orchestrator with PTY panes, proxy, and TUI"
   homepage "https://github.com/chandruscm/runtree"
-  version "0.1.0-alpha.1"
+  version "0.1.0-alpha.2"
   license "MIT"
 
   on_macos do

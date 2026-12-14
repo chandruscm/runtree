@@ -2119,16 +2119,20 @@ environments:
         assert!(cfg.worktree.copy.contains(&"frontend/.env.local".to_string()));
         assert!(cfg.worktree.copy.contains(&"backend/.env".to_string()));
         assert!(
-            cfg.worktree
-                .post_create
-                .contains(&"cd frontend && pnpm install --frozen-lockfile".to_string()),
+            cfg.worktree.post_create.contains(
+                &runtree_protocol::PostCreateHook::Command(
+                    "cd frontend && pnpm install --frozen-lockfile".to_string()
+                )
+            ),
             "postCreate={:?}",
             cfg.worktree.post_create
         );
         assert!(
-            cfg.worktree
-                .post_create
-                .contains(&"cd backend && uv sync --frozen".to_string()),
+            cfg.worktree.post_create.contains(
+                &runtree_protocol::PostCreateHook::Command(
+                    "cd backend && uv sync --frozen".to_string()
+                )
+            ),
             "postCreate={:?}",
             cfg.worktree.post_create
         );
@@ -2597,5 +2601,105 @@ environments:
         )
         .unwrap_err();
         assert_eq!(sym_err.code, "PATH_ESCAPE");
+    }
+
+    #[test]
+    fn post_create_noninteractive_pnpm_flag_injection_and_prompt_detection_work() {
+        assert_eq!(
+            worktrees::prepare_post_create_command("pnpm install --frozen-lockfile", true),
+            "pnpm --config.confirmModulesPurge=false install --frozen-lockfile"
+        );
+        assert_eq!(
+            worktrees::prepare_post_create_command(
+                "pnpm --dir frontend install --frozen-lockfile",
+                true
+            ),
+            "pnpm --config.confirmModulesPurge=false --dir frontend install --frozen-lockfile"
+        );
+        assert_eq!(
+            worktrees::prepare_post_create_command(
+                "cd frontend && corepack pnpm i --frozen-lockfile",
+                true
+            ),
+            "cd frontend && corepack pnpm --config.confirmModulesPurge=false i --frozen-lockfile"
+        );
+        // Non-install subcommands, already-configured commands, and injectFlags=false stay untouched
+        assert_eq!(
+            worktrees::prepare_post_create_command("pnpm --dir frontend run build", true),
+            "pnpm --dir frontend run build"
+        );
+        assert_eq!(
+            worktrees::prepare_post_create_command(
+                "pnpm --config.confirmModulesPurge=false install",
+                true
+            ),
+            "pnpm --config.confirmModulesPurge=false install"
+        );
+        assert_eq!(
+            worktrees::prepare_post_create_command("pnpm install --frozen-lockfile", false),
+            "pnpm install --frozen-lockfile"
+        );
+
+        // Prompt abort detection
+        assert!(matches!(
+            worktrees::inspect_post_create_output_for_prompts(
+                "? The modules directory at \"frontend/node_modules\" will be removed and reinstalled from scratch. Proceed? (Y/n) ‣ true\nAborted."
+            ),
+            worktrees::NonInteractivePromptCheck::Aborted(_)
+        ));
+        assert!(matches!(
+            worktrees::inspect_post_create_output_for_prompts(
+                "ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY Cannot remove node_modules without TTY"
+            ),
+            worktrees::NonInteractivePromptCheck::Aborted(_)
+        ));
+        assert!(matches!(
+            worktrees::inspect_post_create_output_for_prompts(
+                "Do you want to continue? [Y/n] continuing with default"
+            ),
+            worktrees::NonInteractivePromptCheck::Warning(_)
+        ));
+        assert_eq!(
+            worktrees::inspect_post_create_output_for_prompts(
+                "Lockfile is up to date, resolution step is skipped\nDone in 412ms"
+            ),
+            worktrees::NonInteractivePromptCheck::Clean
+        );
+    }
+
+    #[test]
+    fn post_create_input_inference_covers_monorepo_package_managers() {
+        let pnpm_inputs =
+            worktrees::infer_post_create_inputs("pnpm --dir frontend install --frozen-lockfile");
+        assert!(pnpm_inputs.contains(&"pnpm-lock.yaml".to_string()));
+        assert!(pnpm_inputs.contains(&".npmrc".to_string()));
+        assert!(pnpm_inputs.contains(&"frontend/pnpm-lock.yaml".to_string()));
+        assert!(pnpm_inputs.contains(&"frontend/.npmrc".to_string()));
+
+        let uv_inputs = worktrees::infer_post_create_inputs("uv sync --frozen --directory backend");
+        assert!(uv_inputs.contains(&"backend/uv.lock".to_string()));
+        assert!(uv_inputs.contains(&"backend/pyproject.toml".to_string()));
+
+        let bun_inputs =
+            worktrees::infer_post_create_inputs("cd apps/web && bun install --frozen-lockfile");
+        assert!(bun_inputs.contains(&"apps/web/bun.lock".to_string()));
+        assert!(bun_inputs.contains(&"apps/web/bun.lockb".to_string()));
+        assert!(bun_inputs.contains(&"apps/web/bunfig.toml".to_string()));
+
+        let npm_inputs = worktrees::infer_post_create_inputs("npm --prefix client ci");
+        assert!(npm_inputs.contains(&"client/package-lock.json".to_string()));
+        assert!(npm_inputs.contains(&"client/.npmrc".to_string()));
+
+        let cargo_inputs = worktrees::infer_post_create_inputs(
+            "cargo fetch --manifest-path crates/api/Cargo.toml",
+        );
+        assert!(cargo_inputs.contains(&"crates/api/Cargo.lock".to_string()));
+
+        let go_inputs = worktrees::infer_post_create_inputs("cd services/auth && go mod download");
+        assert!(go_inputs.contains(&"services/auth/go.sum".to_string()));
+        assert!(go_inputs.contains(&"services/auth/go.mod".to_string()));
+
+        let bundle_inputs = worktrees::infer_post_create_inputs("bundle install");
+        assert!(bundle_inputs.contains(&"Gemfile.lock".to_string()));
     }
 }

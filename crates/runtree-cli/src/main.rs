@@ -1240,9 +1240,10 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                 )));
             }
 
-            // Lazy auto-hydration in linked worktrees BEFORE `resolve_deployment` so freshly copied `.env` files load immediately
-            let wt_setup_result = if !wt.is_main && !no_setup && loaded.config.worktree.auto_hydrate {
-                if dry_run {
+            // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` lockfile-drift check on `main`)
+            // BEFORE `resolve_deployment` so freshly copied `.env` files and updated dependencies are ready immediately.
+            let wt_setup_result = if !no_setup && loaded.config.worktree.auto_hydrate {
+                let raw = if dry_run {
                     hydrate_worktree(
                         &ctx,
                         &loaded.config,
@@ -1273,7 +1274,8 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                             from_example: false,
                         },
                     )?)
-                }
+                };
+                raw.filter(|r| r.status != "skipped-main")
             } else {
                 if !dry_run && !wt.is_main {
                     register_worktree_metadata(&ctx, &loaded.config, Some(&loaded.config_path), &wt);
@@ -1794,6 +1796,19 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                             setup.post_create_ran.len(),
                             setup.duration_ms
                         );
+                        for d in &setup.post_create_details {
+                            if d.reason == "inputs-changed" && !d.changed_inputs.is_empty() {
+                                println!(
+                                    "      ↳ postCreate ({}ms, inputs changed: {}): `{}`",
+                                    d.duration_ms,
+                                    d.changed_inputs.join(", "),
+                                    d.command
+                                );
+                            }
+                        }
+                    }
+                    for w in &setup.warnings {
+                        println!("  ⚠ worktree setup warning: {w}");
                     }
                 }
                 for t in &res.tasks_ran {
@@ -1926,6 +1941,25 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
                     wt.slug
                 )));
             }
+            let wt_setup_result = if services.is_empty() && loaded.config.worktree.auto_hydrate {
+                Some(hydrate_worktree(
+                    &ctx,
+                    &loaded.config,
+                    Some(&loaded.config_path),
+                    &wt,
+                    &HydrateOptions {
+                        force: false,
+                        only: None,
+                        dry_run: false,
+                        show_progress: !should_emit_json(g_json) && !g_quiet,
+                        allow_main: false,
+                        from_example: false,
+                    },
+                )?)
+                .filter(|r| r.status != "skipped-main")
+            } else {
+                None
+            };
             let res = restart_service_or_deployment(
                 &ctx,
                 &loaded.config,
@@ -1937,9 +1971,32 @@ async fn run_cli(cli: Cli) -> RuntreeResult<ExitCode> {
             )
             .await?;
             if should_emit_json(g_json) {
-                print_json_ok(serde_json::to_value(&res).unwrap(), &[]);
+                let mut val = serde_json::to_value(&res).unwrap();
+                if let Some(ref setup) = wt_setup_result {
+                    if let Some(map) = val.as_object_mut() {
+                        map.insert(
+                            "worktreeSetup".into(),
+                            serde_json::to_value(setup).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                }
+                print_json_ok(val, &[]);
             } else if !g_quiet {
                 println!("Restarted {} ({})", res.worktree_slug, res.env_name);
+                if let Some(ref setup) = wt_setup_result {
+                    if setup.status == "hydrated" {
+                        println!(
+                            "  ✓ worktree setup ({} copied, {} symlinked, {} postCreate · {}ms)",
+                            setup.copied.len(),
+                            setup.symlinked.len(),
+                            setup.post_create_ran.len(),
+                            setup.duration_ms
+                        );
+                    }
+                    for w in &setup.warnings {
+                        println!("  ⚠ worktree setup warning: {w}");
+                    }
+                }
                 for s in &res.services {
                     println!("  ● {:<14} [{}]", s.service_id, s.action);
                 }
@@ -4596,8 +4653,30 @@ async fn handle_wt_cmd(
                         if !res.missing_sources.is_empty() {
                             println!("  missing in main: {}", res.missing_sources.join(", "));
                         }
-                        for cmd in &res.post_create_ran {
-                            println!("  ✓ postCreate: `{cmd}`");
+                        if !res.post_create_details.is_empty() {
+                            for d in &res.post_create_details {
+                                let reason_note = if d.reason == "inputs-changed"
+                                    && !d.changed_inputs.is_empty()
+                                {
+                                    format!("inputs changed: {}", d.changed_inputs.join(", "))
+                                } else {
+                                    d.reason.clone()
+                                };
+                                println!(
+                                    "  ✓ postCreate ({}ms, {}): `{}`",
+                                    d.duration_ms, reason_note, d.command
+                                );
+                                if let Some(ref eff) = d.effective_command {
+                                    println!("      ↳ effective command: `{eff}`");
+                                }
+                            }
+                        } else {
+                            for cmd in &res.post_create_ran {
+                                println!("  ✓ postCreate: `{cmd}`");
+                            }
+                        }
+                        for w in &res.warnings {
+                            println!("  ⚠ warning: {w}");
                         }
                     }
                 }

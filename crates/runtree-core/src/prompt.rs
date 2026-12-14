@@ -257,7 +257,7 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
   - **Attach `beforeStart: [ensure-db, migrate]` (and post-boot `afterReady: [seed]` if seeding needs a running server) to the backend app service — NEVER to the `scope: shared` DB service** (reused/external DBs skip hooks!). Make every task **idempotent** so repeated `runtree start` runs always succeed, and clear them in remote environments via `serviceOverrides.<svc>.beforeStart: []` / `afterReady: []`.
   - Configure `worktree:` hooks (executed automatically on first `runtree start` in any externally created worktree, via `runtree wt setup`, and on `runtree wt new`):
     - `copy: [".env", "backend/.env"]` for small gitignored config/secret files (skips existing files unless `--force`).
-    - `postCreate:` for cache-backed dependency installs (`pnpm install --frozen-lockfile`, `uv sync --frozen`, `bun install --frozen-lockfile`) and codegen — **never copy or symlink `node_modules` or `.venv`** (modern package managers deduplicate via global hardlink stores while preserving per-worktree isolation).
+    - `postCreate:` for cache-backed dependency installs (`pnpm install --frozen-lockfile`, `uv sync --frozen`, `bun install --frozen-lockfile`) and codegen — **never copy or symlink `node_modules` or `.venv`** (modern package managers deduplicate via global hardlink stores while preserving per-worktree isolation). `runtree` automatically infers lockfile/config inputs (`pnpm-lock.yaml`, `.npmrc`, `uv.lock`, `package-lock.json`, `Cargo.lock`, etc.) and re-runs affected hooks on `runtree start` after `git pull` / `git merge` (even on `main`), plus injects non-interactive defaults (`--config.confirmModulesPurge=false` on `pnpm install`, `COREPACK_ENABLE_DOWNLOAD_PROMPT=0`, `npm_config_yes=true`, `PIP_NO_INPUT=1`). For custom codegen hooks (e.g. Prisma/OpenAPI), use `{{ command: "...", inputs: ["prisma/schema.prisma"] }}`.
     - `preRemove: ["runtree run drop-db"]` (runs inside the worktree on `runtree wt rm`) and optional `postRemove:` (runs from `main` on `runtree wt gc` after external deletion, expanded with the deleted worktree's `{{{{ worktree.dbSlug }}}}`).
 - **Single-File Principle (`shell:` + Inline `command: |`) & Escaping:**
   - **Keep all runtree config & helper logic inside `runtree.yaml` — do NOT create separate helper script files (`scripts/runtree/*.mjs`, etc.) unless strictly unavoidable!**
@@ -265,7 +265,7 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
   - **Escaping rule:** ONLY escape literal `${{VAR}}` as `$${{VAR}}` when `interpolate: true` (default). Inside an **`interpolate: false`** block, write `${{VAR}}` directly — **do NOT write `$${{VAR}}`** (which leaves literal `$$`!).
 - **Deep Readiness & Post-Start `verify:` Smoke Checks (Optional but High-Value):**
   - Where a health endpoint returns JSON, assert real dependency health via `ready.json` (e.g. `json: {{ status: "ok", "info.database.status": "up" }}` or matcher objects like `{{ "$exists": true }}`, `{{ "$nonEmpty": true }}`, `{{ "$ne": null }}`, `{{ "$contains": "..." }}`) or `ready.bodyContains`.
-  - Add a lightweight `verify:` block checking the main web URL (`status: 200`, `bodyNotContains: "Something went wrong"`) and a key API endpoint (supports `method`, `headers`, `body`, and `json` matchers) so `runtree start` catches empty schemas or broken routes automatically (instead of passing on an unmigrated `/api/health`).
+  - Add a lightweight `verify:` block checking the main web URL (`status: 200`, `bodyNotContains: "Something went wrong"`) and a key API endpoint (supports `method`, `headers`, `body`, and `json` matchers) so `runtree start` catches empty schemas or broken routes automatically (instead of passing on an unmigrated `/api/health`). For Vite SPA frontends where `GET /` only serves static `index.html`, also verify the entry module (e.g. `/src/main.tsx` or `/src/main.jsx` returning `status: 200`) to catch broken imports or missing `node_modules` packages immediately.
 - **Links, Team Portability & Environments:**
   - Add useful `links:` (API docs, DB links using **`query: {{ statusColor: "{{{{ env.color }}}}" }}`** — never append `?statusColor=...` directly, which breaks URLs that already have `?schema=public`). Native `app:` hints (e.g. `TablePlus`) fall back gracefully on Linux/macOS without that app and can be overridden per developer in `~/.runtree/config.yaml`.
   - **Team Portability (IMPORTANT):** Committed `runtree.yaml` is shared by teammates across macOS, Linux, and WSL2. **Never** commit personal machine paths (`/Users/...`, `/home/...`, `/opt/homebrew/...`, `~/Library/...`), `proxy:` (Proxyman), personal `open:` overrides, or non-default `routing.tld` into `runtree.yaml` — those belong in `~/.runtree/config.yaml` (machine-wide) or gitignored `runtree.local.yaml`.
@@ -349,11 +349,14 @@ pub fn build_onboard_prompt(
     let post_create_line = if config.worktree.post_create.is_empty() {
         "None configured.".to_string()
     } else {
-        format!(
-            "`{}` (bootstrapped={})",
-            config.worktree.post_create.join(" && "),
-            wt_stamp_exists
-        )
+        let joined = config
+            .worktree
+            .post_create
+            .iter()
+            .map(|h| h.command())
+            .collect::<Vec<_>>()
+            .join(" && ");
+        format!("`{joined}` (bootstrapped={wt_stamp_exists})")
     };
 
     // Fast read-only preflight snapshot for the default environment
