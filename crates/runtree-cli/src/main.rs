@@ -579,6 +579,7 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "task" | "tasks" => "TaskConfig",
         "env" | "envconfig" | "environment" | "environments" => "EnvironmentConfig",
         "ready" | "readyconfig" | "readycheck" => "ReadyCheckConfig",
+        "health" | "healthconfig" | "healthcheck" | "servicehealthconfig" => "ServiceHealthConfig",
         "verify" | "verifyconfig" | "verifycheck" => "VerifyCheckConfig",
         "link" | "linkconfig" | "links" => "LinkTarget",
         "envfile" | "envfiles" | "envfileconfig" => "EnvFileEntry",
@@ -2975,6 +2976,21 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         if let Some(pid) = svc.pid {
             s_obj.insert("pid".into(), json!(pid));
         }
+        if let Some(health) = svc.health {
+            s_obj.insert("health".into(), json!(health));
+        }
+        if svc.consecutive_failures > 0 {
+            s_obj.insert("consecutiveFailures".into(), json!(svc.consecutive_failures));
+        }
+        if let Some(ref ts) = svc.last_healthy_at {
+            s_obj.insert("lastHealthyAt".into(), json!(ts));
+        }
+        if let Some(ref err) = svc.last_health_error {
+            s_obj.insert("lastHealthError".into(), json!(err));
+        }
+        if svc.restart_count > 0 {
+            s_obj.insert("restartCount".into(), json!(svc.restart_count));
+        }
         services_map.insert(svc.id.clone(), serde_json::Value::Object(s_obj));
     }
     let compact_links: Vec<serde_json::Value> = dep
@@ -3098,23 +3114,44 @@ async fn handle_status_cmd(
                 );
                 for svc in &dep.services {
                     let dot = match svc.state {
+                        ServiceState::Running
+                            if svc.health
+                                == Some(runtree_protocol::ServiceHealthState::Degraded) =>
+                        {
+                            "▲"
+                        }
                         ServiceState::Running => "●",
                         ServiceState::External => "◆",
                         ServiceState::Unhealthy => "✖",
                         _ => "○",
+                    };
+                    let state_label = match (svc.state, svc.health) {
+                        (
+                            ServiceState::Running,
+                            Some(runtree_protocol::ServiceHealthState::Degraded),
+                        ) => "degraded",
+                        _ => svc.state.as_str(),
                     };
                     let extra = svc
                         .url
                         .as_deref()
                         .or(svc.external_command.as_deref())
                         .unwrap_or("");
+                    let health_note = match svc.health {
+                        Some(runtree_protocol::ServiceHealthState::Degraded) => {
+                            format!(" [health: {} failure(s)]", svc.consecutive_failures)
+                        }
+                        Some(runtree_protocol::ServiceHealthState::Unhealthy) => svc
+                            .last_health_error
+                            .as_deref()
+                            .map(|e| format!(" [health: {e}]"))
+                            .unwrap_or_else(|| " [unhealthy]".into()),
+                        _ => String::new(),
+                    };
                     let port_s = svc.port.map(|p| format!(":{p}")).unwrap_or_default();
                     println!(
-                        "  {dot} {:<14} {:<9} {:<6} {}",
-                        svc.id,
-                        svc.state.as_str(),
-                        port_s,
-                        extra
+                        "  {dot} {:<14} {:<9} {:<6} {}{}",
+                        svc.id, state_label, port_s, extra, health_note
                     );
                 }
             }

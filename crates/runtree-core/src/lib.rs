@@ -3036,6 +3036,11 @@ environments:
             size_pct: Some(100),
             route_port: None,
             allocated_ports: named_ports,
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
         };
 
         let (route_ports, named_map) = resolver::extract_live_allocated_ports(
@@ -3409,5 +3414,167 @@ environments:
             worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
             (true, true)
         );
+    }
+
+    #[test]
+    fn health_resolution_inheritance_override_and_detector_mapping_work() {
+        use runtree_protocol::{PaneInfo, PaneKind, RuntreeConfig, ServiceScope};
+        use std::collections::BTreeMap;
+
+        let yaml = r#"
+version: 1
+project: healthdemo
+services:
+  api:
+    command: npm start
+    route: true
+    ready:
+      http: "{{ internalUrl }}/health"
+      bodyContains: ok
+      timeout: 15s
+    health: true
+  worker:
+    command: node worker.js
+    health:
+      command: "echo ok"
+      interval: 5s
+      timeout: 1s
+      failures: 2
+      action: restart
+environments:
+  local:
+    default: true
+    services: [api, worker]
+  staging:
+    services: [api]
+    serviceOverrides:
+      api:
+        health: false
+"#;
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: "/tmp/healthdemo".into(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+
+        let mut ports = BTreeMap::new();
+        ports.insert("api".into(), 4500u16);
+        let resolved_local = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "local",
+            "/tmp/healthdemo",
+            &resolver::ResolveOptions {
+                allocated_ports: ports,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let api = resolved_local.services.iter().find(|s| s.id == "api").unwrap();
+        let api_h = api.health.as_ref().expect("api inherits ready into health");
+        assert_eq!(api_h.http.as_deref(), Some("http://127.0.0.1:4500/health"));
+        assert_eq!(api_h.body_contains, vec!["ok".to_string()]);
+        assert_eq!(api_h.interval_ms, 30_000);
+        assert_eq!(api_h.failures, 3);
+        assert_eq!(api_h.action, runtree_protocol::HealthAction::Warn);
+        assert_eq!(api_h.startup_grace_ms, 15_000);
+
+        let worker = resolved_local.services.iter().find(|s| s.id == "worker").unwrap();
+        let worker_h = worker.health.as_ref().unwrap();
+        assert_eq!(worker_h.command.as_deref(), Some("echo ok"));
+        assert_eq!(worker_h.interval_ms, 5_000);
+        assert_eq!(worker_h.timeout_ms, 1_000);
+        assert_eq!(worker_h.failures, 2);
+        assert_eq!(worker_h.action, runtree_protocol::HealthAction::Restart);
+
+        // Staging override `health: false` disables inherited health
+        let resolved_stg = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "staging",
+            "/tmp/healthdemo",
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        assert!(resolved_stg.services[0].health.is_none());
+
+        // Detector maps Degraded -> Running + health=Degraded, and Unhealthy -> ServiceState::Unhealthy (still active)
+        let mut pane = PaneInfo {
+            pane_id: "p-api".into(),
+            deployment_id: resolved_local.deployment_id.clone(),
+            repo_root: "/tmp/healthdemo".into(),
+            worktree_slug: "main".into(),
+            worktree_path: "/tmp/healthdemo".into(),
+            env_name: "local".into(),
+            service_id: "api".into(),
+            scope: ServiceScope::Worktree,
+            name: "runner".into(),
+            kind: PaneKind::Runner,
+            cwd: "/tmp/healthdemo".into(),
+            command: "npm start".into(),
+            pid: Some(std::process::id()),
+            running: true,
+            exit_code: None,
+            cols: 80,
+            rows: 24,
+            size_pct: Some(100),
+            route_port: Some(4500),
+            allocated_ports: BTreeMap::new(),
+            health: Some(runtree_protocol::ServiceHealthState::Degraded),
+            consecutive_failures: 1,
+            last_healthy_at: Some("2026-12-14T20:00:00Z".into()),
+            last_health_error: Some("HTTP 503".into()),
+            restart_count: 0,
+        };
+        let mut panes_by_svc = BTreeMap::new();
+        panes_by_svc.insert(
+            (resolved_local.deployment_id.clone(), "api".into()),
+            vec![pane.clone()],
+        );
+        let snap_deg = detector::evaluate_deployment_status(
+            &resolved_local,
+            &panes_by_svc,
+            &BTreeMap::new(),
+            &process_probe::SystemProcessSnapshot::default(),
+            &std::collections::BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        assert!(snap_deg.active);
+        assert_eq!(snap_deg.services[0].state, runtree_protocol::ServiceState::Running);
+        assert_eq!(
+            snap_deg.services[0].health,
+            Some(runtree_protocol::ServiceHealthState::Degraded)
+        );
+        assert_eq!(snap_deg.services[0].consecutive_failures, 1);
+
+        pane.health = Some(runtree_protocol::ServiceHealthState::Unhealthy);
+        pane.consecutive_failures = 3;
+        pane.restart_count = 1;
+        panes_by_svc.insert(
+            (resolved_local.deployment_id.clone(), "api".into()),
+            vec![pane],
+        );
+        let snap_unhealthy = detector::evaluate_deployment_status(
+            &resolved_local,
+            &panes_by_svc,
+            &BTreeMap::new(),
+            &process_probe::SystemProcessSnapshot::default(),
+            &std::collections::BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        assert!(snap_unhealthy.active, "unhealthy running deployment stays active");
+        assert_eq!(
+            snap_unhealthy.services[0].state,
+            runtree_protocol::ServiceState::Unhealthy
+        );
+        assert_eq!(snap_unhealthy.services[0].restart_count, 1);
     }
 }

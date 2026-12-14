@@ -1439,6 +1439,7 @@ fn build_start_service_request(
         stop_timeout_ms: svc.stop_timeout_ms,
         restart: svc.restart,
         max_restarts: svc.max_restarts,
+        health: svc.health.clone(),
         cols: 100,
         rows: 30,
     }

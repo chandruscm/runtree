@@ -14,9 +14,9 @@ use runtree_core::cloud::default_interactive_shell;
 use runtree_core::framework::{LaunchCommand, build_launch_command, build_launch_command_with_host};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
-    CreateSplitRequest, ExitCode, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy, RouteInfo,
-    RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, StartServiceRequest,
-    StartServiceResponse, StopServiceRequest, StopSignal,
+    CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy,
+    RouteInfo, RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, ServiceHealthState,
+    StartServiceRequest, StartServiceResponse, StopServiceRequest, StopSignal, scrub_text,
 };
 
 use crate::proxy::ProxyManager;
@@ -36,6 +36,8 @@ struct ManagedPane {
     stop_signal: StopSignal,
     stop_timeout_ms: u64,
     stop_requested: Arc<AtomicBool>,
+    health_restart_requested: Arc<AtomicBool>,
+    health_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 type SpawnedPtyTuple = (
@@ -620,6 +622,184 @@ impl PtyManager {
             self.proxy.register_direct_ports(&runner_pane_id, tracked_ports);
         }
 
+        // Launch continuous post-start health monitor task for runner pane if configured
+        if let (Some(health_chk), false) = (req.health.clone(), runner_pane_id.is_empty()) {
+            let pane_arc_opt = {
+                let map = self.panes.lock().expect("panes map lock");
+                map.get(&runner_pane_id).cloned()
+            };
+            if let Some(pane_arc) = pane_arc_opt {
+                let events_tx = self.events_tx.clone();
+                let mon_pane_id = runner_pane_id.clone();
+                let health_cwd = req.cwd.clone();
+                let mut health_env = req.caller_env.clone();
+                if let Some(ref p) = req.caller_path {
+                    health_env.entry("PATH".into()).or_insert_with(|| p.clone());
+                }
+                health_env.extend(svc_env.clone());
+                let route_hostname = req.route.as_ref().map(|r| r.hostname.clone());
+                let proxy_port = req.route.as_ref().map(|r| r.proxy_port);
+                let proxy_https = req.route.as_ref().map(|r| r.https).unwrap_or(false);
+                let routing_tld = req
+                    .route
+                    .as_ref()
+                    .and_then(|r| r.proxy_tld.clone())
+                    .unwrap_or_else(|| "localhost".into());
+                let max_restarts = req.max_restarts;
+                let mon_pane_arc = Arc::clone(&pane_arc);
+
+                let handle = tokio::spawn(async move {
+                    let interval = Duration::from_millis(health_chk.interval_ms.max(100));
+                    let startup_grace = Duration::from_millis(health_chk.startup_grace_ms);
+                    let mut seen_healthy = false;
+                    let mut phase_started = Instant::now();
+                    let mut last_seen_restart_count: u32 = 0;
+
+                    loop {
+                        tokio::time::sleep(interval).await;
+
+                        let (still_running, current_pid, current_restarts, dep_id, svc_id, stop_req) = {
+                            let Ok(g) = mon_pane_arc.lock() else { break };
+                            (
+                                g.info.running,
+                                g.info.pid,
+                                g.info.restart_count,
+                                g.info.deployment_id.clone(),
+                                g.info.service_id.clone(),
+                                g.stop_requested.load(Ordering::SeqCst),
+                            )
+                        };
+                        if stop_req || !still_running {
+                            break;
+                        }
+                        if current_restarts != last_seen_restart_count {
+                            last_seen_restart_count = current_restarts;
+                            phase_started = Instant::now();
+                        }
+
+                        let probe_res = crate::probes::run_health_probe_once(
+                            &health_chk,
+                            &health_cwd,
+                            &health_env,
+                            route_hostname.as_deref(),
+                            proxy_port,
+                            proxy_https,
+                            &routing_tld,
+                        )
+                        .await;
+
+                        let stop_now = mon_pane_arc
+                            .lock()
+                            .map(|g| g.stop_requested.load(Ordering::SeqCst) || !g.info.running)
+                            .unwrap_or(true);
+                        if stop_now {
+                            break;
+                        }
+
+                        match probe_res {
+                            Ok(()) => {
+                                seen_healthy = true;
+                                let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+                                let emit = {
+                                    let Ok(mut g) = mon_pane_arc.lock() else { break };
+                                    let prev_health = g.info.health;
+                                    let prev_fails = g.info.consecutive_failures;
+                                    g.info.health = Some(ServiceHealthState::Healthy);
+                                    g.info.consecutive_failures = 0;
+                                    g.info.last_healthy_at = Some(now_rfc3339.clone());
+                                    g.info.last_health_error = None;
+                                    let rc = g.info.restart_count;
+                                    (
+                                        prev_health != Some(ServiceHealthState::Healthy)
+                                            || prev_fails > 0,
+                                        rc,
+                                    )
+                                };
+                                if emit.0 {
+                                    let _ = events_tx.send(RpcPushEvent::PaneHealth {
+                                        pane_id: mon_pane_id.clone(),
+                                        deployment_id: dep_id,
+                                        service_id: svc_id,
+                                        health: ServiceHealthState::Healthy,
+                                        consecutive_failures: 0,
+                                        last_healthy_at: Some(now_rfc3339),
+                                        last_health_error: None,
+                                        restart_count: emit.1,
+                                    });
+                                }
+                            }
+                            Err(err_msg) => {
+                                if !seen_healthy && phase_started.elapsed() < startup_grace {
+                                    continue;
+                                }
+                                let short_err = scrub_text(&err_msg);
+                                let threshold = health_chk.failures.max(1);
+                                let (new_state, fails, last_ok, rc, trigger_restart) = {
+                                    let Ok(mut g) = mon_pane_arc.lock() else { break };
+                                    g.info.consecutive_failures =
+                                        g.info.consecutive_failures.saturating_add(1);
+                                    let fails = g.info.consecutive_failures;
+                                    let reached = fails >= threshold;
+                                    let state = if reached {
+                                        ServiceHealthState::Unhealthy
+                                    } else {
+                                        ServiceHealthState::Degraded
+                                    };
+                                    g.info.health = Some(state);
+                                    g.info.last_health_error = Some(short_err.clone());
+                                    let can_restart = reached
+                                        && health_chk.action == HealthAction::Restart
+                                        && g.info.restart_count < max_restarts;
+                                    if can_restart {
+                                        g.health_restart_requested.store(true, Ordering::SeqCst);
+                                        let notice = format!(
+                                            "\r\n\x1b[33m[runtree] health check failed ({fails}/{threshold}) — {short_err}; restarting service...\x1b[0m\r\n"
+                                        );
+                                        let seq = g.push_output(notice.as_bytes());
+                                        let _ = events_tx.send(RpcPushEvent::PaneOutput {
+                                            pane_id: mon_pane_id.clone(),
+                                            seq,
+                                            data_b64: B64.encode(notice.as_bytes()),
+                                        });
+                                    }
+                                    (
+                                        state,
+                                        fails,
+                                        g.info.last_healthy_at.clone(),
+                                        g.info.restart_count,
+                                        can_restart,
+                                    )
+                                };
+                                let _ = events_tx.send(RpcPushEvent::PaneHealth {
+                                    pane_id: mon_pane_id.clone(),
+                                    deployment_id: dep_id,
+                                    service_id: svc_id,
+                                    health: new_state,
+                                    consecutive_failures: fails,
+                                    last_healthy_at: last_ok,
+                                    last_health_error: Some(short_err),
+                                    restart_count: rc,
+                                });
+                                if trigger_restart {
+                                    if let Some(pid) = current_pid {
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            cleanup_process_group_sync(pid)
+                                        })
+                                        .await;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                if let Ok(mut g) = pane_arc.lock() {
+                    g.health_task = Some(handle);
+                }
+            }
+        }
+
         Ok(StartServiceResponse {
             panes: spawned_panes,
             runner_pane_id,
@@ -739,9 +919,15 @@ impl PtyManager {
             size_pct,
             route_port,
             allocated_ports,
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
         };
 
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let health_restart_requested = Arc::new(AtomicBool::new(false));
         let max_replay_bytes = if kind == PaneKind::Shell {
             MAX_SHELL_REPLAY_BYTES
         } else {
@@ -757,6 +943,8 @@ impl PtyManager {
             stop_signal,
             stop_timeout_ms,
             stop_requested: Arc::clone(&stop_requested),
+            health_restart_requested: Arc::clone(&health_restart_requested),
+            health_task: None,
         }));
 
         {
@@ -804,17 +992,19 @@ impl PtyManager {
                 };
 
                 let intentional = stop_requested.load(Ordering::SeqCst);
+                let health_triggered = health_restart_requested.swap(false, Ordering::SeqCst);
                 let mut should_restart = !intentional
                     && kind == PaneKind::Runner
-                    && match restart_policy {
-                        RestartPolicy::Never => false,
-                        RestartPolicy::OnFailure => exit_code.unwrap_or(1) != 0,
-                        RestartPolicy::Always => true,
-                    };
+                    && (health_triggered
+                        || match restart_policy {
+                            RestartPolicy::Never => false,
+                            RestartPolicy::OnFailure => exit_code.unwrap_or(1) != 0,
+                            RestartPolicy::Always => true,
+                        });
 
                 // Fail-fast guard: never burn backoff retries on deterministic startup failures
                 // (exit 126/127, fatal module/command errors, or crashes within 2s of initial launch).
-                if should_restart {
+                if should_restart && !health_triggered {
                     let check_fatal = !has_stabilized || matches!(exit_code, Some(126) | Some(127));
                     if check_fatal {
                         // Brief pause so the PTY reader thread flushes final error lines
@@ -856,21 +1046,27 @@ impl PtyManager {
                     }
                     if attempts < max_restarts {
                         attempts += 1;
-                        let backoff_ms = (500u64 << (attempts - 1).min(4)).min(8_000);
-                        let notice = format!(
-                            "\r\n\x1b[33m[runtree] process exited (code {}); restarting in {}ms (attempt {}/{})...\x1b[0m\r\n",
-                            exit_code.unwrap_or(1),
-                            backoff_ms,
-                            attempts,
-                            max_restarts
-                        );
-                        if let Ok(mut g) = waiter_pane.lock() {
-                            let seq = g.push_output(notice.as_bytes());
-                            let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
-                                pane_id: waiter_pane_id.clone(),
-                                seq,
-                                data_b64: B64.encode(notice.as_bytes()),
-                            });
+                        let backoff_ms = if health_triggered {
+                            150
+                        } else {
+                            (500u64 << (attempts - 1).min(4)).min(8_000)
+                        };
+                        if !health_triggered {
+                            let notice = format!(
+                                "\r\n\x1b[33m[runtree] process exited (code {}); restarting in {}ms (attempt {}/{})...\x1b[0m\r\n",
+                                exit_code.unwrap_or(1),
+                                backoff_ms,
+                                attempts,
+                                max_restarts
+                            );
+                            if let Ok(mut g) = waiter_pane.lock() {
+                                let seq = g.push_output(notice.as_bytes());
+                                let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                                    pane_id: waiter_pane_id.clone(),
+                                    seq,
+                                    data_b64: B64.encode(notice.as_bytes()),
+                                });
+                            }
                         }
 
                         // Interruptible backoff sleep so `runtree stop` exits immediately
@@ -916,6 +1112,9 @@ impl PtyManager {
                                     g.info.pid = new_pid;
                                     g.info.running = true;
                                     g.info.exit_code = None;
+                                    g.info.restart_count = g.info.restart_count.saturating_add(1);
+                                    g.info.consecutive_failures = 0;
+                                    g.info.last_health_error = None;
                                 }
                                 spawn_reader_thread(
                                     new_reader,
@@ -939,6 +1138,9 @@ impl PtyManager {
                 let pid_opt = if let Ok(mut g) = waiter_pane.lock() {
                     g.info.running = false;
                     g.info.exit_code = exit_code;
+                    if let Some(h) = g.health_task.take() {
+                        h.abort();
+                    }
                     g.info.pid
                 } else {
                     None
@@ -1221,9 +1423,12 @@ async fn stop_and_remove_pane_inner(
     };
 
     let (pid_opt, stop_signal, stop_timeout_ms, was_running, kind) = {
-        let g = pane_arc.lock().expect("pane lock");
-        // Prevent crash auto-restart loop from firing while stopping intentionally
+        let mut g = pane_arc.lock().expect("pane lock");
+        // Prevent crash auto-restart loop & health monitor from firing while stopping intentionally
         g.stop_requested.store(true, Ordering::SeqCst);
+        if let Some(h) = g.health_task.take() {
+            h.abort();
+        }
         (
             g.info.pid,
             g.stop_signal,

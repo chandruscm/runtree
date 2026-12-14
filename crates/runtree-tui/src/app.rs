@@ -525,6 +525,35 @@ pub async fn run_tui(
                             dirty = true;
                             render_deadline = None;
                         }
+                        RpcPushEvent::PaneHealth {
+                            service_id,
+                            health,
+                            consecutive_failures,
+                            last_health_error,
+                            ..
+                        } => {
+                            if health == runtree_protocol::ServiceHealthState::Degraded {
+                                status_message = format!(
+                                    "▲ {service_id} health degraded ({consecutive_failures} failure(s))"
+                                );
+                            } else if health == runtree_protocol::ServiceHealthState::Unhealthy {
+                                let detail = last_health_error
+                                    .as_deref()
+                                    .map(|e| format!(": {e}"))
+                                    .unwrap_or_default();
+                                status_message = format!("✖ {service_id} unhealthy{detail}");
+                            }
+                            spawn_snapshot_refresh(
+                                &ctx,
+                                &config,
+                                &config_path,
+                                &bg_tx,
+                                &refresh_coord,
+                                PUSH_REFRESH_DEBOUNCE_MS,
+                            );
+                            dirty = true;
+                            render_deadline = None;
+                        }
                         RpcPushEvent::PaneStatus { .. }
                         | RpcPushEvent::PaneAdded(_)
                         | RpcPushEvent::RoutesChanged => {

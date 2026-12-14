@@ -114,9 +114,23 @@ pub fn render_pty_pane(
     } else {
         ""
     };
+    let health_tag = match pane.health {
+        Some(runtree_protocol::ServiceHealthState::Degraded) => {
+            format!(" [▲ degraded ({})]", pane.consecutive_failures)
+        }
+        Some(runtree_protocol::ServiceHealthState::Unhealthy) => {
+            if let Some(ref err) = pane.last_health_error {
+                let short: String = err.chars().take(48).collect();
+                format!(" [✖ unhealthy: {short}]")
+            } else {
+                " [✖ unhealthy]".to_string()
+            }
+        }
+        _ => String::new(),
+    };
 
     let title = format!(
-        " {icon} {} · {} ({status_tag}){scroll_tag}{mode_tag} ",
+        " {icon} {} · {} ({status_tag}){health_tag}{scroll_tag}{mode_tag} ",
         pane.service_id, pane.name
     );
 

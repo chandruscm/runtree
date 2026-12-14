@@ -220,6 +220,7 @@ mod tests {
                 stop_timeout_ms: 2_000,
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -293,6 +294,7 @@ mod tests {
                 stop_timeout_ms: 2_000,
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 3,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -356,6 +358,7 @@ mod tests {
                 stop_timeout_ms: 2_000,
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 5,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -450,6 +453,7 @@ mod tests {
                 stop_timeout_ms: 2_000,
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -1101,6 +1105,7 @@ print(msg)
             stop_timeout_ms: 4_000,
             restart: RestartPolicy::Never,
             max_restarts: 0,
+            health: None,
             cols: 80,
             rows: 24,
         })
@@ -1308,6 +1313,7 @@ print(msg)
                 stop_timeout_ms: 1500,
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
+                health: None,
                 cols: 100,
                 rows: 30,
             })
@@ -1523,6 +1529,7 @@ print(msg)
                 stop_timeout_ms: 1500,
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 3,
+                health: None,
                 cols: 100,
                 rows: 30,
             })
@@ -1625,6 +1632,7 @@ print(msg)
                 stop_timeout_ms: 1_500,
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -1856,6 +1864,7 @@ print(msg)
                     stop_timeout_ms: 1_500,
                     restart: RestartPolicy::Never,
                     max_restarts: 0,
+                    health: None,
                     cols: 80,
                     rows: 24,
                 })
@@ -1927,6 +1936,7 @@ print(msg)
                 stop_timeout_ms: 1_500,
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
+                health: None,
                 cols: 80,
                 rows: 24,
             })
@@ -1956,5 +1966,248 @@ print(msg)
         }
         assert!(!proxy.reserved_ports().contains(&live_ports[0]));
         assert!(!proxy.reserved_ports().contains(&live_ports[1]));
+    }
+
+    #[tokio::test]
+    async fn continuous_health_monitor_tracks_degraded_unhealthy_and_restarts() {
+        use crate::proxy::ProxyManager;
+        use crate::pty_manager::PtyManager;
+        use runtree_protocol::{HealthAction, ResolvedHealthCheck, RpcPushEvent, ServiceHealthState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let marker_warn = tmp.path().join("warn_ok");
+        std::fs::write(&marker_warn, "ok").unwrap();
+
+        let (tx, _rx) = broadcast::channel::<RpcPushEvent>(128);
+        let proxy = Arc::new(ProxyManager::new());
+        let pty = PtyManager::new(proxy, tx);
+
+        // 1. `action: warn` -> Healthy -> Degraded -> Unhealthy -> recovers back to Healthy without restarting
+        let warn_health = ResolvedHealthCheck {
+            tcp: None,
+            tcp_send: None,
+            tcp_expect: None,
+            http: None,
+            headers: BTreeMap::new(),
+            body_contains: vec![],
+            body_not_contains: vec![],
+            json: BTreeMap::new(),
+            command: Some(format!("test -f '{}'", marker_warn.display())),
+            shell: None,
+            cwd: Some(cwd.clone()),
+            command_env: None,
+            status: 200,
+            interval_ms: 120,
+            timeout_ms: 1_000,
+            failures: 2,
+            action: HealthAction::Warn,
+            startup_grace_ms: 0,
+        };
+        let started_warn = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-health-main-local".into(),
+                repo_root: cwd.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: cwd.clone(),
+                env_name: "local".into(),
+                service_id: "warn-svc".into(),
+                scope: ServiceScope::Worktree,
+                cwd: cwd.clone(),
+                command: "sleep 30".into(),
+                env: BTreeMap::new(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: cwd.clone(),
+                    command: None,
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1_000,
+                restart: RestartPolicy::Never,
+                max_restarts: 3,
+                health: Some(warn_health),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+        let warn_pid = started_warn.panes[0].pid;
+
+        // Wait for initial Healthy
+        let mut became_healthy = false;
+        for _ in 0..30 {
+            if let Some(p) = pty
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started_warn.runner_pane_id)
+            {
+                if p.health == Some(ServiceHealthState::Healthy) && p.last_healthy_at.is_some() {
+                    became_healthy = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(became_healthy, "expected warn-svc to become Healthy");
+
+        // Break health probe -> must reach Unhealthy (with >=2 failures, same PID)
+        std::fs::remove_file(&marker_warn).unwrap();
+        let mut saw_unhealthy = false;
+        for _ in 0..40 {
+            if let Some(p) = pty
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started_warn.runner_pane_id)
+            {
+                if p.health == Some(ServiceHealthState::Unhealthy) {
+                    assert!(p.consecutive_failures >= 2);
+                    assert!(p.last_health_error.is_some());
+                    assert_eq!(p.pid, warn_pid, "action: warn must NOT restart process");
+                    saw_unhealthy = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(saw_unhealthy, "expected warn-svc to transition to Unhealthy");
+
+        // Restore marker -> must recover back to Healthy
+        std::fs::write(&marker_warn, "ok").unwrap();
+        let mut recovered = false;
+        for _ in 0..30 {
+            if let Some(p) = pty
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started_warn.runner_pane_id)
+            {
+                if p.health == Some(ServiceHealthState::Healthy) && p.consecutive_failures == 0 {
+                    recovered = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(recovered, "expected warn-svc to recover back to Healthy");
+
+        pty.stop_service(&runtree_protocol::StopServiceRequest {
+            deployment_id: "rt-health-main-local".into(),
+            service_id: "warn-svc".into(),
+            force: true,
+        })
+        .await
+        .unwrap();
+
+        // 2. `action: restart` -> deletes marker -> daemon restarts runner -> marker recreated & Healthy
+        let marker_restart = tmp.path().join("restart_ok");
+        let restart_health = ResolvedHealthCheck {
+            tcp: None,
+            tcp_send: None,
+            tcp_expect: None,
+            http: None,
+            headers: BTreeMap::new(),
+            body_contains: vec![],
+            body_not_contains: vec![],
+            json: BTreeMap::new(),
+            command: Some(format!("test -f '{}'", marker_restart.display())),
+            shell: None,
+            cwd: Some(cwd.clone()),
+            command_env: None,
+            status: 200,
+            interval_ms: 120,
+            timeout_ms: 1_000,
+            failures: 2,
+            action: HealthAction::Restart,
+            startup_grace_ms: 0,
+        };
+        let started_restart = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "rt-health-main-local".into(),
+                repo_root: cwd.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: cwd.clone(),
+                env_name: "local".into(),
+                service_id: "restart-svc".into(),
+                scope: ServiceScope::Worktree,
+                cwd: cwd.clone(),
+                command: format!("touch '{}' && exec sleep 30", marker_restart.display()),
+                env: BTreeMap::new(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                splits: vec![SplitLaunchSpec {
+                    name: "runner".into(),
+                    kind: PaneKind::Runner,
+                    cwd: cwd.clone(),
+                    command: None,
+                    size_pct: Some(100),
+                }],
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1_000,
+                restart: RestartPolicy::Never,
+                max_restarts: 3,
+                health: Some(restart_health),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+        let initial_pid = started_restart.panes[0].pid;
+
+        let mut init_healthy = false;
+        for _ in 0..30 {
+            if let Some(p) = pty
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started_restart.runner_pane_id)
+            {
+                if p.health == Some(ServiceHealthState::Healthy) {
+                    init_healthy = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(init_healthy, "expected restart-svc to start Healthy");
+
+        // Break marker -> health monitor must restart process (even though restart: never!)
+        std::fs::remove_file(&marker_restart).unwrap();
+        let mut restarted_and_recovered = false;
+        for _ in 0..60 {
+            if let Some(p) = pty
+                .list_panes()
+                .into_iter()
+                .find(|p| p.pane_id == started_restart.runner_pane_id)
+            {
+                if p.restart_count >= 1
+                    && p.pid != initial_pid
+                    && p.health == Some(ServiceHealthState::Healthy)
+                    && marker_restart.exists()
+                {
+                    restarted_and_recovered = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            restarted_and_recovered,
+            "expected action: restart to recycle pane and recover Healthy; panes={:?}",
+            pty.list_panes()
+        );
+
+        pty.stop_service(&runtree_protocol::StopServiceRequest {
+            deployment_id: "rt-health-main-local".into(),
+            service_id: "restart-svc".into(),
+            force: true,
+        })
+        .await
+        .unwrap();
     }
 }

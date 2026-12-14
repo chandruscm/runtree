@@ -303,5 +303,88 @@ mod tests {
         assert!(parse_age_duration_secs("5y").is_err());
         assert!(parse_age_duration_secs("-1d").is_err());
         assert!(parse_age_duration_secs("abc").is_err());
+
+        // Continuous health check validation
+        let valid_health_inherit: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "command": "npm start",
+                    "ready": { "http": "http://127.0.0.1:4000/health" },
+                    "health": true
+                }
+            },
+            "environments": {
+                "local": {
+                    "services": ["api"],
+                    "serviceOverrides": {
+                        "api": { "health": false }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid_health_inherit.validate().is_ok());
+
+        let valid_health_explicit: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "command": "npm start",
+                    "health": {
+                        "http": "http://127.0.0.1:4000/health",
+                        "interval": "10s",
+                        "timeout": "2s",
+                        "failures": 2,
+                        "action": "restart"
+                    }
+                }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(valid_health_explicit.validate().is_ok());
+
+        // Invalid: health: true without ready
+        let bad_health_no_ready: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": { "api": { "command": "npm start", "health": true } },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_health_no_ready.validate().is_err());
+
+        // Invalid: interval < 1s
+        let bad_health_interval: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "command": "npm start",
+                    "health": { "http": "http://127.0.0.1:4000/health", "interval": "500ms" }
+                }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_health_interval.validate().is_err());
+
+        // Invalid: failures == 0
+        let bad_health_failures: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "command": "npm start",
+                    "health": { "http": "http://127.0.0.1:4000/health", "failures": 0 }
+                }
+            },
+            "environments": { "local": { "services": ["api"] } }
+        }))
+        .unwrap();
+        assert!(bad_health_failures.validate().is_err());
     }
 }

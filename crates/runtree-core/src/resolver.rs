@@ -5,11 +5,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use runtree_protocol::{
-    EnvFileEntry, ExitCode, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
-    ResolvedDeployment, ResolvedDetectRule, ResolvedLink, ResolvedReadyCheck, ResolvedRouteSpec,
-    ResolvedService, ResolvedSplit, ResolvedTask, ResolvedVerifyCheck, RouteInfo, RouteMode,
-    RouteProtocol, RuntreeConfig, RuntreeError, RuntreeResult, ServiceConfig, ServiceRouteConfig,
-    ServiceScope, VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
+    EnvFileEntry, ExitCode, HealthAction, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
+    ResolvedDeployment, ResolvedDetectRule, ResolvedHealthCheck, ResolvedLink, ResolvedReadyCheck,
+    ResolvedRouteSpec, ResolvedService, ResolvedSplit, ResolvedTask, ResolvedVerifyCheck,
+    RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError, RuntreeResult,
+    ServiceConfig, ServiceHealthConfig, ServiceRouteConfig, ServiceScope, VerifyCheckConfig,
+    WorktreeInfo, parse_duration_ms,
 };
 
 use crate::cloud::detect_runtime_environment;
@@ -1366,7 +1367,8 @@ pub fn resolve_deployment(
     let mut raw_links: Vec<(String, ResolvedLink)> = Vec::new();
     let mut detect_warnings: Vec<String> = Vec::new();
     let mut config_warnings: Vec<String> = Vec::new();
-    let mut pending_ready_env_from: Vec<(usize, String, Option<String>, bool)> = Vec::new();
+    let mut pending_ready_env_from: Vec<(usize, String, Option<String>, bool, bool)> = Vec::new();
+    let mut pending_health_env_from: Vec<(usize, String, Option<String>, bool)> = Vec::new();
     const SELF_URL_WARN_KEYS: &[&str] = &[
         "APP_URL",
         "NEXTAUTH_URL",
@@ -1728,6 +1730,150 @@ pub fn resolve_deployment(
             })
             .transpose()?;
 
+        let health_cfg = ov
+            .and_then(|o| o.health.as_ref())
+            .or(base_svc.health.as_ref());
+        let mut health_inherits_ready = false;
+        let health = match health_cfg {
+            None | Some(ServiceHealthConfig::Enabled(false)) => None,
+            Some(ServiceHealthConfig::Enabled(true)) => {
+                health_inherits_ready = true;
+                ready.as_ref().map(|r| ResolvedHealthCheck {
+                    tcp: r.tcp.clone(),
+                    tcp_send: r.tcp_send.clone(),
+                    tcp_expect: r.tcp_expect.clone(),
+                    http: r.http.clone(),
+                    headers: r.headers.clone(),
+                    body_contains: r.body_contains.clone(),
+                    body_not_contains: r.body_not_contains.clone(),
+                    json: r.json.clone(),
+                    command: r.command.clone(),
+                    shell: r.shell.clone(),
+                    cwd: r.cwd.clone(),
+                    command_env: r.command_env.clone(),
+                    status: r.status,
+                    interval_ms: 30_000,
+                    timeout_ms: 5_000,
+                    failures: 3,
+                    action: HealthAction::Warn,
+                    startup_grace_ms: r.timeout_ms,
+                })
+            }
+            Some(ServiceHealthConfig::Detailed(h)) => {
+                let interval_ms = parse_duration_ms(&h.interval)?;
+                let timeout_ms = parse_duration_ms(&h.timeout)?;
+                let startup_grace_ms = ready.as_ref().map(|r| r.timeout_ms).unwrap_or(0);
+                if !h.has_explicit_probe() {
+                    health_inherits_ready = true;
+                    ready.as_ref().map(|r| ResolvedHealthCheck {
+                        tcp: r.tcp.clone(),
+                        tcp_send: r.tcp_send.clone(),
+                        tcp_expect: r.tcp_expect.clone(),
+                        http: r.http.clone(),
+                        headers: r.headers.clone(),
+                        body_contains: r.body_contains.clone(),
+                        body_not_contains: r.body_not_contains.clone(),
+                        json: r.json.clone(),
+                        command: r.command.clone(),
+                        shell: r.shell.clone(),
+                        cwd: r.cwd.clone(),
+                        command_env: r.command_env.clone(),
+                        status: r.status,
+                        interval_ms,
+                        timeout_ms,
+                        failures: h.failures,
+                        action: h.action,
+                        startup_grace_ms,
+                    })
+                } else {
+                    if !h.interpolate && h.command.as_deref().unwrap_or("").contains("$${") {
+                        config_warnings.push(format!(
+                            "Service \"{svc_id}\" health check sets `interpolate: false` and contains `$${{` — use `${{...}}` directly (the `$${{` escape only applies when `interpolate: true`)."
+                        ));
+                    }
+                    let mut headers = BTreeMap::new();
+                    for (k, v) in &h.headers {
+                        headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                    }
+                    let mut body_contains = Vec::new();
+                    if let Some(sv) = &h.body_contains {
+                        for s in sv.to_vec() {
+                            body_contains.push(interpolate_string(&s, &tctx)?);
+                        }
+                    }
+                    let mut body_not_contains = Vec::new();
+                    if let Some(sv) = &h.body_not_contains {
+                        for s in sv.to_vec() {
+                            body_not_contains.push(interpolate_string(&s, &tctx)?);
+                        }
+                    }
+                    let mut json = BTreeMap::new();
+                    for (k, v) in &h.json {
+                        json.insert(k.clone(), interpolate_json_value(v, &tctx)?);
+                    }
+                    let tcp = match h.tcp.as_deref() {
+                        Some(s) => Some(interpolate_string(s, &tctx)?),
+                        None => None,
+                    };
+                    let tcp_send = match h.tcp_send.as_deref() {
+                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) => Some(s.to_string()),
+                        None => None,
+                    };
+                    let tcp_expect = match h.tcp_expect.as_deref() {
+                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) => Some(s.to_string()),
+                        None => None,
+                    };
+                    let http = match h.http.as_deref() {
+                        Some(s) => Some(interpolate_string(s, &tctx)?),
+                        None => None,
+                    };
+                    let command = match h.command.as_deref() {
+                        Some(s) if h.env_from.is_some() => Some(s.to_string()),
+                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) => Some(s.to_string()),
+                        None => None,
+                    };
+                    let health_cwd = h.dir.as_deref().map(|d| {
+                        if d == "." {
+                            service_base_root.to_string_lossy().to_string()
+                        } else {
+                            service_base_root.join(d).to_string_lossy().to_string()
+                        }
+                    });
+                    if let Some(ref env_from) = h.env_from {
+                        pending_health_env_from.push((
+                            resolved_services.len(),
+                            env_from.clone(),
+                            h.command.clone(),
+                            h.interpolate,
+                        ));
+                    }
+                    Some(ResolvedHealthCheck {
+                        tcp,
+                        tcp_send,
+                        tcp_expect,
+                        http,
+                        headers,
+                        body_contains,
+                        body_not_contains,
+                        json,
+                        command,
+                        shell: h.shell.clone(),
+                        cwd: health_cwd,
+                        command_env: None,
+                        status: h.status,
+                        interval_ms,
+                        timeout_ms,
+                        failures: h.failures,
+                        action: h.action,
+                        startup_grace_ms,
+                    })
+                }
+            }
+        };
+
         if let Some(r) = ready_cfg {
             if let Some(ref env_from) = r.env_from {
                 pending_ready_env_from.push((
@@ -1735,6 +1881,7 @@ pub fn resolve_deployment(
                     env_from.clone(),
                     r.command.clone(),
                     r.interpolate,
+                    health_inherits_ready,
                 ));
             }
         }
@@ -1858,6 +2005,7 @@ pub fn resolve_deployment(
             env_passthrough: merged_passthrough,
             inherit_env: base_svc.inherit_env,
             ready,
+            health,
             detect,
             links: svc_links,
             stop_signal: base_svc.stop_signal,
@@ -1869,8 +2017,10 @@ pub fn resolve_deployment(
         });
     }
 
-    // Post-pass: resolve `ready.envFrom` after all services' environments are available
-    for (svc_idx, env_from_id, raw_cmd_opt, should_interpolate) in pending_ready_env_from {
+    // Post-pass: resolve `ready.envFrom` (and inherited `health`) after all services' environments are available
+    for (svc_idx, env_from_id, raw_cmd_opt, should_interpolate, mirror_to_health) in
+        pending_ready_env_from
+    {
         let target_env = resolved_services
             .iter()
             .find(|s| s.id == env_from_id)
@@ -1909,8 +2059,59 @@ pub fn resolve_deployment(
             other => other,
         };
         if let Some(ref mut r) = resolved_services[svc_idx].ready {
-            r.command = rendered_cmd;
-            r.command_env = Some(merged_env);
+            r.command = rendered_cmd.clone();
+            r.command_env = Some(merged_env.clone());
+        }
+        if mirror_to_health {
+            if let Some(ref mut h) = resolved_services[svc_idx].health {
+                h.command = rendered_cmd;
+                h.command_env = Some(merged_env);
+            }
+        }
+    }
+
+    // Post-pass: resolve explicit `health.envFrom`
+    for (svc_idx, env_from_id, raw_cmd_opt, should_interpolate) in pending_health_env_from {
+        let target_env = resolved_services
+            .iter()
+            .find(|s| s.id == env_from_id)
+            .map(|s| s.env.clone());
+        let mut merged_env = resolved_services[svc_idx].env.clone();
+        if let Some(te) = target_env {
+            merged_env.extend(te);
+        }
+        let src_ep = service_endpoints.get(&env_from_id).or_else(|| {
+            service_endpoints.get(&resolved_services[svc_idx].id)
+        });
+        let rendered_cmd = match raw_cmd_opt {
+            Some(ref raw) if should_interpolate => {
+                let r_tctx = TemplateCtx {
+                    project: &config.project,
+                    worktree,
+                    worktree_db_slug: &wt_db_slug,
+                    worktree_slot: &wt_slot_str,
+                    env_name,
+                    env_color: &env_color,
+                    service_origin: src_ep.and_then(|e| e.origin.as_deref()),
+                    service_ws_origin: src_ep.and_then(|e| e.ws_origin.as_deref()),
+                    service_url: src_ep.and_then(|e| e.url.as_deref()),
+                    service_local_url: src_ep.and_then(|e| e.local_url.as_deref()),
+                    service_public_url: src_ep.and_then(|e| e.public_url.as_deref()),
+                    service_hostname: src_ep.and_then(|e| e.hostname.as_deref()),
+                    service_port: src_ep.and_then(|e| e.port.as_deref()),
+                    service_internal_url: src_ep.and_then(|e| e.internal_url.as_deref()),
+                    service_ports: src_ep.map(|e| &e.ports),
+                    service_endpoints: &service_endpoints,
+                    env_map: &merged_env,
+                    missing_required_vars: missing_vars_sink,
+                };
+                Some(interpolate_string(raw, &r_tctx)?)
+            }
+            other => other,
+        };
+        if let Some(ref mut h) = resolved_services[svc_idx].health {
+            h.command = rendered_cmd;
+            h.command_env = Some(merged_env);
         }
     }
 

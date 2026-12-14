@@ -246,7 +246,10 @@ pub fn evaluate_deployment_status(
         s.scope == ServiceScope::Worktree
             && matches!(
                 s.state,
-                ServiceState::Running | ServiceState::Starting | ServiceState::External
+                ServiceState::Running
+                    | ServiceState::Starting
+                    | ServiceState::External
+                    | ServiceState::Unhealthy
             )
     });
     let owns_active_shared = svc_statuses.iter().any(|s| {
@@ -349,13 +352,25 @@ fn evaluate_service_status(
                 svc.allocated_ports.clone()
             };
 
+            let state = if rp.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
+                ServiceState::Unhealthy
+            } else {
+                ServiceState::Running
+            };
+            let rp_pid = rp.pid;
+            let rp_health = rp.health;
+            let rp_consecutive_failures = rp.consecutive_failures;
+            let rp_last_healthy_at = rp.last_healthy_at.clone();
+            let rp_last_health_error = rp.last_health_error.clone();
+            let rp_restart_count = rp.restart_count;
+
             return ServiceRuntimeStatus {
                 id: svc.id.clone(),
                 scope: svc.scope,
                 layout: svc.layout,
-                state: ServiceState::Running,
+                state,
                 origin: ServiceOrigin::Runtree,
-                pid: rp.pid,
+                pid: rp_pid,
                 port,
                 allocated_ports: live_named_ports,
                 url: route_info
@@ -370,6 +385,11 @@ fn evaluate_service_status(
                 external_command: None,
                 shared_owners,
                 links: svc.links.clone(),
+                health: rp_health,
+                consecutive_failures: rp_consecutive_failures,
+                last_healthy_at: rp_last_healthy_at,
+                last_health_error: rp_last_health_error,
+                restart_count: rp_restart_count,
             };
         }
     }
@@ -395,10 +415,16 @@ fn evaluate_service_status(
             external_command: ext_cmd,
             shared_owners,
             links: svc.links.clone(),
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
         };
     }
 
     // Stopped
+    let stopped_restarts = runner_pane.map(|p| p.restart_count).unwrap_or(0);
     ServiceRuntimeStatus {
         id: svc.id.clone(),
         scope: svc.scope,
@@ -416,6 +442,11 @@ fn evaluate_service_status(
         external_command: None,
         shared_owners,
         links: svc.links.clone(),
+        health: None,
+        consecutive_failures: 0,
+        last_healthy_at: None,
+        last_health_error: None,
+        restart_count: stopped_restarts,
     }
 }
 

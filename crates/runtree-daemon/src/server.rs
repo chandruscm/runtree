@@ -621,6 +621,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                     }
                                 }
                                 RpcPushEvent::PaneStatus { pane_id, .. }
+                                | RpcPushEvent::PaneHealth { pane_id, .. }
                                 | RpcPushEvent::PaneRemoved { pane_id } => {
                                     include_lifecycle
                                         || filter_panes.is_empty()

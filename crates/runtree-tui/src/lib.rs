@@ -68,6 +68,11 @@ mod tests {
             size_pct: Some(60),
             route_port: Some(4100),
             allocated_ports: BTreeMap::new(),
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
         };
         let p_shell = PaneInfo {
             pane_id: "p2".into(),
@@ -118,6 +123,11 @@ mod tests {
                         external_command: None,
                         shared_owners: None,
                         links: vec![],
+                        health: None,
+                        consecutive_failures: 0,
+                        last_healthy_at: None,
+                        last_health_error: None,
+                        restart_count: 0,
                     }],
                     links: vec![],
                 }],

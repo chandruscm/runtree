@@ -132,6 +132,18 @@ fn default_ready_interval() -> String {
     "250ms".to_string()
 }
 
+fn default_health_interval() -> String {
+    "30s".to_string()
+}
+
+fn default_health_timeout() -> String {
+    "5s".to_string()
+}
+
+fn default_health_failures() -> u32 {
+    3
+}
+
 fn default_stop_timeout() -> String {
     "5s".to_string()
 }
@@ -474,6 +486,92 @@ pub struct ReadyCheckConfig {
     pub interval: String,
 }
 
+/// Action taken by the daemon when continuous `health:` checks reach `failures` consecutive failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthAction {
+    /// Mark service `unhealthy` in `status` & TUI without restarting its process (default).
+    #[default]
+    Warn,
+    /// Restart the managed runner process group automatically (respects `maxRestarts`; never restarts external services).
+    Restart,
+}
+
+/// Detailed continuous post-start health check configuration.
+/// When `tcp`, `http`, and `command` are all omitted, inherits the service's `ready:` probe automatically.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceHealthObject {
+    /// Optional TCP `host:port` health probe override (inherits `ready:` when all probe targets are omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    /// Optional payload sent after connecting to `tcp` (requires `tcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_send: Option<String>,
+    /// Optional expected substring in TCP response/banner (requires `tcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_expect: Option<String>,
+    /// Optional HTTP/HTTPS health probe URL template (e.g. `"{{ origin }}/health"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    /// Optional HTTP request headers sent on `http` health probes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional substring(s) that MUST appear in the HTTP response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_contains: Option<StringOrVec>,
+    /// Optional substring(s) that MUST NOT appear in the HTTP response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_not_contains: Option<StringOrVec>,
+    /// Optional JSON dot-path assertions on the HTTP response body.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json: BTreeMap<String, Value>,
+    /// Optional shell/interpreter command health probe (must exit 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Optional working directory relative to worktree/repo root for `command` health probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Optional service ID whose resolved environment variables `command` probes inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_from: Option<String>,
+    /// When `false`, passes `command`/`tcpSend`/`tcpExpect` verbatim without template expansion (default `true`).
+    #[serde(default = "default_true")]
+    pub interpolate: bool,
+    /// Expected HTTP status code for `http` health probes (default 200).
+    #[serde(default = "default_ready_status")]
+    pub status: u16,
+    /// Polling interval between continuous health checks (minimum `"1s"`, default `"30s"`).
+    #[serde(default = "default_health_interval")]
+    pub interval: String,
+    /// Per-probe timeout before counting a failure (minimum `"200ms"`, default `"5s"`).
+    #[serde(default = "default_health_timeout")]
+    pub timeout: String,
+    /// Consecutive failures required to transition from `degraded` to `unhealthy` and trigger `action` (default 3).
+    #[serde(default = "default_health_failures")]
+    pub failures: u32,
+    /// Action taken once `failures` consecutive health checks fail (`warn` default | `restart`).
+    #[serde(default)]
+    pub action: HealthAction,
+}
+
+impl ServiceHealthObject {
+    pub fn has_explicit_probe(&self) -> bool {
+        self.tcp.is_some() || self.http.is_some() || self.command.is_some()
+    }
+}
+
+/// Optional continuous post-start health check (`true` reuses `ready:` with defaults; `false` disables; or detailed object).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ServiceHealthConfig {
+    Enabled(bool),
+    Detailed(ServiceHealthObject),
+}
+
 /// Optional post-start smoke check run after all services become ready (`runtree start` and `runtree verify`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -598,6 +696,9 @@ pub struct ServiceConfig {
     /// Optional readiness probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<ReadyCheckConfig>,
+    /// Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthConfig>,
     /// Optional external process detection hints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect: Option<DetectRuleConfig>,
@@ -636,6 +737,8 @@ pub struct ServiceOverrideConfig {
     pub route: Option<ServiceRouteConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<ReadyCheckConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthConfig>,
     /// Override or clear service links for this environment: `{}` clears all inherited base links; `{ db: null }` removes a single inherited link; `{ db: "https://..." }` overrides or adds a link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<BTreeMap<String, Option<LinkTarget>>>,
@@ -1244,6 +1347,14 @@ impl RuntreeConfig {
             if let Some(ready) = &svc.ready {
                 validate_ready_check(ready, &self.services, &format!("services.{svc_id}.ready"))?;
             }
+            if let Some(health) = &svc.health {
+                validate_health_check(
+                    health,
+                    svc.ready.is_some(),
+                    &self.services,
+                    &format!("services.{svc_id}.health"),
+                )?;
+            }
             if let Some(route) = &svc.route {
                 validate_route_config(
                     route,
@@ -1505,6 +1616,20 @@ impl RuntreeConfig {
                         &format!("environments.{env_name}.serviceOverrides.{svc_id}.ready"),
                     )?;
                 }
+                if let Some(health) = &ov.health {
+                    let has_ready = ov.ready.is_some()
+                        || self
+                            .services
+                            .get(svc_id)
+                            .map(|s| s.ready.is_some())
+                            .unwrap_or(false);
+                    validate_health_check(
+                        health,
+                        has_ready,
+                        &self.services,
+                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.health"),
+                    )?;
+                }
                 if let Some(route) = &ov.route {
                     validate_route_config(
                         route,
@@ -1719,6 +1844,102 @@ fn validate_ready_check(
     parse_duration_ms(&ready.timeout)?;
     parse_duration_ms(&ready.interval)?;
     Ok(())
+}
+
+fn validate_health_check(
+    health: &ServiceHealthConfig,
+    has_ready: bool,
+    services: &BTreeMap<String, ServiceConfig>,
+    path: &str,
+) -> RuntreeResult<()> {
+    match health {
+        ServiceHealthConfig::Enabled(false) => Ok(()),
+        ServiceHealthConfig::Enabled(true) => {
+            if !has_ready {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "{path}: true requires a `ready:` probe on this service (or specify explicit http/tcp/command fields on `health:`)"
+                    ),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "Add a `ready:` check on this service, or configure `health: { http: \"...\" }` directly.",
+                ));
+            }
+            Ok(())
+        }
+        ServiceHealthConfig::Detailed(obj) => {
+            if !obj.has_explicit_probe() && !has_ready {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "{path} must specify at least one of \"tcp\", \"http\", or \"command\" (or the service must define a `ready:` probe to inherit)"
+                    ),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "Set `http`, `tcp`, or `command` on `health:`, or add a `ready:` probe on this service.",
+                ));
+            }
+            if (obj.tcp_send.is_some() || obj.tcp_expect.is_some()) && obj.tcp.is_none() {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.tcpSend / tcpExpect require \"tcp\" to be configured"),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            if let Some(ref env_from) = obj.env_from {
+                if !services.contains_key(env_from) {
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!("{path}.envFrom references unknown service \"{env_from}\""),
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+            }
+            if let Some(ref cmd) = obj.command {
+                if cmd.trim().is_empty() {
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!("{path}.command cannot be empty"),
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+            }
+            if !(100..=599).contains(&obj.status) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.status must be between 100 and 599"),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            let interval_ms = parse_duration_ms(&obj.interval)?;
+            if interval_ms < 1_000 {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.interval must be at least \"1s\" (got \"{}\")", obj.interval),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            let timeout_ms = parse_duration_ms(&obj.timeout)?;
+            if timeout_ms < 200 {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.timeout must be at least \"200ms\" (got \"{}\")", obj.timeout),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            if obj.failures == 0 {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.failures must be >= 1"),
+                    ExitCode::InvalidArgs,
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_verify_check(

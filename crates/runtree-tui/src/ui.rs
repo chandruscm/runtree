@@ -368,6 +368,11 @@ fn render_sidebar(
         for (i, svc) in dep.services.iter().enumerate() {
             let is_selected = i == view.selected_svc_idx;
             let (dot, dot_color) = match svc.state {
+                ServiceState::Running
+                    if svc.health == Some(runtree_protocol::ServiceHealthState::Degraded) =>
+                {
+                    ("▲", Color::Yellow)
+                }
                 ServiceState::Running => ("●", Color::Green),
                 ServiceState::Starting => ("◐", Color::Yellow),
                 ServiceState::External => ("◆", Color::Yellow),
@@ -440,6 +445,11 @@ fn render_right_workspace(
     if let Some(dep) = cur_dep {
         for (idx, svc) in dep.services.iter().enumerate() {
             let dot = match svc.state {
+                ServiceState::Running
+                    if svc.health == Some(runtree_protocol::ServiceHealthState::Degraded) =>
+                {
+                    "▲"
+                }
                 ServiceState::Running => "●",
                 ServiceState::External => "◆",
                 ServiceState::Unhealthy => "✖",

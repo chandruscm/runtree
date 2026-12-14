@@ -12,8 +12,8 @@ const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
-    ExitCode, ResolvedDeployment, ResolvedReadyCheck, ResolvedVerifyCheck, RpcPushEvent,
-    RuntreeError, RuntreeResult, scrub_text,
+    ExitCode, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck, ResolvedVerifyCheck,
+    RpcPushEvent, RuntreeError, RuntreeResult, scrub_text,
 };
 
 use crate::client::DaemonClient;
@@ -407,7 +407,15 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
     let mut sub_alive = true;
 
     loop {
-        let last_failure = match check_probe_once(ctx.ready, ctx.cwd, ctx.env, prepared_http.as_ref()).await {
+        let last_failure = match check_probe_once(
+            ctx.ready,
+            ctx.cwd,
+            ctx.env,
+            prepared_http.as_ref(),
+            Duration::from_secs(5),
+        )
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(reason) => reason,
         };
@@ -611,11 +619,48 @@ pub async fn check_tcp_ready_probe(
     Ok(())
 }
 
+/// Executes a single continuous post-start health check (`tcp`, `http`, and/or `command`),
+/// honoring `health.timeout_ms` across all probe types and returning a scrubbed error reason on failure.
+pub(crate) async fn run_health_probe_once(
+    health: &ResolvedHealthCheck,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+    route_hostname: Option<&str>,
+    proxy_port: Option<u16>,
+    proxy_https: bool,
+    routing_tld: &str,
+) -> Result<(), String> {
+    let timeout = Duration::from_millis(health.timeout_ms.max(200));
+    let ready_view = health.as_ready_probe();
+    let prepared_http = health.http.as_deref().map(|raw_url| {
+        build_container_safe_http_probe(
+            raw_url,
+            None,
+            proxy_port,
+            proxy_https,
+            route_hostname,
+            routing_tld,
+            timeout,
+        )
+    });
+    match tokio::time::timeout(
+        timeout + Duration::from_millis(500),
+        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(scrub_text(&reason)),
+        Err(_) => Err(format!("Health probe timed out after {}ms", health.timeout_ms)),
+    }
+}
+
 async fn check_probe_once(
     ready: &ResolvedReadyCheck,
     cwd: &str,
     env: &BTreeMap<String, String>,
     prepared_http: Option<&PreparedHttpProbe>,
+    command_timeout: Duration,
 ) -> Result<(), String> {
     let mut ran_any = false;
 
@@ -679,7 +724,7 @@ async fn check_probe_once(
             ready.shell.as_deref(),
             effective_cwd,
             effective_env,
-            Duration::from_secs(5),
+            command_timeout,
         )
         .await?;
     }

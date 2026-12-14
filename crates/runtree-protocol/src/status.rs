@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::{RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal};
+use crate::config::{HealthAction, RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal};
 
 fn default_true() -> bool {
     true
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +93,24 @@ impl ServiceState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum ServiceHealthState {
+    Healthy,
+    Degraded,
+    Unhealthy,
+}
+
+impl ServiceHealthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ServiceOrigin {
     Runtree,
     External,
@@ -129,6 +151,16 @@ pub struct PaneInfo {
     pub route_port: Option<u16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocated_ports: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthState>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_healthy_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_health_error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +280,67 @@ pub struct ResolvedReadyCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResolvedHealthCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_send: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_expect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_not_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_env: Option<BTreeMap<String, String>>,
+    pub status: u16,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub failures: u32,
+    #[serde(default)]
+    pub action: HealthAction,
+    /// Optional startup grace period (typically inherited from `ready.timeout_ms`) during which
+    /// initial boot probe failures do not mark the service degraded before its first healthy check.
+    #[serde(default)]
+    pub startup_grace_ms: u64,
+}
+
+impl ResolvedHealthCheck {
+    pub fn as_ready_probe(&self) -> ResolvedReadyCheck {
+        ResolvedReadyCheck {
+            tcp: self.tcp.clone(),
+            tcp_send: self.tcp_send.clone(),
+            tcp_expect: self.tcp_expect.clone(),
+            http: self.http.clone(),
+            headers: self.headers.clone(),
+            body_contains: self.body_contains.clone(),
+            body_not_contains: self.body_not_contains.clone(),
+            json: self.json.clone(),
+            command: self.command.clone(),
+            shell: self.shell.clone(),
+            cwd: self.cwd.clone(),
+            command_env: self.command_env.clone(),
+            status: self.status,
+            timeout_ms: self.timeout_ms,
+            interval_ms: self.interval_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResolvedVerifyCheck {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +407,8 @@ pub struct ResolvedService {
     #[serde(default)]
     pub inherit_env: bool,
     pub ready: Option<ResolvedReadyCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ResolvedHealthCheck>,
     pub detect: Option<ResolvedDetectRule>,
     pub links: Vec<ResolvedLink>,
     pub stop_signal: StopSignal,
@@ -427,6 +522,16 @@ pub struct ServiceRuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_owners: Option<Vec<String>>,
     pub links: Vec<ResolvedLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthState>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_healthy_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_health_error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

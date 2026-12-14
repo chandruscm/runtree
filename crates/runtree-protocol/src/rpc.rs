@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::config::{RestartPolicy, RouteMode, ServiceScope, StopSignal};
 use crate::exit_code::RuntreeError;
-use crate::status::{DaemonInfo, PaneInfo, PaneKind, RouteInfo};
+use crate::status::{
+    DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -76,6 +78,8 @@ pub struct StartServiceRequest {
     pub restart: RestartPolicy,
     #[serde(default)]
     pub max_restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ResolvedHealthCheck>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -250,6 +254,19 @@ pub enum RpcPushEvent {
         running: bool,
         pid: Option<u32>,
         exit_code: Option<i32>,
+    },
+    PaneHealth {
+        pane_id: String,
+        deployment_id: String,
+        service_id: String,
+        health: ServiceHealthState,
+        consecutive_failures: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_healthy_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_health_error: Option<String>,
+        #[serde(default)]
+        restart_count: u32,
     },
     PaneAdded(Box<PaneInfo>),
     PaneRemoved {
