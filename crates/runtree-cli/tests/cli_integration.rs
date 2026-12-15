@@ -2117,27 +2117,19 @@ environments:
         String::from_utf8_lossy(&start_runner.stdout),
         String::from_utf8_lossy(&start_runner.stderr)
     );
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let runner_logs = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "logs",
-            "runner",
-            "--json",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(runner_logs.status.success());
-    let runner_logs_json: Value = serde_json::from_slice(&runner_logs.stdout).unwrap();
-    assert!(
-        runner_logs_json["content"]
-            .as_str()
-            .unwrap()
-            .contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli"),
-        "expected caller PATH + env passthrough across persistent daemon, got: {runner_logs_json}"
-    );
+    // The PTY reader can publish the first line after `start` returns.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let logs = cli_json(&repo, &state_dir, &["logs", "runner"], 0);
+        if logs["content"].as_str().unwrap().contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected caller PATH + env passthrough across persistent daemon, got: {logs}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     // 3. Start `crasher` (restart: on-failure, maxRestarts: 5) -> must fail fast (< 4s) with exit 7 + doctor hint!
     let t0 = std::time::Instant::now();
