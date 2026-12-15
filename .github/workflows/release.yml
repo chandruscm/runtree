@@ -9,6 +9,10 @@ on:
       version:
         description: "Release version without leading v (e.g. 0.1.0-alpha.1)"
         required: true
+      npm_tag:
+        description: "Optional npm dist-tag override (e.g. latest, alpha, next)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -79,6 +83,8 @@ jobs:
     name: Publish GitHub Release & Homebrew Formula
     needs: build
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.formula.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -156,3 +162,131 @@ jobs:
             git commit -m "runtree ${RELEASE_VERSION}"
             git push origin HEAD:main
           fi
+
+  publish-npm:
+    name: Publish npm Packages
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check npm publish configuration
+        id: gate
+        shell: bash
+        env:
+          NPM_PUBLISH_ENABLED: ${{ vars.NPM_PUBLISH_ENABLED }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=token" >> "$GITHUB_OUTPUT"
+            echo "npm publish enabled (auth: NPM_TOKEN secret)"
+          elif [ "${NPM_PUBLISH_ENABLED}" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "npm publish enabled (auth: GitHub Actions OIDC Trusted Publishing)"
+          else
+            echo "::notice::Skipping npm publish. To enable OIDC Trusted Publishing, configure npmjs.com Trusted Publishers for release.yml and set repository variable NPM_PUBLISH_ENABLED=true (or configure NPM_TOKEN secret)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+
+      - uses: actions/download-artifact@v4
+        if: steps.gate.outputs.enabled == 'true'
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Set up Node.js
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          # Intentionally omit registry-url: setup-node writes a blank NODE_AUTH_TOKEN
+          # .npmrc line when registry-url is set, which breaks OIDC Trusted Publishing.
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        if: steps.gate.outputs.enabled == 'true' && steps.gate.outputs.auth_mode == 'oidc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPM_VER="$(npm --version)"
+          echo "Bundled npm version: ${NPM_VER}"
+          if ! node -e 'const [a,b,c] = process.argv[1].split(".").map(Number); process.exit((a > 11 || (a === 11 && b > 5) || (a === 11 && b === 5 && c >= 1)) ? 0 : 1);' "${NPM_VER}"; then
+            npm install -g npm@latest
+            echo "Upgraded npm version: $(npm --version)"
+          fi
+
+      - name: Stage npm packages
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/stage-npm.mjs --version "${RELEASE_VERSION}" --dist-dir dist-all --out-dir dist-npm
+
+      - name: Resolve npm dist-tag
+        id: tag
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
+          INPUT_NPM_TAG: ${{ inputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_NPM_TAG}" ]; then
+            DIST_TAG="${INPUT_NPM_TAG}"
+          elif [[ "${RELEASE_VERSION}" != *-* ]]; then
+            DIST_TAG="latest"
+          else
+            CURRENT_LATEST="$(npm view @runtree/cli dist-tags.latest 2>/dev/null || true)"
+            if [ -z "${CURRENT_LATEST}" ] || [[ "${CURRENT_LATEST}" == *-* ]]; then
+              DIST_TAG="latest"
+            else
+              PRERELEASE="${RELEASE_VERSION#*-}"
+              CHANNEL="${PRERELEASE%%.*}"
+              if [[ "${CHANNEL}" =~ ^[A-Za-z][A-Za-z0-9-]*$ ]]; then
+                DIST_TAG="${CHANNEL}"
+              else
+                DIST_TAG="next"
+              fi
+            fi
+          fi
+          echo "Resolved npm dist-tag: ${DIST_TAG} (version ${RELEASE_VERSION})"
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish packages to npm
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.publish.outputs.version }}
+          DIST_TAG: ${{ steps.tag.outputs.dist_tag }}
+          AUTH_MODE: ${{ steps.gate.outputs.auth_mode }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          PUBLISH_FLAGS=(--access public --tag "${DIST_TAG}" --provenance)
+          if [ "${AUTH_MODE}" = "token" ]; then
+            NPMRC_TMP="$(mktemp)"
+            trap 'rm -f "${NPMRC_TMP}"' EXIT
+            chmod 600 "${NPMRC_TMP}"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${NPMRC_TMP}"
+            export NPM_CONFIG_USERCONFIG="${NPMRC_TMP}"
+          fi
+
+          while IFS= read -r rel_dir; do
+            [ -n "${rel_dir}" ] || continue
+            PKG_DIR="./dist-npm/${rel_dir}"
+            PKG_NAME="$(node -p "require('${PKG_DIR}/package.json').name")"
+            if npm view "${PKG_NAME}@${RELEASE_VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${PKG_NAME}@${RELEASE_VERSION} (already published)"
+              continue
+            fi
+            echo "Publishing ${PKG_NAME}@${RELEASE_VERSION} (tag: ${DIST_TAG}, auth: ${AUTH_MODE})..."
+            npm publish "${PKG_DIR}" "${PUBLISH_FLAGS[@]}"
+          done < dist-npm/publish-order.txt

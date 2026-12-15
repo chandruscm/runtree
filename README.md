@@ -2,9 +2,6 @@
 
 Worktree-aware local dev-stack orchestrator for humans and AI coding agents — shipped as a single zero-dependency binary.
 
-> [!WARNING]
-> **Experimental (Alpha):** `runtree` is currently in early alpha (`0.1.0-alpha.*`). Expect rough edges, bugs, and breaking changes to `runtree.yaml` and CLI flags as it evolves. Feedback and bug reports are very welcome.
-
 ## Why `runtree`?
 
 Running multiple git worktrees in parallel (especially alongside AI coding agents) usually breaks local dev setups: hardcoded ports collide, gitignored `.env` files are missing in new worktrees, and agents get stuck managing background dev servers or reading noisy terminal output.
@@ -35,6 +32,13 @@ With `runtree`, you define your stack **once** in `runtree.yaml`, and every work
 ### Homebrew (macOS & Linux)
 ```bash
 brew install chandruscm/tap/runtree
+```
+
+### npm / npx (macOS & Linux)
+```bash
+npm install -g @runtree/cli
+# or try without installing globally:
+npx @runtree/cli init
 ```
 
 ### From Source (Rust 1.88+)

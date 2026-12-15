@@ -1,6 +1,8 @@
 /target
 /dist-release
 /dist-all
+/dist-npm
+/dist-npm-stubs
 **/*.rs.bk
 .DS_Store
 runtree.local.yaml
