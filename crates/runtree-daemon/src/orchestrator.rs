@@ -1781,25 +1781,23 @@ pub async fn stop_all_deployments(
     Ok(results)
 }
 
-fn collect_caller_env(
+pub fn collect_caller_env(
     svc: &ResolvedService,
     cli_passthrough: &[String],
 ) -> (Option<String>, BTreeMap<String, String>) {
-    let caller_path = std::env::var("PATH").ok();
+    let caller_path = Some(std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
     let mut caller_env = BTreeMap::new();
-
-    if svc.inherit_env {
-        for (k, v) in std::env::vars() {
-            if k == "PORT" || k == "HOST" || k.starts_with("RUNTREE_") {
-                continue;
-            }
+    // Take even the OS defaults from this invocation, never the first
+    // invocation that happened to launch the persistent daemon.
+    for (k, v) in std::env::vars() {
+        let baseline = matches!(k.as_str(), "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG"
+            | "TMPDIR" | "TMP" | "TEMP" | "TZ" | "XDG_RUNTIME_DIR" | "XDG_CONFIG_HOME"
+            | "XDG_CACHE_HOME" | "XDG_DATA_HOME") || k.starts_with("LC_");
+        let inherited = svc.inherit_env && k != "PORT" && k != "HOST" && !k.starts_with("RUNTREE_");
+        if (baseline || inherited || svc.env_passthrough.contains(&k) || cli_passthrough.contains(&k))
+            && !runtree_core::resolver::matches_env_exclude(&k, &svc.env_exclude)
+        {
             caller_env.insert(k, v);
-        }
-    } else {
-        for key in svc.env_passthrough.iter().chain(cli_passthrough.iter()) {
-            if let Ok(val) = std::env::var(key) {
-                caller_env.insert(key.clone(), val);
-            }
         }
     }
 

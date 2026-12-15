@@ -125,6 +125,41 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn persistent_daemon_does_not_supply_an_earlier_callers_environment() {
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.path().join("runtree.yaml"), r#"
+version: 1
+project: isolation
+envCommand: 'echo "OBSERVED=${CALLER_MARKER:-absent}"'
+services:
+  bootstrap: { command: "sleep 30" }
+  worker:
+    command: 'test -z "$CALLER_MARKER" && test "$OBSERVED" = absent && touch ok && sleep 30'
+    ready: { command: "test -f ok", timeout: 3s }
+environments: { local: { services: [bootstrap, worker] } }
+"#).unwrap();
+    for (value, args) in [
+        (Some("first"), vec!["start", "bootstrap"]),
+        (Some("next"), vec!["env", "worker", "--reveal"]),
+        (None, vec!["env", "worker", "--reveal", "--refresh-env"]),
+        (None, vec!["start", "worker"]),
+    ] {
+        let mut cmd = Command::new(runtree_bin());
+        cmd.current_dir(repo.path()).arg("--state-dir").arg(&state).arg("--json")
+            .args(&args).env_remove("CALLER_MARKER");
+        if let Some(v) = value { cmd.env("CALLER_MARKER", v); }
+        let out = cmd.output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{result}");
+        if args[0] == "env" {
+            assert_eq!(result["variables"]["OBSERVED"], value.unwrap_or("absent"));
+        }
+    }
+}
+
+#[test]
 fn independent_checkouts_cannot_replace_panes_routes_or_a_live_proxy() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

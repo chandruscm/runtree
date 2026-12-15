@@ -105,6 +105,8 @@ fn spawn_child_pty(
         }
     };
 
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -644,7 +646,7 @@ impl PtyManager {
         }
 
         // Launch continuous post-start health monitor task for runner pane if configured
-        if let (Some(health_chk), false) = (req.health.clone(), runner_pane_id.is_empty()) {
+        if let (Some(mut health_chk), false) = (req.health.clone(), runner_pane_id.is_empty()) {
             let pane_arc_opt = {
                 let map = self.panes.lock().expect("panes map lock");
                 map.get(&runner_pane_id).cloned()
@@ -656,6 +658,13 @@ impl PtyManager {
                 let mut health_env = req.caller_env.clone();
                 if let Some(ref p) = req.caller_path {
                     health_env.entry("PATH".into()).or_insert_with(|| p.clone());
+                }
+                if let Some(source) = health_chk.command_env.as_mut() {
+                    for key in ["PATH", "HOME", "USER", "SHELL", "LANG", "TMPDIR"] {
+                        if let Some(value) = health_env.get(key) {
+                            source.entry(key.into()).or_insert_with(|| value.clone());
+                        }
+                    }
                 }
                 health_env.extend(svc_env.clone());
                 let route_hostname = req.route.as_ref().map(|r| r.hostname.clone());

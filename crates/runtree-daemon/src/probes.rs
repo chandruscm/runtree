@@ -415,6 +415,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             ctx.env,
             prepared_http.as_ref(),
             Duration::from_secs(5),
+            false,
         )
         .await
         {
@@ -644,7 +645,7 @@ pub(crate) async fn run_health_probe_once(
     });
     match tokio::time::timeout(
         timeout + Duration::from_millis(500),
-        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout),
+        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout, true),
     )
     .await
     {
@@ -660,6 +661,7 @@ async fn check_probe_once(
     env: &BTreeMap<String, String>,
     prepared_http: Option<&PreparedHttpProbe>,
     command_timeout: Duration,
+    in_daemon: bool,
 ) -> Result<(), String> {
     let mut ran_any = false;
 
@@ -724,6 +726,7 @@ async fn check_probe_once(
             effective_cwd,
             effective_env,
             command_timeout,
+            in_daemon,
         )
         .await?;
     }
@@ -960,8 +963,12 @@ async fn run_probe_command(
     cwd: &str,
     env: &BTreeMap<String, String>,
     timeout: Duration,
+    in_daemon: bool,
 ) -> Result<(), String> {
     let mut cmd = build_interpreter_command(shell, cmd_str);
+    if in_daemon {
+        cmd.env_clear();
+    }
     cmd.current_dir(cwd).envs(env);
     match run_command_with_timeout(cmd, timeout).await {
         Ok(out) if out.status.success() => Ok(()),
@@ -1001,7 +1008,7 @@ pub async fn eval_env_command_direct(
     hint: Option<&str>,
 ) -> RuntreeResult<BTreeMap<String, String>> {
     let mut cmd = build_interpreter_command(shell, command);
-    cmd.current_dir(cwd);
+    cmd.env_clear().current_dir(cwd);
     for (k, v) in caller_env {
         cmd.env(k, v);
     }
@@ -1197,7 +1204,7 @@ async fn run_single_verify_check(
 
     if let Some(ref cmd_str) = chk.command {
         if let Err(err_msg) =
-            run_probe_command(cmd_str, chk.shell.as_deref(), &chk.cwd, &chk.env, timeout).await
+            run_probe_command(cmd_str, chk.shell.as_deref(), &chk.cwd, &chk.env, timeout, false).await
         {
             return VerifyCheckResult {
                 id: chk.id.clone(),

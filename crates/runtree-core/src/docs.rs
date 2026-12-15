@@ -84,7 +84,7 @@ const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`
   - Paths in `proxy.caCert`, `routing.cert`, and `routing.key` automatically expand leading `~/`.
 - **Invoking Shell Environment & State Directory:**
   - Runner panes execute directly (not through login shell rc files) and automatically receive the **invoking client's `PATH`** (even across a long-lived background daemon) unless overridden in `.env` or `env: { PATH: "/custom/bin:${PATH}" }`.
-  - Forward additional host env vars with top-level/service `envPassthrough: [AWS_PROFILE, VOLTA_HOME]`, CLI `--env-passthrough VAR`, or `inheritEnv: true` on a service.
+  - Managed processes get the invoking client's PATH, basic OS user, locale and temporary-directory settings, and resolved service variables. Forward additional host env vars with top-level/service `envPassthrough: [AWS_PROFILE, VOLTA_HOME]`, CLI `--env-passthrough VAR`, or `inheritEnv: true` on a service. `envExclude` also filters inherited caller variables. The shell that launched the daemon supplies no implicit service secrets.
   - Override `~/.runtree` in sandboxes or CI with `--state-dir /tmp/runtree` or `RUNTREE_HOME=/tmp/runtree`."#;
 
 const READY_SECTION: &str = r#"## Readiness Probes (`ready`)

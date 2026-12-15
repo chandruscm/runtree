@@ -408,6 +408,8 @@ pub struct ResolvedService {
     pub explicit_env_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_passthrough: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_exclude: Vec<String>,
     #[serde(default)]
     pub inherit_env: bool,
     pub ready: Option<ResolvedReadyCheck>,

@@ -45,7 +45,7 @@ use runtree_core::worktrees::{
 };
 use runtree_daemon::client::DaemonClient;
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, execute_task, restart_service_or_deployment, start_deployment,
+    StartOptions, StopOptions, collect_caller_env, execute_task, restart_service_or_deployment, start_deployment,
     stop_all_deployments, stop_deployment,
 };
 use runtree_protocol::{
@@ -1026,6 +1026,7 @@ async fn trigger_toolbar_action(
                                 ServiceScope::Worktree => resolved.deployment_id.clone(),
                             };
                             let split_num = svc_st.panes.len() + 1;
+                            let (caller_path, caller_env) = collect_caller_env(svc_res, &[]);
                             let req = CreateSplitRequest {
                                 deployment_id: eff_dep_id,
                                 repo_root: ctx.repo_root.clone(),
@@ -1038,8 +1039,8 @@ async fn trigger_toolbar_action(
                                 cwd: svc_res.cwd.clone(),
                                 command: None,
                                 env: svc_res.env.clone(),
-                                caller_path: std::env::var("PATH").ok(),
-                                caller_env: std::collections::BTreeMap::new(),
+                                caller_path,
+                                caller_env,
                                 cols: 80,
                                 rows: 24,
                             };

@@ -2157,6 +2157,7 @@ pub fn resolve_deployment_with_preview(
             env: svc_env,
             explicit_env_keys: svc_explicit_keys,
             env_passthrough: merged_passthrough,
+            env_exclude: base_svc.env_exclude.clone(),
             inherit_env: base_svc.inherit_env,
             ready,
             health,

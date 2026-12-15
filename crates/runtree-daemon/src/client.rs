@@ -501,6 +501,13 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
     })?;
 
     let mut cmd = Command::new(exe);
+    cmd.env_clear();
+    for key in ["HOME", "PATH", "SHELL", "TMPDIR", "LANG", "RUNTREE_HOME",
+        "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "RUNTREE_DAEMON_WATCHDOG_MS", "RUNTREE_DAEMON_RECONCILE_MS"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd.arg("__daemon")
         .env("RUNTREE_DAEMON_SOCKET", sock_path)
         .stdin(Stdio::null())
