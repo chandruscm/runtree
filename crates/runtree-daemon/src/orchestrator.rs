@@ -3,11 +3,12 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::process::Command;
 
-use runtree_core::detector::build_repo_status_snapshot;
+use runtree_core::detector::{RuntimeSnapshot, build_repo_status_snapshot};
 use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
     ENV_CMD_SCOPE_ROOT, ResolveOptions, contains_unallocated_port, env_cmd_scope_env,
-    env_cmd_scope_override, env_cmd_scope_service, resolve_deployment, resolve_task,
+    env_cmd_scope_override, env_cmd_scope_service, extract_live_allocated_ports, make_deployment_id,
+    resolve_deployment, resolve_task,
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
@@ -352,7 +353,7 @@ fn validate_requested_services(
 }
 
 /// Expands `requested` transitively across `depends_on` within `resolved.services`.
-fn expand_services_with_deps(
+pub fn expand_services_with_deps(
     resolved: &ResolvedDeployment,
     requested: &[String],
 ) -> RuntreeResult<BTreeSet<String>> {
@@ -736,7 +737,7 @@ async fn prepare_allocated_ports(
 pub async fn start_deployment(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &Path,
+    _config_path: &Path,
     worktree: &WorktreeInfo,
     env_name: &str,
     opts: &StartOptions,
@@ -753,10 +754,24 @@ pub async fn start_deployment(
         },
     )?;
 
+    start_prepared(ctx, config, &initial, opts, None).await
+}
+
+/// A full restart preflights its inputs before stopping anything. Carry those
+/// inputs through port allocation without evaluating envCommand a second time.
+async fn start_prepared(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    initial: &ResolvedDeployment,
+    opts: &StartOptions,
+    preflight: Option<ResolveOptions>,
+) -> RuntreeResult<StartDeploymentResult> {
+    let worktree = &initial.worktree;
+    let env_name = initial.env_name.as_str();
     let selected_ids: Option<BTreeSet<String>> = if opts.services.is_empty() {
         None
     } else {
-        Some(expand_services_with_deps(&initial, &opts.services)?)
+        Some(expand_services_with_deps(initial, &opts.services)?)
     };
 
     let mut client = DaemonClient::connect_or_spawn().await?;
@@ -771,7 +786,6 @@ pub async fn start_deployment(
     )
     .await?;
 
-    let info = client.ping().await?;
     let panes = client.list_panes().await?;
     let routes = client.list_routes().await?;
 
@@ -779,7 +793,7 @@ pub async fn start_deployment(
         &mut client,
         &routes,
         &panes,
-        &initial,
+        initial,
         &ctx.repo_root,
         &worktree.slug,
         env_name,
@@ -787,32 +801,31 @@ pub async fn start_deployment(
     )
     .await?;
 
-    let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
-        config,
-        &ctx.repo_root,
-        worktree,
-        env_name,
-        opts.refresh_env,
-        false,
-        Some(&mut client),
-    )
-    .await?;
+    let mut inputs = match preflight {
+        Some(inputs) => inputs,
+        None => {
+            let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+                config,
+                &ctx.repo_root,
+                worktree,
+                env_name,
+                opts.refresh_env,
+                false,
+                Some(&mut client),
+            )
+            .await?;
+            ResolveOptions {
+                env_command_values,
+                missing_env_commands,
+                ..Default::default()
+            }
+        }
+    };
+    inputs.proxy_override = opts.proxy_override;
+    inputs.allocated_ports = allocated_ports;
+    inputs.allocated_named_ports = allocated_named_ports;
 
-    let resolved = resolve_deployment(
-        config,
-        worktree,
-        env_name,
-        &ctx.repo_root,
-        &ResolveOptions {
-            proxy_override: opts.proxy_override,
-            allocated_ports,
-            allocated_named_ports,
-            worktree_slot: None,
-            allow_missing_required_env: false,
-            env_command_values,
-            missing_env_commands,
-        },
-    )?;
+    let resolved = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
 
     let target_services: Vec<&ResolvedService> = resolved
         .services
@@ -846,13 +859,8 @@ pub async fn start_deployment(
             .await?;
     }
 
-    let snapshot = build_repo_status_snapshot(ctx, config, config_path, Some(&info), &panes, &routes)?;
-
-    let existing_dep = snapshot
-        .worktrees
-        .iter()
-        .find(|wg| wg.worktree.slug == worktree.slug)
-        .and_then(|wg| wg.deployments.iter().find(|d| d.env_name == env_name));
+    let existing_dep =
+        RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes).evaluate(&resolved);
 
     let owner_tag = format!("{}@{}", worktree.slug, env_name);
     let mut actions = Vec::new();
@@ -875,22 +883,18 @@ pub async fn start_deployment(
 
         // Refresh shared pane state after acquiring shared lock so concurrent worktrees reuse cleanly
         let fresh_shared_snap = if held_shared_lock {
-            let p2 = client.list_panes().await.unwrap_or_default();
-            let r2 = client.list_routes().await.unwrap_or_default();
-            build_repo_status_snapshot(ctx, config, config_path, Some(&info), &p2, &r2).ok()
+            let p2 = client.list_panes().await?;
+            let r2 = client.list_routes().await?;
+            Some(RuntimeSnapshot::capture(config, &ctx.repo_root, &p2, &r2).evaluate(&resolved))
         } else {
             None
         };
         let existing_svc = fresh_shared_snap
             .as_ref()
-            .and_then(|snap| {
-                snap.worktrees
-                    .iter()
-                    .find(|wg| wg.worktree.slug == worktree.slug)
-                    .and_then(|wg| wg.deployments.iter().find(|d| d.env_name == env_name))
-            })
-            .or(existing_dep)
-            .and_then(|d| d.services.iter().find(|s| s.id == svc.id));
+            .unwrap_or(&existing_dep)
+            .services
+            .iter()
+            .find(|s| s.id == svc.id);
 
         // Reuse running/external shared services (and already-running worktree services) unless --no-reuse
         if !opts.no_reuse {
@@ -1341,6 +1345,16 @@ pub async fn restart_service_or_deployment_with_refresh(
         });
     }
 
+    let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+        config, &ctx.repo_root, worktree, env_name, refresh_env, false, Some(&mut client),
+    )
+    .await?;
+    let inputs = ResolveOptions {
+        env_command_values,
+        missing_env_commands,
+        ..Default::default()
+    };
+    let validated = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
     let _ = stop_deployment(
         ctx,
         config,
@@ -1356,12 +1370,10 @@ pub async fn restart_service_or_deployment_with_refresh(
     )
     .await?;
 
-    start_deployment(
+    start_prepared(
         ctx,
         config,
-        config_path,
-        worktree,
-        env_name,
+        &validated,
         &StartOptions {
             wait_ready,
             run_tasks: true,
@@ -1373,6 +1385,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             show_progress: false,
             refresh_env,
         },
+        Some(inputs),
     )
     .await
 }
@@ -1382,11 +1395,26 @@ pub async fn restart_service_or_deployment_with_refresh(
 pub async fn stop_deployment(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &Path,
+    _config_path: &Path,
     worktree: &WorktreeInfo,
     env_name: &str,
     opts: &StopOptions,
 ) -> RuntreeResult<StopDeploymentResult> {
+    let mut client = DaemonClient::try_connect().await?;
+    // Fail fast if a start is in flight, unless --force bypasses the deployment lock.
+    let held_dep_lock = !opts.force;
+    let (panes, routes) = if let Some(c) = client.as_mut() {
+        if held_dep_lock {
+            let id = make_deployment_id(&config.project, &worktree.slug, env_name);
+            c.acquire_op_lock(&id, "stop", 0).await?;
+        }
+        (c.list_panes().await?, c.list_routes().await?)
+    } else {
+        (vec![], vec![])
+    };
+    let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
+        config, &ctx.repo_root, &worktree.slug, env_name, &panes, &routes,
+    );
     let resolved = resolve_deployment(
         config,
         worktree,
@@ -1394,11 +1422,13 @@ pub async fn stop_deployment(
         &ctx.repo_root,
         &ResolveOptions {
             allow_missing_required_env: true,
+            allocated_ports,
+            allocated_named_ports,
             ..Default::default()
         },
     )?;
 
-    let Some(mut client) = DaemonClient::try_connect().await? else {
+    let Some(mut client) = client else {
         return Ok(StopDeploymentResult {
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),
@@ -1408,27 +1438,8 @@ pub async fn stop_deployment(
         });
     };
 
-    // Asymmetric hybrid lock: `stop` fails fast (`wait_ms: 0`) if a `start` is in flight,
-    // unless `--force` is passed to bypass the lock and tear down a stuck deployment immediately.
-    let mut held_dep_lock = false;
-    if !opts.force {
-        client
-            .acquire_op_lock(&resolved.deployment_id, "stop", 0)
-            .await?;
-        held_dep_lock = true;
-    }
-
-    let info = client.ping().await.ok();
-    let panes = client.list_panes().await.unwrap_or_default();
-    let routes = client.list_routes().await.unwrap_or_default();
-    let snapshot =
-        build_repo_status_snapshot(ctx, config, config_path, info.as_ref(), &panes, &routes)?;
-
-    let existing_dep = snapshot
-        .worktrees
-        .iter()
-        .find(|wg| wg.worktree.slug == worktree.slug)
-        .and_then(|wg| wg.deployments.iter().find(|d| d.env_name == env_name));
+    let existing_dep =
+        RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes).evaluate(&resolved);
 
     if !opts.services.is_empty() {
         validate_requested_services(&resolved, &opts.services)?;
@@ -1459,8 +1470,7 @@ pub async fn stop_deployment(
     for wave in waves {
         let wave_has_managed_shared = wave.iter().any(|svc| {
             svc.scope == ServiceScope::Shared
-                && !existing_dep
-                    .and_then(|d| d.services.iter().find(|s| s.id == svc.id))
+                && !existing_dep.services.iter().find(|s| s.id == svc.id)
                     .map(|ex| ex.origin == ServiceOrigin::External)
                     .unwrap_or(false)
         });
@@ -1481,8 +1491,7 @@ pub async fn stop_deployment(
         )> = Vec::new();
 
         for svc in wave {
-            let existing_svc =
-                existing_dep.and_then(|d| d.services.iter().find(|s| s.id == svc.id));
+            let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
             if let Some(ex) = existing_svc {
                 if ex.origin == ServiceOrigin::External {
                     actions.push(ServiceActionResult {

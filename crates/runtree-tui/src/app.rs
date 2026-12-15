@@ -58,6 +58,7 @@ use crate::ui::{ActiveModal, FocusArea, HitRegions, ToolbarAction, UiStateView, 
 
 pub struct TuiLaunchOptions {
     pub initial_worktree_slug: Option<String>,
+    pub initial_env_name: Option<String>,
     pub initial_service_id: Option<String>,
 }
 
@@ -176,7 +177,13 @@ pub async fn run_tui(
                 .position(|w| w.worktree.slug == slug)
         })
         .unwrap_or(0);
-    let mut selected_dep_idx: usize = 0;
+    let mut selected_dep_idx = launch_opts
+        .initial_env_name
+        .as_deref()
+        .and_then(|env| {
+            snapshot.worktrees.get(selected_wt_pos)?.deployments.iter().position(|d| d.env_name == env)
+        })
+        .unwrap_or(0);
     let mut selected_svc_idx: usize = launch_opts
         .initial_service_id
         .as_deref()
@@ -184,7 +191,7 @@ pub async fn run_tui(
             snapshot
                 .worktrees
                 .get(selected_wt_pos)
-                .and_then(|w| w.deployments.first())
+                .and_then(|w| w.deployments.get(selected_dep_idx))
                 .and_then(|d| d.services.iter().position(|s| s.id == svc_id))
         })
         .unwrap_or(0);

@@ -570,6 +570,10 @@ pub struct DeploymentStatus {
     pub total_count: usize,
     pub services: Vec<ServiceRuntimeStatus>,
     pub links: Vec<ResolvedLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required_env_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required_env_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

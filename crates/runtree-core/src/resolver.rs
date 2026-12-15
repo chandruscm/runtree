@@ -113,7 +113,7 @@ pub struct ResolveOptions {
     pub allocated_named_ports: BTreeMap<(String, String), u16>,
     /// Optional explicit numeric worktree slot override (defaults to persisted slot per repo).
     pub worktree_slot: Option<u32>,
-    /// When `true` (used by `start --dry-run --allow-missing-env`), tolerate missing `required: true`
+    /// During observation, teardown or `start --dry-run --allow-missing-env`, tolerate missing `required: true`
     /// envFiles and unset `${VAR:?}` variables, recording them on `ResolvedDeployment` instead of failing.
     pub allow_missing_required_env: bool,
     /// Pre-evaluated `envCommand:` outputs keyed by scope (`"root"`, `"env:<name>"`, `"service:<id>"`, `"override:<env>:<id>"`).

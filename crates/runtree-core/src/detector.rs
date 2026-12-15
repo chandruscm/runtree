@@ -25,6 +25,80 @@ pub struct StatusSnapshotFilter {
     pub active_only: bool,
 }
 
+/// Runtime signals shared by targeted operations and repository-wide observation.
+/// Keep all managed process trees out of external detection, but only match panes
+/// from this repository (deployment IDs alone are not globally unique).
+pub struct RuntimeSnapshot {
+    sys_snap: SystemProcessSnapshot,
+    managed_pid_tree: BTreeSet<u32>,
+    panes_by_svc: BTreeMap<(String, String), Vec<PaneInfo>>,
+    routes_by_svc: BTreeMap<(String, String, String, String), RouteInfo>,
+    shared_owners: BTreeMap<String, Vec<String>>,
+}
+
+impl RuntimeSnapshot {
+    pub fn capture(
+        config: &RuntreeConfig,
+        repo_root: &str,
+        panes: &[PaneInfo],
+        routes: &[RouteInfo],
+    ) -> Self {
+        let needs_sys_probe = panes.iter().any(|p| p.running)
+            || config.services.values().any(|s| {
+                s.detect.is_some()
+                    || (s.scope == ServiceScope::Shared
+                        && s.ready.as_ref().and_then(|r| r.tcp.as_ref()).is_some())
+            });
+        let sys_snap = if needs_sys_probe {
+            SystemProcessSnapshot::capture()
+        } else {
+            SystemProcessSnapshot::default()
+        };
+        let managed_root_pids: Vec<u32> = panes
+            .iter()
+            .filter(|p| p.running)
+            .filter_map(|p| p.pid)
+            .collect();
+        let managed_pid_tree = sys_snap.collect_descendants(&managed_root_pids);
+        let mut panes_by_svc: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for p in panes.iter().filter(|p| p.repo_root == repo_root) {
+            panes_by_svc
+                .entry((p.deployment_id.clone(), p.service_id.clone()))
+                .or_default()
+                .push(p.clone());
+        }
+        let mut routes_by_svc = BTreeMap::new();
+        for r in routes.iter().filter(|r| r.repo_root == repo_root) {
+            routes_by_svc
+                .entry((
+                    r.repo_root.clone(),
+                    r.worktree_slug.clone(),
+                    r.env_name.clone(),
+                    r.service_id.clone(),
+                ))
+                .or_insert_with(|| r.clone());
+        }
+        Self {
+            sys_snap,
+            managed_pid_tree,
+            panes_by_svc,
+            routes_by_svc,
+            shared_owners: load_shared_state().unwrap_or_default().shared_owners,
+        }
+    }
+
+    pub fn evaluate(&self, resolved: &ResolvedDeployment) -> DeploymentStatus {
+        evaluate_deployment_status(
+            resolved,
+            &self.panes_by_svc,
+            &self.routes_by_svc,
+            &self.sys_snap,
+            &self.managed_pid_tree,
+            &self.shared_owners,
+        )
+    }
+}
+
 /// Captures the full multi-worktree, multi-environment status snapshot for a repository,
 /// combining live daemon PTY panes, in-memory reverse-proxy routes, OS listeners,
 /// shared service ref-counts, and Docker port fallback.
@@ -61,49 +135,7 @@ pub fn build_repo_status_snapshot_filtered(
 ) -> RuntreeResult<RepoStatusSnapshot> {
     let default_env = get_default_env_name(config);
     let available_envs: Vec<String> = config.environments.keys().cloned().collect();
-    let needs_sys_probe = panes.iter().any(|p| p.running)
-        || config.services.values().any(|s| {
-            s.detect.is_some()
-                || (s.scope == ServiceScope::Shared
-                    && s.ready.as_ref().and_then(|r| r.tcp.as_ref()).is_some())
-        });
-    let sys_snap = if needs_sys_probe {
-        SystemProcessSnapshot::capture()
-    } else {
-        SystemProcessSnapshot::default()
-    };
-    let shared_state = load_shared_state().unwrap_or_default();
-
-    // Collect all PIDs managed by runtree PTYs (and their descendants) so we never misclassify them as external.
-    let managed_root_pids: Vec<u32> = panes
-        .iter()
-        .filter(|p| p.running)
-        .filter_map(|p| p.pid)
-        .collect();
-    let managed_pid_tree = sys_snap.collect_descendants(&managed_root_pids);
-
-    // Index panes by (deployment_id, service_id)
-    let mut panes_by_svc: BTreeMap<(String, String), Vec<PaneInfo>> = BTreeMap::new();
-    for p in panes {
-        panes_by_svc
-            .entry((p.deployment_id.clone(), p.service_id.clone()))
-            .or_default()
-            .push(p.clone());
-    }
-
-    // Index routes by (repo_root, worktree_slug, env_name, service_id) so multiple services
-    // sharing the same hostname via `route.paths` resolve their own ports & URLs accurately.
-    let mut routes_by_svc: BTreeMap<(String, String, String, String), RouteInfo> = BTreeMap::new();
-    for r in routes {
-        routes_by_svc
-            .entry((
-                r.repo_root.clone(),
-                r.worktree_slug.clone(),
-                r.env_name.clone(),
-                r.service_id.clone(),
-            ))
-            .or_insert_with(|| r.clone());
-    }
+    let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, panes, routes);
 
     let mut worktree_groups = Vec::new();
     let mut active_deployment_count = 0usize;
@@ -115,14 +147,20 @@ pub fn build_repo_status_snapshot_filtered(
             }
         }
         // Decide which environments to surface for this worktree: explicit filter if set,
-        // otherwise default_env plus any other env with active managed panes for this worktree.
+        // Include exited panes too: their logs and cleanup remain available until stop.
         let mut envs_to_check: BTreeSet<String> = BTreeSet::new();
         if let Some(ref wanted_env) = filter.env_name {
             envs_to_check.insert(wanted_env.clone());
         } else {
             envs_to_check.insert(default_env.clone());
-            for p in panes {
-                if p.repo_root == ctx.repo_root && p.worktree_slug == wt.slug && p.running {
+            for p in panes.iter().filter(|p| p.repo_root == ctx.repo_root) {
+                // A shared pane belongs to its original launcher, even after that
+                // worktree has stopped. Other owners may have no local panes.
+                let owns_shared = p.scope == ServiceScope::Shared
+                    && runtime.shared_owners
+                        .get(&shared_service_key(&ctx.repo_root, &p.env_name, &p.service_id))
+                        .is_some_and(|owners| owners.contains(&format!("{}@{}", wt.slug, p.env_name)));
+                if p.worktree_slug == wt.slug || owns_shared {
                     envs_to_check.insert(p.env_name.clone());
                 }
             }
@@ -149,17 +187,11 @@ pub fn build_repo_status_snapshot_filtered(
                 &ResolveOptions {
                     allocated_ports: live_route_ports,
                     allocated_named_ports: live_named_ports,
+                    allow_missing_required_env: true,
                     ..Default::default()
                 },
             )?;
-            let dep_status = evaluate_deployment_status(
-                &resolved,
-                &panes_by_svc,
-                &routes_by_svc,
-                &sys_snap,
-                &managed_pid_tree,
-                &shared_state.shared_owners,
-            );
+            let dep_status = runtime.evaluate(&resolved);
             if dep_status.active {
                 active_deployment_count += 1;
             }
@@ -202,7 +234,7 @@ pub fn build_repo_status_snapshot_filtered(
         proxy_url,
         worktrees: worktree_groups,
         active_deployment_count,
-        shared_owners: shared_state.shared_owners,
+        shared_owners: runtime.shared_owners,
         checked_at: Utc::now().to_rfc3339(),
     })
 }
@@ -275,6 +307,8 @@ pub fn evaluate_deployment_status(
         total_count: resolved.services.len(),
         services: svc_statuses,
         links: resolved.links.clone(),
+        missing_required_env_files: resolved.missing_required_env_files.clone(),
+        missing_required_env_vars: resolved.missing_required_env_vars.clone(),
     }
 }
 

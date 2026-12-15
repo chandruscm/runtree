@@ -106,6 +106,8 @@ mod tests {
                     deployment_id: "rt-demo-main-local".into(),
                     running_count: 1,
                     total_count: 1,
+                    missing_required_env_files: vec![],
+                    missing_required_env_vars: vec![],
                     services: vec![ServiceRuntimeStatus {
                         id: "api".into(),
                         scope: ServiceScope::Worktree,

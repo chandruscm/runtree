@@ -354,6 +354,9 @@ fn render_sidebar(
         .and_then(|wg| wg.deployments.get(view.selected_dep_idx));
 
     let svc_title = match cur_dep {
+        Some(d) if !d.missing_required_env_files.is_empty() || !d.missing_required_env_vars.is_empty() => {
+            format!(" Services ({}) · env incomplete ", d.env_name)
+        }
         Some(d) => format!(" Services ({}) ", d.env_name),
         None => " Services ".to_string(),
     };

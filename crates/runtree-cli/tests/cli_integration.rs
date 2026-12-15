@@ -111,6 +111,92 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
+fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
+    let output = Command::new(runtree_bin())
+        .current_dir(repo)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("api")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    fs::write(repo.join("api/.gitignore"), ".env.base\n").unwrap();
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: isolation
+routing: { enabled: false }
+services:
+  helper:
+    scope: shared
+    command: "sleep 60"
+  api:
+    dir: api
+    dependsOn: [helper]
+    envFiles: [{path: .env.base, required: true}]
+    env: { LABEL: "${ISOLATION_REQUIRED:?supply a label}" }
+    command: "echo isolated-runner && sleep 60"
+environments:
+  local: { services: [helper, api] }
+  other: { services: [helper, api] }
+"#).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "cold", "../cold"]);
+    let file = repo.join("api/.env.base");
+    fs::write(&file, "ISOLATION_REQUIRED=one\n").unwrap();
+    let run = |args: &[&str], exit| cli_json(&repo, &state, args, exit);
+    let preview = run(&["start", "api", "-e", "other", "--dry-run"], 0);
+    assert_eq!(preview["services"][0]["id"], "helper");
+    assert_eq!(preview["services"][1]["id"], "api");
+    assert_eq!(run(&["start", "unknown", "--dry-run"], 3)["error"]["code"], "SERVICE_NOT_FOUND");
+    let started = run(&["start", "api", "-e", "other"], 0);
+    let pid = started["services"][1]["pid"].as_u64().unwrap();
+    let reuse = run(&["start", "api", "-e", "other", "--dry-run"], 0);
+    assert_eq!(reuse["services"][1]["wouldReuse"]["pid"], pid);
+    let again = run(&["start", "-e", "other"], 0);
+    assert!(again["services"].as_array().unwrap().iter().all(|s| s["action"] == "reused"));
+    let cold = run(&["status", "-w", "cold", "--compact"], 0);
+    assert_eq!(cold["missingRequiredEnvFiles"][0], ".env.base");
+    assert_eq!(cold["missingRequiredEnvVars"][0], "ISOLATION_REQUIRED");
+    assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 1);
+    let sibling_file = tmp.path().join("cold/api/.env.base");
+    assert!(!sibling_file.exists());
+    fs::write(&sibling_file, "ISOLATION_REQUIRED=two\n").unwrap();
+    let shared = run(&["start", "helper", "-w", "cold", "-e", "other"], 0);
+    assert_eq!(shared["services"][0]["action"], "reused");
+    fs::remove_file(sibling_file).unwrap();
+    assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 2);
+    fs::remove_file(&file).unwrap();
+    for args in [
+        &["start", "-e", "other", "--dry-run"][..],
+        &["start", "-e", "other"],
+        &["restart", "-e", "other"],
+    ] {
+        assert_eq!(run(args, 2)["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
+    }
+    let live = run(&["status", "-w", "current", "-e", "other", "--compact"], 0);
+    assert_eq!(live["services"]["api"]["pid"], pid, "failed restart must preserve the runner");
+    let logs = run(&["logs", "api", "-e", "other"], 0);
+    assert!(logs["content"].as_str().unwrap().contains("isolated-runner"));
+    assert_eq!(run(&["stop", "api", "-e", "other"], 0)["services"][0]["action"], "stopped");
+    run(&["stop", "--all"], 0);
+    assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
+}
+
 #[test]
 fn cli_docs_schema_completion_and_dry_run_contracts() {
     let tmp = TempDir::new().unwrap();

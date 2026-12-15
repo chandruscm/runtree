@@ -19,7 +19,7 @@ use runtree_core::cloud::{default_interactive_shell, detect_runtime_environment}
 use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{
-    StatusSnapshotFilter, build_repo_status_snapshot, build_repo_status_snapshot_filtered,
+    RuntimeSnapshot, StatusSnapshotFilter, build_repo_status_snapshot_filtered,
     detect_external_service,
 };
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
@@ -34,7 +34,8 @@ use runtree_core::prompt::{
 };
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
-    resolve_deployment, resolve_exec_target, resolve_task_with_overrides,
+    make_deployment_id, make_shared_deployment_id, resolve_deployment, resolve_exec_target,
+    resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
     ConfigFormat, detect_starter_config, ensure_gitignore_entries, serialize_starter_config,
@@ -57,8 +58,8 @@ use runtree_core::worktrees::{
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
 use runtree_daemon::orchestrator::{
     StartOptions, StopOptions, execute_adhoc_captured, execute_adhoc_passthrough, execute_task,
-    resolve_env_commands_for_config, restart_service_or_deployment_with_refresh, start_deployment,
-    stop_all_deployments, stop_deployment,
+    expand_services_with_deps, resolve_env_commands_for_config,
+    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments, stop_deployment,
 };
 use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
@@ -1416,6 +1417,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 loaded.config_path,
                 TuiLaunchOptions {
                     initial_worktree_slug: wt_slug,
+                    initial_env_name: g_env.map(str::to_string),
                     initial_service_id: None,
                 },
             )
@@ -1525,39 +1527,21 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` lockfile-drift check on `main`)
             // BEFORE `resolve_deployment` so freshly copied `.env` files and updated dependencies are ready immediately.
             let wt_setup_result = if !no_setup && loaded.config.worktree.auto_hydrate {
-                let raw = if dry_run {
-                    hydrate_worktree(
-                        &ctx,
-                        &loaded.config,
-                        Some(&loaded.config_path),
-                        &wt,
-                        &HydrateOptions {
-                            force: false,
-                            only: None,
-                            dry_run: true,
-                            show_progress: false,
-                            allow_main: false,
-                            from_example: false,
-                        },
-                    )
-                    .ok()
-                } else {
-                    Some(hydrate_worktree(
-                        &ctx,
-                        &loaded.config,
-                        Some(&loaded.config_path),
-                        &wt,
-                        &HydrateOptions {
-                            force: false,
-                            only: None,
-                            dry_run: false,
-                            show_progress: !should_emit_json(g_json) && !g_quiet,
-                            allow_main: false,
-                            from_example: false,
-                        },
-                    )?)
-                };
-                raw.filter(|r| r.status != "skipped-main")
+                Some(hydrate_worktree(
+                    &ctx,
+                    &loaded.config,
+                    Some(&loaded.config_path),
+                    &wt,
+                    &HydrateOptions {
+                        force: false,
+                        only: None,
+                        dry_run,
+                        show_progress: !dry_run && !should_emit_json(g_json) && !g_quiet,
+                        allow_main: false,
+                        from_example: false,
+                    },
+                )?)
+                .filter(|r| r.status != "skipped-main")
             } else {
                 if !dry_run && !wt.is_main {
                     register_worktree_metadata(&ctx, &loaded.config, Some(&loaded.config_path), &wt);
@@ -1594,29 +1578,18 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             )?;
 
             if dry_run {
+                let selected = expand_services_with_deps(&resolved, &services)?;
                 // Lightweight non-spawning detection so dry-run flags services that would be reused
-                let (d_info, d_panes, d_routes) = match DaemonClient::try_connect().await {
+                let (d_panes, d_routes) = match DaemonClient::try_connect().await {
                     Ok(Some(mut c)) => (
-                        c.ping().await.ok(),
                         c.list_panes().await.unwrap_or_default(),
                         c.list_routes().await.unwrap_or_default(),
                     ),
-                    _ => (None, vec![], vec![]),
+                    _ => (vec![], vec![]),
                 };
-                let existing_dep = build_repo_status_snapshot(
-                    &ctx,
-                    &loaded.config,
-                    &loaded.config_path,
-                    d_info.as_ref(),
-                    &d_panes,
-                    &d_routes,
-                )
-                .ok()
-                .and_then(|snap| {
-                    snap.worktrees
-                        .into_iter()
-                        .find(|wg| wg.worktree.slug == wt.slug)
-                        .and_then(|wg| wg.deployments.into_iter().find(|d| d.env_name == env))
+                let existing_dep = (!no_reuse).then(|| {
+                    RuntimeSnapshot::capture(&loaded.config, &ctx.repo_root, &d_panes, &d_routes)
+                        .evaluate(&resolved)
                 });
 
                 let mut detect_warnings = resolved.detect_warnings.clone();
@@ -1624,7 +1597,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 let redacted_services: Vec<serde_json::Value> = resolved
                     .services
                     .iter()
-                    .filter(|s| services.is_empty() || services.contains(&s.id))
+                    .filter(|s| services.is_empty() || selected.contains(&s.id))
                     .map(|s| {
                         let (eff_cmd, fw_detected, injected_flags) = preview_dry_run_command(
                             &s.command,
@@ -1913,7 +1886,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         );
                     }
                     for s in &resolved.services {
-                        if !services.is_empty() && !services.contains(&s.id) {
+                        if !services.is_empty() && !selected.contains(&s.id) {
                             continue;
                         }
                         let (eff_cmd, fw_detected, _) = preview_dry_run_command(
@@ -2648,15 +2621,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions::default(),
-            )?;
-            let Some(svc_id) = pick_service_interactively(
-                &resolved,
+            let Some(svc_id) = pick_observed_service(
+                &ctx, &loaded.config, &wt, &env,
                 "Select service to view logs:",
                 service.as_deref(),
                 g_json,
@@ -2667,10 +2633,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             handle_logs_cmd(
                 &ctx,
                 &loaded.config,
-                &loaded.config_path,
                 &wt,
                 &env,
-                Some(&svc_id),
+                &svc_id,
                 pane.as_deref(),
                 lines,
                 follow,
@@ -2686,15 +2651,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions::default(),
-            )?;
-            let Some(svc_id) = pick_service_interactively(
-                &resolved,
+            let Some(svc_id) = pick_observed_service(
+                &ctx, &loaded.config, &wt, &env,
                 "Select service to attach:",
                 service.as_deref(),
                 g_json,
@@ -2706,10 +2664,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 let pane_id = find_target_pane_id(
                     &ctx,
                     &loaded.config,
-                    &loaded.config_path,
                     &wt,
                     &env,
-                    Some(&svc_id),
+                    &svc_id,
                     pane.as_deref(),
                 )
                 .await?;
@@ -2721,6 +2678,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     loaded.config_path,
                     TuiLaunchOptions {
                         initial_worktree_slug: Some(wt.slug),
+                        initial_env_name: Some(env),
                         initial_service_id: Some(svc_id),
                     },
                 )
@@ -3321,7 +3279,7 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         .iter()
         .map(|l| json!({ "id": l.id, "url": l.url }))
         .collect();
-    json!({
+    let mut compact = json!({
         "worktree": dep.worktree_slug,
         "env": dep.env_name,
         "active": dep.active,
@@ -3329,7 +3287,14 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
         "links": compact_links,
-    })
+    });
+    if !dep.missing_required_env_files.is_empty() {
+        compact["missingRequiredEnvFiles"] = json!(dep.missing_required_env_files);
+    }
+    if !dep.missing_required_env_vars.is_empty() {
+        compact["missingRequiredEnvVars"] = json!(dep.missing_required_env_vars);
+    }
+    compact
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3435,6 +3400,12 @@ async fn handle_status_cmd(
                     "\n{} ({}) [{}] — {}/{} running",
                     wg.worktree.slug, dep.env_name, status_str, dep.running_count, dep.total_count
                 );
+                if !dep.missing_required_env_files.is_empty() {
+                    println!("    missing required envFiles: {}", dep.missing_required_env_files.join(", "));
+                }
+                if !dep.missing_required_env_vars.is_empty() {
+                    println!("    unresolved required variables: {}", dep.missing_required_env_vars.join(", "));
+                }
                 for svc in &dep.services {
                     let dot = match svc.state {
                         ServiceState::Running
@@ -3547,10 +3518,9 @@ impl GrepMatcher {
 async fn handle_logs_cmd(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &Path,
     wt: &WorktreeInfo,
     env: &str,
-    svc_sel: Option<&str>,
+    svc_id: &str,
     pane_name: Option<&str>,
     lines: usize,
     follow: bool,
@@ -3562,8 +3532,7 @@ async fn handle_logs_cmd(
         Some(pat) => Some(GrepMatcher::compile(pat)?),
         None => None,
     };
-    let pane_id =
-        find_target_pane_id(ctx, config, config_path, wt, env, svc_sel, pane_name).await?;
+    let pane_id = find_target_pane_id(ctx, config, wt, env, svc_id, pane_name).await?;
     let mut client = DaemonClient::connect_or_spawn().await?;
     // `--plain` explicitly requests unescaped human/grep-friendly plain text even when stdout is piped
     // (such as inside coding-agent shells); explicit `--json` still wins if both are supplied.
@@ -3711,13 +3680,31 @@ async fn handle_logs_cmd(
     Ok(ExitCode::Ok)
 }
 
+fn pick_observed_service(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    env: &str,
+    prompt: &str,
+    explicit: Option<&str>,
+    json_flag: bool,
+) -> RuntreeResult<Option<String>> {
+    if let Some(id) = explicit {
+        return Ok(Some(id.to_string()));
+    }
+    let resolved = resolve_deployment(config, wt, env, &ctx.repo_root, &ResolveOptions {
+        allow_missing_required_env: true,
+        ..Default::default()
+    })?;
+    pick_service_interactively(&resolved, prompt, None, json_flag)
+}
+
 async fn find_target_pane_id(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &Path,
     wt: &WorktreeInfo,
     env: &str,
-    svc_sel: Option<&str>,
+    svc_id: &str,
     pane_name: Option<&str>,
 ) -> RuntreeResult<String> {
     let mut client = DaemonClient::try_connect().await?.ok_or_else(|| {
@@ -3728,59 +3715,34 @@ async fn find_target_pane_id(
         )
         .with_hint("Run `runtree start` first.")
     })?;
-    let info = client.ping().await.ok();
-    let panes = client.list_panes().await.unwrap_or_default();
-    let routes = client.list_routes().await.unwrap_or_default();
-    let snap =
-        build_repo_status_snapshot(ctx, config, config_path, info.as_ref(), &panes, &routes)?;
-
-    let dep = snap
-        .worktrees
-        .iter()
-        .find(|w| w.worktree.slug == wt.slug)
-        .and_then(|w| w.deployments.iter().find(|d| d.env_name == env))
-        .ok_or_else(|| {
-            RuntreeError::new(
-                "DEPLOYMENT_NOT_FOUND",
-                format!("No deployment found for {} ({env})", wt.slug),
-                ExitCode::NotFound,
-            )
-        })?;
-
-    let svc = match svc_sel {
-        Some(id) => dep.services.iter().find(|s| s.id == id),
-        None => dep
-            .services
-            .iter()
-            .find(|s| !s.panes.is_empty())
-            .or_else(|| dep.services.first()),
-    }
-    .ok_or_else(|| {
-        RuntreeError::new(
-            "SERVICE_NOT_FOUND",
-            format!(
-                "Service \"{}\" not found in {} ({env})",
-                svc_sel.unwrap_or("<any>"),
-                wt.slug
-            ),
-            ExitCode::NotFound,
-        )
+    let env_cfg = config.environments.get(env).ok_or_else(|| {
+        RuntreeError::new("ENV_NOT_FOUND", format!("Environment \"{env}\" not found"), ExitCode::NotFound)
     })?;
-
+    let svc = config.services.get(svc_id)
+        .filter(|_| env_cfg.services.iter().any(|id| id == svc_id))
+        .ok_or_else(|| RuntreeError::new(
+            "SERVICE_NOT_FOUND",
+            format!("Service \"{svc_id}\" not found in {} ({env})", wt.slug),
+            ExitCode::NotFound,
+        ))?;
+    let deployment = match svc.scope {
+        ServiceScope::Shared => make_shared_deployment_id(&config.project, env),
+        ServiceScope::Worktree => make_deployment_id(&config.project, &wt.slug, env),
+    };
+    let panes = client.list_panes().await?;
+    let mut matching = panes.iter().filter(|p| {
+        p.repo_root == ctx.repo_root && p.deployment_id == deployment && p.service_id == svc_id
+    });
     let pane = match pane_name {
-        Some(name) => svc.panes.iter().find(|p| p.name == name),
-        None => svc
-            .panes
-            .iter()
-            .find(|p| p.kind == PaneKind::Runner)
-            .or_else(|| svc.panes.first()),
+        Some(name) => matching.find(|p| p.name == name),
+        None => matching.min_by_key(|p| p.kind != PaneKind::Runner),
     }
     .ok_or_else(|| {
         RuntreeError::new(
             "PANE_NOT_FOUND",
             format!(
                 "Service \"{}\" has no active PTY pane (is it started?)",
-                svc.id
+                svc_id
             ),
             ExitCode::NotFound,
         )
@@ -4389,10 +4351,9 @@ async fn handle_prompt_cmd(
                 if let Ok(pid) = find_target_pane_id(
                     ctx,
                     &loaded.config,
-                    &loaded.config_path,
                     &wt,
                     &env,
-                    Some(svc_id),
+                    svc_id,
                     None,
                 )
                 .await
