@@ -621,6 +621,7 @@ fn match_bucket<'a>(
 
 enum RouteLookup {
     Matched(RouteInfo, bool),
+    AmbiguousFallback,
     RejectedDnsRebinding,
     NotFound,
 }
@@ -678,7 +679,14 @@ fn match_route(
         .flat_map(|b| b.iter())
         .filter(|r| r.is_default_fallback)
         .collect();
-    if !fallback_routes.is_empty() {
+    if let Some(first) = fallback_routes.first() {
+        // Pick a single destination before matching paths. Otherwise `/api`
+        // could silently cross repositories even when `/` happens to work.
+        if fallback_routes.iter().any(|r| r.repo_root != first.repo_root
+            || r.env_name != first.env_name || r.worktree_slug != first.worktree_slug
+            || !r.hostname.eq_ignore_ascii_case(&first.hostname)) {
+            return RouteLookup::AmbiguousFallback;
+        }
         return match match_bucket(fallback_routes.into_iter(), req_path) {
             Some(r) => RouteLookup::Matched(r, true),
             None => RouteLookup::NotFound,
@@ -746,6 +754,13 @@ async fn handle_proxy_request(
 
     let (route, via_fallback) = match lookup {
         RouteLookup::Matched(r, fb) => (r, fb),
+        RouteLookup::AmbiguousFallback => {
+            return Ok(Response::builder()
+                .status(StatusCode::MISDIRECTED_REQUEST)
+                .header("content-type", "text/plain; charset=utf-8")
+                .body(full_body("Multiple default routes are active. Use an explicit routed hostname.\n"))
+                .unwrap());
+        }
         RouteLookup::RejectedDnsRebinding => {
             let body = format!(
                 "403 Forbidden — Untrusted Host header `{host}` rejected on loopback listener (DNS-rebinding protection).\n\

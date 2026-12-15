@@ -785,6 +785,19 @@ mod tests {
         let en = ws_stream.read(&mut echo_buf).await.unwrap();
         assert_eq!(&echo_buf[..en], b"CLOUD_WS_OK");
 
+        let mut other = proxy.list_routes().into_iter().find(|r| r.path_prefix.is_none()).unwrap();
+        other.repo_root = "/tmp/other".into();
+        other.hostname = "other.localhost".into();
+        proxy.register_route(other);
+        for path in ["/", "/api/health"] {
+            let url = format!("http://127.0.0.1:{proxy_port}{path}");
+            for host in ["localhost", "external.example.test"] {
+                let resp = client.get(&url).header("host", host).send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+            }
+            let exact = client.get(&url).header("host", "cloudapp.localhost").send().await.unwrap();
+            assert_eq!(exact.status(), StatusCode::OK);
+        }
         proxy.shutdown().await;
     }
 
