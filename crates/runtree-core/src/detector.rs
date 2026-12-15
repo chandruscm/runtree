@@ -10,7 +10,7 @@ use runtree_protocol::{
 
 use crate::config::{LoadedConfig, load_config};
 use crate::process_probe::{
-    SystemProcessSnapshot, matches_process_pattern, parse_tcp_port, tcp_probe_sync,
+    SystemProcessSnapshot, matches_process_pattern, tcp_probe_sync,
 };
 use crate::resolver::{
     ResolveOptions, extract_live_allocated_ports, get_default_env_name, resolve_deployment,
@@ -56,11 +56,7 @@ impl RuntimeSnapshot {
         routes: &[RouteInfo],
     ) -> Self {
         let needs_sys_probe = panes.iter().any(|p| p.running)
-            || configs.flat_map(|cfg| cfg.services.values()).any(|s| {
-                s.detect.is_some()
-                    || (s.scope == ServiceScope::Shared
-                        && s.ready.as_ref().and_then(|r| r.tcp.as_ref()).is_some())
-            });
+            || configs.flat_map(|cfg| cfg.services.values()).any(|s| s.detect.is_some());
         let sys_snap = if needs_sys_probe {
             SystemProcessSnapshot::capture()
         } else {
@@ -415,27 +411,6 @@ fn evaluate_service_status(
                     port = sys_snap.find_listening_port_for_tree(pid);
                 }
             }
-            // Docker Desktop / hypervisor fallback for managed services (e.g. `docker run -p 5432:5432`)
-            if port.is_none() {
-                let candidate_port = svc
-                    .detect
-                    .as_ref()
-                    .and_then(|d| d.port)
-                    .or_else(|| {
-                        svc.ready
-                            .as_ref()
-                            .and_then(|r| r.tcp.as_deref())
-                            .and_then(parse_tcp_port)
-                    });
-                if let Some(p) = candidate_port {
-                    let listening_on_host = sys_snap.listeners.iter().any(|l| l.port == p)
-                        || tcp_probe_sync(&format!("127.0.0.1:{p}"), 120);
-                    if listening_on_host {
-                        port = Some(p);
-                    }
-                }
-            }
-
             let live_named_ports = if !rp.allocated_ports.is_empty() {
                 rp.allocated_ports.clone()
             } else {
@@ -540,53 +515,15 @@ fn evaluate_service_status(
     }
 }
 
-fn is_container_hypervisor(cmd: &str, process_name: &str) -> bool {
-    let c = cmd.to_ascii_lowercase();
-    let p = process_name.to_ascii_lowercase();
-    [
-        "com.docker.backend",
-        "docker-proxy",
-        "orbstack",
-        "colima",
-        "limactl",
-        "vpnkit",
-        "gvproxy",
-        "podman",
-    ]
-    .iter()
-    .any(|needle| c.contains(needle) || p.contains(needle))
-}
-
 pub fn detect_external_service(
     svc: &ResolvedService,
     sys_snap: &SystemProcessSnapshot,
     managed_pid_tree: &BTreeSet<u32>,
 ) -> Option<(Option<u32>, Option<u16>, Option<String>)> {
-    let detect_port = svc
-        .detect
-        .as_ref()
-        .and_then(|d| d.port)
-        .or_else(|| {
-            if svc.scope == ServiceScope::Shared {
-                svc.ready
-                    .as_ref()
-                    .and_then(|r| r.tcp.as_deref())
-                    .and_then(parse_tcp_port)
-            } else {
-                None
-            }
-        });
-    let detect_proc = svc.detect.as_ref().and_then(|d| d.process.as_deref());
-    let match_cwd = svc
-        .detect
-        .as_ref()
-        .map(|d| d.match_cwd)
-        .unwrap_or(svc.scope == ServiceScope::Worktree);
-
-    // When a fixed listening port is configured (or inferred from `ready.tcp` on a shared service),
-    // `detect.process` acts strictly as a filter on the listener of that port — NEVER as an
-    // independent no-port fallback (which previously could false-match daemons like `com.docker.vmnetd`).
-    if let Some(port) = detect_port {
+    let rule = svc.detect.as_ref()?;
+    let detect_proc = rule.process.as_deref();
+    let match_cwd = rule.match_cwd;
+    if let Some(port) = rule.port {
         for listener in &sys_snap.listeners {
             if listener.port != port || managed_pid_tree.contains(&listener.pid) {
                 continue;
@@ -596,14 +533,12 @@ pub fn detect_external_service(
                 .map(|p| p.command.clone())
                 .unwrap_or_else(|| listener.process_name.clone());
 
-            let hypervisor = is_container_hypervisor(&cmd, &listener.process_name);
-
             if let Some(pat) = detect_proc {
-                if !hypervisor && !matches_process_pattern(&cmd, pat) {
+                if !matches_process_pattern(&cmd, pat) {
                     continue;
                 }
             }
-            if match_cwd && svc.scope == ServiceScope::Worktree {
+            if match_cwd {
                 let cwd_ok = proc_info
                     .and_then(|p| p.cwd.as_deref())
                     .map(|c| c == svc.cwd || c.starts_with(&format!("{}/", svc.cwd)))
@@ -615,8 +550,11 @@ pub fn detect_external_service(
             return Some((Some(listener.pid), Some(port), Some(cmd)));
         }
 
-        // Fallback TCP check for shared services behind hypervisor/container NAT
-        if svc.scope == ServiceScope::Shared && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120) {
+        // A TCP connection alone cannot prove identity or disprove managed ownership.
+        if svc.scope == ServiceScope::Shared && detect_proc.is_none() && !match_cwd
+            && managed_pid_tree.is_empty()
+            && !sys_snap.listeners.iter().any(|l| l.port == port)
+            && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120) {
             return Some((None, Some(port), Some(format!("external listener :{port}"))));
         }
         return None;

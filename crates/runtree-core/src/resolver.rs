@@ -2096,34 +2096,13 @@ pub fn resolve_deployment_with_preview(
         let detect = base_svc.detect.as_ref().map(|d| ResolvedDetectRule {
             port: d.port,
             process: d.process.clone(),
-            match_cwd: d.match_cwd,
+            match_cwd: d.match_cwd.unwrap_or(base_svc.scope != ServiceScope::Shared || d.port.is_none()),
         });
 
-        // Warn when `detect.process` includes broad `docker` matching alongside a fixed port
-        if let Some(ref d) = detect {
-            if let Some(ref pat) = d.process {
-                let effective_detect_port = d.port.or_else(|| {
-                    if base_svc.scope == ServiceScope::Shared {
-                        ready
-                            .as_ref()
-                            .and_then(|r| r.tcp.as_deref())
-                            .and_then(crate::process_probe::parse_tcp_port)
-                    } else {
-                        None
-                    }
-                });
-                if pat.to_ascii_lowercase().contains("docker") {
-                    if let Some(p) = effective_detect_port {
-                        detect_warnings.push(format!(
-                            "Service \"{svc_id}\" detect.process ({pat}) contains \"docker\" — container port-forwarders listening on port {p} are accepted automatically; remove \"docker\" (or omit `process`) to avoid overly broad patterns."
-                        ));
-                    } else {
-                        detect_warnings.push(format!(
-                            "Service \"{svc_id}\" detect.process ({pat}) contains \"docker\" without a `detect.port` — this can false-match background Docker daemons like `com.docker.vmnetd`."
-                        ));
-                    }
-                }
-            }
+        if detect.as_ref().is_some_and(|d| d.process.is_some() && d.port.is_none() && !d.match_cwd) {
+            detect_warnings.push(format!(
+                "Service \"{svc_id}\" matches processes across all directories without a port constraint."
+            ));
         }
 
         // Merge service links (auto-register route link under service ID unless overridden).

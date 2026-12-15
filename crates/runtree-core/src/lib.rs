@@ -1428,7 +1428,7 @@ environments:
     }
 
     #[test]
-    fn detect_external_service_never_false_matches_when_port_closed_and_accepts_hypervisors() {
+    fn external_detection_requires_explicit_rules_and_matching_unmanaged_listeners() {
         use crate::detector::detect_external_service;
         use crate::process_probe::{ListeningSocket, OsProcessInfo, SystemProcessSnapshot};
         use runtree_protocol::RuntreeConfig;
@@ -1443,6 +1443,7 @@ services:
     command: "echo pg"
     scope: shared
     detect: { port: 55432, process: "/postgres|docker/i", matchCwd: false }
+    ready: { tcp: "127.0.0.1:55432" }
   worker:
     command: "echo worker"
     detect: { process: "celery", matchCwd: false }
@@ -1475,12 +1476,7 @@ environments:
         let pg = dep.services.iter().find(|s| s.id == "postgres").unwrap();
         let worker = dep.services.iter().find(|s| s.id == "worker").unwrap();
 
-        // 1. Broad `docker` regex warning is surfaced
-        assert!(
-            dep.detect_warnings.iter().any(|w| w.contains("postgres") && w.contains("docker")),
-            "expected detect_warnings for broad docker regex: {:?}",
-            dep.detect_warnings
-        );
+        assert!(dep.detect_warnings.iter().any(|w| w.contains("worker")));
 
         // 2. When com.docker.vmnetd is running but NOTHING is listening on 55432,
         // `detect_external_service` MUST return None (never false-match PID 612!).
@@ -1519,7 +1515,7 @@ environments:
         assert!(worker_hit.is_some());
         assert_eq!(worker_hit.unwrap().0, Some(900));
 
-        // 3. When com.docker.backend IS listening on 55432, it matches cleanly even if regex only says /postgres/i!
+        // A forwarding process is subject to the same constraints as any listener.
         procs.insert(
             700,
             OsProcessInfo {
@@ -1542,6 +1538,16 @@ environments:
         let pg_hit = detect_external_service(pg, &snap_open, &BTreeSet::new()).unwrap();
         assert_eq!(pg_hit.0, Some(700));
         assert_eq!(pg_hit.1, Some(55432));
+        assert!(detect_external_service(pg, &snap_open, &BTreeSet::from([700])).is_none());
+        let mut strict = pg.clone();
+        strict.detect.as_mut().unwrap().process = Some("postgres".into());
+        assert!(detect_external_service(&strict, &snap_open, &BTreeSet::new()).is_none());
+        strict.detect.as_mut().unwrap().process = None;
+        assert!(detect_external_service(&strict, &snap_open, &BTreeSet::new()).is_some());
+        strict.detect.as_mut().unwrap().match_cwd = true;
+        assert!(detect_external_service(&strict, &snap_open, &BTreeSet::new()).is_none());
+        strict.detect = None;
+        assert!(detect_external_service(&strict, &snap_open, &BTreeSet::new()).is_none());
     }
 
     #[test]

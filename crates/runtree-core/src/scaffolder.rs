@@ -267,7 +267,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                 detect: Some(DetectRuleConfig {
                     port: Some(5432),
                     process: None,
-                    match_cwd: false,
+                    match_cwd: Some(false),
                 }),
                 links: BTreeMap::from([(
                     "db".into(),
@@ -330,7 +330,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                 detect: Some(DetectRuleConfig {
                     port: Some(6379),
                     process: None,
-                    match_cwd: false,
+                    match_cwd: Some(false),
                 }),
                 links: BTreeMap::from([(
                     "redis-ui".into(),

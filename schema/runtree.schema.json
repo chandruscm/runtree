@@ -4,9 +4,11 @@
       "description": "Hints for detecting processes started outside `runtree` (`origin: \"external\"`).",
       "properties": {
         "matchCwd": {
-          "default": true,
-          "description": "When true for worktree services, requires external process CWD to be inside the service directory.",
-          "type": "boolean"
+          "description": "Require the external process CWD to be inside the service directory. Defaults to true except for shared services with a fixed detection port.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "port": {
           "description": "Fixed TCP listening port used to detect an externally started process. When set, `process` strictly filters listeners on this port (never matches unrelated non-listening processes).",
@@ -19,7 +21,7 @@
           ]
         },
         "process": {
-          "description": "Case-insensitive substring or `/regex/` matched against the OS process command line. When `port` is set, filters only the listener on `port`; container port-forwarders (`com.docker.backend`, OrbStack, Colima, etc.) on `port` are accepted automatically, so do not put `docker` here.",
+          "description": "Case-insensitive substring or `/regex/` matched against the OS command line. With `port`, the listener itself must match, including any port-forwarding process. Readiness never enables external detection.",
           "type": [
             "string",
             "null"

@@ -736,12 +736,12 @@ pub struct DetectRuleConfig {
     /// Fixed TCP listening port used to detect an externally started process. When set, `process` strictly filters listeners on this port (never matches unrelated non-listening processes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Case-insensitive substring or `/regex/` matched against the OS process command line. When `port` is set, filters only the listener on `port`; container port-forwarders (`com.docker.backend`, OrbStack, Colima, etc.) on `port` are accepted automatically, so do not put `docker` here.
+    /// Case-insensitive substring or `/regex/` matched against the OS command line. With `port`, the listener itself must match, including any port-forwarding process. Readiness never enables external detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
-    /// When true for worktree services, requires external process CWD to be inside the service directory.
-    #[serde(default = "default_true")]
-    pub match_cwd: bool,
+    /// Require the external process CWD to be inside the service directory. Defaults to true except for shared services with a fixed detection port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_cwd: Option<bool>,
 }
 
 /// Service definition managed inside its own built-in PTY workspace.
