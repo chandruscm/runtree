@@ -310,6 +310,93 @@ environments:
 }
 
 #[test]
+fn compact_lifecycle_summarizes_success_and_retains_failure_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: compact
+routing: { mode: direct }
+worktree:
+  postCreate: ["touch prepared"]
+services:
+  app:
+    command: "sleep 60"
+    route: true
+    beforeStart: [sync]
+tasks:
+  sync:
+    command: |
+      if test -f fail; then echo broken-task >&2; exit 23; fi
+      test -f prepared || exit 1
+      printf 'verbose-task-output%12000d' 1
+environments:
+  local:
+    services: [app]
+    verify:
+      check: { command: "test ! -f broken" }
+  other: { services: [app] }
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
+    let linked = tmp.path().join("linked");
+    let run = |args: &[&str], exit| cli_json(&linked, &state, args, exit);
+    let start = run(&["start", "--compact"], 0);
+    assert_eq!(start["ok"], true);
+    assert_eq!(start["worktree"], "linked");
+    assert_eq!(start["env"], "local");
+    assert_eq!(start["setup"]["status"], "hydrated");
+    assert_eq!(start["services"]["app"]["action"], "started");
+    assert_eq!(start["verify"]["status"], "passed");
+    assert_eq!(start["verify"]["passed"], 1);
+    assert_eq!(start["tasks"]["sync"]["exitCode"], 0);
+    assert!(start["tasks"]["sync"]["durationMs"].is_number());
+    assert!(!start.to_string().contains("verbose-task-output"));
+    let again = run(&["start", "--compact", "--no-verify"], 0);
+    assert_eq!(again["services"]["app"]["action"], "reused");
+    assert_eq!(again["verify"]["status"], "skipped");
+    assert!(again["tasks"].as_object().unwrap().is_empty());
+    let status = run(&["status", "-w", "current", "--compact"], 0);
+    for key in ["origin", "port", "url", "pid"] {
+        let value = &start["services"]["app"][key];
+        assert!(!value.is_null(), "{key}: {start}");
+        assert_eq!(value, &status["services"]["app"][key]);
+        assert_eq!(value, &again["services"]["app"][key]);
+    }
+    let hot = run(&["restart", "app", "--compact"], 0);
+    assert_eq!(hot["services"]["app"]["action"], "restarted");
+    assert_eq!(hot["verify"]["status"], "skipped");
+    let full = run(&["restart"], 0);
+    assert!(full["tasksRan"][0]["output"].as_str().unwrap().len() > 10_000);
+    assert_eq!(full["verifyResults"][0]["id"], "check");
+    let compact = run(&["restart", "--compact"], 0);
+    assert_eq!(compact["verify"]["status"], "passed");
+    assert_eq!(compact["tasks"]["sync"]["exitCode"], 0);
+    assert!(!compact.to_string().contains("verbose-task-output"));
+    fs::write(linked.join("broken"), "").unwrap();
+    let verify = run(&["start", "--compact"], 6);
+    assert_eq!(verify["error"]["details"]["checks"][0]["id"], "check");
+    fs::write(linked.join("fail"), "").unwrap();
+    let failed = run(&["restart", "--compact"], 7);
+    assert_eq!(failed["error"]["code"], "TASK_FAILED");
+    assert_eq!(failed["error"]["details"]["processExitCode"], 23);
+    assert_eq!(failed["error"]["details"]["output"], "broken-task");
+    let other = run(&["start", "-e", "other", "--compact", "--no-tasks"], 0);
+    assert_eq!(other["verify"]["status"], "not-configured");
+}
+
+#[test]
 fn cli_docs_schema_completion_and_dry_run_contracts() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");

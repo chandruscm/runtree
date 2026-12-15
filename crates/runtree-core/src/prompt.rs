@@ -273,9 +273,9 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
 
 ### Phase 3 — Validate & Verify Live
 1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets).
-2. Run `runtree start --json` and confirm `exit 0` (every service ready and `verify:` checks passing).
+2. Run `runtree start --compact --json` and confirm `exit 0` (every service ready and configured `verify:` checks passing). Omit `--compact` for full successful task output.
 3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
-4. Verify idempotency by re-running `runtree start --json` (or `runtree restart --json`).
+4. Verify idempotency by re-running `runtree start --compact --json` and checking for reused services. `restart` intentionally recycles them.
 
 ### Phase 4 — Repository Integrity Check
 Run `git status --short` and verify that **only `runtree.yaml`** was added or modified relative to your starting working tree (zero source edits, zero `.gitignore` edits, zero extra files unless explicitly requested by the user).
@@ -283,8 +283,8 @@ Run `git status --short` and verify that **only `runtree.yaml`** was added or mo
 ### Done Criteria
 - [ ] `git status --short` confirms ONLY `runtree.yaml` was added/modified (strict zero-source-change).
 - [ ] `runtree doctor --services --json` is healthy (`ok: true`, no config/portability/prerequisite failures).
-- [ ] `runtree start --json` exits `0` with live ports/URLs resolved (`runtree status -w current --compact --json` & `runtree url --json`).
-- [ ] Re-running `runtree start --json` is idempotent, and `worktree:` hydration is configured for parallel worktrees where needed.
+- [ ] `runtree start --compact --json` exits `0` with live ports/URLs resolved (`runtree status -w current --compact --json` & `runtree url --json`).
+- [ ] Re-running `runtree start --compact --json` is idempotent, and `worktree:` hydration is configured for parallel worktrees where needed.
 - [ ] Any hardcoded source-code limitations that cannot be expressed in `runtree.yaml` are clearly reported (file:line + impact) without modifying source files.
 "#,
         pm = summary.package_manager,
@@ -526,14 +526,14 @@ pub fn build_onboard_prompt(
 {prereq_bullets}
 {env_phase}{bootstrap_phase}
 ### Final Phase — Start, Verify & Hand Off
-1. Run `runtree start -e {default_env} --json` and confirm `exit 0`.
+1. Run `runtree start -e {default_env} --compact --json` and confirm `exit 0`.
 2. On failure, inspect `runtree logs <service> --plain --grep error` and fix the local machine issue (without altering committed `runtree.yaml` or app source).
 3. Run `runtree status -w current --compact --json` and `runtree url --json`, then hand off to the user:
    - The live service URLs and quick commands: `runtree` (TUI), `runtree open`, `runtree url <service>`, `runtree stop`, and `runtree wt new <branch>`.
 
 ### Done Criteria
 - [ ] `runtree doctor --services --json` is healthy (`ok: true`) on this machine.
-- [ ] `runtree start -e {default_env} --json` exits `0`.
+- [ ] `runtree start -e {default_env} --compact --json` exits `0`.
 - [ ] `git status` is clean — committed `runtree.yaml` and repo files were not modified.
 "#,
         project = config.project,
@@ -587,7 +587,7 @@ pub fn build_debug_prompt(
    - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` (failing JSON/body/command assertion) and `details.listeningPorts` (app ignoring `$PORT`/`--port`).
    - **`508 Loop Detected`:** frontend dev proxy forwarding to `$RUNTREE_URL_<SVC>` without `changeOrigin: true` (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
    - **Cross-worktree glitches:** hardcoded `localhost:<port>` in `APP_URL`/`CORS_ORIGIN`/`NEXTAUTH_URL` or shared Redis missing `/{{{{ worktree.slot % 16 }}}}` / key prefix.
-5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} --json`, re-run `runtree verify -w {worktree_slug} --json`, and confirm `runtree status --json` reports all services `running`.
+5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} -e {env_name} --compact --json`, re-run `runtree verify -w {worktree_slug} -e {env_name} --json`, and confirm `runtree status -w {worktree_slug} -e {env_name} --compact --json` reports the expected services running.
 "#
     )
 }

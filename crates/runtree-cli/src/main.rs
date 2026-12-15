@@ -73,7 +73,7 @@ use runtree_protocol::{
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
 use crate::attach_raw::attach_pane_raw;
-use crate::output::{print_error, print_json_ok, print_json_status, should_emit_json};
+use crate::output::{lifecycle_json, print_error, print_json_ok, print_json_status, should_emit_json};
 
 const MAX_STREAM_LINE_BUF_BYTES: usize = 64 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -86,9 +86,9 @@ Offline reference & JSON Schema: `runtree docs` (`--section list` | `--schema li
 Usage: runtree [OPTIONS] [COMMAND]
 
 Core Workflow:
-  start [SERVICES...]    Start stack or specific service(s) with deps  [alias: up]
+  start [SERVICES...]    Start stack or service(s) with deps (--compact) [alias: up]
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
-  restart [SERVICES...]  Restart stack (re-runs hooks) or service(s)   [alias: rs]
+  restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
   verify                 Run post-start `verify:` smoke checks against the active stack
   status                 Live status, ports & routes (--compact, --active, --routes) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
@@ -182,7 +182,7 @@ enum Commands {
         /// With `--dry-run`, tolerate missing `required: true` envFiles and unset `${VAR:?}` guards to inspect remote env structure
         #[arg(long)]
         allow_missing_env: bool,
-        /// With `--dry-run`, lift shared `RUNTREE_*` vars once to top level and show only config-defined env overrides
+        /// Summarize successful JSON results without task logs; with --dry-run, deduplicate RUNTREE_* vars
         #[arg(long)]
         compact: bool,
         /// Do not reuse existing/external running services — force starting configured commands
@@ -238,6 +238,9 @@ enum Commands {
     Restart {
         /// Optional specific service ID(s) to hot-restart (omit to restart full deployment including tasks/verify)
         services: Vec<String>,
+        /// Summarize successful JSON results without task logs
+        #[arg(long)]
+        compact: bool,
         /// Do not wait for `ready` probes
         #[arg(long)]
         no_wait: bool,
@@ -2102,15 +2105,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             }
 
             if should_emit_json(g_json) {
-                let mut val = serde_json::to_value(&res).unwrap();
-                if let Some(ref setup) = wt_setup_result {
-                    if let Some(map) = val.as_object_mut() {
-                        map.insert(
-                            "worktreeSetup".into(),
-                            serde_json::to_value(setup).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                }
+                let val = lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
                 print_json_ok(val, &next_actions);
             } else if !g_quiet {
                 println!(
@@ -2261,6 +2256,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Restart {
             services,
+            compact,
             no_wait,
             yes,
             refresh_env,
@@ -2320,15 +2316,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             )
             .await?;
             if should_emit_json(g_json) {
-                let mut val = serde_json::to_value(&res).unwrap();
-                if let Some(ref setup) = wt_setup_result {
-                    if let Some(map) = val.as_object_mut() {
-                        map.insert(
-                            "worktreeSetup".into(),
-                            serde_json::to_value(setup).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                }
+                let val = lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
                 print_json_ok(val, &[]);
             } else if !g_quiet {
                 println!("Restarted {} ({})", res.worktree_slug, res.env_name);
@@ -3253,26 +3241,15 @@ async fn handle_daemon_cmd(
 fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
     let mut services_map = serde_json::Map::new();
     for svc in &dep.services {
-        let mut s_obj = serde_json::Map::new();
+        let mut s_obj = output::compact_service_fields(
+            svc.port,
+            &svc.allocated_ports,
+            svc.url.as_deref(),
+            svc.origin_url.as_deref(),
+            svc.pid,
+        );
         s_obj.insert("state".into(), json!(svc.state));
         s_obj.insert("origin".into(), json!(svc.origin));
-        if let Some(port) = svc.port {
-            s_obj.insert("port".into(), json!(port));
-        }
-        if !svc.allocated_ports.is_empty() {
-            s_obj.insert("ports".into(), json!(svc.allocated_ports));
-        }
-        if let Some(ref url) = svc.url {
-            s_obj.insert("url".into(), json!(url));
-        }
-        if let Some(ref origin_url) = svc.origin_url {
-            if svc.url.as_deref() != Some(origin_url.as_str()) {
-                s_obj.insert("originUrl".into(), json!(origin_url));
-            }
-        }
-        if let Some(pid) = svc.pid {
-            s_obj.insert("pid".into(), json!(pid));
-        }
         if let Some(health) = svc.health {
             s_obj.insert("health".into(), json!(health));
         }

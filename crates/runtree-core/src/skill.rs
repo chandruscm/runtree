@@ -327,12 +327,12 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     }
     if feat.has_worktree_hooks {
         onboard_steps.push(format!(
-            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start -e {default_env} --json` and inspect live URLs via `runtree status -w current --compact --json`."
+            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start -e {default_env} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
         next_num += 1;
     } else {
         onboard_steps.push(format!(
-            "{next_num}. Start the stack with `runtree start -e {default_env} --json` and inspect live URLs via `runtree status -w current --compact --json`."
+            "{next_num}. Start the stack with `runtree start -e {default_env} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
         next_num += 1;
     }
@@ -386,11 +386,11 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`"
         ),
         format!(
-            "- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --json` (add `--yes` for `confirm: true` environments)"
+            "- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --compact --json` (add `--yes` for `confirm: true` environments; omit `--compact` for successful task logs)"
         ),
         "- **Read service logs (ANSI-stripped, secret-redacted):** `runtree logs <service> -n 200 --plain --grep error`"
             .to_string(),
-        "- **Restart a service (or full deployment):** `runtree restart [service] --json`".to_string(),
+        "- **Restart a service (or full deployment):** `runtree restart [service] --compact --json`".to_string(),
     ];
     if feat.has_verify {
         cmd_lines.push("- **Run post-start smoke verification:** `runtree verify --json`".to_string());
@@ -484,11 +484,11 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     let feat = analyze_config_features(config);
     let onboard_line = if feat.has_env_files {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     } else {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start --env {default_env} --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     };
     format!(
@@ -497,7 +497,7 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
          This repository uses `runtree` to run services per git worktree and environment.\n\
          {onboard_line}\n\
          - Inspect compact status & live URLs: `runtree status -w current --compact --json` or `runtree url <service>`\n\
-         - Start current worktree: `runtree start --env {default_env} --json`\n\
+         - Start current worktree: `runtree start --env {default_env} --compact --json`\n\
          - Read service logs: `runtree logs <service> -n 120 --plain`\n\
          - Stop current worktree: `runtree stop --env {default_env} --json`\n\
          - Full operating guide: `.agents/skills/runtree/SKILL.md` (or run `runtree prompt operate`)\n\

@@ -182,14 +182,16 @@ const COMMANDS_SECTION: &str = r#"## Essential Commands (`commands`)
 
 Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`, `--state-dir <dir>`, `--json`, `-q, --quiet`, `--config <path>`.
 
+`start --compact --json` and `restart --compact --json` summarize successful runs: `services` by ID (action, origin, live ports, URLs and PID), `tasks` by ID (exit code and duration), `setup` when applicable, and `verify.status` (`passed`, `skipped`, or `not-configured`). Omit `--compact` for successful task logs. Failures always retain the full error details.
+
 | Command | Purpose |
 |---|---|
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
 | `runtree init [--format yaml\|jsonc\|json] [--agents] [--gitignore]` | Context-aware wizard: creates ONLY `runtree.yaml` by default (opt-in `--agents` for `SKILL.md`/`AGENTS.md`, `--gitignore` for `runtree.local.*`) |
-| `runtree start [services...]` *(alias: `up`)* | Start stack or specific service(s) + deps (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--refresh-env`, `--dry-run [--compact] [--allow-missing-env]`, `--no-setup`, `--no-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
+| `runtree start [services...] [--compact]` *(alias: `up`)* | Start stack or specific service(s) + deps (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--refresh-env`, `--dry-run [--allow-missing-env]`, `--no-setup`, `--no-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
 | `runtree verify` | Run configured post-start `verify:` smoke checks against the active deployment |
 | `runtree stop [services...]` *(alias: `down`)* | Stop stack, specific service(s), or `--all` (also cleans up crashed/exited panes) |
-| `runtree restart [services...]` *(alias: `rs`)* | Restart entire deployment (re-runs `beforeStart`/`afterReady`/`verify:`; `--refresh-env`) or hot-restart specific service(s) |
+| `runtree restart [services...] [--compact]` *(alias: `rs`)* | Restart entire deployment (re-runs `beforeStart`/`afterReady`/`verify:`; `--refresh-env`) or hot-restart specific service(s) |
 | `runtree status [--routes] [--compact] [--active]` *(aliases: `ps`, `ls`)* | Live 4-signal status, live ports, health state (`degraded`/`unhealthy`), URLs & routes (`--compact` omits pane metadata for agents; `--active` shows active stacks only) |
 | `runtree url [target]` | Print a live resolved service/link URL (plain text for scripts like `curl "$(runtree url api)/health"`, or `--json` for structured output; lists all live URLs when target omitted) |
 | `runtree logs [service] [-n\|--tail 80] [-f]` | Read or follow logs (`--plain` raw ANSI-stripped text even when piped, `--grep <pattern>`, `--pane <name>`) |
