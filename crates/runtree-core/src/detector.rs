@@ -5,7 +5,7 @@ use std::path::Path;
 use runtree_protocol::{
     DaemonInfo, DeploymentKey, DeploymentStatus, PaneInfo, PaneKind, RepoContext, RepoStatusSnapshot,
     ResolvedDeployment, ResolvedService, RouteInfo, RuntreeConfig, RuntreeResult, ServiceOrigin,
-    ServiceRuntimeStatus, ServiceScope, ServiceState, WorktreeStatusGroup,
+    ServiceRuntimeStatus, ServiceScope, ServiceState, WorktreeStatusGroup, ExitCode, RouteMode, RuntreeError,
 };
 
 use crate::config::{LoadedConfig, load_config};
@@ -125,6 +125,46 @@ impl RuntimeSnapshot {
             &self.shared_owners,
         )
     }
+
+    /// Resolve ownership before assigning ports. A single observed listener
+    /// cannot identify multiple dynamic endpoints or install a proxy route.
+    pub fn external_ports(
+        initial: &ResolvedDeployment,
+        observed: &DeploymentStatus,
+        inputs: &mut ResolveOptions,
+        selected: impl Fn(&str) -> bool,
+    ) -> RuntreeResult<()> {
+        for (svc, status) in initial.services.iter().zip(&observed.services) {
+            if status.origin != ServiceOrigin::External || !selected(&svc.id) { continue; }
+            let port = status.port;
+            let conflict = |reason: &str| RuntreeError::new("EXTERNAL_ENDPOINT_CONFLICT",
+                format!("Cannot reuse `{}`: {reason}", svc.id), ExitCode::Conflict)
+                .with_detail("service", serde_json::json!(svc.id))
+                .with_detail("detectedPort", serde_json::json!(port))
+                .with_hint("Use detect.port with one direct route or named port, declare fixed ports, or run `runtree start --no-reuse`.");
+            let dynamic = svc.named_ports.iter().filter(|(_, p)| p.is_none()).collect::<Vec<_>>();
+            if let Some(route) = &svc.route {
+                if route.mode == RouteMode::Proxy {
+                    return Err(conflict("external processes have no managed proxy route; use route.mode: direct"));
+                }
+                let port = port.ok_or_else(|| conflict("no unique listening port"))?;
+                if route.app_port.is_some_and(|fixed| fixed != port) || !dynamic.is_empty() {
+                    return Err(conflict("the listener does not identify all route and named ports"));
+                }
+                inputs.allocated_ports.insert(svc.id.clone(), port);
+            } else if !dynamic.is_empty() {
+                let port = port.ok_or_else(|| conflict("no unique listening port"))?;
+                if svc.named_ports.len() != 1 {
+                    return Err(conflict("cannot infer a dynamic port among multiple named ports"));
+                }
+                inputs.allocated_named_ports.insert((svc.id.clone(), dynamic[0].0.clone()), port);
+            } else if !svc.named_ports.is_empty() && port.is_some()
+                && !svc.named_ports.values().any(|fixed| *fixed == port) {
+                return Err(conflict("the detected listener does not match the declared ports"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Keep the action inputs alongside, but never serialized into, the public status.
@@ -217,18 +257,13 @@ pub fn build_workspace_snapshot(
                 panes,
                 routes,
             );
-            let resolved = match resolve_deployment(
-                config,
-                wt,
-                &env_name,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    allow_missing_required_env: true,
-                    ..Default::default()
-                },
-            ) {
+            let mut inputs = ResolveOptions {
+                allocated_ports: live_route_ports,
+                allocated_named_ports: live_named_ports,
+                allow_missing_required_env: true,
+                ..Default::default()
+            };
+            let resolved = match resolve_deployment(config, wt, &env_name, &ctx.repo_root, &inputs) {
                 Ok(resolved) => resolved,
                 Err(err) if filter.worktree_slug.is_some() => return Err(err),
                 Err(err) => {
@@ -236,7 +271,15 @@ pub fn build_workspace_snapshot(
                     continue;
                 }
             };
-            let dep_status = runtime.evaluate(&resolved);
+            let previous = (inputs.allocated_ports.len(), inputs.allocated_named_ports.len());
+            // Observation must remain available even for a non-reusable endpoint.
+            let observed = runtime.evaluate(&resolved);
+            for svc in observed.services.iter().filter(|s| s.origin == ServiceOrigin::External) {
+                let _ = RuntimeSnapshot::external_ports(&resolved, &observed, &mut inputs, |id| id == svc.id);
+            }
+            let dep_status = if previous != (inputs.allocated_ports.len(), inputs.allocated_named_ports.len()) {
+                runtime.evaluate(&resolve_deployment(config, wt, &env_name, &ctx.repo_root, &inputs)?)
+            } else { observed };
             if dep_status.active {
                 active_deployment_count += 1;
                 group.has_active_deployments = true;
@@ -483,6 +526,8 @@ fn evaluate_service_status(
     if let Some((ext_pid, ext_port, ext_cmd)) =
         detect_external_service(svc, sys_snap, managed_pid_tree)
     {
+        let direct = svc.route.as_ref().filter(|r| r.mode == RouteMode::Direct
+            && ext_port.is_some() && r.allocated_port == ext_port);
         return ServiceRuntimeStatus {
             id: svc.id.clone(),
             scope: svc.scope,
@@ -492,14 +537,14 @@ fn evaluate_service_status(
             pid: ext_pid,
             port: ext_port,
             allocated_ports: svc.allocated_ports.clone(),
-            url: svc.route.as_ref().map(|r| r.url.clone()),
-            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-            hostname: svc.route.as_ref().map(|r| r.hostname.clone()),
+            url: direct.map(|r| r.url.clone()),
+            origin_url: direct.map(|r| r.origin.clone()),
+            hostname: direct.map(|r| r.hostname.clone()),
             deployment_id: effective_dep_id.to_string(),
             panes: svc_panes,
             external_command: ext_cmd,
             shared_owners,
-            links: svc.links.clone(),
+            links: if svc.route.is_some() && direct.is_none() { Vec::new() } else { svc.links.clone() },
             health: None,
             consecutive_failures: 0,
             last_healthy_at: None,
@@ -600,7 +645,8 @@ pub fn detect_external_service(
                     continue;
                 }
             }
-            let port = sys_snap.find_listening_port_for_tree(proc_info.pid);
+            let ports = sys_snap.find_all_listening_ports_for_tree(proc_info.pid);
+            let port = (ports.len() == 1).then(|| ports[0]);
             return Some((Some(proc_info.pid), port, Some(proc_info.command.clone())));
         }
     }

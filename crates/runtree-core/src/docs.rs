@@ -20,6 +20,7 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
   - `scope: worktree` (default) starts an isolated instance per worktree.
   - `scope: shared` starts one ref-counted instance per repository and environment. `start` reports external reuse; pass `--no-reuse` to request the configured command.
   - **External `detect:` rules:** Only explicit `detect` opts into external reuse. If you relied on shared `ready.tcp` for discovery, add `detect: { port: 8080, matchCwd: false }` with the actual listener port. `detect.process` strictly filters the listener on that port, including forwarders. Declare `ready` separately to test the endpoint.
+  - A detected listener can supply a direct route or one dynamic named port. External proxy routes and ambiguous mappings fail with `EXTERNAL_ENDPOINT_CONFLICT`; use `route.mode: direct`, fixed ports or `--no-reuse`. A shared managed proxy service uses one repository-wide hostname per environment.
   - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: shared` and `detect.port` are configured.
   - Reused services must pass declared readiness again unless `--no-wait` is set. Reuse skips `beforeStart` and `afterReady` tasks; external processes stay externally owned.
 - **Crash Auto-Restart (`restart: never | on-failure | always`) & Foreground Mode (`runtree start --foreground`):**

@@ -125,6 +125,61 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn external_endpoints_drive_readiness_consumers_and_live_views() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let mut child = Command::new("python3").args(["-c", r#"
+import http.server
+server = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)
+print(server.server_port, flush=True)
+server.serve_forever()
+"#]).current_dir(repo.path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let _server = ChildGuard::new(child);
+    let port: u16 = BufReader::new(stdout).lines().next().unwrap().unwrap().parse().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = listener.local_addr().unwrap().port();
+    let yaml = format!(r#"
+version: 1
+project: external
+services:
+  upstream:
+    command: "exit 1"
+    detect: {{ port: {port}, matchCwd: false }}
+    route: {{ mode: direct }}
+    ready: {{ http: "{{{{ internalUrl }}}}", timeout: 2s }}
+  queue:
+    command: "exit 1"
+    detect: {{ port: {tcp}, matchCwd: false }}
+    ports: [rpc]
+    ready: {{ tcp: "127.0.0.1:{{{{ ports.rpc }}}}", timeout: 2s }}
+  worker:
+    dependsOn: [upstream, queue]
+    env: {{ ENDPOINT: "{{{{ services.upstream.internalUrl }}}}", RPC: "{{{{ services.queue.ports.rpc }}}}" }}
+    command: 'test "$RUNTREE_PORT_UPSTREAM" = {port} && test "$RPC" = {tcp} && sleep 30'
+environments: {{ local: {{ services: [upstream, queue, worker] }} }}
+"#);
+    let config = repo.path().join("runtree.yaml");
+    fs::write(&config, &yaml).unwrap();
+    let run = |args: &[&str]| cli_json(repo.path(), &state, args, 0);
+    let start = run(&["start", "worker"]);
+    assert_eq!(start["services"][0]["action"], "reused");
+    assert_eq!(start["services"][0]["allocatedPort"], port);
+    assert_eq!(start["services"][1]["allocatedPorts"]["rpc"], tcp);
+    assert_eq!(run(&["env", "worker"])["variables"]["ENDPOINT"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(run(&["start", "--dry-run"])["services"][0]["route"]["url"], start["services"][0]["url"]);
+    assert_eq!(run(&["status"])["worktrees"][0]["deployments"][0]["services"][0]["url"], start["services"][0]["url"]);
+    for unsupported in [yaml.replace("mode: direct", "mode: proxy"), yaml.replace("[rpc]", "[rpc, metrics]")] {
+        fs::write(&config, unsupported).unwrap();
+        let err = cli_json(repo.path(), &state, &["start", "--no-wait"], 5);
+        assert_eq!(err["error"]["code"], "EXTERNAL_ENDPOINT_CONFLICT");
+    }
+}
+
+#[test]
 fn targeted_restart_preserves_shared_endpoints_and_adds_the_invoking_owner() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

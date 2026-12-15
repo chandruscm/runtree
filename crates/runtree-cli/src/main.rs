@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::{TcpListener, ToSocketAddrs};
@@ -1107,16 +1107,26 @@ fn is_tty_interactive(json_flag: bool) -> bool {
 /// all share one live port resolution path via `runtree_core::resolver::extract_live_allocated_ports`.
 async fn live_allocated_ports(
     repo_root: &str,
-    worktree_slug: &str,
+    wt: &WorktreeInfo,
     env_name: &str,
     config: &RuntreeConfig,
-) -> (BTreeMap<String, u16>, BTreeMap<(String, String), u16>) {
-    let Ok(Some(mut client)) = DaemonClient::try_connect().await else {
-        return (BTreeMap::new(), BTreeMap::new());
+) -> RuntreeResult<(BTreeMap<String, u16>, BTreeMap<(String, String), u16>, BTreeSet<String>)> {
+    let (panes, routes) = match DaemonClient::try_connect().await? {
+        Some(mut client) => (client.list_panes().await?, client.list_routes().await?),
+        None => (vec![], vec![]),
     };
-    let routes = client.list_routes().await.unwrap_or_default();
-    let panes = client.list_panes().await.unwrap_or_default();
-    extract_live_allocated_ports(config, repo_root, worktree_slug, env_name, &panes, &routes)
+    let (allocated_ports, allocated_named_ports) =
+        extract_live_allocated_ports(config, repo_root, &wt.slug, env_name, &panes, &routes);
+    let managed = allocated_ports.keys().cloned().collect();
+    let mut inputs = ResolveOptions {
+        allocated_ports, allocated_named_ports, allow_missing_required_env: true, ..Default::default()
+    };
+    if config.services.values().any(|s| s.detect.is_some()) {
+        let initial = resolve_deployment(config, wt, env_name, repo_root, &inputs)?;
+        let observed = RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&initial);
+        RuntimeSnapshot::external_ports(&initial, &observed, &mut inputs, |_| true)?;
+    }
+    Ok((inputs.allocated_ports, inputs.allocated_named_ports, managed))
 }
 
 async fn eval_env_commands_cli(
@@ -1151,8 +1161,8 @@ async fn resolve_service_context(
     refresh: bool,
     configured: bool,
 ) -> RuntreeResult<ResolvedDeployment> {
-    let (allocated_ports, allocated_named_ports) =
-        live_allocated_ports(repo_root, &wt.slug, env, config).await;
+    let (allocated_ports, allocated_named_ports, managed) =
+        live_allocated_ports(repo_root, wt, env, config).await?;
     let (env_command_values, missing_env_commands) =
         eval_env_commands_cli(config, repo_root, wt, env, refresh, false).await?;
     let inputs = ResolveOptions {
@@ -1164,7 +1174,7 @@ async fn resolve_service_context(
     };
     let mut resolved = resolve_deployment(config, wt, env, repo_root, &inputs)?;
     if !configured {
-        for svc in &mut resolved.services {
+        for svc in resolved.services.iter_mut().filter(|s| managed.contains(&s.id)) {
             if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id)) {
                 apply_route_environment(
                     &mut svc.env,
@@ -1728,20 +1738,21 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 setup: wt_setup_result.as_ref(),
                 ..Default::default()
             };
+            let mut inputs = ResolveOptions {
+                proxy_override: if proxy { Some(true) } else { None },
+                allocated_ports,
+                allocated_named_ports,
+                allow_missing_required_env: if dry_run { allow_missing_env } else { true },
+                env_command_values: env_cmd_values,
+                missing_env_commands: missing_env_cmds,
+                ..Default::default()
+            };
             let resolution = resolve_deployment_with_preview(
                 &loaded.config,
                 &wt,
                 &env,
                 &ctx.repo_root,
-                &ResolveOptions {
-                    proxy_override: if proxy { Some(true) } else { None },
-                    allocated_ports,
-                    allocated_named_ports,
-                    allow_missing_required_env: if dry_run { allow_missing_env } else { true },
-                    env_command_values: env_cmd_values,
-                    missing_env_commands: missing_env_cmds,
-                    ..Default::default()
-                },
+                &inputs,
                 dry_run.then_some(&mut preview),
             );
             let validation_status = if !preview.missing.is_empty() {
@@ -1782,6 +1793,12 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     RuntimeSnapshot::capture(&loaded.config, &ctx.repo_root, &d_panes, &d_routes)
                         .evaluate(&resolved)
                 });
+                let resolved = if let Some(dep) = existing_dep.as_ref()
+                    .filter(|d| d.services.iter().any(|s| s.origin == ServiceOrigin::External)) {
+                    RuntimeSnapshot::external_ports(&resolved, dep, &mut inputs,
+                        |id| services.is_empty() || selected.contains(id))?;
+                    resolve_deployment_with_preview(&loaded.config, &wt, &env, &ctx.repo_root, &inputs, Some(&mut preview))?
+                } else { resolved };
 
                 let mut detect_warnings = resolved.detect_warnings.clone();
                 let runtree_env_count = resolved.runtree_env.len();
@@ -2503,8 +2520,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (live_route_ports, live_named_ports, _) =
+                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
             let (env_cmd_values, missing_env_cmds) =
                 eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, false, false)
                     .await?;
@@ -2640,8 +2657,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (live_route_ports, live_named_ports, _) =
+                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
             let (env_cmd_values, missing_env_cmds) =
                 eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
                     .await?;
@@ -2906,8 +2923,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (live_route_ports, live_named_ports, _) =
+                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -3066,8 +3083,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
+            let (live_route_ports, live_named_ports, _) =
+                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,

@@ -647,9 +647,10 @@ async fn prepare_allocated_ports(
     client: &mut DaemonClient,
     existing_panes: &[runtree_protocol::PaneInfo],
     initial: &ResolvedDeployment,
-) -> RuntreeResult<(BTreeMap<String, u16>, BTreeMap<(String, String), u16>)> {
-    let mut route_ports = BTreeMap::new();
-    let mut named_ports = BTreeMap::new();
+    inputs: &mut ResolveOptions,
+) -> RuntreeResult<()> {
+    let route_ports = &mut inputs.allocated_ports;
+    let named_ports = &mut inputs.allocated_named_ports;
     let mut needs_route_alloc: Vec<String> = Vec::new();
     let mut needs_named_alloc: Vec<(String, String)> = Vec::new();
 
@@ -658,7 +659,7 @@ async fn prepare_allocated_ports(
         let live = existing_panes.iter().find(|p| {
             p.running && p.kind == PaneKind::Runner && p.service_id == svc.id && p.deployment_key() == key
         });
-        if let Some(ref route) = svc.route {
+        if let Some(route) = svc.route.as_ref().filter(|_| !route_ports.contains_key(&svc.id)) {
             if let Some(port) = route.app_port.or_else(|| live.and_then(|p| p.route_port)) {
                 route_ports.insert(svc.id.clone(), port);
             } else {
@@ -668,6 +669,7 @@ async fn prepare_allocated_ports(
 
         for (name, fixed) in &svc.named_ports {
             let key = (svc.id.clone(), name.clone());
+            if named_ports.contains_key(&key) { continue; }
             if let Some(port) = fixed.or_else(|| live.and_then(|p| p.allocated_ports.get(name).copied())) {
                 named_ports.insert(key, port);
             } else {
@@ -691,7 +693,7 @@ async fn prepare_allocated_ports(
         }
     }
 
-    Ok((route_ports, named_ports))
+    Ok(())
 }
 
 /// Starts a full `(worktree, environment)` deployment:
@@ -765,9 +767,6 @@ async fn start_prepared(
     let panes = client.list_panes().await?;
     let routes = client.list_routes().await?;
 
-    let (allocated_ports, allocated_named_ports) =
-        prepare_allocated_ports(&mut client, &panes, initial).await?;
-
     let mut inputs = match preflight {
         Some(inputs) => inputs,
         None => {
@@ -789,8 +788,13 @@ async fn start_prepared(
         }
     };
     inputs.proxy_override = opts.proxy_override;
-    inputs.allocated_ports = allocated_ports;
-    inputs.allocated_named_ports = allocated_named_ports;
+    let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes);
+    let existing_dep = runtime.evaluate(initial);
+    if !opts.no_reuse {
+        RuntimeSnapshot::external_ports(initial, &existing_dep, &mut inputs,
+            |id| selected_ids.as_ref().is_none_or(|ids| ids.contains(id)))?;
+    }
+    prepare_allocated_ports(&mut client, &panes, initial, &mut inputs).await?;
 
     let resolved = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
 
@@ -825,9 +829,6 @@ async fn start_prepared(
             })
             .await?;
     }
-
-    let existing_dep =
-        RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes).evaluate(&resolved);
 
     let owner_tag = format!("{}@{}", worktree.slug, env_name);
     let mut actions = Vec::new();
@@ -880,10 +881,8 @@ async fn start_prepared(
                     } else {
                         "already running in runtree".to_string()
                     };
-                    let live_url = ex
-                        .url
-                        .clone()
-                        .or_else(|| svc.route.as_ref().map(|r| r.url.clone()))
+                    let live_url = svc.route.as_ref().map(|r| r.url.clone())
+                        .or_else(|| ex.url.clone())
                         .or_else(|| {
                             svc.links
                                 .iter()
@@ -897,10 +896,7 @@ async fn start_prepared(
                         origin: Some(ex.origin),
                         note: Some(reuse_note),
                         url: live_url,
-                        origin_url: ex
-                            .origin_url
-                            .clone()
-                            .or_else(|| svc.route.as_ref().map(|r| r.origin.clone())),
+                        origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
                         allocated_port: ex
                             .port
                             .or_else(|| svc.allocated_ports.values().next().copied()),
@@ -1150,8 +1146,12 @@ pub async fn restart_service_or_deployment_with_refresh(
             acquire_op_lock_with_notice(&mut client, &shared_lock, "restart", START_LOCK_WAIT_MS, false).await?;
         }
         let existing_panes = client.list_panes().await?;
-        let (allocated_ports, allocated_named_ports) =
-            prepare_allocated_ports(&mut client, &existing_panes, &initial).await?;
+        let mut inputs = ResolveOptions::default();
+        let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
+        let required = expand_services_with_deps(&initial, services)?;
+        RuntimeSnapshot::external_ports(&initial, &runtime.evaluate(&initial), &mut inputs,
+            |id| required.contains(id) && !wanted.contains(id))?;
+        prepare_allocated_ports(&mut client, &existing_panes, &initial, &mut inputs).await?;
         let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
             config,
             &ctx.repo_root,
@@ -1168,11 +1168,9 @@ pub async fn restart_service_or_deployment_with_refresh(
             env_name,
             &ctx.repo_root,
             &ResolveOptions {
-                allocated_ports,
-                allocated_named_ports,
                 env_command_values,
                 missing_env_commands,
-                ..Default::default()
+                ..inputs
             },
         )?;
         let targets: Vec<&ResolvedService> = resolved

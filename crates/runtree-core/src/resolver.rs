@@ -396,7 +396,7 @@ pub fn compute_route_spec(
     if !is_default_env {
         labels.push(slugify(env_name));
     }
-    if !worktree.is_main {
+    if !worktree.is_main && !config.services.get(service_id).is_some_and(|s| s.scope == ServiceScope::Shared) {
         labels.push(slugify(&worktree.slug));
     }
     labels.push(base_name);
@@ -1267,7 +1267,7 @@ pub fn resolve_deployment_with_preview(
             }
             _ => false,
         };
-        let is_default_fallback = is_default_wt
+        let is_default_fallback = (is_default_wt || base_svc.scope == ServiceScope::Shared)
             && is_default_env
             && (is_primary_host || (!has_primary_host_route && proxy_routed_service_count == 1));
         let resolved_route = eff_route_cfg.and_then(|rc| {
