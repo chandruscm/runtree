@@ -818,7 +818,7 @@ async fn process_client_line(
                 .with_hint("Use the matching runtree binary or a separate --state-dir."))
         }
         RpcMethod::Ping => {
-            let (proxy_listening, proxy_https, proxy_port, proxy_bind) = ctx.proxy.status().await;
+            let settings = ctx.proxy.settings().await;
             Ok(RpcResultData::Pong(DaemonInfo {
                 protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -827,10 +827,11 @@ async fn process_client_line(
                 started_at: ctx.started_at.clone(),
                 pane_count: ctx.pty.pane_count(),
                 route_count: ctx.proxy.list_routes().len(),
-                proxy_listening,
-                proxy_https,
-                proxy_port,
-                proxy_bind,
+                proxy_listening: settings.is_some(),
+                proxy_https: settings.as_ref().is_some_and(|s| s.https),
+                proxy_port: settings.as_ref().map(|s| s.port),
+                proxy_bind: settings.as_ref().and_then(|s| s.bind.clone()),
+                proxy_settings: settings,
             }))
         }
         RpcMethod::ListPanes => Ok(RpcResultData::Panes(ctx.pty.list_panes())),

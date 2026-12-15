@@ -612,6 +612,8 @@ pub struct DaemonInfo {
     pub proxy_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_settings: Option<crate::EnsureProxyRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

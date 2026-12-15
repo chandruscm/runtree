@@ -4827,13 +4827,17 @@ async fn handle_doctor_cmd(
                     &loaded.config, &ctx.repo_root, &target_wt.slug, env_key,
                     panes.as_deref().unwrap_or_default(), &routes,
                 );
-                match resolve_deployment(
-                    &loaded.config,
-                    target_wt,
-                    env_key,
-                    &ctx.repo_root,
-                    &ResolveOptions { allocated_ports, allocated_named_ports, ..Default::default() },
-                ) {
+                let mut inputs = ResolveOptions { allocated_ports, allocated_named_ports, ..Default::default() };
+                let resolution = resolve_deployment(&loaded.config, target_wt, env_key, &ctx.repo_root, &inputs)
+                    .and_then(|dep| {
+                        if env_key == &target_env && panes.is_some() && dep.services.iter().any(|s| s.detect.is_some()) {
+                            let observed = runtime.as_ref().expect("loaded config").evaluate(&dep);
+                            RuntimeSnapshot::external_ports(&dep, &observed, &mut inputs, |_| true)?;
+                            return resolve_deployment(&loaded.config, target_wt, env_key, &ctx.repo_root, &inputs);
+                        }
+                        Ok(dep)
+                    });
+                match resolution {
                     Ok(dep) => {
                         let mut missing_set: std::collections::BTreeSet<String> =
                             dep.missing_env_files.iter().cloned().collect();
@@ -4954,6 +4958,20 @@ async fn handle_doctor_cmd(
                 .as_ref()
                 .map(|d| d.proxy_listening && d.proxy_port == Some(port))
                 .unwrap_or(false);
+            let admission_error = target.filter(|_| uses_proxy_mode).and_then(|dep| {
+                use runtree_daemon::proxy::{check_listener, check_route_admission, listener_settings};
+                if let Some(active) = daemon_info.as_ref().and_then(|d| d.proxy_settings.as_ref()) {
+                    if let Err(err) = check_listener(active, &listener_settings(dep), !routes.is_empty()) {
+                        return Some(err);
+                    }
+                }
+                dep.services.iter().find_map(|svc| {
+                    let route = svc.route.as_ref().filter(|r| r.mode == RouteMode::Proxy)?;
+                    let key = runtree_protocol::DeploymentKey::new(&ctx.repo_root, &target_env, &target_wt.path, svc.scope);
+                    check_route_admission(&routes, panes.as_deref().unwrap_or_default(), &key,
+                        &svc.id, &route.hostname, &route.paths).err()
+                })
+            });
 
             let (port_status, port_available, port_conflict, perm_denied, bind_err) =
                 if !loaded.config.routing.enabled {
@@ -4962,6 +4980,8 @@ async fn handle_doctor_cmd(
                     ("direct_mode", true, false, false, None)
                 } else if !uses_proxy_mode {
                     ("not_applicable", true, false, false, None)
+                } else if let Some(err) = &admission_error {
+                    ("conflict", false, true, false, Some(err.message.clone()))
                 } else if proxy_already_ours {
                     ("owned_by_runtree", true, false, false, None)
                 } else {
@@ -5134,6 +5154,8 @@ async fn handle_doctor_cmd(
                     "listening": proxy_already_ours,
                     "sandboxRestricted": perm_denied,
                     "error": bind_err,
+                    "errorCode": admission_error.as_ref().map(|e| &e.code),
+                    "hint": admission_error.as_ref().and_then(|e| e.hint.as_deref()),
                 }),
                 port_conflict,
                 perm_denied,
@@ -5355,7 +5377,11 @@ async fn handle_doctor_cmd(
                 .unwrap_or_else(|| "idle (auto-starts on `runtree start` or `runtree`)".into())
         );
         if proxy_port_conflict {
-            println!("  ✖ routing proxy port is already in use by another process — configure a different `routing.port` in runtree.yaml");
+            if let Some(hint) = proxy_port_check["hint"].as_str() {
+                println!("  ✖ {}. {hint}", proxy_port_check["error"].as_str().unwrap_or("Proxy conflict"));
+            } else {
+                println!("  ✖ routing proxy port is already in use by another process — configure a different `routing.port` in runtree.yaml");
+            }
         } else if proxy_permission_denied {
             let status_str = proxy_port_check
                 .get("status")

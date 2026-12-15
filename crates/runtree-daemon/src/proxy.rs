@@ -15,7 +15,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
-use runtree_protocol::{EnsureProxyRequest, ExitCode, RouteInfo, RuntreeError, RuntreeResult};
+use runtree_protocol::{DeploymentKey, EnsureProxyRequest, ExitCode, PaneInfo, ResolvedDeployment,
+    RouteInfo, RuntreeError, RuntreeResult};
 
 use crate::port_allocator::allocate_free_port;
 use crate::tls::build_tls_server_config;
@@ -38,13 +39,61 @@ fn full_body(data: impl Into<Bytes>) -> ProxyBody {
 
 #[derive(Debug)]
 struct ActiveListener {
-    bind: String,
-    port: u16,
-    https: bool,
-    tld: String,
-    cert_path: Option<String>,
-    key_path: Option<String>,
+    settings: EnsureProxyRequest,
     shutdown_tx: Option<watch::Sender<bool>>,
+}
+
+pub fn listener_settings(dep: &ResolvedDeployment) -> EnsureProxyRequest {
+    EnsureProxyRequest {
+        https: dep.routing_https,
+        port: dep.routing_port,
+        bind: Some(dep.routing_bind.clone()),
+        tld: Some(dep.routing_tld.clone()),
+        cert_path: dep.routing_cert.clone(),
+        key_path: dep.routing_key.clone(),
+    }
+}
+
+fn normalized_listener(req: &EnsureProxyRequest) -> (String, String) {
+    let bind = req.bind.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
+    let tld = req.tld.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("localhost");
+    (bind.into(), tld.to_ascii_lowercase())
+}
+
+/// Returns true for an exact match, false for a replaceable idle listener.
+pub fn check_listener(
+    active: &EnsureProxyRequest, req: &EnsureProxyRequest, has_routes: bool,
+) -> RuntreeResult<bool> {
+    if active.port == req.port && active.https == req.https
+        && normalized_listener(active) == normalized_listener(req)
+        && (!req.https || (active.cert_path == req.cert_path && active.key_path == req.key_path)) {
+        return Ok(true);
+    }
+    if !has_routes { return Ok(false); }
+    Err(RuntreeError::new("PROXY_CONFIG_CONFLICT",
+        "The running proxy serves active routes with different listener settings", ExitCode::Conflict)
+        .with_detail("activePort", serde_json::json!(active.port))
+        .with_detail("requestedPort", serde_json::json!(req.port))
+        .with_hint("Inspect `runtree daemon routes` and match the active routing settings, or use a separate --state-dir and proxy port."))
+}
+
+pub fn check_route_admission(
+    routes: &[RouteInfo], panes: &[PaneInfo], deployment: &DeploymentKey,
+    service: &str, hostname: &str, paths: &[String],
+) -> RuntreeResult<()> {
+    for r in routes.iter().filter(|r| r.hostname.eq_ignore_ascii_case(hostname)) {
+        let same_owner = r.pane_id.as_ref().is_some_and(|id| {
+            panes.iter().any(|p| &p.pane_id == id && &p.deployment_key() == deployment)
+        });
+        let overlapping = r.path_prefix.as_ref().map_or(paths.is_empty(), |path| paths.contains(path));
+        if !same_owner || (r.service_id != service && overlapping) {
+            return Err(RuntreeError::new("ROUTE_IN_USE",
+                format!("Route on {hostname} is already owned by another deployment or service"), ExitCode::Conflict)
+                .with_detail("hostname", serde_json::json!(hostname))
+                .with_hint("Inspect `runtree daemon routes` and choose a distinct route name or path."));
+        }
+    }
+    Ok(())
 }
 
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
@@ -190,50 +239,19 @@ impl ProxyManager {
         guard.retain(|_, bucket| !bucket.is_empty());
     }
 
-    pub async fn status(&self) -> (bool, bool, Option<u16>, Option<String>) {
-        let guard = self.listener.lock().await;
-        match &*guard {
-            Some(active) => (true, active.https, Some(active.port), Some(active.bind.clone())),
-            None => (false, false, None, None),
-        }
+    pub async fn settings(&self) -> Option<EnsureProxyRequest> {
+        self.listener.lock().await.as_ref().map(|a| a.settings.clone())
     }
 
     /// Ensures the built-in reverse proxy is listening on the requested bind IP/port/TLS mode.
     pub async fn ensure_listening(&self, req: &EnsureProxyRequest) -> RuntreeResult<(bool, bool, u16)> {
-        let bind_host = req
-            .bind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1")
-            .to_string();
-        let tld = req
-            .tld
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("localhost")
-            .to_ascii_lowercase();
+        let (bind_host, tld) = normalized_listener(req);
 
         let mut guard = self.listener.lock().await;
         if let Some(ref active) = *guard {
-            if active.port == req.port
-                && active.https == req.https
-                && active.bind == bind_host
-                && active.tld == tld
-                && (!req.https || (active.cert_path == req.cert_path && active.key_path == req.key_path))
-            {
-                return Ok((true, active.https, active.port));
-            }
-            if !self.routes.read().expect("routes lock").is_empty() {
-                return Err(RuntreeError::new(
-                    "PROXY_CONFIG_CONFLICT",
-                    "The running proxy serves active routes with different listener settings",
-                    ExitCode::Conflict,
-                )
-                .with_detail("activePort", serde_json::json!(active.port))
-                .with_detail("requestedPort", serde_json::json!(req.port))
-                .with_hint("Inspect `runtree daemon routes` and match the active routing settings, or use a separate --state-dir and proxy port."));
+            let has_routes = !self.routes.read().expect("routes lock").is_empty();
+            if check_listener(&active.settings, req, has_routes)? {
+                return Ok((true, req.https, req.port));
             }
             // Restart listener cleanly if mode/bind/port changed
             if let Some(tx) = guard.take().and_then(|mut a| a.shutdown_tx.take()) {
@@ -311,12 +329,9 @@ impl ProxyManager {
         }
 
         *guard = Some(ActiveListener {
-            bind: bind_host,
-            port: bound_port,
-            https: is_https,
-            tld,
-            cert_path: req.cert_path.clone(),
-            key_path: req.key_path.clone(),
+            settings: EnsureProxyRequest {
+                bind: Some(bind_host), port: bound_port, tld: Some(tld), ..req.clone()
+            },
             shutdown_tx: Some(shutdown_tx),
         });
 

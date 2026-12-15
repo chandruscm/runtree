@@ -373,9 +373,15 @@ environments:
     assert_eq!(first["deploymentId"], second["deploymentId"]);
     assert_ne!(first["services"][0]["pid"], second["services"][0]["pid"]);
     cli_json(&b, &state, &["restart", "worker"], 0);
+    let doctor = || cli_json(&b, &state, &["doctor"], 1)["checks"]["routingProxy"]["errorCode"].clone();
+    assert_eq!(doctor(), "ROUTE_IN_USE");
     let collision = cli_json(&b, &state, &["start", "http"], 5);
     assert_eq!(collision["error"]["code"], "ROUTE_IN_USE");
+    let path = b.join("runtree.yaml");
+    fs::write(&path, fs::read_to_string(&path).unwrap().replace("https: false", "https: true")).unwrap();
+    assert_eq!(doctor(), "PROXY_CONFIG_CONFLICT");
     configure(&b, free_port());
+    assert_eq!(doctor(), "PROXY_CONFIG_CONFLICT");
     let incompatible = cli_json(&b, &state, &["start", "http"], 5);
     assert_eq!(incompatible["error"]["code"], "PROXY_CONFIG_CONFLICT");
     cli_json(&b, &state, &["stop", "--all"], 0);

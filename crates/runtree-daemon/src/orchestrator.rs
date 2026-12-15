@@ -12,7 +12,7 @@ use runtree_core::resolver::{
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
-    DeploymentKey, EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
+    DeploymentKey, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
     ResolvedLink, ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig,
     RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
     StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_argv, scrub_text,
@@ -819,14 +819,7 @@ async fn start_prepared(
         })
     {
         client
-            .ensure_proxy(EnsureProxyRequest {
-                https: resolved.routing_https,
-                port: resolved.routing_port,
-                bind: Some(resolved.routing_bind.clone()),
-                tld: Some(resolved.routing_tld.clone()),
-                cert_path: resolved.routing_cert.clone(),
-                key_path: resolved.routing_key.clone(),
-            })
+            .ensure_proxy(crate::proxy::listener_settings(&resolved))
             .await?;
     }
 
@@ -1203,14 +1196,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             })
         {
             client
-                .ensure_proxy(EnsureProxyRequest {
-                    https: resolved.routing_https,
-                    port: resolved.routing_port,
-                    bind: Some(resolved.routing_bind.clone()),
-                    tld: Some(resolved.routing_tld.clone()),
-                    cert_path: resolved.routing_cert.clone(),
-                    key_path: resolved.routing_key.clone(),
-                })
+                .ensure_proxy(crate::proxy::listener_settings(&resolved))
                 .await?;
         }
 

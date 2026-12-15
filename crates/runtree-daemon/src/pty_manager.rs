@@ -406,32 +406,19 @@ impl PtyManager {
     /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
     /// and registers its built-in reverse-proxy route (for `mode: proxy`) or direct port tracking (for `mode: direct`).
     pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
+        let deployment = runtree_protocol::DeploymentKey::new(
+            &req.repo_root, &req.env_name, &req.worktree_path, req.scope,
+        );
         // Hold the admission lock through registration, including all path mounts.
         // A second checkout must never silently take over an existing hostname.
         let _admission = if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
             let guard = self.proxy_start.lock().await;
-            if self.proxy.list_routes().iter().any(|r| {
-                r.hostname.eq_ignore_ascii_case(&spec.hostname)
-                    && (r.repo_root != req.repo_root || r.worktree_slug != req.worktree_slug
-                        || r.env_name != req.env_name || (r.service_id != req.service_id
-                            && match &r.path_prefix {
-                                Some(path) => spec.paths.contains(path),
-                                None => spec.paths.is_empty(),
-                            }))
-            }) {
-                return Err(RuntreeError::new("ROUTE_IN_USE",
-                    format!("Route on {} is already owned by another deployment or service", spec.hostname),
-                    ExitCode::Conflict)
-                    .with_detail("hostname", serde_json::json!(spec.hostname))
-                    .with_hint("Inspect `runtree daemon routes` and choose a distinct route name or path."));
-            }
+            crate::proxy::check_route_admission(&self.proxy.list_routes(), &self.list_panes(),
+                &deployment, &req.service_id, &spec.hostname, &spec.paths)?;
             Some(guard)
         } else {
             None
         };
-        let deployment = runtree_protocol::DeploymentKey::new(
-            &req.repo_root, &req.env_name, &req.worktree_path, req.scope,
-        );
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()

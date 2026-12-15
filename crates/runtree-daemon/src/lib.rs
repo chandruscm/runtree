@@ -1900,7 +1900,7 @@ print(msg)
         }
 
         assert_ne!(live_ports[0], live_ports[1], "worktrees must receive distinct ports");
-        let (listening, _, _, _) = proxy.status().await;
+        let listening = proxy.settings().await.is_some();
         assert!(!listening, "direct-only launch must not start reverse proxy listener");
         assert!(proxy.list_routes().is_empty(), "direct mode must not register proxy routes");
         assert!(proxy.reserved_ports().contains(&live_ports[0]));
