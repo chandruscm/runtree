@@ -307,7 +307,7 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
 2. Run `runtree start --compact --json` and confirm `exit 0` (every service ready and configured `verify:` checks passing). Omit `--compact` for full successful task output.
 3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
 4. Verify idempotency by re-running `runtree start --compact --json` and checking for reused services. `restart` intentionally recycles them.
-5. If a linked worktree is available, preview hydration there with `runtree wt setup --dry-run --json`. A dry run lists candidates; only a real setup can confirm CoW support.
+5. If a linked worktree is available, preview hydration there with `runtree wt setup --dry-run --json`. Check `postCreatePlan` reasons. A dry run lists candidates; only a real setup can confirm CoW support. For `deferred` or `unverified` env files, run `runtree wt setup --json` and repeat strict validation before claiming success.
 
 ### Phase 4 — Repository Integrity Check
 Run `git status --short` and verify that **only `runtree.yaml`** was added or modified relative to your starting working tree (zero source edits, zero `.gitignore` edits, zero extra files unless explicitly requested by the user).

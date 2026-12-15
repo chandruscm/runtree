@@ -18,7 +18,7 @@ use crate::config::load_dotenv_file;
 use crate::opener::resolve_preferred_app;
 use crate::paths::{ca_cert_path, expand_tilde_path};
 use crate::state::get_or_assign_worktree_slot;
-use crate::worktrees::{db_slug, slugify};
+use crate::worktrees::{WorktreeHydrateResult, db_slug, slugify};
 
 static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:[-?])([^}]*))?\}").expect("valid shell var regex")
@@ -964,15 +964,66 @@ fn ensure_confined_env_file(
     Ok(())
 }
 
+/// Additional evidence available to a start preview. Match the actual search
+/// paths, not just `.env` basenames (several services can use the same name).
+#[derive(Default)]
+pub struct EnvFilePreview<'a> {
+    pub setup: Option<&'a WorktreeHydrateResult>,
+    pub pending: BTreeSet<String>,
+    pub unverified: BTreeSet<String>,
+    pub missing: BTreeSet<String>,
+}
+
+impl EnvFilePreview<'_> {
+    fn pending_source(&mut self, candidate: &Path, main: &Path) -> RuntreeResult<Option<PathBuf>> {
+        let Some(plan) = self.setup else { return Ok(None) };
+        let path = normalize_lexical_path(candidate);
+        let Ok(rel) = path.strip_prefix(&plan.worktree_path) else { return Ok(None) };
+        if !plan.would_copy.iter().chain(&plan.would_symlink).any(|p| rel.starts_with(p)) {
+            return Ok(None);
+        }
+        let source = main.join(rel);
+        if !source.is_file() {
+            return Ok(None);
+        }
+        // Validate against the same source the real setup would use, without
+        // copying files or treating arbitrary hook output as available.
+        let label = rel.to_string_lossy().into_owned();
+        ensure_confined_env_file(&label, &source, &[main])?;
+        self.pending.insert(label);
+        Ok(Some(source))
+    }
+
+    fn record_missing(&mut self, candidate: &Path, worktree: &Path) {
+        let path = normalize_lexical_path(candidate);
+        let rel = path.strip_prefix(worktree).ok();
+        let label = rel.unwrap_or(&path).to_string_lossy().into_owned();
+        let uncertain = self.setup.is_some_and(|plan| {
+            rel.is_some_and(|rel| {
+                !plan.would_run_post_create.is_empty()
+                    || plan.would_clone.iter().any(|p| rel.starts_with(p))
+            })
+        });
+        if uncertain {
+            self.unverified.insert(label);
+        } else {
+            self.missing.insert(label);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_env_files(
     base_dir: &Path,
     fallback_dir: &Path,
-    allowed_roots: &[&Path],
+    allowed_roots: &[&Path; 2],
     files: &[EnvFileEntry],
     allow_missing_required: bool,
     missing_required_out: &mut BTreeSet<String>,
     missing_templates_out: &mut BTreeMap<String, String>,
+    mut preview: Option<&mut EnvFilePreview<'_>>,
 ) -> RuntreeResult<(BTreeMap<String, String>, Vec<String>)> {
+    let [worktree, main] = *allowed_roots;
     let mut out = BTreeMap::new();
     let mut missing = Vec::new();
     for entry in files {
@@ -981,9 +1032,21 @@ fn resolve_env_files(
         let p2 = fallback_dir.join(rel);
         ensure_confined_env_file(rel, &p1, allowed_roots)?;
         ensure_confined_env_file(rel, &p2, allowed_roots)?;
-        let target = if p1.is_file() { &p1 } else { &p2 };
-        if target.is_file() {
-            for (k, v) in load_dotenv_file(target) {
+        let mut target = None;
+        for path in [&p1, &p2] {
+            if path.is_file() {
+                target = Some(path.clone());
+                break;
+            }
+            if let Some(preview) = preview.as_deref_mut() {
+                target = preview.pending_source(path, main)?;
+                if target.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(target) = target {
+            for (k, v) in load_dotenv_file(&target) {
                 out.insert(k, v);
             }
         } else {
@@ -992,6 +1055,9 @@ fn resolve_env_files(
                 missing_templates_out.insert(rel.to_string(), tpl.clone());
             }
             if entry.is_required() {
+                if let Some(preview) = preview.as_deref_mut() {
+                    preview.record_missing(&p1, worktree);
+                }
                 if allow_missing_required {
                     missing_required_out.insert(rel.to_string());
                 } else {
@@ -1106,6 +1172,17 @@ pub fn resolve_deployment(
     env_name: &str,
     repo_root: &str,
     options: &ResolveOptions,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_deployment_with_preview(config, worktree, env_name, repo_root, options, None)
+}
+
+pub fn resolve_deployment_with_preview(
+    config: &RuntreeConfig,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    repo_root: &str,
+    options: &ResolveOptions,
+    mut preview: Option<&mut EnvFilePreview<'_>>,
 ) -> RuntreeResult<ResolvedDeployment> {
     let env_cfg = config.environments.get(env_name).ok_or_else(|| {
         let available: Vec<String> = config.environments.keys().cloned().collect();
@@ -1264,6 +1341,7 @@ pub fn resolve_deployment(
         options.allow_missing_required_env,
         &mut missing_required_env_files,
         &mut missing_env_templates,
+        preview.as_deref_mut(),
     ).map_err(|err| with_resolution_context(err, worktree, env_name, None, "envFiles", "resolve"))?;
     if let Some(root_cmd_vars) = options.env_command_values.get(ENV_CMD_SCOPE_ROOT) {
         env_base.extend(root_cmd_vars.clone());
@@ -1276,6 +1354,7 @@ pub fn resolve_deployment(
         options.allow_missing_required_env,
         &mut missing_required_env_files,
         &mut missing_env_templates,
+        preview.as_deref_mut(),
     ).map_err(|err| with_resolution_context(
         err, worktree, env_name, None, &format!("environments.{env_name}.envFiles"), "resolve",
     ))?;
@@ -1530,6 +1609,7 @@ pub fn resolve_deployment(
             options.allow_missing_required_env,
             &mut missing_required_env_files,
             &mut svc_missing_templates,
+            preview.as_deref_mut(),
         ).map_err(|err| file_error(err, &svc_scope))?;
         svc_env.extend(base_file_vars);
         svc_missing_files.extend(base_missing);
@@ -1542,6 +1622,7 @@ pub fn resolve_deployment(
                 options.allow_missing_required_env,
                 &mut missing_required_env_files,
                 &mut svc_missing_templates,
+                preview.as_deref_mut(),
             ).map_err(|err| file_error(err, &override_scope))?;
             svc_env.extend(ov_file_vars);
             svc_missing_files.extend(ov_missing);
@@ -2530,6 +2611,7 @@ pub fn resolve_task_with_overrides(
         false,
         &mut task_missing_req,
         &mut task_missing_tpl,
+        None,
     ).map_err(|err| with_resolution_context(
         err, &deployment.worktree, &deployment.env_name, None, &format!("tasks.{task_id}.envFiles"), "resolve",
     ))?;

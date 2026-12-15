@@ -1230,6 +1230,18 @@ pub struct PostCreateHookRun {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PostCreateDecision {
+    pub command: String,
+    pub action: &'static str,
+    pub reason: &'static str,
+    pub explanation: &'static str,
+    pub inputs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_inputs: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeHydrateResult {
     /// `"hydrated"` | `"already-hydrated"` | `"skipped-main"` | `"not-configured"` | `"dry-run"`
     pub status: String,
@@ -1258,6 +1270,8 @@ pub struct WorktreeHydrateResult {
     pub post_create_skipped_by_clone: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create_details: Vec<PostCreateHookRun>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub post_create_plan: Vec<PostCreateDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1867,6 +1881,32 @@ struct PreparedPostCreateHook {
     changed_inputs: Vec<String>,
 }
 
+impl PreparedPostCreateHook {
+    fn preview(&self, existing_dirs: &BTreeSet<String>) -> PostCreateDecision {
+        let inputs = self.per_file_hashes.keys().cloned().collect::<Vec<_>>();
+        let (reason, explanation) = match self.reason.as_str() {
+            "forced" => ("forced", "Explicitly requested a fresh run."),
+            "up-to-date" => ("inputs-unchanged", "The command and watched inputs match the last successful setup."),
+            "inputs-changed" => ("inputs-changed", "Watched inputs changed since the last successful setup."),
+            "config-changed" => ("config-changed", "The hook definition or effective command changed."),
+            "seeded-by-clone" => ("seeded-by-clone", "Matching inputs allow a skip if the planned CoW clone succeeds."),
+            _ if clone_matches_hook_inputs(existing_dirs, &inputs) => (
+                "untracked-existing-directory",
+                "A configured clone directory already exists, but no successful setup stamp verifies this hook.",
+            ),
+            _ => ("initial", "No successful setup stamp for this hook."),
+        };
+        PostCreateDecision {
+            command: runtree_protocol::scrub_text(&self.effective_cmd),
+            action: if self.should_run { "run" } else { "skip" },
+            reason,
+            explanation,
+            inputs,
+            changed_inputs: self.changed_inputs.clone(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_post_create_plan(
     config: &RuntreeConfig,
@@ -2119,6 +2159,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2187,7 +2228,7 @@ pub fn hydrate_worktree(
         pre_lock_rec.as_ref(),
         main_state_rec.as_ref(),
         &simulated_clones,
-        opts.force,
+        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
     )?;
     let pre_post_fresh = pre_plan.iter().all(|h| !h.should_run);
     let pre_all_fresh = pre_copy_fresh && pre_post_fresh && missing_example_pairs.is_empty();
@@ -2254,17 +2295,23 @@ pub fn hydrate_worktree(
                     }
                 }
             }
-            if run_post {
-                for h in &pre_plan {
-                    if h.should_run || opts.only == Some(HydrateStepFilter::PostCreate) {
-                        would_run_post_create.push(h.effective_cmd.clone());
-                    } else if h.reason == "seeded-by-clone" {
-                        post_create_skipped_by_clone.push(h.rendered_cmd.clone());
-                    }
-                }
-            }
         }
 
+        let mut post_create_plan = Vec::new();
+        if run_post {
+            let existing_dirs = effective_clone_entries.iter()
+                .filter(|rel| resolve_confined_path(wt_dir, rel).is_ok_and(|p| p.is_dir()))
+                .cloned()
+                .collect();
+            for h in &pre_plan {
+                if h.should_run {
+                    would_run_post_create.push(runtree_protocol::scrub_text(&h.effective_cmd));
+                } else if h.reason == "seeded-by-clone" {
+                    post_create_skipped_by_clone.push(runtree_protocol::scrub_text(&h.rendered_cmd));
+                }
+                post_create_plan.push(h.preview(&existing_dirs));
+            }
+        }
         return Ok(WorktreeHydrateResult {
             status: "dry-run".into(),
             worktree_slug: wt.slug.clone(),
@@ -2281,6 +2328,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone,
             post_create_details: vec![],
+            post_create_plan,
             warnings: dry_warnings,
             would_copy,
             would_clone,
@@ -2309,6 +2357,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2374,6 +2423,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2856,6 +2906,7 @@ pub fn hydrate_worktree(
         post_create_ran,
         post_create_skipped_by_clone,
         post_create_details,
+        post_create_plan: vec![],
         warnings,
         would_copy: vec![],
         would_clone: vec![],

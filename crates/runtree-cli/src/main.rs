@@ -33,9 +33,9 @@ use runtree_core::prompt::{
     build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt, scan_repo_hints,
 };
 use runtree_core::resolver::{
-    ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
+    EnvFilePreview, ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
     make_deployment_id, make_shared_deployment_id, resolve_deployment, resolve_exec_target,
-    resolve_task_with_overrides,
+    resolve_deployment_with_preview, resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
     ConfigFormat, detect_starter_config, ensure_gitignore_entries, serialize_starter_config,
@@ -1623,7 +1623,11 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
                 &loaded.config, &ctx.repo_root, &wt.slug, &env, &d_panes, &d_routes,
             );
-            let resolved = resolve_deployment(
+            let mut preview = EnvFilePreview {
+                setup: wt_setup_result.as_ref(),
+                ..Default::default()
+            };
+            let resolution = resolve_deployment_with_preview(
                 &loaded.config,
                 &wt,
                 &env,
@@ -1637,7 +1641,38 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     missing_env_commands: missing_env_cmds,
                     ..Default::default()
                 },
-            )?;
+                dry_run.then_some(&mut preview),
+            );
+            let validation_status = if !preview.missing.is_empty() {
+                Some("missing")
+            } else if !preview.unverified.is_empty() {
+                Some("unverified")
+            } else if !preview.pending.is_empty() {
+                Some("deferred")
+            } else {
+                None
+            };
+            let validation = validation_status.map(|status| json!({
+                "status": status,
+                "pendingEnvFiles": preview.pending,
+                "unverifiedEnvFiles": preview.unverified,
+                "missingEnvFiles": preview.missing,
+            }));
+            let resolved = resolution.map_err(|mut err| {
+                if let Some(ref validation) = validation {
+                    err = err.with_detail("validation", validation.clone());
+                    if let Some(setup) = &wt_setup_result {
+                        err = err.with_detail("worktreeSetup", json!(setup));
+                    }
+                    if !preview.unverified.is_empty() {
+                        err = err.with_hint(format!(
+                            "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup -w {}` and retry, or preview with `--dry-run --allow-missing-env`.",
+                            wt.slug,
+                        ));
+                    }
+                }
+                err
+            })?;
 
             if dry_run {
                 let selected = expand_services_with_deps(&resolved, &services)?;
@@ -1875,6 +1910,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                             );
                         }
                     }
+                    if let Some(validation) = validation {
+                        payload["validation"] = validation;
+                    }
                     let next_start = if resolved.confirm {
                         format!("runtree start -w {} -e {} --yes", wt.slug, env)
                     } else {
@@ -1886,6 +1924,14 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         "Dry run for {} ({}) [deployment: {}]",
                         wt.slug, env, resolved.deployment_id
                     );
+                    if !preview.pending.is_empty() {
+                        println!("  validation deferred until setup (previewing main sources): {}",
+                            preview.pending.iter().cloned().collect::<Vec<_>>().join(", "));
+                    }
+                    if !preview.unverified.is_empty() {
+                        println!("  unverified until setup: {}",
+                            preview.unverified.iter().cloned().collect::<Vec<_>>().join(", "));
+                    }
                     if let Some(ref setup) = wt_setup_result {
                         if !setup.would_copy.is_empty()
                             || !setup.would_clone.is_empty()
@@ -5598,11 +5644,12 @@ async fn handle_wt_cmd(
                         if !res.missing_sources.is_empty() {
                             println!("  missing in main: {}", res.missing_sources.join(", "));
                         }
-                        for cmd in &res.would_run_post_create {
-                            println!("  would run postCreate: `{cmd}`");
-                        }
-                        for cmd in &res.post_create_skipped_by_clone {
-                            println!("  would skip postCreate (seeded by clone): `{cmd}`");
+                        for decision in &res.post_create_plan {
+                            println!("  would {} postCreate ({}): `{}` — {}",
+                                decision.action, decision.reason, decision.command, decision.explanation);
+                            if !decision.changed_inputs.is_empty() {
+                                println!("    changed inputs: {}", decision.changed_inputs.join(", "));
+                            }
                         }
                         for w in &res.warnings {
                             println!("  ⚠ warning: {w}");

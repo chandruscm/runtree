@@ -236,6 +236,83 @@ environments:
 }
 
 #[test]
+fn hydration_previews_match_scoped_env_files_and_explain_install_decisions() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("api")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    fs::write(repo.join("api/lock"), "v1").unwrap();
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: preview
+worktree:
+  copy: [api/.env]
+  clone: [api/deps]
+  postCreate:
+    - command: "touch installed"
+      inputs: [api/lock]
+services:
+  api:
+    dir: api
+    command: sleep 10
+    envFiles: [{path: .env, required: true}]
+    env: { LABEL: "${BUILD_LABEL:?required}" }
+  ui:
+    dir: ui
+    command: sleep 10
+    envFiles: [{path: .env, required: true}]
+environments:
+  local: { services: [api] }
+  both: { services: [api, ui] }
+"#).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
+    let linked = tmp.path().join("linked");
+    fs::write(repo.join("api/.env"), "BUILD_LABEL=from-main\nAPI_SECRET=hidden-preview\n").unwrap();
+    fs::create_dir(repo.join("api/deps")).unwrap();
+    let run = |args: &[&str], code| cli_json(&linked, &state, args, code);
+    let plan = || run(&["wt", "setup", "--dry-run"], 0);
+    let seed = plan();
+    if seed["wouldClone"].is_array() {
+        assert_eq!(seed["postCreatePlan"][0]["reason"], "seeded-by-clone");
+    }
+    fs::create_dir(linked.join("api/deps")).unwrap();
+    let dry = run(&["start", "--dry-run"], 0);
+    assert_eq!(dry["validation"]["status"], "deferred");
+    assert_eq!(dry["validation"]["pendingEnvFiles"][0], "api/.env");
+    assert_eq!(dry["services"][0]["env"]["LABEL"], "from-main");
+    assert!(!dry.to_string().contains("hidden-preview"));
+    let hook = &dry["worktreeSetup"]["postCreatePlan"][0];
+    assert_eq!(hook["action"], "run");
+    assert_eq!(hook["reason"], "untracked-existing-directory");
+    assert_eq!(hook["inputs"][0], "api/lock");
+    let both = run(&["start", "-e", "both", "--dry-run"], 2);
+    assert_eq!(both["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
+    assert_eq!(both["error"]["details"]["validation"]["unverifiedEnvFiles"][0], "ui/.env");
+    let tolerant = run(&["start", "-e", "both", "--dry-run", "--allow-missing-env"], 0);
+    assert_eq!(tolerant["validation"]["status"], "unverified");
+    let skipped = run(&["start", "--dry-run", "--no-setup"], 2);
+    assert_eq!(skipped["error"]["details"]["validation"]["status"], "missing");
+    assert!(!linked.join("api/.env").exists() && !linked.join("installed").exists());
+    run(&["wt", "setup"], 0);
+    assert!(linked.join("installed").exists());
+    assert!(run(&["start", "--dry-run"], 0).get("validation").is_none());
+    let fresh = plan();
+    assert_eq!(fresh["postCreatePlan"][0]["action"], "skip");
+    assert_eq!(fresh["postCreatePlan"][0]["reason"], "inputs-unchanged");
+    fs::write(linked.join("api/lock"), "v2").unwrap();
+    let drift = plan();
+    assert_eq!(drift["postCreatePlan"][0]["reason"], "inputs-changed");
+    assert_eq!(drift["postCreatePlan"][0]["changedInputs"][0], "api/lock");
+    let forced = run(&["wt", "setup", "--dry-run", "--only", "postCreate"], 0);
+    assert_eq!(forced["postCreatePlan"][0]["reason"], "forced");
+}
+
+#[test]
 fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

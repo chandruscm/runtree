@@ -444,7 +444,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     );
     if feat.has_worktree_hooks || feat.has_env_files {
         cmd_lines.push(
-            "- **Prepare a worktree without booting servers:** `runtree wt setup --json`".to_string(),
+            "- **Prepare a worktree without booting servers:** `runtree wt setup --dry-run --json` explains `postCreatePlan` decisions. Run `runtree wt setup --json` and recheck any deferred or unverified env files.".to_string(),
         );
     }
     cmd_lines.push(if feat.has_shared_or_detect {
