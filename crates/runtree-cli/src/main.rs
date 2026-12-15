@@ -38,7 +38,7 @@ use runtree_core::resolver::{
     resolve_deployment_with_preview, resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
-    ConfigFormat, detect_starter_config, ensure_gitignore_entries, serialize_starter_config,
+    ConfigFormat, starter_from_hints, ensure_gitignore_entries, serialize_starter_config,
 };
 use runtree_core::skill::{
     FileDiffSummary, agents_md_path, check_skill_sync, skill_file_path, write_agent_docs,
@@ -3952,8 +3952,8 @@ async fn handle_init_cmd(
         return Ok(ExitCode::Ok);
     }
 
-    let (mut starter_cfg, summary) = detect_starter_config(&wt_path, &ctx.repo_name);
     let discovery = scan_repo_hints(&wt_path);
+    let (mut starter_cfg, summary) = starter_from_hints(&wt_path, &ctx.repo_name, &discovery);
 
     if interactive && format_flag.is_none() && !agents_only && !dry_run {
         if existing_any_cfg.is_some() {
@@ -4274,7 +4274,9 @@ async fn handle_init_cmd(
         planned_files.push(agents_md_path(&wt_path).to_string_lossy().to_string());
     }
 
-    let detected_services: Vec<String> = starter_cfg.services.keys().cloned().collect();
+    let template = summary.template && config_path_to_write.is_some();
+    let service_ids: Vec<String> = starter_cfg.services.keys().cloned().collect();
+    let detected_services = if template { vec![] } else { service_ids.clone() };
     let environments: Vec<String> = starter_cfg.environments.keys().cloned().collect();
 
     if dry_run {
@@ -4293,6 +4295,7 @@ async fn handle_init_cmd(
                     "includeAgents": include_agents,
                     "plannedFiles": planned_files,
                     "detectedServices": detected_services,
+                    "editableTemplate": template,
                     "environments": environments,
                     "detected": {
                         "project": summary.project,
@@ -4309,7 +4312,11 @@ async fn handle_init_cmd(
             for f in &planned_files {
                 println!("  • {f}");
             }
-            println!("Detected services: {}", detected_services.join(", "));
+            if template {
+                println!("Editable template: replace services.app.command before starting.");
+            } else {
+                println!("Starter services: {}", detected_services.join(", "));
+            }
         }
         return Ok(ExitCode::Ok);
     }
@@ -4354,11 +4361,13 @@ async fn handle_init_cmd(
     }
 
     let default_env = get_default_env_name(&starter_cfg);
-    let next_actions = vec![
+    let next_actions = if template {
+        vec!["runtree prompt setup".to_string()]
+    } else { vec![
         format!("runtree start -e {default_env}"),
         "runtree status".to_string(),
         "runtree doctor".to_string(),
-    ];
+    ] };
 
     if json_mode {
         print_json_ok(
@@ -4367,7 +4376,8 @@ async fn handle_init_cmd(
                 "worktreePath": ctx.current_worktree_path,
                 "writtenFiles": written_files,
                 "changes": agent_changes,
-                "services": detected_services,
+                "services": service_ids,
+                "editableTemplate": template,
                 "environments": environments,
                 "includeAgents": include_agents,
                 "detected": {
@@ -4399,6 +4409,9 @@ async fn handle_init_cmd(
             }
         } else {
             println!("Initialized runtree:");
+            if template {
+                println!("Editable template: replace services.app.command before starting.");
+            }
             for f in &written_files {
                 println!("  ✓ {f}");
             }

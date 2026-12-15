@@ -22,8 +22,9 @@ pub struct RepoSetupHints {
     pub scripts: BTreeMap<String, BTreeSet<String>>,
     pub compose_files: BTreeSet<String>,
     pub package_managers: BTreeSet<String>,
+    pub script_managers: BTreeMap<String, BTreeSet<String>>,
     pub is_monorepo: bool,
-    candidate_dirs: BTreeSet<String>,
+    pub candidate_dirs: BTreeSet<String>,
     env_files: BTreeSet<String>,
     lockfiles: BTreeSet<String>,
     clone_candidates: BTreeSet<String>,
@@ -59,6 +60,7 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         .iter().any(|name| repo_root.join(name).is_file());
     if repo_root.join("pnpm-workspace.yaml").is_file() {
         hints.package_managers.insert("pnpm".into());
+        hints.script_managers.entry("package.json".into()).or_default().insert("pnpm".into());
     }
 
     if repo_root.join("Procfile").is_file() || repo_root.join("Procfile.dev").is_file() {
@@ -157,6 +159,9 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
                     _ => continue,
                 };
                 hints.package_managers.insert(manager.into());
+                if matches!(manager, "npm" | "yarn" | "pnpm" | "bun") {
+                    hints.script_managers.entry(format!("{prefix}package.json")).or_default().insert(manager.into());
+                }
             }
         }
         // Check a few known locations without walking large dependency trees or
@@ -194,10 +199,12 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
                 if let Some(manager) = pkg["packageManager"].as_str().and_then(|v| v.split('@').next())
                     .filter(|v| matches!(*v, "npm" | "pnpm" | "bun" | "yarn")) {
                     hints.package_managers.insert(manager.into());
+                    hints.script_managers.entry(format!("{prefix}package.json")).or_default().insert(manager.into());
                 }
                 if let Some(scripts) = pkg["scripts"].as_object() {
                     hints.scripts.insert(format!("{prefix}package.json"), scripts.iter()
-                        .filter(|(_, v)| v.is_string()).map(|(name, _)| name.clone()).collect());
+                        .filter(|(_, v)| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        .map(|(name, _)| name.clone()).collect());
                 }
             }
             let lower = pkg_raw.to_ascii_lowercase();

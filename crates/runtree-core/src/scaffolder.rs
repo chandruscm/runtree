@@ -1,4 +1,3 @@
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +5,7 @@ use std::path::{Path, PathBuf};
 use runtree_protocol::{
     EnvFileEntry, EnvironmentConfig,
     PostCreateHook, RestartPolicy, RoutingGlobalConfig, RuntreeConfig,
-    ServiceConfig, ServiceRouteConfig, ServiceRouteObject, ServiceScope, SplitLayout, StopSignal,
+    ServiceConfig, ServiceScope, SplitLayout, StopSignal,
     WorktreeHooksConfig,
 };
 
@@ -22,56 +21,20 @@ pub struct DetectedStackSummary {
     pub services: Vec<String>,
     pub has_docker_compose: bool,
     pub is_monorepo: bool,
+    pub template: bool,
 }
 
-fn detect_package_manager(root: &Path) -> &'static str {
-    if root.join("pnpm-lock.yaml").exists() || root.join("pnpm-workspace.yaml").exists() {
-        "pnpm"
-    } else if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
-        "bun"
-    } else if root.join("yarn.lock").exists() {
-        "yarn"
-    } else {
-        "npm"
+fn declared_command(hints: &crate::prompt::RepoSetupHints, manifest: &str) -> Option<String> {
+    let scripts = hints.scripts.get(manifest)?;
+    let managers = hints.script_managers.get(manifest)
+        .or_else(|| hints.script_managers.get("package.json"))?;
+    if managers.len() != 1 {
+        return None;
     }
-}
-
-fn read_pkg_json(dir: &Path) -> Option<Value> {
-    let raw = fs::read_to_string(dir.join("package.json")).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn pick_dev_script(pkg: &Value, pm: &str) -> Option<String> {
-    let scripts = pkg.get("scripts")?.as_object()?;
-    for candidate in ["dev", "start:dev", "serve", "start"] {
-        if scripts.contains_key(candidate) {
-            return Some(match pm {
-                "npm" => format!("npm run {candidate}"),
-                other => format!("{other} run {candidate}"),
-            });
-        }
-    }
-    None
-}
-
-fn looks_like_frontend(name: &str, pkg: &Value) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if ["web", "client", "frontend", "ui", "app", "site"]
-        .iter()
-        .any(|k| lower.contains(k))
-    {
-        return true;
-    }
-    let deps_str = format!(
-        "{}{}",
-        pkg.get("dependencies").unwrap_or(&Value::Null),
-        pkg.get("devDependencies").unwrap_or(&Value::Null)
-    );
-    deps_str.contains("\"vite\"")
-        || deps_str.contains("\"next\"")
-        || deps_str.contains("\"react\"")
-        || deps_str.contains("\"vue\"")
-        || deps_str.contains("\"astro\"")
+    let manager = managers.first()?;
+    ["dev", "start:dev", "serve", "start"].into_iter()
+        .find(|name| scripts.contains(*name))
+        .map(|name| format!("{manager} run {name}"))
 }
 
 fn detect_dir_lockfile_install(dir: &Path, rel_prefix: Option<&str>) -> Option<String> {
@@ -89,7 +52,12 @@ fn detect_dir_lockfile_install(dir: &Path, rel_prefix: Option<&str>) -> Option<S
         return None;
     };
     Some(match rel_prefix {
-        Some(rel) if !rel.is_empty() && rel != "." => format!("cd {rel} && {base_cmd}"),
+        Some(rel) if !rel.is_empty() && rel != "." => {
+            if rel.starts_with('-') || !rel.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c)) {
+                return None;
+            }
+            format!("cd {rel} && {base_cmd}")
+        }
         _ => base_cmd.to_string(),
     })
 }
@@ -196,162 +164,50 @@ pub fn discover_candidate_dirs(repo_root: &Path) -> Vec<(String, String, PathBuf
 /// Inspects a repository (monorepo workspaces, `apps/*`, `services/*`, and top-level manifest
 /// directories) to generate a starter `RuntreeConfig`.
 pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeConfig, DetectedStackSummary) {
+    starter_from_hints(repo_root, project_name, &crate::prompt::scan_repo_hints(repo_root))
+}
+
+pub fn starter_from_hints(
+    repo_root: &Path,
+    project_name: &str,
+    hints: &crate::prompt::RepoSetupHints,
+) -> (RuntreeConfig, DetectedStackSummary) {
     let project = slugify(project_name);
-    let pm = detect_package_manager(repo_root);
-
     let mut services: BTreeMap<String, ServiceConfig> = BTreeMap::new();
-    let mut is_monorepo = repo_root.join("pnpm-workspace.yaml").exists()
-        || repo_root.join("nx.json").exists()
-        || repo_root.join("turbo.json").exists();
-
-    // Scan monorepo subdirs (`apps/*`, `services/*`) AND first-level directories with manifests
-    let mut frontend_assigned_root = false;
-    let mut detected_service_dirs: Vec<String> = Vec::new();
-    let candidate_dirs = discover_candidate_dirs(repo_root);
-
-    for (name, rel_dir, sub_path) in candidate_dirs {
-        let slug_id = slugify(&name);
-        if services.contains_key(&slug_id) {
-            continue;
-        }
-        let sub_pm = if dir_has_js_lockfile(&sub_path) {
-            detect_package_manager(&sub_path)
-        } else {
-            pm
-        };
-
-        if let Some(pkg) = read_pkg_json(&sub_path) {
-            if let Some(cmd) = pick_dev_script(&pkg, sub_pm) {
-                is_monorepo = true;
-                detected_service_dirs.push(rel_dir.clone());
-                let is_fe = looks_like_frontend(&name, &pkg);
-                let route = if is_fe && !frontend_assigned_root {
-                    frontend_assigned_root = true;
-                    Some(ServiceRouteConfig::Enabled(true))
-                } else {
-                    Some(ServiceRouteConfig::Detailed(ServiceRouteObject {
-                        mode: None,
-                        protocol: None,
-                        host: None,
-                        path: None,
-                        bind_host: None,
-                        subdomain: Some(slug_id.clone()),
-                        name: None,
-                        paths: vec![],
-                        inject_flags: true,
-                        port_var: None,
-                        host_var: None,
-                        app_port: None,
-                        link: true,
-                    }))
-                };
-                services.insert(
-                    slug_id,
-                    ServiceConfig {
-                        dir: rel_dir,
-                        command: cmd,
-                        scope: ServiceScope::Worktree,
-                        layout: SplitLayout::Horizontal,
-                        splits: None,
-                        depends_on: vec![],
-                        before_start: vec![],
-                        after_ready: vec![],
-                        route,
-                        ports: None,
-                        env: BTreeMap::new(),
-                        env_json: BTreeMap::new(),
-                        env_json_patch: BTreeMap::new(),
-                        env_files: vec![],
-                        env_command: None,
-                        env_exclude: vec![],
-                        env_passthrough: vec![],
-                        inherit_env: false,
-                        ready: None,
-                        health: None,
-                        detect: None,
-                        links: BTreeMap::new(),
-                        stop_signal: StopSignal::SIGINT,
-                        stop_timeout: "5s".into(),
-                        restart: RestartPolicy::Never,
-                        max_restarts: 5,
-                    },
-                );
+    let detected_service_dirs = &hints.candidate_dirs;
+    let mut commands = BTreeMap::new();
+    for dir in detected_service_dirs {
+        if let Some(cmd) = declared_command(hints, &format!("{dir}/package.json")) {
+            let mut id = slugify(dir.rsplit('/').next().unwrap_or(dir));
+            if commands.contains_key(&id) {
+                id = slugify(dir);
             }
-        } else if sub_path.join("pyproject.toml").exists()
-            || sub_path.join("requirements.txt").exists()
-        {
-            is_monorepo = true;
-            detected_service_dirs.push(rel_dir.clone());
-            let py_cmd = if sub_path.join("uv.lock").exists() {
-                "uv run uvicorn main:app --reload"
-            } else {
-                "uvicorn main:app --reload"
-            };
-            services.insert(
-                slug_id.clone(),
-                ServiceConfig {
-                    dir: rel_dir,
-                    command: py_cmd.into(),
-                    scope: ServiceScope::Worktree,
-                    layout: SplitLayout::Horizontal,
-                    splits: None,
-                    depends_on: vec![],
-                    before_start: vec![],
-                    after_ready: vec![],
-                    route: Some(ServiceRouteConfig::Detailed(ServiceRouteObject {
-                        mode: None,
-                        protocol: None,
-                        host: None,
-                        path: None,
-                        bind_host: None,
-                        subdomain: Some(slug_id),
-                        name: None,
-                        paths: vec![],
-                        inject_flags: true,
-                        port_var: None,
-                        host_var: None,
-                        app_port: None,
-                        link: true,
-                    })),
-                    ports: None,
-                    env: BTreeMap::new(),
-                    env_json: BTreeMap::new(),
-                    env_json_patch: BTreeMap::new(),
-                    env_files: vec![],
-                    env_command: None,
-                    env_exclude: vec![],
-                    env_passthrough: vec![],
-                    inherit_env: false,
-                    ready: None,
-                    health: None,
-                    detect: None,
-                    links: BTreeMap::new(),
-                    stop_signal: StopSignal::SIGINT,
-                    stop_timeout: "5s".into(),
-                    restart: RestartPolicy::Never,
-                    max_restarts: 5,
-                },
-            );
+            commands.entry(id).or_insert((dir.clone(), cmd));
         }
     }
-
-    // Fallback to root package.json or placeholder app service
-    if services.values().all(|s| s.scope == ServiceScope::Shared) {
-        let root_cmd = read_pkg_json(repo_root)
-            .and_then(|pkg| pick_dev_script(&pkg, pm))
-            .unwrap_or_else(|| format!("{pm} run dev"));
+    if commands.is_empty() {
+        if let Some(cmd) = declared_command(hints, "package.json") {
+            commands.insert("app".into(), (".".into(), cmd));
+        }
+    }
+    let template = commands.is_empty();
+    if template {
+        commands.insert("app".into(), (".".into(),
+            "echo 'Replace services.app.command with your development command' >&2; exit 1".into()));
+    }
+    for (id, (dir, command)) in commands {
         services.insert(
-            "app".into(),
+            id,
             ServiceConfig {
-                dir: ".".into(),
-                command: root_cmd,
+                dir,
+                command,
                 scope: ServiceScope::Worktree,
                 layout: SplitLayout::Horizontal,
                 splits: None,
                 depends_on: vec![],
                 before_start: vec![],
                 after_ready: vec![],
-                route: Some(ServiceRouteConfig::Enabled(true)),
+                route: None,
                 ports: None,
                 env: BTreeMap::new(),
                 env_json: BTreeMap::new(),
@@ -405,7 +261,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
             copy_hooks.push(env_file.to_string());
         }
     }
-    for rel_dir in &detected_service_dirs {
+    for rel_dir in detected_service_dirs {
         for env_file in [".env", ".env.local"] {
             if repo_root.join(rel_dir).join(env_file).is_file() {
                 copy_hooks.push(format!("{rel_dir}/{env_file}"));
@@ -418,7 +274,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
     if let Some(root_install) = detect_dir_lockfile_install(repo_root, None) {
         post_create_hooks.push(PostCreateHook::Command(root_install));
     }
-    for rel_dir in &detected_service_dirs {
+    for rel_dir in detected_service_dirs {
         let sub_path = repo_root.join(rel_dir);
         if sub_path.join("uv.lock").exists()
             || (!root_has_js_lock && dir_has_js_lockfile(&sub_path))
@@ -435,7 +291,9 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
     let config = RuntreeConfig {
         version: 1,
         project: project.clone(),
-        notes: vec![],
+        notes: if template {
+            vec!["Editable template: replace services.app.command before starting. Use `runtree prompt setup` for repository-specific guidance.".into()]
+        } else { vec![] },
         routing: RoutingGlobalConfig::default(),
         proxy: None,
         open: None,
@@ -459,10 +317,11 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
 
     let summary = DetectedStackSummary {
         project,
-        package_manager: pm.to_string(),
-        services: all_service_ids,
-        has_docker_compose: !crate::prompt::scan_repo_hints(repo_root).compose_files.is_empty(),
-        is_monorepo,
+        package_manager: hints.package_manager().into(),
+        services: if template { vec![] } else { all_service_ids },
+        has_docker_compose: !hints.compose_files.is_empty(),
+        is_monorepo: hints.is_monorepo,
+        template,
     };
 
     (config, summary)

@@ -197,7 +197,7 @@ Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`
 |---|---|
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
 | `runtree prompt setup --copy` | Copy repo-aware setup instructions for a coding agent. Run `runtree prompt onboard` for an existing configuration. |
-| `runtree init --dry-run --json` | Preview starter services and files; inspect `detected` stack metadata and `discovery` for candidate directories, env file names, lockfiles, clone candidates, proxy configs and migration tools. |
+| `runtree init --dry-run --json` | Inspect `discovery` for manifests, script names, package managers, Compose files, env paths and clone candidates. Starter commands require a declared script and unambiguous manager. `editableTemplate: true` means replace `services.app.command` before starting. Confirm dependencies, routes and probes yourself. |
 | `runtree init [--format yaml\|jsonc\|json] [--agents] [--gitignore]` | Context-aware wizard: creates ONLY `runtree.yaml` by default (opt-in `--agents` for `SKILL.md`/`AGENTS.md`, `--gitignore` for `runtree.local.*`) |
 | `runtree start [services...] [--compact]` *(alias: `up`)* | Start stack or specific service(s) + deps (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--refresh-env`, `--dry-run [--allow-missing-env]`, `--no-setup`, `--no-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
 | `runtree verify` | Run configured post-start `verify:` smoke checks against the active deployment |

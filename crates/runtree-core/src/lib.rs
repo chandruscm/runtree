@@ -369,6 +369,10 @@ environments:
         assert_eq!(prompt::scan_repo_hints(dir).package_manager(), "unknown");
         fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []").unwrap();
         let rust = prompt::scan_repo_hints(dir);
+        let (cfg, summary) = scaffolder::detect_starter_config(dir, "sample");
+        cfg.validate().unwrap();
+        assert!(summary.template && summary.services.is_empty());
+        assert!(!cfg.services["app"].command.contains("npm"));
         assert!(rust.is_monorepo);
         assert_eq!(rust.package_manager(), "cargo");
         fs::write(dir.join("compose.dev.yaml"), "services: {}").unwrap();
@@ -406,7 +410,8 @@ environments:
         assert!(!cfg.services.contains_key("redis"));
         assert!(cfg.services.values().all(|s| s.depends_on.is_empty()));
         assert!(cfg.services.contains_key("web"));
-        assert!(cfg.services.contains_key("api"));
+        assert!(!cfg.services.contains_key("api"));
+        assert!(cfg.services["web"].route.is_none());
         assert!(cfg.environments.contains_key("local"));
         assert!(!cfg.environments.contains_key("staging"));
 
@@ -2184,11 +2189,8 @@ environments:
 
         let (cfg, _summary) = scaffolder::detect_starter_config(dir.path(), "HeyLio");
         assert!(cfg.services.contains_key("frontend"));
-        assert!(cfg.services.contains_key("backend"));
-        assert_eq!(
-            cfg.services.get("backend").unwrap().command,
-            "uv run uvicorn main:app --reload"
-        );
+        assert!(!cfg.services.contains_key("backend"));
+        assert_eq!(cfg.services["frontend"].command, "pnpm run dev");
         assert!(cfg.worktree.copy.contains(&".env".to_string()));
         assert!(cfg.worktree.copy.contains(&"frontend/.env.local".to_string()));
         assert!(cfg.worktree.copy.contains(&"backend/.env".to_string()));
@@ -3185,6 +3187,7 @@ environments:
             fs::write(sub.join("package.json"), pkg).unwrap();
         }
 
+        fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
         let (starter, _summary) = scaffolder::detect_starter_config(dir.path(), "condens");
         assert!(starter.services.contains_key("webapp"));
         assert!(starter.services.contains_key("functions"));
