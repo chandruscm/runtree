@@ -11,40 +11,28 @@ static SHELL_META_RE: LazyLock<Regex> =
 static LEADING_ENV_ASSIGN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("valid env assign regex"));
 
-const KNOWN_FRAMEWORKS: &[&str] = &[
-    "vite",
-    "next",
-    "astro",
-    "nuxt",
-    "nuxi",
-    "react-router",
-    "remix",
-    "svelte-kit",
-    "ng",
-    "expo",
-    "uvicorn",
-    "gunicorn",
-    "storybook",
-    "start-storybook",
-    "webpack-dev-server",
-    "parcel",
-];
-
 fn has_subcommand(tokens: &[String], candidates: &[&str]) -> bool {
-    tokens
-        .iter()
-        .any(|t| candidates.iter().any(|c| t.eq_ignore_ascii_case(c)))
+    tokens.first().is_some_and(|t| candidates.contains(&t.as_str()))
 }
 
 fn classify_tool_with_tail(base: &str, tail: &[String]) -> Option<String> {
-    if KNOWN_FRAMEWORKS.contains(&base) {
-        return Some(match base {
-            "start-storybook" => "storybook".to_string(),
-            "webpack-dev-server" => "webpack".to_string(),
-            other => other.to_string(),
-        });
+    if tail.iter().any(|t| matches!(t.as_str(), "--help" | "-h" | "--version" | "-V")) {
+        return None;
     }
+    let default_server = tail.first().is_none_or(|t| t.starts_with('-'));
     match base {
+        "vite" if default_server || has_subcommand(tail, &["dev", "serve", "preview"]) => Some(base.into()),
+        "next" if default_server || has_subcommand(tail, &["dev", "start"]) => Some(base.into()),
+        "expo" if default_server || has_subcommand(tail, &["start"]) => Some(base.into()),
+        "astro" | "nuxt" | "nuxi" | "svelte-kit"
+            if has_subcommand(tail, &["dev", "preview"]) => Some(base.into()),
+        "react-router" | "remix" | "storybook" if has_subcommand(tail, &["dev"]) => Some(base.into()),
+        "ng" if has_subcommand(tail, &["serve", "s"]) => Some(base.into()),
+        "parcel" if default_server || has_subcommand(tail, &["serve"])
+            || tail.first().is_some_and(|s| s.ends_with(".html")) => Some(base.into()),
+        "uvicorn" | "gunicorn" => Some(base.into()),
+        "start-storybook" => Some("storybook".into()),
+        "webpack-dev-server" => Some("webpack".into()),
         "wrangler" if has_subcommand(tail, &["dev"]) => Some("wrangler".to_string()),
         "fastapi" if has_subcommand(tail, &["dev", "run"]) => Some("fastapi".to_string()),
         "flask" if has_subcommand(tail, &["run"]) => Some("flask".to_string()),
@@ -537,7 +525,8 @@ fn resolve_package_json_script_tokens(cwd: &Path, script_name: &str) -> Option<V
 fn has_flag(tokens: &[String], flags: &[&str]) -> bool {
     tokens
         .iter()
-        .any(|t| flags.iter().any(|f| t == f || t.starts_with(&format!("{f}="))))
+        .any(|t| flags.iter().any(|f| t == f || t.starts_with(&format!("{f}="))
+            || (f.len() == 2 && t.starts_with(f) && t.len() > 2)))
 }
 
 fn compute_framework_flags(
@@ -561,7 +550,7 @@ fn compute_framework_flags(
                 added.push("--port".into());
                 added.push(port_str.to_string());
             }
-            if !flag_present(&["--strictPort"]) {
+            if !flag_present(&["--strictPort", "--strict-port", "--no-strictPort", "--no-strict-port"]) {
                 added.push("--strictPort".into());
             }
             if let Some(h) = bind_host {
@@ -851,15 +840,17 @@ pub fn preview_dry_run_command(
         Some(r) => {
             let p = r
                 .allocated_port
+                .or(r.app_port)
                 .map(|ap| ap.to_string())
                 .unwrap_or_else(|| crate::resolver::port_preview(&service.id, None));
-            (Some(p), r.bind_host.as_deref(), r.inject_flags && r.app_port.is_none())
+            (Some(p), r.bind_host.as_deref(), r.inject_flags)
         }
         None => (None, None, false),
     };
     let plan = build_launch_plan_with_host(
         &service.command,
-        Some(Path::new(&service.cwd)),
+        Some(Path::new(service.splits.iter().find(|s| s.run)
+            .map(|s| &s.cwd).unwrap_or(&service.cwd))),
         port_placeholder.as_deref(),
         bind_host,
         inject,
