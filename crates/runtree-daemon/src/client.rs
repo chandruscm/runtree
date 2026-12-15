@@ -20,6 +20,7 @@ use crate::server::DaemonMetaFile;
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct DaemonClient {
+    protocol_checked: bool,
     reader: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
 }
@@ -46,6 +47,7 @@ impl DaemonClient {
             Ok(stream) => {
                 let (r, w) = stream.into_split();
                 Ok(DaemonConnectProbe::Connected(Self {
+                    protocol_checked: false,
                     reader: BufReader::new(r).lines(),
                     writer: w,
                 }))
@@ -157,8 +159,25 @@ impl DaemonClient {
     }
 
     pub async fn call(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
+        // A v1 daemon silently ignores repoRoot on stop. Check before acquiring
+        // locks or launching anything, but keep status and shutdown usable.
+        if !self.protocol_checked && matches!(method,
+            RpcMethod::AcquireOpLock { .. } | RpcMethod::StartService(_) | RpcMethod::StopService(_))
+        {
+            let pong = self.send(RpcMethod::Ping).await?;
+            if !matches!(pong, RpcResultData::Pong(info) if info.protocol_version == runtree_protocol::PROTOCOL_VERSION) {
+                return Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH",
+                    "Running daemon does not support repository-scoped operations", ExitCode::Conflict)
+                    .with_hint("Run `runtree daemon stop` before switching versions, or use a separate --state-dir."));
+            }
+            self.protocol_checked = true;
+        }
+        self.send(method).await
+    }
+
+    async fn send(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
         let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        let req = RpcRequest { id, method };
+        let req = RpcRequest { id, method, protocol_version: runtree_protocol::PROTOCOL_VERSION };
         let mut line = serde_json::to_string(&req).map_err(|e| {
             RuntreeError::new("RPC_ENCODE_ERROR", e.to_string(), ExitCode::GeneralError)
         })?;

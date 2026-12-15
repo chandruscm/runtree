@@ -42,6 +42,8 @@ struct ActiveListener {
     port: u16,
     https: bool,
     tld: String,
+    cert_path: Option<String>,
+    key_path: Option<String>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -219,8 +221,19 @@ impl ProxyManager {
                 && active.https == req.https
                 && active.bind == bind_host
                 && active.tld == tld
+                && (!req.https || (active.cert_path == req.cert_path && active.key_path == req.key_path))
             {
                 return Ok((true, active.https, active.port));
+            }
+            if !self.routes.read().expect("routes lock").is_empty() {
+                return Err(RuntreeError::new(
+                    "PROXY_CONFIG_CONFLICT",
+                    "The running proxy serves active routes with different listener settings",
+                    ExitCode::Conflict,
+                )
+                .with_detail("activePort", serde_json::json!(active.port))
+                .with_detail("requestedPort", serde_json::json!(req.port))
+                .with_hint("Inspect `runtree daemon routes` and match the active routing settings, or use a separate --state-dir and proxy port."));
             }
             // Restart listener cleanly if mode/bind/port changed
             if let Some(tx) = guard.take().and_then(|mut a| a.shutdown_tx.take()) {
@@ -302,6 +315,8 @@ impl ProxyManager {
             port: bound_port,
             https: is_https,
             tld,
+            cert_path: req.cert_path.clone(),
+            key_path: req.key_path.clone(),
             shutdown_tx: Some(shutdown_tx),
         });
 

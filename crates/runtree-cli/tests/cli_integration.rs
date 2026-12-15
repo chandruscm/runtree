@@ -125,6 +125,49 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn independent_checkouts_cannot_replace_panes_routes_or_a_live_proxy() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let a = tmp.path().join("one/repo");
+    let b = tmp.path().join("two/repo");
+    let port = free_port();
+    let configure = |repo: &Path, port: u16| {
+        fs::create_dir_all(repo).unwrap();
+        fs::write(repo.join("runtree.yaml"), format!(r#"
+version: 1
+project: duplicate
+routing: {{ port: {port}, https: false }}
+services:
+  worker: {{ command: "sleep 30" }}
+  http: {{ command: "sleep 30", route: true }}
+environments:
+  local: {{ services: [worker, http] }}
+"#)).unwrap();
+    };
+    configure(&a, port);
+    configure(&b, port);
+    let first = cli_json(&a, &state, &["start"], 0);
+    let second = cli_json(&b, &state, &["start", "worker"], 0);
+    assert!(first["deploymentId"].is_string());
+    assert_eq!(first["deploymentId"], second["deploymentId"]);
+    assert_ne!(first["services"][0]["pid"], second["services"][0]["pid"]);
+    cli_json(&b, &state, &["restart", "worker"], 0);
+    let collision = cli_json(&b, &state, &["start", "http"], 5);
+    assert_eq!(collision["error"]["code"], "ROUTE_IN_USE");
+    configure(&b, free_port());
+    let incompatible = cli_json(&b, &state, &["start", "http"], 5);
+    assert_eq!(incompatible["error"]["code"], "PROXY_CONFIG_CONFLICT");
+    cli_json(&b, &state, &["stop", "--all"], 0);
+    let again = cli_json(&a, &state, &["start"], 0);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    for (old, live) in first["services"].as_array().unwrap().iter().zip(again["services"].as_array().unwrap()) {
+        assert_eq!(live["action"], "reused");
+        assert_eq!(live["pid"], old["pid"]);
+    }
+}
+
+#[test]
 fn targeted_commands_use_the_selected_checkouts_config_and_overrides() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

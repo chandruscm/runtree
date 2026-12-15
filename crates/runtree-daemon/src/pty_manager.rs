@@ -282,6 +282,7 @@ impl ManagedPane {
 }
 
 pub struct PtyManager {
+    proxy_start: tokio::sync::Mutex<()>,
     panes: Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
     events_tx: broadcast::Sender<RpcPushEvent>,
     proxy: Arc<ProxyManager>,
@@ -291,6 +292,7 @@ pub struct PtyManager {
 impl PtyManager {
     pub fn new(proxy: Arc<ProxyManager>, events_tx: broadcast::Sender<RpcPushEvent>) -> Self {
         Self {
+            proxy_start: tokio::sync::Mutex::new(()),
             panes: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             proxy,
@@ -398,16 +400,47 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Serialize standalone preflight requests with launch through registration.
+    pub async fn ensure_proxy(
+        &self, req: &runtree_protocol::EnsureProxyRequest,
+    ) -> RuntreeResult<(bool, bool, u16)> {
+        let _admission = self.proxy_start.lock().await;
+        self.proxy.ensure_listening(req).await
+    }
+
     /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
     /// and registers its built-in reverse-proxy route (for `mode: proxy`) or direct port tracking (for `mode: direct`).
     pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
-        // Stop any existing panes for this (deployment_id, service_id) first so restarts are clean
+        // Hold the admission lock through registration, including all path mounts.
+        // A second checkout must never silently take over an existing hostname.
+        let _admission = if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
+            let guard = self.proxy_start.lock().await;
+            if self.proxy.list_routes().iter().any(|r| {
+                r.hostname.eq_ignore_ascii_case(&spec.hostname)
+                    && (r.repo_root != req.repo_root || r.worktree_slug != req.worktree_slug
+                        || r.env_name != req.env_name || (r.service_id != req.service_id
+                            && match &r.path_prefix {
+                                Some(path) => spec.paths.contains(path),
+                                None => spec.paths.is_empty(),
+                            }))
+            }) {
+                return Err(RuntreeError::new("ROUTE_IN_USE",
+                    format!("Route on {} is already owned by another deployment or service", spec.hostname),
+                    ExitCode::Conflict)
+                    .with_detail("hostname", serde_json::json!(spec.hostname))
+                    .with_hint("Inspect `runtree daemon routes` and choose a distinct route name or path."));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.deployment_id == req.deployment_id && g.info.service_id == req.service_id {
+                    if g.info.repo_root == req.repo_root && g.info.deployment_id == req.deployment_id
+                        && g.info.service_id == req.service_id {
                         Some(g.info.pane_id.clone())
                     } else {
                         None
@@ -1233,7 +1266,7 @@ impl PtyManager {
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.deployment_id == req.deployment_id
+                    if g.info.repo_root == req.repo_root && g.info.deployment_id == req.deployment_id
                         && g.info.service_id == req.service_id
                     {
                         Some(g.info.pane_id.clone())

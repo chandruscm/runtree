@@ -811,9 +811,16 @@ async fn process_client_line(
 
     let req_id = req.id;
     let outcome: RuntreeResult<RpcResultData> = match req.method {
+        RpcMethod::StartService(_) | RpcMethod::StopService(_) | RpcMethod::AcquireOpLock { .. }
+            if req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
+        {
+            Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH", "This client cannot safely manage services on this daemon", ExitCode::Conflict)
+                .with_hint("Use the matching runtree binary or a separate --state-dir."))
+        }
         RpcMethod::Ping => {
             let (proxy_listening, proxy_https, proxy_port, proxy_bind) = ctx.proxy.status().await;
             Ok(RpcResultData::Pong(DaemonInfo {
+                protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
                 version: ctx.version.clone(),
                 socket_path: ctx.socket_path.to_string_lossy().to_string(),
@@ -844,8 +851,8 @@ async fn process_client_line(
             }
         }
         RpcMethod::EnsureProxy(p_req) => ctx
-            .proxy
-            .ensure_listening(&p_req)
+            .pty
+            .ensure_proxy(&p_req)
             .await
             .map(|(listening, https, port)| RpcResultData::ProxyReady {
                 listening,

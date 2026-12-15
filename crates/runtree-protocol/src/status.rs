@@ -597,6 +597,8 @@ pub struct WorktreeStatusGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonInfo {
+    #[serde(default)]
+    pub protocol_version: u32,
     pub pid: u32,
     pub version: String,
     pub socket_path: String,

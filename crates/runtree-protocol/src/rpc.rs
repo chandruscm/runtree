@@ -7,7 +7,7 @@ use crate::status::{
     DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +98,8 @@ pub struct StartServiceResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopServiceRequest {
+    #[serde(default)]
+    pub repo_root: String,
     pub deployment_id: String,
     pub service_id: String,
     pub force: bool,
@@ -225,6 +227,8 @@ pub enum RpcMethod {
 #[serde(rename_all = "camelCase")]
 pub struct RpcRequest {
     pub id: u64,
+    #[serde(default)]
+    pub protocol_version: u32,
     #[serde(flatten)]
     pub method: RpcMethod,
 }

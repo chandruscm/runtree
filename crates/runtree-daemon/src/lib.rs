@@ -1078,7 +1078,7 @@ print(msg)
 
         // Use the host's real interactive shell (e.g. /bin/zsh or /bin/bash) which ignores SIGTERM!
         let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        mgr.start_service(StartServiceRequest {
+        let mut request = StartServiceRequest {
             deployment_id: "rt-faststop-main-local".into(),
             repo_root: "/tmp".into(),
             worktree_slug: "main".into(),
@@ -1116,13 +1116,15 @@ print(msg)
             health: None,
             cols: 80,
             rows: 24,
-        })
-        .await
-        .unwrap();
-
+        };
+        mgr.start_service(request.clone()).await.unwrap();
+        request.repo_root = "/tmp/other-checkout".into();
+        let other = mgr.start_service(request).await.unwrap();
+        assert_eq!(mgr.pane_count(), 4);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t0 = std::time::Instant::now();
         mgr.stop_service(&runtree_protocol::StopServiceRequest {
+            repo_root: "/tmp".into(),
             deployment_id: "rt-faststop-main-local".into(),
             service_id: "web".into(),
             force: false,
@@ -1130,7 +1132,9 @@ print(msg)
         .await
         .unwrap();
         let elapsed = t0.elapsed();
-        assert_eq!(mgr.pane_count(), 0);
+        assert_eq!(mgr.pane_count(), 2);
+        assert!(mgr.list_panes().iter().any(|p| p.pane_id == other.runner_pane_id && p.running));
+        mgr.stop_all_panes().await;
         assert!(
             elapsed < Duration::from_millis(1_500),
             "expected fast SIGHUP + concurrent pane stop (<1.5s), took {elapsed:?}"
@@ -1974,6 +1978,7 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let _ = pty
                 .stop_service(&runtree_protocol::StopServiceRequest {
+                    repo_root: cwd.clone(),
                     deployment_id: format!("rt-direct-{slug}-local"),
                     service_id: "webapp".into(),
                     force: true,
@@ -2112,6 +2117,7 @@ print(msg)
         assert!(recovered, "expected warn-svc to recover back to Healthy");
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
+            repo_root: cwd.clone(),
             deployment_id: "rt-health-main-local".into(),
             service_id: "warn-svc".into(),
             force: true,
@@ -2226,6 +2232,7 @@ print(msg)
         );
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
+            repo_root: cwd.clone(),
             deployment_id: "rt-health-main-local".into(),
             service_id: "restart-svc".into(),
             force: true,

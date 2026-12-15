@@ -277,6 +277,10 @@ pub struct StopOptions {
 
 const START_LOCK_WAIT_MS: u64 = 30_000;
 
+fn lock_key(repo_root: &str, deployment: &str) -> String {
+    format!("{repo_root}::{deployment}")
+}
+
 async fn acquire_op_lock_with_notice(
     client: &mut DaemonClient,
     key: &str,
@@ -783,10 +787,11 @@ async fn start_prepared(
 
     let mut client = DaemonClient::connect_or_spawn().await?;
 
-    // Asymmetric hybrid lock: `start` waits up to 30s for any in-flight `stop`/`start` on this deployment.
+    let dep_lock = lock_key(&ctx.repo_root, &initial.deployment_id);
+    let shared_lock = lock_key(&ctx.repo_root, &initial.shared_deployment_id);
     acquire_op_lock_with_notice(
         &mut client,
-        &initial.deployment_id,
+        &dep_lock,
         "start",
         START_LOCK_WAIT_MS,
         opts.show_progress,
@@ -879,7 +884,7 @@ async fn start_prepared(
         if svc.scope == ServiceScope::Shared {
             acquire_op_lock_with_notice(
                 &mut client,
-                &resolved.shared_deployment_id,
+                &shared_lock,
                 "start",
                 START_LOCK_WAIT_MS,
                 opts.show_progress,
@@ -960,7 +965,7 @@ async fn start_prepared(
                         injected_flags: vec![],
                     });
                     if held_shared_lock {
-                        let _ = client.release_op_lock(&resolved.shared_deployment_id).await;
+                        let _ = client.release_op_lock(&shared_lock).await;
                     }
                     continue;
                 }
@@ -1035,7 +1040,7 @@ async fn start_prepared(
         }
 
         if held_shared_lock {
-            let _ = client.release_op_lock(&resolved.shared_deployment_id).await;
+            let _ = client.release_op_lock(&shared_lock).await;
         }
 
         let (eff_cmd, _, injected_flags) = preview_dry_run_command(svc);
@@ -1076,7 +1081,7 @@ async fn start_prepared(
         });
     }
 
-    let _ = client.release_op_lock(&resolved.deployment_id).await;
+    let _ = client.release_op_lock(&dep_lock).await;
 
     let verify_results =
         if opts.run_verify && opts.services.is_empty() && !resolved.verify.is_empty() {
@@ -1174,9 +1179,10 @@ pub async fn restart_service_or_deployment_with_refresh(
 
     if !services.is_empty() {
         validate_requested_services(&initial, services)?;
+        let dep_lock = lock_key(&ctx.repo_root, &initial.deployment_id);
         acquire_op_lock_with_notice(
             &mut client,
-            &initial.deployment_id,
+            &dep_lock,
             "restart",
             START_LOCK_WAIT_MS,
             false,
@@ -1247,17 +1253,22 @@ pub async fn restart_service_or_deployment_with_refresh(
 
         let mut results = Vec::new();
         for svc in targets {
+            let shared_lock = lock_key(&ctx.repo_root, &resolved.shared_deployment_id);
+            if svc.scope == ServiceScope::Shared {
+                acquire_op_lock_with_notice(&mut client, &shared_lock, "restart", START_LOCK_WAIT_MS, false).await?;
+            }
             let eff_dep_id = match svc.scope {
                 ServiceScope::Shared => resolved.shared_deployment_id.clone(),
                 ServiceScope::Worktree => resolved.deployment_id.clone(),
             };
-            let _ = client
+            client
                 .stop_service(StopServiceRequest {
+                    repo_root: ctx.repo_root.clone(),
                     deployment_id: eff_dep_id,
                     service_id: svc.id.clone(),
                     force: false,
                 })
-                .await;
+                .await?;
 
             let started = client
                 .start_service(build_start_service_request(&resolved, svc, &[]))
@@ -1307,6 +1318,9 @@ pub async fn restart_service_or_deployment_with_refresh(
             } else {
                 None
             };
+            if svc.scope == ServiceScope::Shared {
+                client.release_op_lock(&shared_lock).await?;
+            }
             let restarted_url = started
                 .route
                 .as_ref()
@@ -1337,7 +1351,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             });
         }
 
-        let _ = client.release_op_lock(&resolved.deployment_id).await;
+        let _ = client.release_op_lock(&dep_lock).await;
 
         return Ok(StartDeploymentResult {
             deployment_id: resolved.deployment_id,
@@ -1411,7 +1425,7 @@ pub async fn stop_deployment(
     let (panes, routes) = if let Some(c) = client.as_mut() {
         if held_dep_lock {
             let id = make_deployment_id(&config.project, &worktree.slug, env_name);
-            c.acquire_op_lock(&id, "stop", 0).await?;
+            c.acquire_op_lock(&lock_key(&ctx.repo_root, &id), "stop", 0).await?;
         }
         (c.list_panes().await?, c.list_routes().await?)
     } else {
@@ -1465,6 +1479,7 @@ pub async fn stop_deployment(
                 .unwrap_or(true)
         })
         .collect();
+    let shared_lock = lock_key(&ctx.repo_root, &resolved.shared_deployment_id);
     let waves = compute_reverse_stop_waves(&target_svcs);
 
     let owner_tag = format!("{}@{}", worktree.slug, env_name);
@@ -1482,7 +1497,7 @@ pub async fn stop_deployment(
         let mut held_shared = false;
         if wave_has_managed_shared && !opts.force {
             client
-                .acquire_op_lock(&resolved.shared_deployment_id, "stop", 0)
+                .acquire_op_lock(&shared_lock, "stop", 0)
                 .await?;
             held_shared = true;
         }
@@ -1563,7 +1578,7 @@ pub async fn stop_deployment(
 
         if to_stop.is_empty() {
             if held_shared {
-                let _ = client.release_op_lock(&resolved.shared_deployment_id).await;
+                let _ = client.release_op_lock(&shared_lock).await;
             }
             continue;
         }
@@ -1576,6 +1591,7 @@ pub async fn stop_deployment(
             }
             client
                 .stop_service(StopServiceRequest {
+                    repo_root: ctx.repo_root.clone(),
                     deployment_id: eff_dep_id,
                     service_id: svc_id.clone(),
                     force: opts.force,
@@ -1618,11 +1634,13 @@ pub async fn stop_deployment(
                 if show_progress && (was_running || pane_count > 0) {
                     eprintln!("  stopping {svc_id}...");
                 }
+                let repo_root = ctx.repo_root.clone();
                 join_set.spawn(async move {
                     let t0 = std::time::Instant::now();
                     if let Some(mut sub_client) = DaemonClient::try_connect().await? {
                         sub_client
                             .stop_service(StopServiceRequest {
+                                repo_root,
                                 deployment_id: eff_dep_id,
                                 service_id: svc_id.clone(),
                                 force,
@@ -1678,12 +1696,12 @@ pub async fn stop_deployment(
         }
 
         if held_shared {
-            let _ = client.release_op_lock(&resolved.shared_deployment_id).await;
+            let _ = client.release_op_lock(&shared_lock).await;
         }
     }
 
     if held_dep_lock {
-        let _ = client.release_op_lock(&resolved.deployment_id).await;
+        let _ = client.release_op_lock(&lock_key(&ctx.repo_root, &resolved.deployment_id)).await;
     }
 
     Ok(StopDeploymentResult {
