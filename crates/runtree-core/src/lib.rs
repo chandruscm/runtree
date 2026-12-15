@@ -433,6 +433,28 @@ environments: { local: { services: [worker] } }
     }
 
     #[test]
+    fn starter_install_hooks_distinguish_mixed_and_conflicting_evidence() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        fs::write(dir.join("package.json"), r#"{"packageManager":"npm@10","scripts":{"dev":"vite"}}"#).unwrap();
+        fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        let starter = || scaffolder::detect_starter_config(dir, "sample").0;
+        assert!(starter().worktree.post_create.is_empty());
+        assert!(prompt::build_setup_prompt(dir, "sample").contains("Conflicting package managers"));
+        fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        fs::write(dir.join("uv.lock"), "").unwrap();
+        let ambiguous = starter();
+        assert_eq!(ambiguous.worktree.post_create.len(), 1);
+        assert_eq!(ambiguous.worktree.post_create[0].command(), "uv sync --frozen");
+        assert!(ambiguous.notes.iter().any(|s| s.contains("Conflicting package managers")));
+        fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
+        let mixed = starter();
+        assert_eq!(mixed.worktree.post_create.len(), 2);
+        assert_eq!(mixed.worktree.post_create[1].command(), "npm ci");
+        assert_eq!(mixed.services["app"].command, "npm run dev");
+    }
+
+    #[test]
     fn scaffolds_monorepo_with_docker_compose() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();

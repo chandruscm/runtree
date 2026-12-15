@@ -25,7 +25,7 @@ pub struct RepoSetupHints {
     pub is_monorepo: bool,
     pub candidate_dirs: BTreeSet<String>,
     env_files: BTreeSet<String>,
-    lockfiles: BTreeSet<String>,
+    pub(crate) lockfiles: BTreeSet<String>,
     clone_candidates: BTreeSet<String>,
     // Kept empty for clients that deserialize the original discovery envelope.
     migration_tools: BTreeSet<String>,
@@ -230,6 +230,11 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
         extra_snapshot.push_str(&format!(
             "\n- Detected lockfiles: `{}` (use as `worktree.postCreate` inputs for dependency installs)",
             joined.join(", ")
+        ));
+    }
+    for (manifest, managers) in hints.script_managers.iter().filter(|(_, m)| m.len() > 1) {
+        extra_snapshot.push_str(&format!(
+            "\n- Conflicting package managers for `{manifest}`: {managers:?}. Verify the intended manager before adding install hooks."
         ));
     }
     if !hints.clone_candidates.is_empty() {

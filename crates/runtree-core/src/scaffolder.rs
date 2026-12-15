@@ -37,37 +37,46 @@ fn declared_command(hints: &crate::prompt::RepoSetupHints, manifest: &str) -> Op
         .map(|name| format!("{manager} run {name}"))
 }
 
-fn detect_dir_lockfile_install(dir: &Path, rel_prefix: Option<&str>) -> Option<String> {
-    let base_cmd = if dir.join("uv.lock").exists() {
-        "uv sync --frozen"
-    } else if dir.join("pnpm-lock.yaml").exists() {
-        "pnpm install --frozen-lockfile"
-    } else if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
-        "bun install --frozen-lockfile"
-    } else if dir.join("yarn.lock").exists() {
-        "yarn install --frozen-lockfile"
-    } else if dir.join("package-lock.json").exists() {
-        "npm ci"
-    } else {
-        return None;
-    };
-    Some(match rel_prefix {
-        Some(rel) if !rel.is_empty() && rel != "." => {
-            if rel.starts_with('-') || !rel.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c)) {
-                return None;
-            }
-            format!("cd {rel} && {base_cmd}")
+fn install_hooks(hints: &crate::prompt::RepoSetupHints, notes: &mut Vec<String>) -> Vec<PostCreateHook> {
+    let mut hooks = Vec::new();
+    let mut root_js_install = false;
+    for dir in std::iter::once("").chain(hints.candidate_dirs.iter().map(String::as_str)) {
+        if dir.starts_with('-') || !dir.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c)) {
+            continue;
         }
-        _ => base_cmd.to_string(),
-    })
-}
-
-fn dir_has_js_lockfile(dir: &Path) -> bool {
-    dir.join("pnpm-lock.yaml").exists()
-        || dir.join("bun.lock").exists()
-        || dir.join("bun.lockb").exists()
-        || dir.join("yarn.lock").exists()
-        || dir.join("package-lock.json").exists()
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let locked = |file: &str| hints.lockfiles.contains(&format!("{prefix}{file}"));
+        let mut add = |command: &str| hooks.push(PostCreateHook::Command(if dir.is_empty() {
+            command.into()
+        } else {
+            format!("cd {dir} && {command}")
+        }));
+        // Independent ecosystems may legitimately share one directory.
+        if locked("uv.lock") {
+            if locked("poetry.lock") {
+                notes.push(format!("Conflicting Python lockfiles at {prefix}uv.lock and {prefix}poetry.lock. Choose an install command."));
+            } else {
+                add("uv sync --frozen");
+            }
+        }
+        let manifest = format!("{prefix}package.json");
+        let Some(managers) = hints.script_managers.get(&manifest) else { continue };
+        if managers.len() != 1 {
+            notes.push(format!("Conflicting package managers for {manifest}: {managers:?}. Choose a manager before adding an install hook."));
+            continue;
+        }
+        if root_js_install { continue; }
+        let command = match managers.first().map(String::as_str) {
+            Some("pnpm") if locked("pnpm-lock.yaml") => "pnpm install --frozen-lockfile",
+            Some("bun") if locked("bun.lock") || locked("bun.lockb") => "bun install --frozen-lockfile",
+            Some("yarn") if locked("yarn.lock") => "yarn install --frozen-lockfile",
+            Some("npm") if locked("package-lock.json") => "npm ci",
+            _ => continue,
+        };
+        add(command);
+        root_js_install = dir.is_empty();
+    }
+    hooks
 }
 
 pub(crate) const MANIFEST_FILENAMES: &[&str] = &[
@@ -269,31 +278,16 @@ pub fn starter_from_hints(
         }
     }
 
-    let mut post_create_hooks: Vec<PostCreateHook> = Vec::new();
-    let root_has_js_lock = dir_has_js_lockfile(repo_root);
-    if let Some(root_install) = detect_dir_lockfile_install(repo_root, None) {
-        post_create_hooks.push(PostCreateHook::Command(root_install));
+    let mut notes = Vec::new();
+    if template {
+        notes.push("Editable template: replace services.app.command before starting. Use `runtree prompt setup` for repository-specific guidance.".into());
     }
-    for rel_dir in detected_service_dirs {
-        let sub_path = repo_root.join(rel_dir);
-        if sub_path.join("uv.lock").exists()
-            || (!root_has_js_lock && dir_has_js_lockfile(&sub_path))
-        {
-            if let Some(cmd) = detect_dir_lockfile_install(&sub_path, Some(rel_dir)) {
-                let entry = PostCreateHook::Command(cmd);
-                if !post_create_hooks.contains(&entry) {
-                    post_create_hooks.push(entry);
-                }
-            }
-        }
-    }
+    let post_create_hooks = install_hooks(hints, &mut notes);
 
     let config = RuntreeConfig {
         version: 1,
         project: project.clone(),
-        notes: if template {
-            vec!["Editable template: replace services.app.command before starting. Use `runtree prompt setup` for repository-specific guidance.".into()]
-        } else { vec![] },
+        notes,
         routing: RoutingGlobalConfig::default(),
         proxy: None,
         open: None,
