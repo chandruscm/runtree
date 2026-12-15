@@ -18,5 +18,8 @@ serde_yaml_ng.workspace = true
 sysinfo.workspace = true
 url.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tempfile.workspace = true

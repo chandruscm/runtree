@@ -1457,6 +1457,16 @@ environments:
     }
 
     #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn native_socket_probe_attributes_a_listener_to_this_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let snap = process_probe::SystemProcessSnapshot::capture();
+        assert!(snap.listeners.iter().any(|s| s.pid == std::process::id() && s.port == port),
+            "missing native listener: {:?}", snap.probe_warning);
+    }
+
+    #[test]
     fn external_detection_requires_explicit_rules_and_matching_unmanaged_listeners() {
         use crate::detector::detect_external_service;
         use crate::process_probe::{ListeningSocket, OsProcessInfo, SystemProcessSnapshot};

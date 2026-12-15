@@ -715,7 +715,7 @@ fn spawn_snapshot_refresh(
 ) {
     // Single-flight deduplication: coalesce bursts of push events (e.g. starting 4 services)
     // into at most 1 active refresh + 1 trailing pass instead of spawning dozens of concurrent
-    // `git` + `sysinfo` + `lsof` tasks!
+    // `git` + `sysinfo` + native socket inspection tasks!
     if coord.in_flight.swap(true, Ordering::AcqRel) {
         coord.pending.store(true, Ordering::Release);
         return;
