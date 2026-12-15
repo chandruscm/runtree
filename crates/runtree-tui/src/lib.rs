@@ -95,6 +95,11 @@ mod tests {
             proxy_url: Some("http://127.0.0.1:1356".into()),
             worktrees: vec![WorktreeStatusGroup {
                 worktree: wt,
+                config_path: Some("/tmp/demo/runtree.yaml".into()),
+                config_error: None,
+                project: Some("demo".into()),
+                default_env: Some("local".into()),
+                available_envs: vec!["local".into(), "staging".into()],
                 deployments: vec![DeploymentStatus {
                     worktree_slug: "main".into(),
                     worktree_path: "/tmp/demo".into(),
@@ -207,5 +212,22 @@ mod tests {
         let tiny_backend = TestBackend::new(18, 6);
         let mut tiny_term = Terminal::new(tiny_backend).unwrap();
         tiny_term.draw(|f| ui::draw_workspace(f, &view, &mut hits)).unwrap();
+
+        let mut workspace = snapshot.clone();
+        let mut unconfigured = workspace.worktrees[0].clone();
+        unconfigured.worktree.slug = "caller".into();
+        unconfigured.config_path = None;
+        unconfigured.deployments.clear();
+        unconfigured.has_active_deployments = false;
+        let mut idle = unconfigured.clone();
+        idle.worktree.slug = "idle".into();
+        idle.config_path = Some("/tmp/idle/runtree.yaml".into());
+        workspace.worktrees.insert(0, idle);
+        workspace.worktrees.insert(0, unconfigured);
+        assert_eq!(app::initial_worktree(&workspace, "caller", None), 2);
+        assert_eq!(app::initial_worktree(&workspace, "caller", Some("idle")), 1);
+        assert_eq!(app::initial_worktree(&workspace, "idle", None), 1);
+        workspace.worktrees.pop();
+        assert_eq!(app::initial_worktree(&workspace, "caller", None), 1);
     }
 }

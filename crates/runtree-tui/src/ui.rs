@@ -183,7 +183,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
 
     let line = Line::from(vec![
         Span::styled(
-            format!(" runtree · {} ", view.snapshot.project),
+            format!(" runtree · {} ", cur_wt.and_then(|g| g.project.as_deref()).unwrap_or(&view.snapshot.project)),
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Rgb(30, 41, 59))
@@ -293,7 +293,7 @@ fn render_sidebar(
             continue;
         };
         let is_selected = row_i == view.selected_wt_pos;
-        let dep = wg.deployments.first();
+        let dep = wg.deployments.get(if is_selected { view.selected_dep_idx } else { 0 });
         let (dot, dot_color, summary) = match dep {
             Some(d) if d.active => (
                 "●",
@@ -305,6 +305,9 @@ fn render_sidebar(
                 Color::Yellow,
                 format!(" {} {}/{}", d.env_name, d.running_count, d.total_count),
             ),
+            None if wg.config_error.as_ref().is_some_and(|e| e.code == "CONFIG_NOT_FOUND") =>
+                ("○", Color::DarkGray, " not configured".to_string()),
+            None if wg.config_error.is_some() => ("!", Color::Yellow, " config error".to_string()),
             _ => ("○", Color::DarkGray, " idle".to_string()),
         };
 
@@ -436,11 +439,11 @@ fn render_right_workspace(
         .constraints([Constraint::Length(1), Constraint::Min(4)])
         .split(area);
 
-    let cur_dep = view
+    let group = view
         .filtered_wt_indices
         .get(view.selected_wt_pos)
-        .and_then(|&idx| view.snapshot.worktrees.get(idx))
-        .and_then(|wg| wg.deployments.get(view.selected_dep_idx));
+        .and_then(|&idx| view.snapshot.worktrees.get(idx));
+    let cur_dep = group.and_then(|wg| wg.deployments.get(view.selected_dep_idx));
 
     // Service tabs bar
     let mut tab_spans = Vec::new();
@@ -491,7 +494,13 @@ fn render_right_workspace(
 
     let viewport = rows[1];
     let Some(dep) = cur_dep else {
-        render_empty_viewport(frame, viewport, "No worktree selected");
+        let message = match group.and_then(|wg| wg.config_error.as_ref()) {
+            Some(err) if err.code == "CONFIG_NOT_FOUND" =>
+                "Not configured. Run `runtree init` in this checkout to set it up.",
+            Some(err) => &err.message,
+            None => "No worktree selected",
+        };
+        render_empty_viewport(frame, viewport, message);
         return;
     };
     let Some(svc) = dep.services.get(view.selected_svc_idx) else {
@@ -687,16 +696,17 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
         ActiveModal::EnvPicker { selected } => {
-            let popup = centered_rect(50, (view.snapshot.available_envs.len() as u16 + 5).max(8), area);
+            let Some(group) = view.filtered_wt_indices.get(view.selected_wt_pos)
+                .and_then(|&idx| view.snapshot.worktrees.get(idx)) else { return };
+            let popup = centered_rect(50, (group.available_envs.len() as u16 + 5).max(8), area);
             frame.render_widget(Clear, popup);
-            let items: Vec<ListItem> = view
-                .snapshot
+            let items: Vec<ListItem> = group
                 .available_envs
                 .iter()
                 .enumerate()
                 .map(|(i, env_name)| {
                     let prefix = if i == *selected { "▸ " } else { "  " };
-                    let suffix = if env_name == &view.snapshot.default_env {
+                    let suffix = if Some(env_name) == group.default_env.as_ref() {
                         " (default)"
                     } else {
                         ""
@@ -860,6 +870,7 @@ Navigation Mode (NAV):
   ↑/↓ or j/k    Move selection in Worktrees / Services
   ←/→           Switch service tab (or between split panes)
   Tab           Cycle focus: Worktrees → Services → Active Pane
+  e             Cycle deployments in the selected worktree
   Enter / i     Enter Terminal Input Mode on focused PTY pane (or click pane)
   s / x / r     Start / Stop / Restart deployment or service
   t             Run one-shot task (`tasks:` in runtree.yaml)

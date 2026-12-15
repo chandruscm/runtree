@@ -3100,18 +3100,18 @@ environments:
         let filter = detector::StatusSnapshotFilter {
             worktree_slug: Some("main".into()),
             env_name: Some("local".into()),
-            active_only: false,
+            ..Default::default()
         };
-        let snap = detector::build_repo_status_snapshot_filtered(
+        fs::write(dir.path().join("runtree.yaml"), yaml).unwrap();
+        let snap = detector::build_workspace_snapshot(
             &ctx,
-            &cfg,
-            &dir.path().join("runtree.yaml"),
+            None,
             None,
             &[pane],
             &[],
             &filter,
         )
-        .unwrap();
+        .unwrap().status;
         assert_eq!(snap.worktrees.len(), 1);
         assert_eq!(snap.worktrees[0].worktree.slug, "main");
         let dep = &snap.worktrees[0].deployments[0];

@@ -580,6 +580,16 @@ pub struct DeploymentStatus {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeStatusGroup {
     pub worktree: WorktreeInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<crate::RuntreeError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_envs: Vec<String>,
     pub deployments: Vec<DeploymentStatus>,
     pub has_active_deployments: bool,
 }

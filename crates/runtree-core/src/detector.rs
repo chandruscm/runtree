@@ -8,6 +8,7 @@ use runtree_protocol::{
     ServiceRuntimeStatus, ServiceScope, ServiceState, WorktreeStatusGroup,
 };
 
+use crate::config::{LoadedConfig, load_config};
 use crate::process_probe::{
     SystemProcessSnapshot, matches_process_pattern, parse_tcp_port, tcp_probe_sync,
 };
@@ -17,12 +18,14 @@ use crate::resolver::{
 use crate::state::{load_shared_state, shared_service_key};
 
 /// Optional pre-filter applied before resolving worktrees/deployments inside
-/// `build_repo_status_snapshot_filtered` (avoids resolving inactive worktrees in large repos).
+/// `build_workspace_snapshot` (avoids loading unrelated worktrees for targeted queries).
 #[derive(Debug, Clone, Default)]
 pub struct StatusSnapshotFilter {
     pub worktree_slug: Option<String>,
     pub env_name: Option<String>,
     pub active_only: bool,
+    /// An open TUI must discard stale action inputs even if its last config disappears.
+    pub allow_empty_workspace: bool,
 }
 
 /// Runtime signals shared by targeted operations and repository-wide observation.
@@ -43,8 +46,17 @@ impl RuntimeSnapshot {
         panes: &[PaneInfo],
         routes: &[RouteInfo],
     ) -> Self {
+        Self::from_configs(std::iter::once(config), repo_root, panes, routes)
+    }
+
+    fn from_configs<'a>(
+        configs: impl Iterator<Item = &'a RuntreeConfig>,
+        repo_root: &str,
+        panes: &[PaneInfo],
+        routes: &[RouteInfo],
+    ) -> Self {
         let needs_sys_probe = panes.iter().any(|p| p.running)
-            || config.services.values().any(|s| {
+            || configs.flat_map(|cfg| cfg.services.values()).any(|s| {
                 s.detect.is_some()
                     || (s.scope == ServiceScope::Shared
                         && s.ready.as_ref().and_then(|r| r.tcp.as_ref()).is_some())
@@ -99,60 +111,71 @@ impl RuntimeSnapshot {
     }
 }
 
-/// Captures the full multi-worktree, multi-environment status snapshot for a repository,
-/// combining live daemon PTY panes, in-memory reverse-proxy routes, OS listeners,
-/// shared service ref-counts, and Docker port fallback.
-pub fn build_repo_status_snapshot(
-    ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &Path,
-    daemon_info: Option<&DaemonInfo>,
-    panes: &[PaneInfo],
-    routes: &[RouteInfo],
-) -> RuntreeResult<RepoStatusSnapshot> {
-    build_repo_status_snapshot_filtered(
-        ctx,
-        config,
-        config_path,
-        daemon_info,
-        panes,
-        routes,
-        &StatusSnapshotFilter::default(),
-    )
+/// Keep the action inputs alongside, but never serialized into, the public status.
+/// Key by checkout path so changes to Git's worktree order cannot retarget actions.
+pub struct WorkspaceSnapshot {
+    pub status: RepoStatusSnapshot,
+    pub configs: BTreeMap<String, LoadedConfig>,
 }
 
-/// Filtered variant of `build_repo_status_snapshot` that prunes worktrees and environments
-/// BEFORE calling `resolve_deployment`, and injects live allocated route & named ports from
-/// `panes`/`routes` so `status`, `open`, `url`, and TUI links always resolve to real ports.
-pub fn build_repo_status_snapshot_filtered(
+/// Discover config independently for each Git checkout, then sample the daemon
+/// and OS signals once. Observation never runs bootstrap commands or `envCommand`.
+pub fn build_workspace_snapshot(
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &Path,
+    explicit_config: Option<&Path>,
     daemon_info: Option<&DaemonInfo>,
     panes: &[PaneInfo],
     routes: &[RouteInfo],
     filter: &StatusSnapshotFilter,
-) -> RuntreeResult<RepoStatusSnapshot> {
-    let default_env = get_default_env_name(config);
-    let available_envs: Vec<String> = config.environments.keys().cloned().collect();
-    let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, panes, routes);
-
+) -> RuntreeResult<WorkspaceSnapshot> {
+    let mut configs = BTreeMap::new();
     let mut worktree_groups = Vec::new();
-    let mut active_deployment_count = 0usize;
-
     for wt in &ctx.worktrees {
-        if let Some(ref wanted_slug) = filter.worktree_slug {
-            if wt.slug != *wanted_slug {
-                continue;
-            }
+        if filter.worktree_slug.as_ref().is_some_and(|slug| slug != &wt.slug)
+            || (!wt.is_main && (wt.is_prunable || !Path::new(&wt.path).is_dir()))
+        {
+            continue;
         }
-        // Decide which environments to surface for this worktree: explicit filter if set,
+        let mut group = WorktreeStatusGroup {
+            worktree: wt.clone(),
+            config_path: None,
+            config_error: None,
+            project: None,
+            default_env: None,
+            available_envs: vec![],
+            deployments: vec![],
+            has_active_deployments: false,
+        };
+        match load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), explicit_config) {
+            Ok(loaded) => {
+                group.config_path = Some(loaded.config_path.to_string_lossy().into_owned());
+                group.project = Some(loaded.config.project.clone());
+                group.default_env = Some(get_default_env_name(&loaded.config));
+                group.available_envs = loaded.config.environments.keys().cloned().collect();
+                configs.insert(wt.path.clone(), loaded);
+            }
+            Err(err) if filter.worktree_slug.is_some() => return Err(err),
+            Err(err) => group.config_error = Some(err),
+        }
+        worktree_groups.push(group);
+    }
+    let runtime = RuntimeSnapshot::from_configs(
+        configs.values().map(|loaded| &loaded.config),
+        &ctx.repo_root,
+        panes,
+        routes,
+    );
+    let mut active_deployment_count = 0;
+    for group in &mut worktree_groups {
+        let wt = &group.worktree;
+        let Some(loaded) = configs.get(&wt.path) else { continue };
+        let config = &loaded.config;
         // Include exited panes too: their logs and cleanup remain available until stop.
         let mut envs_to_check: BTreeSet<String> = BTreeSet::new();
         if let Some(ref wanted_env) = filter.env_name {
             envs_to_check.insert(wanted_env.clone());
         } else {
-            envs_to_check.insert(default_env.clone());
+            envs_to_check.insert(get_default_env_name(config));
             for p in panes.iter().filter(|p| p.repo_root == ctx.repo_root) {
                 // A shared pane belongs to its original launcher, even after that
                 // worktree has stopped. Other owners may have no local panes.
@@ -166,7 +189,6 @@ pub fn build_repo_status_snapshot_filtered(
             }
         }
 
-        let mut deployments = Vec::new();
         for env_name in envs_to_check {
             if !config.environments.contains_key(&env_name) {
                 continue;
@@ -179,7 +201,7 @@ pub fn build_repo_status_snapshot_filtered(
                 panes,
                 routes,
             );
-            let resolved = resolve_deployment(
+            let resolved = match resolve_deployment(
                 config,
                 wt,
                 &env_name,
@@ -190,30 +212,63 @@ pub fn build_repo_status_snapshot_filtered(
                     allow_missing_required_env: true,
                     ..Default::default()
                 },
-            )?;
+            ) {
+                Ok(resolved) => resolved,
+                Err(err) if filter.worktree_slug.is_some() => return Err(err),
+                Err(err) => {
+                    group.config_error = Some(err);
+                    continue;
+                }
+            };
             let dep_status = runtime.evaluate(&resolved);
             if dep_status.active {
                 active_deployment_count += 1;
+                group.has_active_deployments = true;
             }
             if !filter.active_only || dep_status.active {
-                deployments.push(dep_status);
+                group.deployments.push(dep_status);
             }
         }
-
-        let has_active = deployments.iter().any(|d| d.active);
-        if filter.active_only && deployments.is_empty() {
-            continue;
-        }
-        worktree_groups.push(WorktreeStatusGroup {
-            worktree: wt.clone(),
-            deployments,
-            has_active_deployments: has_active,
-        });
+        group.deployments.sort_by_key(|dep| !dep.active);
     }
 
+    // Keep the legacy top-level summary for callers with one configuration.
+    // It is informational only; actions always use the selected group's config.
+    let primary = worktree_groups.iter()
+        .filter(|g| g.config_path.is_some())
+        .min_by_key(|g| (g.worktree.path != ctx.current_worktree_path, !g.has_active_deployments));
+    if primary.is_none() && !filter.allow_empty_workspace {
+        return Err(worktree_groups.into_iter()
+            .filter_map(|g| g.config_error)
+            .min_by_key(|err| err.code == "CONFIG_NOT_FOUND")
+            .unwrap_or_else(|| runtree_protocol::RuntreeError::new(
+                "WORKTREE_NOT_FOUND", "Worktree is no longer available", runtree_protocol::ExitCode::NotFound,
+            ).with_hint("Run `runtree wt list` to see available checkouts.")));
+    }
+    let project = primary.and_then(|g| g.project.clone()).unwrap_or_else(|| ctx.repo_name.clone());
+    let config_path = primary.and_then(|g| g.config_path.clone()).unwrap_or_default();
+    let default_env = primary.and_then(|g| g.default_env.clone()).unwrap_or_default();
+    let available_envs = primary.map(|g| g.available_envs.clone()).unwrap_or_default();
+    let routing_port = primary.map(|g| configs[&g.worktree.path].config.routing.effective_port());
+    if filter.active_only {
+        worktree_groups.retain(|group| group.has_active_deployments);
+    }
+    // Parser diagnostics may include literal values from a sibling's local config.
+    // Keep details on the explicit, targeted error path only.
+    for group in &mut worktree_groups {
+        if let Some(err) = &mut group.config_error {
+            err.message = if err.code == "CONFIG_NOT_FOUND" {
+                "Not configured".into()
+            } else {
+                format!("{}: run `runtree status -w {}` for details", err.code, group.worktree.slug)
+            };
+            err.hint = None;
+            err.details = None;
+        }
+    }
     let proxy_url = daemon_info.and_then(|d| {
         if d.proxy_listening {
-            let port = d.proxy_port.unwrap_or(config.routing.effective_port());
+            let port = d.proxy_port.or(routing_port)?;
             let scheme = if d.proxy_https { "https" } else { "http" };
             let bind = d.proxy_bind.as_deref().unwrap_or("127.0.0.1");
             Some(format!("{scheme}://{bind}:{port}"))
@@ -222,10 +277,10 @@ pub fn build_repo_status_snapshot_filtered(
         }
     });
 
-    Ok(RepoStatusSnapshot {
-        project: config.project.clone(),
+    let status = RepoStatusSnapshot {
+        project,
         repo_root: ctx.repo_root.clone(),
-        config_path: config_path.to_string_lossy().to_string(),
+        config_path,
         default_env,
         available_envs,
         daemon_running: daemon_info.is_some(),
@@ -236,7 +291,8 @@ pub fn build_repo_status_snapshot_filtered(
         active_deployment_count,
         shared_owners: runtime.shared_owners,
         checked_at: Utc::now().to_rfc3339(),
-    })
+    };
+    Ok(WorkspaceSnapshot { status, configs })
 }
 
 pub fn evaluate_deployment_status(

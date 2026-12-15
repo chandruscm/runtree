@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::process::Command;
 
-use runtree_core::detector::{RuntimeSnapshot, build_repo_status_snapshot};
+use runtree_core::detector::{RuntimeSnapshot, build_workspace_snapshot};
 use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
     ENV_CMD_SCOPE_ROOT, ResolveOptions, contains_unallocated_port, env_cmd_scope_env,
@@ -1699,28 +1699,47 @@ pub async fn stop_deployment(
 
 pub async fn stop_all_deployments(
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &Path,
+    explicit_config: Option<&Path>,
     opts: &StopOptions,
 ) -> RuntreeResult<Vec<StopDeploymentResult>> {
-    let Some(mut client) = DaemonClient::try_connect().await? else {
-        return Ok(vec![]);
+    let (panes, routes) = match DaemonClient::try_connect().await? {
+        Some(mut client) => (client.list_panes().await?, client.list_routes().await?),
+        None => (vec![], vec![]),
     };
-    let info = client.ping().await.ok();
-    let panes = client.list_panes().await.unwrap_or_default();
-    let routes = client.list_routes().await.unwrap_or_default();
-    let snapshot =
-        build_repo_status_snapshot(ctx, config, config_path, info.as_ref(), &panes, &routes)?;
+    let workspace = build_workspace_snapshot(
+        ctx, explicit_config, None, &panes, &routes, &Default::default(),
+    )?;
+    // Don't report a successful stop-all when a broken config hid managed panes.
+    let visible: BTreeSet<_> = workspace.status.worktrees.iter()
+        .flat_map(|group| &group.deployments)
+        .flat_map(|dep| &dep.services)
+        .flat_map(|svc| &svc.panes)
+        .map(|pane| &pane.pane_id)
+        .collect();
+    if let Some(pane) = panes.iter().find(|p| {
+        p.repo_root == ctx.repo_root && !visible.contains(&p.pane_id)
+            && (opts.services.is_empty() || opts.services.contains(&p.service_id))
+    }) {
+        return Err(RuntreeError::new(
+            "DEPLOYMENT_CONFIG_MISSING",
+            format!("Cannot match managed service `{}` to its current configuration", pane.service_id),
+            ExitCode::Conflict,
+        ).with_hint(format!(
+            "Check `runtree status -w {} -e {}` and restore the original configuration before stopping.",
+            pane.worktree_slug, pane.env_name,
+        )));
+    }
 
     let mut results = Vec::new();
-    for wg in &snapshot.worktrees {
+    for wg in &workspace.status.worktrees {
+        let Some(loaded) = workspace.configs.get(&wg.worktree.path) else { continue };
         for dep in &wg.deployments {
             let has_panes = dep.services.iter().any(|s| !s.panes.is_empty());
             if dep.active || has_panes {
                 let res = stop_deployment(
                     ctx,
-                    config,
-                    config_path,
+                    &loaded.config,
+                    &loaded.config_path,
                     &wg.worktree,
                     &dep.env_name,
                     opts,

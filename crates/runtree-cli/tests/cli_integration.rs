@@ -174,6 +174,68 @@ environments:
 }
 
 #[test]
+fn repository_workspace_discovers_distinct_linked_configs_from_unconfigured_main() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("main");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "fixture"]);
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+    assert_eq!(run(&[], 3)["error"]["code"], "CONFIG_NOT_FOUND");
+    for (branch, svc, env) in [("alpha", "web", "local"), ("beta", "api", "dev")] {
+        run_git(&repo, &["worktree", "add", "-b", branch, &format!("../{branch}")]);
+        let path = tmp.path().join(branch);
+        fs::write(path.join("runtree.yml"), format!(r#"
+version: 1
+project: {branch}
+services:
+  {svc}: {{ command: "sleep 60" }}
+environments:
+  {env}: {{ services: [{svc}] }}
+"#)).unwrap();
+        fs::write(path.join("runtree.local.yaml"), format!(
+            "services:\n  {svc}:\n    links: {{ app: 'https://{branch}.example.test' }}\n"
+        )).unwrap();
+    }
+    let cold = run(&[], 0);
+    let groups = cold["worktrees"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0]["configError"]["code"], "CONFIG_NOT_FOUND");
+    assert_eq!(groups[1]["availableEnvs"][0], "local");
+    assert_eq!(groups[2]["deployments"][0]["services"][0]["links"][0]["url"], "https://beta.example.test");
+    run(&["start", "-w", "beta"], 0);
+    let one = run(&["status", "--compact", "--active"], 0);
+    assert_eq!(one["project"], "beta");
+    assert!(one["services"]["api"]["pid"].is_number());
+    assert_eq!(run(&[], 0)["project"], "beta");
+    run(&["start", "-w", "alpha"], 0);
+    run_git(&repo, &["worktree", "add", "-b", "broken", "../broken"]);
+    fs::write(tmp.path().join("broken/runtree.yaml"), "invalid: [").unwrap();
+    let live = run(&["status", "--active"], 0);
+    assert_eq!(live["activeDeploymentCount"], 2);
+    assert_eq!(live["worktrees"][0]["project"], "alpha");
+    assert_eq!(live["worktrees"][1]["project"], "beta");
+    assert!(run(&["status", "--compact"], 0)["worktreeIssues"]["broken"].is_string());
+    run(&["status", "-w", "broken"], 2);
+    let beta = tmp.path().join("beta/runtree.yml");
+    let saved = fs::read(&beta).unwrap();
+    fs::remove_file(&beta).unwrap();
+    assert_eq!(run(&["stop", "--all"], 5)["error"]["code"], "DEPLOYMENT_CONFIG_MISSING");
+    fs::write(beta, saved).unwrap();
+    run(&["stop", "--all"], 0);
+    assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
+    run_git(&repo, &["worktree", "remove", "--force", "../alpha"]);
+    assert_eq!(run(&[], 0)["project"], "beta");
+    fs::remove_dir_all(tmp.path().join("beta")).unwrap();
+    run(&["status"], 2);
+    assert!(!repo.join("runtree.yaml").exists());
+}
+
+#[test]
 fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

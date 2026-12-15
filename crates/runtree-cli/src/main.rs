@@ -19,7 +19,7 @@ use runtree_core::cloud::{default_interactive_shell, detect_runtime_environment}
 use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{
-    RuntimeSnapshot, StatusSnapshotFilter, build_repo_status_snapshot_filtered,
+    RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot,
     detect_external_service,
 };
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
@@ -1420,12 +1420,10 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
     match cli.command {
         None => {
             if !io::stdout().is_terminal() || g_json {
-                let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
                 return handle_status_cmd(
                     &ctx,
-                    &loaded.config,
-                    &loaded.config_path,
-                    g_wt,
+                    g_cfg,
+                    g_wt.map(|_| wt.slug.as_str()),
                     g_env,
                     false,
                     false,
@@ -1436,8 +1434,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             }
             // Zero-config bare `runtree` in a TTY: offer interactive `init` wizard if no config exists yet!
             if g_cfg.is_none()
-                && find_config_file(&wt_path).is_none()
-                && find_config_file(&repo_root).is_none()
+                && !ctx.worktrees.iter().any(|w| find_config_file(Path::new(&w.path)).is_some())
                 && io::stdin().is_terminal()
             {
                 let answer = prompts::confirm(
@@ -1455,13 +1452,11 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 return Ok(ExitCode::Ok);
             }
 
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             run_tui(
                 ctx,
-                loaded.config,
-                loaded.config_path,
+                g_cfg.map(Path::to_path_buf),
                 TuiLaunchOptions {
-                    initial_worktree_slug: Some(wt.slug),
+                    initial_worktree_slug: g_wt.map(|_| wt.slug),
                     initial_env_name: g_env.map(str::to_string),
                     initial_service_id: None,
                 },
@@ -2186,7 +2181,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             include_shared,
             force,
         }) => {
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let opts = StopOptions {
                 include_shared,
                 force,
@@ -2194,8 +2188,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 show_progress: !should_emit_json(g_json) && !g_quiet,
             };
             if all {
-                let list =
-                    stop_all_deployments(&ctx, &loaded.config, &loaded.config_path, &opts).await?;
+                let list = stop_all_deployments(&ctx, g_cfg, &opts).await?;
                 if should_emit_json(g_json) {
                     print_json_ok(json!({ "stopped": list }), &[]);
                 } else if !g_quiet {
@@ -2221,6 +2214,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 }
                 return Ok(ExitCode::Ok);
             }
+            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2622,12 +2616,10 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             compact,
             active,
         }) => {
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             handle_status_cmd(
                 &ctx,
-                &loaded.config,
-                &loaded.config_path,
-                g_wt,
+                g_cfg,
+                g_wt.map(|_| wt.slug.as_str()),
                 g_env,
                 routes,
                 compact,
@@ -2700,8 +2692,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             } else {
                 run_tui(
                     ctx,
-                    loaded.config,
-                    loaded.config_path,
+                    g_cfg.map(Path::to_path_buf),
                     TuiLaunchOptions {
                         initial_worktree_slug: Some(wt.slug),
                         initial_env_name: Some(env),
@@ -3282,8 +3273,7 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
 #[allow(clippy::too_many_arguments)]
 async fn handle_status_cmd(
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &Path,
+    explicit_config: Option<&Path>,
     worktree_filter: Option<&str>,
     env_filter: Option<&str>,
     show_routes: bool,
@@ -3291,11 +3281,6 @@ async fn handle_status_cmd(
     active_only: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
-    let resolved_wt_slug = match worktree_filter {
-        Some(wt_sel) => Some(resolve_worktree(ctx, Some(wt_sel))?.slug),
-        None => None,
-    };
-
     let (info, panes, routes) = match DaemonClient::try_connect().await? {
         Some(mut c) => {
             let info = c.ping().await.ok();
@@ -3306,19 +3291,19 @@ async fn handle_status_cmd(
         None => (None, vec![], vec![]),
     };
 
-    let snap = build_repo_status_snapshot_filtered(
+    let snap = build_workspace_snapshot(
         ctx,
-        config,
-        config_path,
+        explicit_config,
         info.as_ref(),
         &panes,
         &routes,
         &StatusSnapshotFilter {
-            worktree_slug: resolved_wt_slug,
+            worktree_slug: worktree_filter.map(str::to_string),
             env_name: env_filter.map(str::to_string),
             active_only,
+            ..Default::default()
         },
-    )?;
+    )?.status;
 
     let repo_routes: Vec<_> = routes
         .into_iter()
@@ -3327,34 +3312,36 @@ async fn handle_status_cmd(
 
     if should_emit_json(json_flag) {
         if compact {
-            let flat_deps: Vec<&DeploymentStatus> = snap
-                .worktrees
-                .iter()
-                .flat_map(|w| w.deployments.iter())
-                .collect();
+            let mut flat_deps = Vec::new();
+            let mut issues = BTreeMap::new();
+            for group in &snap.worktrees {
+                if let Some(err) = &group.config_error {
+                    issues.insert(&group.worktree.slug, &err.code);
+                }
+                for dep in &group.deployments {
+                    let mut value = build_compact_deployment_json(dep);
+                    if group.project.as_ref() != Some(&snap.project) {
+                        value["project"] = json!(group.project);
+                    }
+                    flat_deps.push(value);
+                }
+            }
             let mut payload = if flat_deps.len() == 1 {
-                let d = flat_deps[0];
-                let mut obj = build_compact_deployment_json(d)
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                obj.insert("compact".into(), json!(true));
-                obj.insert("project".into(), json!(snap.project));
-                obj.insert("daemonRunning".into(), json!(snap.daemon_running));
-                serde_json::Value::Object(obj)
+                flat_deps.remove(0)
             } else {
-                let list: Vec<serde_json::Value> = flat_deps
-                    .iter()
-                    .map(|d| build_compact_deployment_json(d))
-                    .collect();
                 json!({
-                    "compact": true,
-                    "project": snap.project,
-                    "daemonRunning": snap.daemon_running,
                     "activeDeploymentCount": snap.active_deployment_count,
-                    "deployments": list,
+                    "deployments": flat_deps,
                 })
             };
+            payload["compact"] = json!(true);
+            payload["daemonRunning"] = json!(snap.daemon_running);
+            if payload.get("project").is_none() {
+                payload["project"] = json!(snap.project);
+            }
+            if !issues.is_empty() {
+                payload["worktreeIssues"] = json!(issues);
+            }
             if show_routes {
                 if let serde_json::Value::Object(ref mut map) = payload {
                     map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
@@ -3376,6 +3363,9 @@ async fn handle_status_cmd(
             snap.proxy_url.as_deref().unwrap_or("idle")
         );
         for wg in &snap.worktrees {
+            if let Some(err) = &wg.config_error {
+                println!("\n{} — {}", wg.worktree.slug, err.message);
+            }
             for dep in &wg.deployments {
                 let status_str = if dep.active { "ACTIVE" } else { "idle" };
                 println!(
@@ -4312,20 +4302,19 @@ async fn handle_prompt_cmd(
                 ),
                 None => (None, vec![], vec![]),
             };
-            let snap = build_repo_status_snapshot_filtered(
+            let snap = build_workspace_snapshot(
                 ctx,
-                &loaded.config,
-                &loaded.config_path,
+                explicit_cfg,
                 info.as_ref(),
                 &panes,
                 &routes,
                 &StatusSnapshotFilter {
                     worktree_slug: Some(wt.slug.clone()),
                     env_name: Some(env.clone()),
-                    active_only: false,
+                    ..Default::default()
                 },
             )?;
-            let status_json = serde_json::to_string_pretty(&snap).unwrap_or_default();
+            let status_json = serde_json::to_string_pretty(&snap.status).unwrap_or_default();
 
             let recent_logs = if let Some(svc_id) = service {
                 if let Ok(pid) = find_target_pane_id(

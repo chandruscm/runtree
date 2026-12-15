@@ -33,7 +33,8 @@ struct RefreshCoordinator {
     pending: Arc<AtomicBool>,
 }
 
-use runtree_core::detector::build_repo_status_snapshot;
+use runtree_core::config::LoadedConfig;
+use runtree_core::detector::{StatusSnapshotFilter, WorkspaceSnapshot, build_workspace_snapshot};
 use runtree_core::opener::open_link_target;
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
@@ -63,7 +64,7 @@ pub struct TuiLaunchOptions {
 }
 
 enum BgOutcome {
-    Snapshot(RepoStatusSnapshot, RepoContext),
+    Snapshot(WorkspaceSnapshot, RepoContext),
     ActionDone { message: String, refresh: bool },
     ActionError(String),
     PaneSnapshot { pane_id: String, replay: Vec<u8> },
@@ -116,11 +117,24 @@ impl Drop for TerminalGuard {
     }
 }
 
+pub(crate) fn initial_worktree(
+    snapshot: &RepoStatusSnapshot,
+    current: &str,
+    requested: Option<&str>,
+) -> usize {
+    let groups = &snapshot.worktrees;
+    requested
+        .and_then(|slug| groups.iter().position(|g| g.worktree.slug == slug))
+        .or_else(|| groups.iter().position(|g| g.worktree.slug == current && g.config_path.is_some()))
+        .or_else(|| groups.iter().position(|g| g.has_active_deployments))
+        .or_else(|| groups.iter().position(|g| g.config_path.is_some()))
+        .unwrap_or(0)
+}
+
 /// Launches the full-screen 60fps Ratatui split-pane workspace attached to `runtree-daemon`.
 pub async fn run_tui(
     mut ctx: RepoContext,
-    config: RuntreeConfig,
-    config_path: PathBuf,
+    explicit_config: Option<PathBuf>,
     launch_opts: TuiLaunchOptions,
 ) -> RuntreeResult<()> {
     // Ensure terminal restores cleanly even on panic
@@ -143,13 +157,13 @@ pub async fn run_tui(
     let initial_info = initial_sub.ping().await?;
     let initial_panes = initial_sub.list_panes().await?;
     let initial_routes = initial_sub.list_routes().await?;
-    let mut snapshot = build_repo_status_snapshot(
+    let WorkspaceSnapshot { status: mut snapshot, mut configs } = build_workspace_snapshot(
         &ctx,
-        &config,
-        &config_path,
+        explicit_config.as_deref(),
         Some(&initial_info),
         &initial_panes,
         &initial_routes,
+        &Default::default(),
     )?;
 
     let mut sub_client: Option<DaemonClient> = Some(initial_sub);
@@ -167,16 +181,11 @@ pub async fn run_tui(
     })?;
 
     let mut filtered_wt_indices: Vec<usize> = (0..snapshot.worktrees.len()).collect();
-    let mut selected_wt_pos: usize = launch_opts
-        .initial_worktree_slug
-        .as_deref()
-        .and_then(|slug| {
-            snapshot
-                .worktrees
-                .iter()
-                .position(|w| w.worktree.slug == slug)
-        })
-        .unwrap_or(0);
+    let mut selected_wt_pos = initial_worktree(
+        &snapshot,
+        &ctx.current_worktree.slug,
+        launch_opts.initial_worktree_slug.as_deref(),
+    );
     let mut selected_dep_idx = launch_opts
         .initial_env_name
         .as_deref()
@@ -209,12 +218,6 @@ pub async fn run_tui(
     let mut pane_buffers: HashMap<String, LocalPaneBuffer> = HashMap::new();
     let mut hits = HitRegions::default();
 
-    let task_ids: Vec<(String, Option<String>)> = config
-        .tasks
-        .iter()
-        .map(|(id, t)| (id.clone(), t.description.clone()))
-        .collect();
-
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgOutcome>();
     let refresh_coord = RefreshCoordinator::default();
     let mut event_stream = EventStream::new();
@@ -240,6 +243,16 @@ pub async fn run_tui(
     let mut render_deadline: Option<tokio::time::Instant> = None;
 
     loop {
+        let selected = filtered_wt_indices
+            .get(selected_wt_pos)
+            .and_then(|&idx| snapshot.worktrees.get(idx));
+        let loaded = selected.and_then(|g| configs.get(&g.worktree.path));
+        let task_ids: Vec<_> = loaded
+            .filter(|_| matches!(modal, ActiveModal::TaskPicker { .. }))
+            .into_iter()
+            .flat_map(|l| &l.config.tasks)
+            .map(|(id, task)| (id.clone(), task.description.clone()))
+            .collect();
         // 1. Sync scoped daemon subscription whenever visible panes change (prevents hidden-pane
         //    log floods over the Unix socket while preserving all lifecycle events).
         let mut visible_pane_ids = collect_visible_pane_ids(
@@ -377,7 +390,7 @@ pub async fn run_tui(
                             subscribed_pane_ids = Some(visible_pane_ids.clone());
                             reconnect_backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
                             status_message = "Reconnected to runtree daemon".into();
-                            spawn_snapshot_refresh(&ctx, &config, &config_path, &bg_tx, &refresh_coord, 0);
+                            spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                             dirty = true;
                             render_deadline = None;
                         } else {
@@ -408,8 +421,8 @@ pub async fn run_tui(
                         if handle_key_event(
                             key,
                             &mut ctx,
-                            &config,
-                            &config_path,
+                            loaded,
+                            &explicit_config,
                             &snapshot,
                             &mut filtered_wt_indices,
                             &mut selected_wt_pos,
@@ -466,8 +479,8 @@ pub async fn run_tui(
                             handle_mouse_event(
                                 me,
                                 &ctx,
-                                &config,
-                                &config_path,
+                                loaded,
+                                &explicit_config,
                                 &snapshot,
                                 &filtered_wt_indices,
                                 &mut selected_wt_pos,
@@ -523,8 +536,7 @@ pub async fn run_tui(
                             pane_buffers.remove(&pane_id);
                             spawn_snapshot_refresh(
                                 &ctx,
-                                &config,
-                                &config_path,
+                                &explicit_config,
                                 &bg_tx,
                                 &refresh_coord,
                                 PUSH_REFRESH_DEBOUNCE_MS,
@@ -552,8 +564,7 @@ pub async fn run_tui(
                             }
                             spawn_snapshot_refresh(
                                 &ctx,
-                                &config,
-                                &config_path,
+                                &explicit_config,
                                 &bg_tx,
                                 &refresh_coord,
                                 PUSH_REFRESH_DEBOUNCE_MS,
@@ -566,8 +577,7 @@ pub async fn run_tui(
                         | RpcPushEvent::RoutesChanged => {
                             spawn_snapshot_refresh(
                                 &ctx,
-                                &config,
-                                &config_path,
+                                &explicit_config,
                                 &bg_tx,
                                 &refresh_coord,
                                 PUSH_REFRESH_DEBOUNCE_MS,
@@ -594,9 +604,16 @@ pub async fn run_tui(
             }
             Some(outcome) = bg_rx.recv() => {
                 match outcome {
-                    BgOutcome::Snapshot(new_snap, new_ctx) => {
+                    BgOutcome::Snapshot(workspace, new_ctx) => {
+                        // Keep the user's selection by identity across insertions,
+                        // deletions, environment changes and service reordering.
+                        let old_path = selected.map(|g| g.worktree.path.clone());
+                        let old_dep = selected.and_then(|g| g.deployments.get(selected_dep_idx));
+                        let old_env = old_dep.map(|d| d.env_name.clone());
+                        let old_service = old_dep.and_then(|d| d.services.get(selected_svc_idx)).map(|s| s.id.clone());
                         ctx = new_ctx;
-                        snapshot = new_snap;
+                        snapshot = workspace.status;
+                        configs = workspace.configs;
                         // Evict dead/removed panes from `pane_buffers` to prevent unbounded RAM growth
                         let live_ids: HashSet<&str> = snapshot
                             .worktrees
@@ -609,7 +626,26 @@ pub async fn run_tui(
                         pane_buffers.retain(|id, _| live_ids.contains(id.as_str()));
 
                         recompute_filter(&snapshot, &filter_text, &mut filtered_wt_indices, &mut selected_wt_pos);
+                        let same = filtered_wt_indices.iter().position(|&i| {
+                            Some(&snapshot.worktrees[i].worktree.path) == old_path.as_ref()
+                        });
+                        if let Some(pos) = same {
+                            selected_wt_pos = pos;
+                        }
+                        let group = same.map(|pos| &snapshot.worktrees[filtered_wt_indices[pos]]);
+                        selected_dep_idx = group.and_then(|g| g.deployments.iter()
+                            .position(|d| Some(&d.env_name) == old_env.as_ref())).unwrap_or(0);
+                        let dep = group.and_then(|g| g.deployments.get(selected_dep_idx));
+                        selected_svc_idx = dep.and_then(|d| d.services.iter()
+                            .position(|s| Some(&s.id) == old_service.as_ref())).unwrap_or(0);
+                        if (same.is_none() || group.is_some_and(|g| g.config_path.is_none())
+                            || dep.map(|d| &d.env_name) != old_env.as_ref())
+                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help)
+                        {
+                            modal = ActiveModal::None;
+                        }
                         clamp_selections(&snapshot, &filtered_wt_indices, selected_wt_pos, &mut selected_dep_idx, &mut selected_svc_idx);
+                        let old_focus = focused_pane_id.clone();
                         sync_focused_pane(
                             &snapshot,
                             &filtered_wt_indices,
@@ -618,6 +654,9 @@ pub async fn run_tui(
                             selected_svc_idx,
                             &mut focused_pane_id,
                         );
+                        if old_focus != focused_pane_id {
+                            input_mode = false;
+                        }
                         dirty = true;
                         render_deadline = None;
                     }
@@ -625,7 +664,7 @@ pub async fn run_tui(
                         busy_label = None;
                         status_message = message;
                         if refresh {
-                            spawn_snapshot_refresh(&ctx, &config, &config_path, &bg_tx, &refresh_coord, 0);
+                            spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                         }
                         dirty = true;
                         render_deadline = None;
@@ -646,7 +685,7 @@ pub async fn run_tui(
                 }
             }
             _ = refresh_interval.tick() => {
-                spawn_snapshot_refresh(&ctx, &config, &config_path, &bg_tx, &refresh_coord, 0);
+                spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
             }
         }
     }
@@ -669,8 +708,7 @@ async fn send_pane_input(rpc_client: &mut Option<DaemonClient>, pane_id: &str, b
 
 fn spawn_snapshot_refresh(
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &PathBuf,
+    explicit_config: &Option<PathBuf>,
     bg_tx: &mpsc::UnboundedSender<BgOutcome>,
     coord: &RefreshCoordinator,
     debounce_ms: u64,
@@ -684,8 +722,7 @@ fn spawn_snapshot_refresh(
     }
 
     let cwd = PathBuf::from(&ctx.current_worktree_path);
-    let cfg = config.clone();
-    let cfg_path = config_path.clone();
+    let cfg_path = explicit_config.clone();
     let tx = bg_tx.clone();
     let fallback_ctx = ctx.clone();
     let coord_c = coord.clone();
@@ -711,18 +748,17 @@ fn spawn_snapshot_refresh(
             };
 
             let cwd_b = cwd.clone();
-            let cfg_b = cfg.clone();
             let cfg_path_b = cfg_path.clone();
             let fallback_b = fallback_ctx.clone();
             let snap_res = tokio::task::spawn_blocking(move || {
                 let fresh_ctx = discover_repo_context(&cwd_b).unwrap_or(fallback_b);
-                build_repo_status_snapshot(
+                build_workspace_snapshot(
                     &fresh_ctx,
-                    &cfg_b,
-                    &cfg_path_b,
+                    cfg_path_b.as_deref(),
                     info.as_ref(),
                     &panes,
                     &routes,
+                    &StatusSnapshotFilter { allow_empty_workspace: true, ..Default::default() },
                 )
                 .map(|snap| (snap, fresh_ctx))
             })
@@ -865,8 +901,8 @@ fn collect_visible_pane_ids(
 async fn trigger_toolbar_action(
     action: ToolbarAction,
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &PathBuf,
+    loaded: Option<&LoadedConfig>,
+    explicit_config: &Option<PathBuf>,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: usize,
@@ -883,11 +919,16 @@ async fn trigger_toolbar_action(
         .get(selected_wt_pos)
         .and_then(|&idx| snapshot.worktrees.get(idx));
     let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
+    if loaded.is_none() && !matches!(action, ToolbarAction::StopAll) {
+        *status_message = "Select a configured worktree first".into();
+        return;
+    }
 
     match action {
         ToolbarAction::Start => {
-            if snapshot.available_envs.len() == 1 {
-                let env_name = snapshot.available_envs[0].clone();
+            let Some(LoadedConfig { config, config_path, .. }) = loaded else { return };
+            if config.environments.len() == 1 {
+                let env_name = config.environments.keys().next().unwrap().clone();
                 if config
                     .environments
                     .get(&env_name)
@@ -903,10 +944,10 @@ async fn trigger_toolbar_action(
             }
         }
         ToolbarAction::Stop => {
-            if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
+            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 let ctx_c = ctx.clone();
-                let cfg_c = config.clone();
-                let path_c = config_path.clone();
+                let cfg_c = loaded.config.clone();
+                let path_c = loaded.config_path.clone();
                 let wt_c = wg.worktree.clone();
                 let env_c = dep.env_name.clone();
                 let tx = bg_tx.clone();
@@ -927,11 +968,11 @@ async fn trigger_toolbar_action(
             }
         }
         ToolbarAction::Restart => {
-            if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
+            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 let svc_id = dep.services.get(selected_svc_idx).map(|s| s.id.clone());
                 let ctx_c = ctx.clone();
-                let cfg_c = config.clone();
-                let path_c = config_path.clone();
+                let cfg_c = loaded.config.clone();
+                let path_c = loaded.config_path.clone();
                 let wt_c = wg.worktree.clone();
                 let env_c = dep.env_name.clone();
                 let tx = bg_tx.clone();
@@ -970,10 +1011,10 @@ async fn trigger_toolbar_action(
             *modal = ActiveModal::LinkPicker { selected: 0 };
         }
         ToolbarAction::AddSplit => {
-            if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
+            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 if let Some(svc_st) = dep.services.get(selected_svc_idx) {
                     if let Ok(resolved) = resolve_deployment(
-                        config,
+                        &loaded.config,
                         &wg.worktree,
                         &dep.env_name,
                         &ctx.repo_root,
@@ -1050,12 +1091,11 @@ async fn trigger_toolbar_action(
         }
         ToolbarAction::StopAll => {
             let ctx_c = ctx.clone();
-            let cfg_c = config.clone();
-            let path_c = config_path.clone();
+            let path_c = explicit_config.clone();
             let tx = bg_tx.clone();
             *busy_label = Some("Stopping all deployments...".into());
             tokio::spawn(async move {
-                match stop_all_deployments(&ctx_c, &cfg_c, &path_c, &StopOptions::default()).await {
+                match stop_all_deployments(&ctx_c, path_c.as_deref(), &StopOptions::default()).await {
                     Ok(list) => {
                         let _ = tx.send(BgOutcome::ActionDone {
                             message: format!("Stopped {} active deployment(s)", list.len()),
@@ -1163,8 +1203,8 @@ fn launch_start(
 async fn handle_key_event(
     key: KeyEvent,
     ctx: &mut RepoContext,
-    config: &RuntreeConfig,
-    config_path: &PathBuf,
+    loaded: Option<&LoadedConfig>,
+    explicit_config: &Option<PathBuf>,
     snapshot: &RepoStatusSnapshot,
     filtered: &mut Vec<usize>,
     selected_wt_pos: &mut usize,
@@ -1189,11 +1229,11 @@ async fn handle_key_event(
 ) -> bool {
     // 1. Modal input handling takes top priority
     if *modal != ActiveModal::None {
+        let filtering = matches!(modal, ActiveModal::Filter { .. });
         handle_modal_key(
             key,
             ctx,
-            config,
-            config_path,
+            loaded,
             snapshot,
             filtered,
             selected_wt_pos,
@@ -1205,6 +1245,11 @@ async fn handle_key_event(
             task_ids,
             bg_tx,
         );
+        if filtering {
+            *selected_dep_idx = 0;
+            *selected_svc_idx = 0;
+            sync_focused_pane(snapshot, filtered, *selected_wt_pos, 0, 0, focused_pane_id);
+        }
         return false;
     }
 
@@ -1350,23 +1395,13 @@ async fn handle_key_event(
                 *status_message = "Terminal Input Mode — press Ctrl+\\ to exit".into();
             }
         }
-        KeyCode::Char('s') => {
-            trigger_toolbar_action(ToolbarAction::Start, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('x') => {
-            trigger_toolbar_action(ToolbarAction::Stop, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('r') => {
-            trigger_toolbar_action(ToolbarAction::Restart, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('t') => {
-            trigger_toolbar_action(ToolbarAction::Task, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('o') => {
-            trigger_toolbar_action(ToolbarAction::Open, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('+') => {
-            trigger_toolbar_action(ToolbarAction::AddSplit, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+        KeyCode::Char('e') => {
+            if let Some(&idx) = filtered.get(*selected_wt_pos) {
+                let count = snapshot.worktrees[idx].deployments.len();
+                *selected_dep_idx = (*selected_dep_idx + 1) % count.max(1);
+                *selected_svc_idx = 0;
+                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, 0, focused_pane_id);
+            }
         }
         KeyCode::Char('w') => {
             if let Some(ref pid) = *focused_pane_id {
@@ -1389,12 +1424,6 @@ async fn handle_key_event(
                 });
             }
         }
-        KeyCode::Char('z') => {
-            trigger_toolbar_action(ToolbarAction::Zoom, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('v') => {
-            trigger_toolbar_action(ToolbarAction::Compare, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
         KeyCode::Char(']') => {
             let svc_len = filtered
                 .get(*selected_wt_pos)
@@ -1404,12 +1433,6 @@ async fn handle_key_event(
                 .unwrap_or(1)
                 .max(1);
             *compare_svc_idx = (*compare_svc_idx + 1) % svc_len;
-        }
-        KeyCode::Char('n') => {
-            trigger_toolbar_action(ToolbarAction::NewWorktree, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
-        }
-        KeyCode::Char('X') => {
-            trigger_toolbar_action(ToolbarAction::StopAll, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
         }
         KeyCode::Char('m') => {
             *mouse_enabled = !*mouse_enabled;
@@ -1427,6 +1450,26 @@ async fn handle_key_event(
         }
         KeyCode::Char('?') => {
             *modal = ActiveModal::Help;
+        }
+        KeyCode::Char(c) => {
+            let action = match c {
+                's' => ToolbarAction::Start,
+                'x' => ToolbarAction::Stop,
+                'r' => ToolbarAction::Restart,
+                't' => ToolbarAction::Task,
+                'o' => ToolbarAction::Open,
+                '+' => ToolbarAction::AddSplit,
+                'z' => ToolbarAction::Zoom,
+                'v' => ToolbarAction::Compare,
+                'n' => ToolbarAction::NewWorktree,
+                'X' => ToolbarAction::StopAll,
+                _ => return false,
+            };
+            trigger_toolbar_action(
+                action, ctx, loaded, explicit_config, snapshot, filtered,
+                *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed,
+                compare_mode, status_message, busy_label, modal, bg_tx,
+            ).await;
         }
         _ => {}
     }
@@ -1465,8 +1508,7 @@ fn cycle_pane(
 fn handle_modal_key(
     key: KeyEvent,
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &PathBuf,
+    loaded: Option<&LoadedConfig>,
     snapshot: &RepoStatusSnapshot,
     filtered: &mut Vec<usize>,
     selected_wt_pos: &mut usize,
@@ -1482,6 +1524,7 @@ fn handle_modal_key(
         .get(*selected_wt_pos)
         .and_then(|&idx| snapshot.worktrees.get(idx));
     let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
+    let envs = cur_wg.map(|wg| wg.available_envs.as_slice()).unwrap_or_default();
 
     match modal.clone() {
         ActiveModal::None => {}
@@ -1498,11 +1541,13 @@ fn handle_modal_key(
                 };
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let next = (selected + 1).min(snapshot.available_envs.len().saturating_sub(1));
+                let next = (selected + 1).min(envs.len().saturating_sub(1));
                 *modal = ActiveModal::EnvPicker { selected: next };
             }
             KeyCode::Enter => {
-                if let Some(env_name) = snapshot.available_envs.get(selected).cloned() {
+                if let (Some(env_name), Some(LoadedConfig { config, config_path, .. })) =
+                    (envs.get(selected).cloned(), loaded)
+                {
                     if config.environments.get(&env_name).map(|e| e.confirm).unwrap_or(false) {
                         *modal = ActiveModal::ConfirmEnv { env_name };
                     } else {
@@ -1518,7 +1563,7 @@ fn handle_modal_key(
         ActiveModal::ConfirmEnv { env_name } => match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let Some(wg) = cur_wg {
+                if let (Some(wg), Some(LoadedConfig { config, config_path, .. })) = (cur_wg, loaded) {
                     launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
                 }
             }
@@ -1541,8 +1586,8 @@ fn handle_modal_key(
             }
             KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let (Some((task_id, _)), Some(wg), Some(dep)) =
-                    (task_ids.get(selected), cur_wg, cur_dep)
+                if let (Some((task_id, _)), Some(wg), Some(dep), Some(LoadedConfig { config, .. })) =
+                    (task_ids.get(selected), cur_wg, cur_dep, loaded)
                 {
                     if let Ok(resolved) = resolve_deployment(
                         config,
@@ -1583,7 +1628,7 @@ fn handle_modal_key(
         ActiveModal::ConfirmTask { task_id } => match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
+                if let (Some(wg), Some(dep), Some(LoadedConfig { config, .. })) = (cur_wg, cur_dep, loaded) {
                     if let Ok(resolved) = resolve_deployment(
                         config,
                         &wg.worktree,
@@ -1698,6 +1743,7 @@ fn handle_modal_key(
                 let branch = input.trim().to_string();
                 *modal = ActiveModal::None;
                 if !branch.is_empty() {
+                    let Some(LoadedConfig { config, config_path, .. }) = loaded else { return };
                     let ctx_c = ctx.clone();
                     let cfg_c = config.clone();
                     let cfg_path_c = config_path.to_path_buf();
@@ -1757,8 +1803,8 @@ fn handle_modal_key(
 async fn handle_mouse_event(
     me: MouseEvent,
     ctx: &RepoContext,
-    config: &RuntreeConfig,
-    config_path: &PathBuf,
+    loaded: Option<&LoadedConfig>,
+    explicit_config: &Option<PathBuf>,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: &mut usize,
@@ -1811,8 +1857,8 @@ async fn handle_mouse_event(
                     trigger_toolbar_action(
                         *action,
                         ctx,
-                        config,
-                        config_path,
+                        loaded,
+                        explicit_config,
                         snapshot,
                         filtered,
                         *selected_wt_pos,
