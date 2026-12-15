@@ -24,6 +24,7 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
 
 const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS Routing (`routing`)
 
+- **Port previews:** `runtree start --dry-run` shows `<api-port>` for an unallocated route and `<api-metrics-port>` for the named `metrics` port on `api`. The same symbols appear in templates, task commands, links and framework flags. Fixed and reused live ports are numeric. Use `runtree url` after starting to obtain a usable URL.
 - **Two First-Class Routing Modes (`proxy` vs `direct`):**
   - **`mode: proxy` (default):** Routes through `runtree`'s built-in collision-free HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy (`*.localhost:1356` / `:1443`):
     - Main worktree + default env: `http://[<subdomain>.]<project>.localhost:1356`

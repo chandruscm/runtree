@@ -423,7 +423,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         "- **Inspect a service environment:** `runtree env <service> --json` (redacted; compare `--configured` for values before live port/host injection)"
             .to_string(),
         format!(
-            "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`"
+            "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`. Symbols like `<api-port>` and `<api-metrics-port>` identify unallocated ports; get live URLs after startup."
         ),
         format!(
             "- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --compact --json` (add `--yes` for `confirm: true` environments; omit `--compact` for successful task logs)"

@@ -1608,6 +1608,21 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 (BTreeMap::new(), Vec::new())
             };
 
+            // Use one daemon sample for reuse decisions and live port interpolation.
+            let (d_panes, d_routes) = if dry_run && !no_reuse {
+                match DaemonClient::try_connect().await {
+                    Ok(Some(mut c)) => (
+                        c.list_panes().await.unwrap_or_default(),
+                        c.list_routes().await.unwrap_or_default(),
+                    ),
+                    _ => (vec![], vec![]),
+                }
+            } else {
+                (vec![], vec![])
+            };
+            let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
+                &loaded.config, &ctx.repo_root, &wt.slug, &env, &d_panes, &d_routes,
+            );
             let resolved = resolve_deployment(
                 &loaded.config,
                 &wt,
@@ -1615,6 +1630,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 &ctx.repo_root,
                 &ResolveOptions {
                     proxy_override: if proxy { Some(true) } else { None },
+                    allocated_ports,
+                    allocated_named_ports,
                     allow_missing_required_env: if dry_run { allow_missing_env } else { true },
                     env_command_values: env_cmd_values,
                     missing_env_commands: missing_env_cmds,
@@ -1625,13 +1642,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             if dry_run {
                 let selected = expand_services_with_deps(&resolved, &services)?;
                 // Lightweight non-spawning detection so dry-run flags services that would be reused
-                let (d_panes, d_routes) = match DaemonClient::try_connect().await {
-                    Ok(Some(mut c)) => (
-                        c.list_panes().await.unwrap_or_default(),
-                        c.list_routes().await.unwrap_or_default(),
-                    ),
-                    _ => (vec![], vec![]),
-                };
                 let existing_dep = (!no_reuse).then(|| {
                     RuntimeSnapshot::capture(&loaded.config, &ctx.repo_root, &d_panes, &d_routes)
                         .evaluate(&resolved)
@@ -1644,11 +1654,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     .iter()
                     .filter(|s| services.is_empty() || selected.contains(&s.id))
                     .map(|s| {
-                        let (eff_cmd, fw_detected, injected_flags) = preview_dry_run_command(
-                            &s.command,
-                            Path::new(&s.cwd),
-                            s.route.as_ref(),
-                        );
+                        let (eff_cmd, fw_detected, injected_flags) = preview_dry_run_command(s);
                         let mut svc_runtime_notes = s.runtime_notes.clone();
                         if let Some(ref r) = s.route {
                             if r.inject_flags && r.app_port.is_none() && fw_detected.is_none() {
@@ -1934,11 +1940,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         if !services.is_empty() && !selected.contains(&s.id) {
                             continue;
                         }
-                        let (eff_cmd, fw_detected, _) = preview_dry_run_command(
-                            &s.command,
-                            Path::new(&s.cwd),
-                            s.route.as_ref(),
-                        );
+                        let (eff_cmd, fw_detected, _) = preview_dry_run_command(s);
                         let mut svc_runtime_notes = s.runtime_notes.clone();
                         if let Some(ref r) = s.route {
                             if r.inject_flags && r.app_port.is_none() && fw_detected.is_none() {

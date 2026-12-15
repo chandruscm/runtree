@@ -437,6 +437,8 @@ services:
     command: echo backend
     route:
       paths: ["/api/", "/socket.io", "/api"]
+    ports: [metrics]
+    ready: { http: "{{ internalUrl }}/health" }
   frontend:
     command: echo frontend
     dependsOn: [backend]
@@ -446,6 +448,15 @@ services:
       API_PORT: "{{ services.backend.port }}"
       SELF_PORT: "{{ port }}"
       SELF_INTERNAL: "{{ internalUrl }}"
+    envJson:
+      ENDPOINTS: { nested: {} }
+    envJsonPatch:
+      ENDPOINTS: { nested: { metrics: "{{ services.backend.ports.metrics }}" } }
+    links:
+      dashboard: "http://localhost:{{ services.backend.ports.metrics }}/dashboard"
+tasks:
+  show:
+    command: "echo {{ services.backend.port }} {{ services.backend.ports.metrics }}"
 environments:
   local:
     default: true
@@ -488,9 +499,18 @@ environments:
         );
         assert_eq!(
             dry_fe.env.get("API_INTERNAL").unwrap(),
-            "http://127.0.0.1:<allocated-port>"
+            "http://127.0.0.1:<backend-port>"
         );
-        assert_eq!(dry_fe.env.get("API_PORT").unwrap(), "<allocated-port>");
+        assert_eq!(dry_fe.env.get("API_PORT").unwrap(), "<backend-port>");
+        assert_eq!(dry_fe.env["SELF_PORT"], "<frontend-port>");
+        assert_eq!(dry_be.ready.as_ref().unwrap().http.as_deref(), Some("http://127.0.0.1:<backend-port>/health"));
+        assert!(dry_fe.env["ENDPOINTS"].contains("<backend-metrics-port>"));
+        assert!(dry_fe.links.iter().any(|l| l.url.contains("<backend-metrics-port>")));
+        let task = resolver::resolve_task(&loaded.config, &dry, "show").unwrap();
+        assert_eq!(task.command, "echo <backend-port> <backend-metrics-port>");
+        assert!(resolver::contains_unallocated_port("https://x:<backend-metrics-port>/"));
+        assert!(resolver::contains_unallocated_port("https://x:<allocated-port>/"));
+        assert!(!resolver::contains_unallocated_port("https://x:1234/a-port"));
 
         // Live start with pre-allocated ports resolves concrete loopback URLs and env vars
         let mut alloc = std::collections::BTreeMap::new();

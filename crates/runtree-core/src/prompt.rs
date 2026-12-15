@@ -303,7 +303,7 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
    - A matching clone and identical watched inputs can skip the initial install. Split out code generation and other steps the clone cannot satisfy; set `skipOnClone: false` on those hooks. Later input changes still trigger the relevant hooks.
 
 ### Phase 3 — Validate & Verify Live
-1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets).
+1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets). Trace dependencies using symbolic ports like `<api-port>` and `<api-metrics-port>`; use real URLs only after startup.
 2. Run `runtree start --compact --json` and confirm `exit 0` (every service ready and configured `verify:` checks passing). Omit `--compact` for full successful task output.
 3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
 4. Verify idempotency by re-running `runtree start --compact --json` and checking for reused services. `restart` intentionally recycles them.

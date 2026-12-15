@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use runtree_protocol::ResolvedRouteSpec;
+use runtree_protocol::ResolvedService;
 
 static SHELL_META_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[;&|><\n`$()*?\[\]{}~]").expect("valid shell meta regex"));
@@ -843,25 +843,23 @@ pub fn build_launch_command(
 }
 
 /// Computes the dry-run preview of `effectiveCommand`, `frameworkDetected`, and `injectedFlags`
-/// using `<allocated-port>` (or the fixed `appPort`) when routed.
+/// using a service-specific symbol until the routed port is known.
 pub fn preview_dry_run_command(
-    command: &str,
-    cwd: &Path,
-    route: Option<&ResolvedRouteSpec>,
+    service: &ResolvedService,
 ) -> (String, Option<String>, Vec<String>) {
-    let (port_placeholder, bind_host, inject) = match route {
+    let (port_placeholder, bind_host, inject) = match &service.route {
         Some(r) => {
             let p = r
-                .app_port
+                .allocated_port
                 .map(|ap| ap.to_string())
-                .unwrap_or_else(|| "<allocated-port>".to_string());
+                .unwrap_or_else(|| crate::resolver::port_preview(&service.id, None));
             (Some(p), r.bind_host.as_deref(), r.inject_flags && r.app_port.is_none())
         }
         None => (None, None, false),
     };
     let plan = build_launch_plan_with_host(
-        command,
-        Some(cwd),
+        &service.command,
+        Some(Path::new(&service.cwd)),
         port_placeholder.as_deref(),
         bind_host,
         inject,

@@ -1038,8 +1038,7 @@ async fn start_prepared(
             let _ = client.release_op_lock(&resolved.shared_deployment_id).await;
         }
 
-        let (eff_cmd, _, injected_flags) =
-            preview_dry_run_command(&svc.command, Path::new(&svc.cwd), svc.route.as_ref());
+        let (eff_cmd, _, injected_flags) = preview_dry_run_command(svc);
         let effective_command = if !injected_flags.is_empty() {
             Some(eff_cmd)
         } else {
@@ -1302,8 +1301,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                 }
             }
 
-            let (eff_cmd, _, injected_flags) =
-                preview_dry_run_command(&svc.command, Path::new(&svc.cwd), svc.route.as_ref());
+            let (eff_cmd, _, injected_flags) = preview_dry_run_command(svc);
             let effective_command = if !injected_flags.is_empty() {
                 Some(eff_cmd)
             } else {

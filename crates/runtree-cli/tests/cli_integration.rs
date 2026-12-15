@@ -389,8 +389,13 @@ environments:
 "#)).unwrap();
     let run = |args: &[&str]| cli_json(repo, &state, args, 0);
     assert_eq!(run(&["env", "app"])["variables"]["PORT"], "3100");
+    let dry = run(&["start", "--dry-run"]);
+    assert_eq!(dry["services"][0]["route"]["url"], "http://example.test:<app-port>");
+    assert_eq!(dry["services"][1]["route"]["url"], format!("http://example.test:{fixed}"));
+    assert_eq!(cli_json(repo, &state, &["url", "app"], 3)["error"]["code"], "SERVICE_NOT_RUNNING");
     let started = run(&["start"]);
     let port = started["services"][0]["allocatedPort"].as_u64().unwrap().to_string();
+    assert_eq!(run(&["start", "--dry-run"])["services"][0]["route"]["url"], format!("http://example.test:{port}"));
     assert_eq!(fs::read_to_string(repo.join("observed")).unwrap().trim(), format!("{port}:keep-me"));
     let app = run(&["env", "app"]);
     assert_eq!(app["variables"]["PORT"], port);
@@ -662,7 +667,7 @@ environments:
         web_svc["effectiveCommand"]
             .as_str()
             .unwrap()
-            .contains("pnpm run dev --port <allocated-port> --strictPort --host 127.0.0.1")
+            .contains("pnpm run dev --port <web-port> --strictPort --host 127.0.0.1")
     );
     assert_eq!(web_svc["env"]["JWT_TOKEN_EXPIRES_IN"], "30d");
     assert_eq!(web_svc["env"]["AWS_S3_ACCESS_KEY_ID"], "");

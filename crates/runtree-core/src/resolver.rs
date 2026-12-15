@@ -26,11 +26,20 @@ static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TEMPLATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid template regex"));
 
-pub const ALLOCATED_PORT_PLACEHOLDER: &str = "<allocated-port>";
+static PORT_PREVIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<[a-zA-Z0-9][a-zA-Z0-9._-]*-port>").expect("valid symbolic port regex")
+});
 
-/// Returns `true` if `value` still contains an unresolved dynamic port placeholder (`<allocated-port>`).
+pub(crate) fn port_preview(service: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("<{service}-{name}-port>"),
+        None => format!("<{service}-port>"),
+    }
+}
+
+/// Includes the legacy `<allocated-port>` spelling in links from older daemons.
 pub fn contains_unallocated_port(value: &str) -> bool {
-    value.contains(ALLOCATED_PORT_PLACEHOLDER)
+    PORT_PREVIEW_RE.is_match(value)
 }
 
 /// Extracts currently allocated HTTP/direct route ports and named TCP ports from live daemon
@@ -273,6 +282,7 @@ fn http_origin_to_ws(origin: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn compute_route_spec(
     config: &RuntreeConfig,
+    service_id: &str,
     worktree: &WorktreeInfo,
     env_name: &str,
     is_default_env: bool,
@@ -335,7 +345,7 @@ pub fn compute_route_spec(
                 format!("{scheme}://{hostname}")
             }
             Some(p) => format!("{scheme}://{hostname}:{p}"),
-            None => format!("{scheme}://{hostname}:{ALLOCATED_PORT_PLACEHOLDER}"),
+            None => format!("{scheme}://{hostname}:{}", port_preview(service_id, None)),
         };
         let ws_origin = http_origin_to_ws(&origin);
         let url = match entry_path.as_deref() {
@@ -526,6 +536,42 @@ struct ServiceEndpointRef {
     port: Option<String>,
     internal_url: Option<String>,
     ports: BTreeMap<String, String>,
+}
+
+impl ServiceEndpointRef {
+    /// Services and tasks must agree on `port` even before the daemon allocates it.
+    fn new(
+        id: &str,
+        route: Option<&ResolvedRouteSpec>,
+        ports: BTreeMap<String, String>,
+        detect_port: Option<u16>,
+    ) -> Self {
+        let port = if let Some(route) = route {
+            Some(route.allocated_port.map(|p| p.to_string()).unwrap_or_else(|| port_preview(id, None)))
+        } else {
+            ports.get("main")
+                .or_else(|| ports.get("default"))
+                .or_else(|| ports.get(id))
+                .or_else(|| if ports.len() == 1 { ports.values().next() } else { None })
+                .cloned()
+                .or_else(|| detect_port.map(|p| p.to_string()))
+        };
+        let internal_url = route.zip(port.as_ref()).map(|(r, p)| {
+            let scheme = if r.mode == RouteMode::Direct && r.https { "https" } else { "http" };
+            format!("{scheme}://127.0.0.1:{p}")
+        });
+        Self {
+            origin: route.map(|r| r.origin.clone()),
+            ws_origin: route.map(|r| r.ws_origin.clone()),
+            url: route.map(|r| r.url.clone()),
+            local_url: route.and_then(|r| r.local_url.clone()),
+            public_url: route.and_then(|r| r.public_url.clone()),
+            hostname: route.map(|r| r.hostname.clone()),
+            port,
+            internal_url,
+            ports,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1150,6 +1196,7 @@ pub fn resolve_deployment(
         let resolved_route = eff_route_cfg.and_then(|rc| {
             compute_route_spec(
                 config,
+                svc_id,
                 worktree,
                 env_name,
                 is_default_env,
@@ -1177,53 +1224,18 @@ pub fn resolve_deployment(
                     resolved_named_u16.insert(pname.clone(), p);
                     ep_ports_str.insert(pname, p.to_string());
                 } else {
-                    ep_ports_str.insert(pname, "<allocated-port>".to_string());
+                    let preview = port_preview(svc_id, Some(&pname));
+                    ep_ports_str.insert(pname, preview);
                 }
             }
         }
 
-        let primary_named_port = ep_ports_str
-            .get("main")
-            .or_else(|| ep_ports_str.get("default"))
-            .or_else(|| ep_ports_str.get(svc_id))
-            .or_else(|| {
-                if ep_ports_str.len() == 1 {
-                    ep_ports_str.values().next()
-                } else {
-                    None
-                }
-            })
-            .cloned();
-
-        let port_str = resolved_route
-            .as_ref()
-            .and_then(|r| r.allocated_port.map(|p| p.to_string()))
-            .or(primary_named_port)
-            .or_else(|| base_svc.detect.as_ref().and_then(|d| d.port).map(|p| p.to_string()))
-            .or_else(|| resolved_route.as_ref().map(|_| "<allocated-port>".to_string()));
-        // Only synthesize an HTTP/HTTPS `internalUrl` for HTTP-routed services (never `http://127.0.0.1:5432` for Postgres/Redis).
-        let internal_url = resolved_route.as_ref().and_then(|r| {
-            let scheme = if r.mode == RouteMode::Direct && r.https {
-                "https"
-            } else {
-                "http"
-            };
-            port_str.as_ref().map(|p| format!("{scheme}://127.0.0.1:{p}"))
-        });
-
         service_endpoints.insert(
             svc_id.clone(),
-            ServiceEndpointRef {
-                origin: resolved_route.as_ref().map(|r| r.origin.clone()),
-                ws_origin: resolved_route.as_ref().map(|r| r.ws_origin.clone()),
-                url: resolved_route.as_ref().map(|r| r.url.clone()),
-                local_url: resolved_route.as_ref().and_then(|r| r.local_url.clone()),
-                public_url: resolved_route.as_ref().and_then(|r| r.public_url.clone()),
-                hostname: resolved_route.as_ref().map(|r| r.hostname.clone()),
-                port: port_str,
-                internal_url,
-                ports: ep_ports_str,
-            },
+            ServiceEndpointRef::new(
+                svc_id, resolved_route.as_ref(), ep_ports_str,
+                base_svc.detect.as_ref().and_then(|d| d.port),
+            ),
         );
         service_routes.insert(svc_id.clone(), resolved_route);
         service_named_ports.insert(svc_id.clone(), declared_ports);
@@ -2543,36 +2555,14 @@ pub fn resolve_task_with_overrides(
             if let Some(p) = s.allocated_ports.get(pname).copied().or(*fixed) {
                 ep_ports.insert(pname.clone(), p.to_string());
             } else {
-                ep_ports.insert(pname.clone(), "<allocated-port>".to_string());
+                ep_ports.insert(pname.clone(), port_preview(&s.id, Some(pname)));
             }
         }
-        let port = s
-            .route
-            .as_ref()
-            .and_then(|r| r.allocated_port.map(|p| p.to_string()))
-            .or_else(|| s.allocated_ports.values().next().map(|p| p.to_string()))
-            .or_else(|| s.detect.as_ref().and_then(|d| d.port).map(|p| p.to_string()));
-        let internal_url = s.route.as_ref().and_then(|r| {
-            let scheme = if r.mode == RouteMode::Direct && r.https {
-                "https"
-            } else {
-                "http"
-            };
-            port.as_ref().map(|p| format!("{scheme}://127.0.0.1:{p}"))
-        });
         service_endpoints.insert(
             s.id.clone(),
-            ServiceEndpointRef {
-                origin: s.route.as_ref().map(|r| r.origin.clone()),
-                ws_origin: s.route.as_ref().map(|r| r.ws_origin.clone()),
-                url: s.route.as_ref().map(|r| r.url.clone()),
-                local_url: s.route.as_ref().and_then(|r| r.local_url.clone()),
-                public_url: s.route.as_ref().and_then(|r| r.public_url.clone()),
-                hostname: s.route.as_ref().map(|r| r.hostname.clone()),
-                port,
-                internal_url,
-                ports: ep_ports,
-            },
+            ServiceEndpointRef::new(
+                &s.id, s.route.as_ref(), ep_ports, s.detect.as_ref().and_then(|d| d.port),
+            ),
         );
     }
 
