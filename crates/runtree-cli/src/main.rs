@@ -197,7 +197,7 @@ enum Commands {
         /// Skip `beforeStart` and `afterReady` one-shot tasks
         #[arg(long)]
         no_tasks: bool,
-        /// Skip automatic worktree hydration (`worktree.copy` / `postCreate`) in linked worktrees
+        /// Skip automatic worktree hydration (copy, CoW clone, symlink and postCreate)
         #[arg(long)]
         no_setup: bool,
         /// Skip post-start `verify:` smoke checks
@@ -505,7 +505,7 @@ enum WtCommands {
         #[arg(long)]
         disk: bool,
     },
-    /// Idempotently bootstrap `main` (fresh clone) or hydrate a linked worktree (copy gitignored files & run postCreate hooks)
+    /// Bootstrap `main` or hydrate a linked worktree (copy, CoW clone, symlink and postCreate)
     Setup {
         /// Re-copy existing files and re-run postCreate even if already hydrated
         #[arg(short = 'f', long)]
@@ -520,7 +520,7 @@ enum WtCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Create a new git worktree and run copy/symlink/postCreate hooks
+    /// Create a new git worktree and run copy, CoW clone, symlink and postCreate hooks
     New {
         branch: String,
         /// Optional base git ref
@@ -5565,7 +5565,7 @@ async fn handle_wt_cmd(
                     }
                     "not-configured" => {
                         println!(
-                            "No `worktree.copy`, `worktree.symlink`, `worktree.postCreate`, or `.worktreeinclude` configured (pass `--from-example` to initialize missing `.env` templates)."
+                            "No setup steps apply here. `worktree.copy`, `worktree.clone`, `worktree.symlink` and `.worktreeinclude` apply to linked worktrees; `worktree.postCreate` also runs on main. Pass `--from-example` to initialize missing `.env` templates."
                         );
                     }
                     "already-hydrated" => {

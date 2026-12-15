@@ -98,6 +98,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     let has_tasks = !config.tasks.is_empty();
     let has_prereqs = !config.prerequisites.is_empty();
     let has_worktree_hooks = !config.worktree.copy.is_empty()
+        || !config.worktree.clone.is_empty()
         || !config.worktree.symlink.is_empty()
         || !config.worktree.post_create.is_empty()
         || !config.worktree.pre_remove.is_empty()
@@ -144,7 +145,9 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
         "worktree": {
             "autoHydrate": config.worktree.auto_hydrate,
             "copy": config.worktree.copy,
-            "postCreate": config.worktree.post_create.iter().map(|h| h.command()).collect::<Vec<_>>(),
+            "clone": config.worktree.clone,
+            "symlink": config.worktree.symlink,
+            "postCreate": config.worktree.post_create,
         },
         "environments": config.environments.iter().map(|(k, e)| (k, serde_json::json!({
             "default": e.default,
@@ -154,6 +157,30 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
         }))).collect::<std::collections::BTreeMap<_, _>>(),
     });
     fnv1a64_hex(&summary.to_string())
+}
+
+/// Common explanation for onboarding and day-to-day operations. Cloning is
+/// optional and a clone-only config has no automatic install fallback.
+pub(crate) fn clone_guidance(config: &RuntreeConfig) -> Option<String> {
+    let hooks = &config.worktree;
+    if hooks.clone.is_empty() {
+        return None;
+    }
+    let mut note = format!(
+        "`worktree.clone` seeds `{}` from the main checkout into linked worktrees using Copy-on-Write (CoW). Check `cloned`, `cloneSkippedUnsupported` and `missingSources` in `runtree wt setup --json`.",
+        hooks.clone.join("`, `")
+    );
+    if hooks.post_create.is_empty() {
+        note.push_str(" No `postCreate` fallback is configured. If cloning is skipped, check whether dependencies need installing locally.");
+    } else {
+        if hooks.post_create.iter().any(|hook| hook.skip_on_clone()) {
+            note.push_str(" A matching clone with identical watched inputs can skip an initial `postCreate` hook (`postCreateSkippedByClone`); otherwise the hook runs. Changed inputs trigger a re-run.");
+        }
+        if hooks.post_create.iter().any(|hook| !hook.skip_on_clone()) {
+            note.push_str(" Hooks with `skipOnClone: false` still run on initial setup after a successful clone.");
+        }
+    }
+    Some(note)
 }
 
 /// Renders strictly config-driven operating instructions for this repository (reused by both
@@ -325,7 +352,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         ));
         next_num += 1;
     }
-    if feat.has_worktree_hooks {
+    if !config.worktree.post_create.is_empty() {
         onboard_steps.push(format!(
             "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start -e {default_env} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
@@ -350,17 +377,23 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         if !config.worktree.copy.is_empty() {
             parts.push(format!("copies `[{}]`", config.worktree.copy.join(", ")));
         }
+        if !config.worktree.clone.is_empty() {
+            parts.push("attempts CoW cloning".to_string());
+        }
+        if !config.worktree.symlink.is_empty() {
+            parts.push(format!("symlinks `[{}]`", config.worktree.symlink.join(", ")));
+        }
         if !config.worktree.post_create.is_empty() {
             parts.push(format!(
-                "runs {} `postCreate` command(s)",
+                "checks {} `postCreate` hook(s)",
                 config.worktree.post_create.len()
             ));
         }
-        let wt_summary = if parts.is_empty() {
+        let mut wt_summary = if parts.is_empty() {
             "Linked worktrees are isolated automatically by `runtree start`.".to_string()
         } else if config.worktree.auto_hydrate {
             format!(
-                "On first `runtree start` in any linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading env files — and checks lockfile/config hashes in `<2ms` on subsequent starts (stamped out-of-tree under `~/.runtree/worktrees/`).",
+                "On first `runtree start` in a linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading env files.",
                 parts.join(" and ")
             )
         } else {
@@ -369,6 +402,13 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                 parts.join(" and ")
             )
         };
+        if let Some(note) = clone_guidance(config) {
+            wt_summary.push_str("\n\n");
+            wt_summary.push_str(&note);
+        }
+        if !config.worktree.post_create.is_empty() {
+            wt_summary.push_str(" Subsequent setup runs check watched lockfile/config hashes stored under `~/.runtree/worktrees/` and re-run affected hooks.");
+        }
         sections.push(format!("## Worktree Hydration\n\n{wt_summary}"));
     }
 
@@ -482,7 +522,7 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
 pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     let default_env = get_default_env_name(config);
     let feat = analyze_config_features(config);
-    let onboard_line = if feat.has_env_files {
+    let mut onboard_line = if feat.has_env_files {
         format!(
             "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
@@ -491,6 +531,16 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
             "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     };
+    if !config.worktree.clone.is_empty() {
+        let when = if config.worktree.auto_hydrate {
+            "automatic on first start"
+        } else {
+            "run before starting"
+        };
+        onboard_line.push_str(&format!(
+            "\n- Linked worktrees: `runtree wt setup --json` attempts CoW cloning via `worktree.clone` ({when})."
+        ));
+    }
     format!(
         "{AGENTS_SECTION_START}\n\
          ## Local Dev Services (`runtree`)\n\n\

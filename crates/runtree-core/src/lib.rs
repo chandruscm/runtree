@@ -1202,6 +1202,11 @@ environments:
         )
         .unwrap();
         fs::write(apps_client.join("vite.config.ts"), "export default {};").unwrap();
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        fs::create_dir_all(apps_client.join(".next/cache")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/common/node_modules")).unwrap();
+        fs::create_dir_all(apps_server.join(".venv")).unwrap();
+        std::os::unix::fs::symlink("../../node_modules", apps_server.join("node_modules")).unwrap();
 
         let setup = prompt::build_setup_prompt(dir.path(), "my-app");
         // Repo-aware detected snapshot lines
@@ -1212,6 +1217,14 @@ environments:
             "setup={setup}"
         );
         assert!(setup.contains("Detected `Procfile`"), "setup={setup}");
+        let candidates = setup
+            .lines()
+            .find(|line| line.contains("`worktree.clone` candidates"))
+            .unwrap();
+        assert!(candidates.contains("`node_modules`"));
+        assert!(candidates.contains("apps/client/.next/cache"));
+        assert!(candidates.contains("packages/common/node_modules"));
+        assert!(!candidates.contains("apps/server"));
 
         // Strict zero-source-change contract, stack-agnostic guidance, & properly rendered template syntax
         for expected in [
@@ -1225,6 +1238,11 @@ environments:
             "envJsonPatch:",
             "prerequisites:",
             "idempotent",
+            "Copy-on-Write",
+            "skipOnClone: false",
+            "worktree.postCreate",
+            "runtree wt setup --dry-run --json",
+            "re-running `runtree start --compact --json`",
             "Single-File Principle",
             "interpolate: false",
             "verify:",
@@ -3192,6 +3210,74 @@ environments:
         assert!(operate.contains("Authenticate with AWS SSO before starting."));
         assert!(operate.contains("runtree status -w current --compact --json"));
         assert!(operate.contains("runtree url <service>"));
+    }
+
+    #[test]
+    fn clone_only_guidance_and_hook_changes_are_reflected_in_generated_docs() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("runtree.yaml");
+        let mut cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: warm
+services:
+  app: { command: "echo app" }
+environments:
+  local: { services: [app] }
+worktree:
+  autoHydrate: false
+  clone: [web/node_modules]
+"#,
+        )
+        .unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some("linked".into()),
+            slug: "linked".into(),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Git,
+        };
+        let onboard = prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path);
+        assert!(onboard.contains("Bootstrap Checkout"));
+        let operate = prompt::build_operate_prompt(&cfg, &cfg_path);
+        assert!(operate.contains("`worktree.autoHydrate` is disabled"));
+        for guide in [onboard, operate, skill::render_agent_skill(&cfg)] {
+            assert!(guide.contains("web/node_modules"));
+            assert!(guide.contains("cloneSkippedUnsupported"));
+            assert!(guide.contains("No `postCreate` fallback"));
+        }
+        assert!(skill::build_agents_md_snippet(&cfg).contains("worktree.clone"));
+        skill::write_agent_docs(dir.path(), &cfg).unwrap();
+        cfg.worktree.clone.clear();
+        assert!(!skill::check_skill_sync(dir.path(), &cfg).in_sync);
+        assert!(!skill::render_agent_skill(&cfg).contains("worktree.clone"));
+        cfg.worktree.clone.push("web/node_modules".into());
+        cfg.worktree.post_create = serde_yaml_ng::from_str(
+            r#"
+- command: cd web && npm ci
+  inputs: [web/package-lock.json]
+- command: generate
+  skipOnClone: false
+"#,
+        )
+        .unwrap();
+        let guidance = skill::render_agent_skill(&cfg);
+        assert!(guidance.contains("postCreateSkippedByClone"));
+        assert!(guidance.contains("skipOnClone: false"));
+        skill::write_agent_docs(dir.path(), &cfg).unwrap();
+        for inputs in [
+            "inputs: [web/package-lock.json]\nskipOnClone: false",
+            "inputs: [web/package.json]",
+        ] {
+            let mut changed = cfg.clone();
+            changed.worktree.post_create[0] =
+                serde_yaml_ng::from_str(&format!("command: cd web && npm ci\n{inputs}")).unwrap();
+            assert!(!skill::check_skill_sync(dir.path(), &changed).in_sync);
+        }
     }
 
     #[test]

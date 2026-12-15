@@ -11,7 +11,7 @@ use crate::paths::{find_project_user_config_file, find_user_config_file, project
 use crate::process_probe::SystemProcessSnapshot;
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::scaffolder::{detect_starter_config, discover_candidate_dirs};
-use crate::skill::render_operating_instructions;
+use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
 
@@ -19,6 +19,7 @@ use crate::worktrees::find_missing_env_template_pairs;
 struct RepoSetupHints {
     env_files: BTreeSet<String>,
     lockfiles: BTreeSet<String>,
+    clone_candidates: BTreeSet<String>,
     migration_tools: BTreeSet<String>,
     dev_proxy_configs: BTreeSet<String>,
     has_procfile: bool,
@@ -100,6 +101,13 @@ fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         for lf in lockfile_names {
             if dir.join(lf).is_file() {
                 hints.lockfiles.insert(format!("{prefix}{lf}"));
+            }
+        }
+        // Check a few known locations without walking large dependency trees or
+        // suggesting an existing symlink as an isolated copy.
+        for cache in ["node_modules", ".next/cache", ".turbo/cache"] {
+            if dir.join(cache).symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                hints.clone_candidates.insert(format!("{prefix}{cache}"));
             }
         }
         for cfg_name in proxy_config_names {
@@ -186,8 +194,15 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
     if !hints.lockfiles.is_empty() {
         let joined: Vec<&str> = hints.lockfiles.iter().map(String::as_str).collect();
         extra_snapshot.push_str(&format!(
-            "\n- Detected lockfiles: `{}` (wire fast cache-backed installs into `worktree.postCreate`!)",
+            "\n- Detected lockfiles: `{}` (use as `worktree.postCreate` inputs for dependency installs)",
             joined.join(", ")
+        ));
+    }
+    if !hints.clone_candidates.is_empty() {
+        let paths = hints.clone_candidates.into_iter().collect::<Vec<_>>();
+        extra_snapshot.push_str(&format!(
+            "\n- Existing `worktree.clone` candidates: `{}`. Verify they are gitignored, relocatable and useful in a fresh worktree.",
+            paths.join("`, `")
         ));
     }
     if hints.has_worktreeinclude {
@@ -252,7 +267,7 @@ Never silently modify application code to make verification pass.
    - Identify every runnable service, background worker, shared/external dependency (local DBs, SSH tunnels, remote staging services, Docker containers), and existing setup/sync scripts.
    - Check how services bind ports and hosts (`PORT`, custom env vars, CLI flags, custom local domains, existing HTTPS certificates).
    - Search config & env files for hardcoded self-URLs, CORS/auth/redirect URLs, JSON-encoded service URL maps, and hardcoded source literals.
-   - Check machine prerequisites (required tool versions, auth sessions, cert files, `/etc/hosts` entries) and what a fresh git worktree needs (`worktree.copy` / `worktree.postCreate`).
+   - Check machine prerequisites (required tool versions, auth sessions, cert files, `/etc/hosts` entries) and what a fresh git worktree needs (`worktree.copy` / `worktree.clone` / `worktree.postCreate`).
 
 ### Phase 2 — Author `runtree.yaml` (Single-File Principle)
 Choose only the `runtree.yaml` primitives that fit **this** repository:
@@ -269,13 +284,18 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
   - Declare repo-specific machine requirements under `prerequisites:` (`file`, `host`, `command`, `skipIfReused`, `hint`) so `runtree doctor --services` gives actionable onboarding errors.
   - Keep any needed helper scripts inline inside `tasks:` / `ready:` / `verify:` using `shell:` (e.g. `node --input-type=module`, `python3`, `bash`) + `command: |` + `interpolate: false` (never create extra helper script files in the repo; do NOT double-escape `$${{` inside `interpolate: false`).
   - Make `beforeStart` / `afterReady` tasks idempotent and attach them to app services (never to `scope: shared` services, which skip hooks when reused).
-  - Configure `worktree:` (`copy:` for small gitignored config/cert/env files, `postCreate:` for cache-backed dependency installs — never copy/symlink `node_modules` or `.venv`) and `verify:` smoke checks where valuable.
+   - Add `verify:` smoke checks where valuable.
+- **Fast, isolated worktree setup:**
+   - Use `worktree.copy` for small gitignored config, certificate and env files. Prefer `worktree.clone` for reusable dependency trees or caches (e.g. `clone: [node_modules, apps/web/.next/cache]`). Copy-on-Write (CoW) seeds linked worktrees from the main checkout without sharing writes. Never byte-copy or symlink dependency trees. Rebuild Python `.venv` locally (absolute shebangs), e.g. with `uv sync --frozen`.
+   - Pair each dependency clone with a `worktree.postCreate` install for fresh checkouts, missing sources, unsupported filesystems and cross-volume worktrees. Use inferred inputs or explicit repo-relative paths, e.g. `{{ command: "cd apps/web && npm ci", inputs: [apps/web/package-lock.json, apps/web/package.json] }}` for `apps/web/node_modules`.
+   - A matching clone and identical watched inputs can skip the initial install. Split out code generation and other steps the clone cannot satisfy; set `skipOnClone: false` on those hooks. Later input changes still trigger the relevant hooks.
 
 ### Phase 3 — Validate & Verify Live
 1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets).
 2. Run `runtree start --compact --json` and confirm `exit 0` (every service ready and configured `verify:` checks passing). Omit `--compact` for full successful task output.
 3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
 4. Verify idempotency by re-running `runtree start --compact --json` and checking for reused services. `restart` intentionally recycles them.
+5. If a linked worktree is available, preview hydration there with `runtree wt setup --dry-run --json`. A dry run lists candidates; only a real setup can confirm CoW support.
 
 ### Phase 4 — Repository Integrity Check
 Run `git status --short` and verify that **only `runtree.yaml`** was added or modified relative to your starting working tree (zero source edits, zero `.gitignore` edits, zero extra files unless explicitly requested by the user).
@@ -496,9 +516,14 @@ pub fn build_onboard_prompt(
         ""
     };
 
-    let bootstrap_phase = if !config.worktree.post_create.is_empty() {
+    let clone_note = clone_guidance(config)
+        .map(|note| format!("\n- {note}"))
+        .unwrap_or_default();
+    let bootstrap_phase = if !config.worktree.post_create.is_empty()
+        || (!worktree.is_main && !config.worktree.clone.is_empty())
+    {
         "\n### Phase 3 — Bootstrap Checkout (`runtree wt setup --json`)\n\
-         1. Run `runtree wt setup --json` so `worktree.postCreate` installs dependencies and prepares this checkout.\n\
+         1. Run `runtree wt setup --json` and check the hydration status, warnings and missing sources.\n\
          2. If any step fails (e.g. toolchain version mismatch), resolve the local environment issue and re-run `runtree wt setup --json`.\n"
     } else {
         ""
@@ -514,7 +539,7 @@ pub fn build_onboard_prompt(
 - Platform: `{platform}` · Worktree: `{wt_slug}` (`isMain={is_main}`)
 - Committed config: `{cfg_display}` · Default env: `{default_env}`
 - Services (`{default_env}`): app `[{app_summary}]` · shared infra `[{shared_summary}]`
-- Bootstrap (`worktree.postCreate`): {post_create_line}
+- Bootstrap (`worktree.postCreate`): {post_create_line}{clone_note}
 - Local env files: {env_template_line}
 - Personal user config: {personal_cfg_status}
 - Live service preflight:
