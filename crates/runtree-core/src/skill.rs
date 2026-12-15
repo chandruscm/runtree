@@ -380,6 +380,8 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             .to_string(),
         "- **Print a live service/link URL:** `runtree url <service>` (or `runtree url --json`)"
             .to_string(),
+        "- **Inspect a service environment:** `runtree env <service> --json` (redacted; compare `--configured` for values before live port/host injection)"
+            .to_string(),
         format!(
             "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`"
         ),

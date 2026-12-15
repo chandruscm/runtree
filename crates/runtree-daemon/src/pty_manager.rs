@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use runtree_core::cloud::default_interactive_shell;
 use runtree_core::framework::{LaunchCommand, build_launch_command, build_launch_command_with_host};
 use runtree_core::process_probe::SystemProcessSnapshot;
+use runtree_core::resolver::apply_route_environment;
 use runtree_protocol::{
     CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy,
     RouteInfo, RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, ServiceHealthState,
@@ -422,7 +423,7 @@ impl PtyManager {
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
-        let mut effective_bind_host: Option<String> = Some("127.0.0.1".to_string());
+        let mut effective_bind_host = Some("127.0.0.1");
 
         if let Some(ref route_spec) = req.route {
             if let Some(fixed_port) = route_spec.app_port {
@@ -448,30 +449,15 @@ impl PtyManager {
             };
             allocated_port = Some(target_port);
 
-            let port_var = route_spec.port_var.as_deref().unwrap_or("PORT");
-            svc_env.insert(port_var.to_string(), target_port.to_string());
-
-            match route_spec.mode {
-                RouteMode::Proxy => {
-                    let bh = route_spec
-                        .bind_host
-                        .clone()
-                        .unwrap_or_else(|| "127.0.0.1".to_string());
-                    let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
-                    svc_env.insert(host_var.to_string(), bh.clone());
-                    effective_bind_host = Some(bh);
-                }
-                RouteMode::Direct => {
-                    // In direct mode, preserve existing app/Vite `server.host` unless `bindHost` or `hostVar` is explicitly configured.
-                    effective_bind_host = route_spec.bind_host.clone();
-                    if let Some(ref bh) = route_spec.bind_host {
-                        let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
-                        svc_env.insert(host_var.to_string(), bh.clone());
-                    } else if let Some(ref hv) = route_spec.host_var {
-                        svc_env.insert(hv.clone(), route_spec.hostname.clone());
-                    }
-                }
-            }
+            effective_bind_host = apply_route_environment(
+                &mut svc_env,
+                target_port,
+                route_spec.mode,
+                &route_spec.hostname,
+                route_spec.bind_host.as_deref(),
+                route_spec.port_var.as_deref(),
+                route_spec.host_var.as_deref(),
+            );
         }
 
         let splits = if req.splits.is_empty() {
@@ -511,7 +497,7 @@ impl PtyManager {
                     raw_cmd,
                     Some(std::path::Path::new(&split.cwd)),
                     allocated_port,
-                    effective_bind_host.as_deref(),
+                    effective_bind_host,
                     inject,
                 )
             } else if let Some(ref custom_cmd) = split.command {

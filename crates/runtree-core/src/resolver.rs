@@ -89,6 +89,30 @@ pub fn extract_live_allocated_ports(
     (route_ports, named_ports)
 }
 
+/// Apply the final route overrides and return the bind host for framework flags.
+/// A direct hostVar alone exports the hostname without forcing an interface.
+pub fn apply_route_environment<'a>(
+    env: &mut BTreeMap<String, String>,
+    port: u16,
+    mode: RouteMode,
+    hostname: &str,
+    bind_host: Option<&'a str>,
+    port_var: Option<&str>,
+    host_var: Option<&str>,
+) -> Option<&'a str> {
+    env.insert(port_var.unwrap_or("PORT").to_string(), port.to_string());
+    let bind = match mode {
+        RouteMode::Proxy => Some(bind_host.unwrap_or("127.0.0.1")),
+        RouteMode::Direct => bind_host,
+    };
+    if let Some(host) = bind {
+        env.insert(host_var.unwrap_or("HOST").to_string(), host.to_string());
+    } else if let Some(key) = host_var {
+        env.insert(key.to_string(), hostname.to_string());
+    }
+    bind
+}
+
 pub const ENV_CMD_SCOPE_ROOT: &str = "root";
 
 pub fn env_cmd_scope_env(env_name: &str) -> String {

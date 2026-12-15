@@ -47,7 +47,8 @@ const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`
 - **Top-Level & Layered Env Precedence (lowest → highest):**
   1. Root `envFiles:` → Root `envCommand:` → `environments.<env>.envFiles:` → `environments.<env>.envCommand:` → `services.<id>.envFiles:` → `services.<id>.envCommand:` → `serviceOverrides.<id>.envFiles:` → `serviceOverrides.<id>.envCommand:`
   2. Root `env:`/`envJson:`/`envJsonPatch:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`
-  3. Runtime injected `RUNTREE_*`, `PORT`, and `HOST` (always win unless fixed `appPort` is configured).
+  3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
+- **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
 - **Dynamic Secret & Config Fetch (`envCommand:`, RAM-Only Cache):**
   - Available at root, `environments.<env>`, `services.<id>`, and `serviceOverrides.<id>` as a command string or `{ command, shell, format: auto|json|dotenv, ttl: 15m, timeout: 15s, required: true, hint }`.
   - Vendor-agnostic: works with Doppler (`doppler secrets download --no-file --format json`), 1Password (`op inject` / `op run`), AWS Secrets Manager, Vault, Infisical, or any custom CLI/script.
@@ -193,11 +194,11 @@ Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`
 | `runtree url [target]` | Print a live resolved service/link URL (plain text for scripts like `curl "$(runtree url api)/health"`, or `--json` for structured output; lists all live URLs when target omitted) |
 | `runtree logs [service] [-n\|--tail 80] [-f]` | Read or follow logs (`--plain` raw ANSI-stripped text even when piped, `--grep <pattern>`, `--pane <name>`) |
 | `runtree run [task] [--set 'KEY=VAL'] [--dry-run] [--refresh-env]` | Execute a one-shot task under `tasks:` (or inspect resolved command & redacted env via `--dry-run --json`; quote URLs containing `?` in zsh) |
-| `runtree exec [-s svc] [--cwd dir] [--shell interp] [--set 'K=V'] -- <cmd...>` *(alias: `x`)* | Run any ad-hoc command inside a service's or worktree's resolved CWD, live ports & env (passthrough stdio + exact child exit code by default; `--json` for captured redacted output) |
+| `runtree exec [-s svc [--configured]] [--cwd dir] [--shell interp] [--set 'K=V'] -- <cmd...>` *(alias: `x`)* | Run any ad-hoc command inside a service's or worktree's resolved CWD, live ports & env (passthrough stdio + exact child exit code by default; `--json` for captured redacted output) |
 | `runtree attach [service] [--raw]` | Focus service in TUI or raw direct PTY attach (`Ctrl+\` detaches) |
-| `runtree shell [service]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
+| `runtree shell [service] [--configured]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
 | `runtree open [link]` | Open browser URL or native app link with live resolved ports (fails with `SERVICE_NOT_RUNNING` if dynamic port not allocated yet; `--list`) |
-| `runtree env [service] [--reveal] [--refresh-env]` | Print resolved env vars (secrets redacted by default; `--refresh-env` bypasses daemon `envCommand` RAM cache) |
+| `runtree env [service] [--configured] [--reveal] [--refresh-env]` | Print resolved env vars with live route overrides by default (secrets redacted; `--refresh-env` bypasses daemon `envCommand` RAM cache) |
 | `runtree wt list [--disk] \| setup \| new \| rm \| gc [--stale AGE]` *(alias: `worktree`)* | List worktrees (with optional CoW disk usage `--disk`), hydrate (`setup [--from-example] [--only clone]`), create (`new`), remove (`rm` + `preRemove`), or garbage-collect orphaned & stale clean worktrees (`gc --stale 7d`) |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect/stop background daemon, inspect all proxy routes, or manage local HTTPS CA (`daemon tls trust`) |
 | `runtree doctor [-e <env>] [--services] [--json]` | Verify git, daemon, proxy port, wildcard DNS, portability warnings, `.env.example` templates, `SKILL.md` sync, and (`--services`) service binaries, Docker daemon & declarative `prerequisites:` checks |

@@ -580,7 +580,7 @@ pub fn build_debug_prompt(
 {logs_section}
 ### Investigation Checklist
 1. Run `runtree doctor --services --json` and `runtree status --routes --json` to check daemon/proxy health, config warnings, sandbox restrictions (`--state-dir /tmp/runtree` if blocked), and service binary resolution.
-2. Search service logs cleanly with `runtree logs <service> -w {worktree_slug} -n 200 --plain --grep error` (or `--json`) and inspect resolved env vars with `runtree env <service> -w {worktree_slug} -e {env_name} --json`.
+2. Search service logs cleanly with `runtree logs <service> -w {worktree_slug} -n 200 --plain --grep error` (or `--json`) and inspect resolved env vars with `runtree env <service> -w {worktree_slug} -e {env_name} --json`. Compare with `--configured` to identify live route port/host overrides.
 3. Run `runtree verify -w {worktree_slug} -e {env_name} --json` to see which post-start health/smoke checks are failing.
 4. Check the most common root causes:
    - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), broken shims (`doctor --services`), missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).

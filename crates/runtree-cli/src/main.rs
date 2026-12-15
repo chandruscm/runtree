@@ -33,7 +33,7 @@ use runtree_core::prompt::{
     build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt,
 };
 use runtree_core::resolver::{
-    ResolveOptions, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
+    ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
     make_deployment_id, make_shared_deployment_id, resolve_deployment, resolve_exec_target,
     resolve_task_with_overrides,
 };
@@ -311,6 +311,9 @@ enum Commands {
         /// Target service ID (inherits service CWD & env; omit for worktree root + environment-wide env)
         #[arg(short = 's', long = "service")]
         service: Option<String>,
+        /// With --service, use configured values before live route port/host injection
+        #[arg(long)]
+        configured: bool,
         /// Override working directory (relative to worktree root, or absolute path)
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
@@ -354,6 +357,9 @@ enum Commands {
     Shell {
         /// Service ID (omit in a TTY to choose interactively)
         service: Option<String>,
+        /// Use configured values before live route port/host injection
+        #[arg(long)]
+        configured: bool,
     },
 
     /// Open a configured link (browser URL or native app like TablePlus)
@@ -376,6 +382,9 @@ enum Commands {
     Env {
         /// Specific service ID (defaults to first service)
         service: Option<String>,
+        /// Show configured values before live route port/host injection
+        #[arg(long)]
+        configured: bool,
         /// Output format: dotenv | json | shell
         #[arg(long, default_value = "dotenv")]
         format: String,
@@ -1029,6 +1038,47 @@ async fn eval_env_commands_cli(
     .await
 }
 
+/// The service view used by env, shell and exec. Only apply final overrides for
+/// daemon-owned routes. Fixed config ports and external listeners alone do not
+/// imply a managed runner. Tasks and probes retain their own envFrom semantics.
+async fn resolve_service_context(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    wt: &WorktreeInfo,
+    env: &str,
+    refresh: bool,
+    configured: bool,
+) -> RuntreeResult<ResolvedDeployment> {
+    let (allocated_ports, allocated_named_ports) =
+        live_allocated_ports(repo_root, &wt.slug, env, config).await;
+    let (env_command_values, missing_env_commands) =
+        eval_env_commands_cli(config, repo_root, wt, env, refresh, false).await?;
+    let inputs = ResolveOptions {
+        allocated_ports,
+        allocated_named_ports,
+        env_command_values,
+        missing_env_commands,
+        ..Default::default()
+    };
+    let mut resolved = resolve_deployment(config, wt, env, repo_root, &inputs)?;
+    if !configured {
+        for svc in &mut resolved.services {
+            if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id)) {
+                apply_route_environment(
+                    &mut svc.env,
+                    port,
+                    route.mode,
+                    &route.hostname,
+                    route.bind_host.as_deref(),
+                    route.port_var.as_deref(),
+                    route.host_var.as_deref(),
+                );
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 fn pick_service_interactively(
     resolved: &ResolvedDeployment,
     prompt_msg: &str,
@@ -1071,6 +1121,7 @@ fn pick_service_interactively(
 async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
     if let Some(Commands::Exec {
         service,
+        configured,
         cwd,
         shell,
         set_env,
@@ -1088,6 +1139,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
             cli.json,
             cli.quiet,
             service.as_deref(),
+            configured,
             cwd.as_deref(),
             shell,
             &set_env,
@@ -1110,6 +1162,7 @@ async fn handle_exec_cmd(
     g_json: bool,
     g_quiet: bool,
     service: Option<&str>,
+    configured: bool,
     cwd_override: Option<&str>,
     shell: Option<String>,
     set_env: &[String],
@@ -1119,6 +1172,13 @@ async fn handle_exec_cmd(
     yes: bool,
     command: Vec<String>,
 ) -> RuntreeResult<i32> {
+    if configured && service.is_none() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            "`exec --configured` requires a service.",
+            ExitCode::InvalidArgs,
+        ).with_hint("Use `runtree exec -s <service> --configured -- <command>` or omit `--configured`."));
+    }
     let mut env_overrides: BTreeMap<String, String> = BTreeMap::new();
     for pair in set_env {
         let Some((k, v)) = pair.split_once('=') else {
@@ -1164,24 +1224,9 @@ async fn handle_exec_cmd(
         .map(str::to_string)
         .unwrap_or_else(|| get_default_env_name(&loaded.config));
 
-    let (live_route_ports, live_named_ports) =
-        live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
-    let (env_cmd_values, missing_env_cmds) =
-        eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
-            .await?;
-    let resolved_dep = resolve_deployment(
-        &loaded.config,
-        &wt,
-        &env,
-        &ctx.repo_root,
-        &ResolveOptions {
-            allocated_ports: live_route_ports,
-            allocated_named_ports: live_named_ports,
-            env_command_values: env_cmd_values,
-            missing_env_commands: missing_env_cmds,
-            ..Default::default()
-        },
-    )?;
+    let resolved_dep = resolve_service_context(
+        &loaded.config, &ctx.repo_root, &wt, &env, refresh_env, configured,
+    ).await?;
 
     let resolved_exec = resolve_exec_target(
         &loaded.config,
@@ -2686,30 +2731,15 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Shell { service }) => {
+        Some(Commands::Shell { service, configured }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
-            let (env_cmd_values, missing_env_cmds) =
-                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, false, false)
-                    .await?;
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    env_command_values: env_cmd_values,
-                    missing_env_commands: missing_env_cmds,
-                    ..Default::default()
-                },
-            )?;
+            let resolved = resolve_service_context(
+                &loaded.config, &ctx.repo_root, &wt, &env, false, configured,
+            ).await?;
             let Some(svc_id) = pick_service_interactively(
                 &resolved,
                 "Select service for interactive shell:",
@@ -3032,6 +3062,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Env {
             service,
+            configured,
             format,
             reveal,
             refresh_env,
@@ -3041,24 +3072,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports) =
-                live_allocated_ports(&ctx.repo_root, &wt.slug, &env, &loaded.config).await;
-            let (env_cmd_values, missing_env_cmds) =
-                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
-                    .await?;
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    env_command_values: env_cmd_values,
-                    missing_env_commands: missing_env_cmds,
-                    ..Default::default()
-                },
-            )?;
+            let resolved = resolve_service_context(
+                &loaded.config, &ctx.repo_root, &wt, &env, refresh_env, configured,
+            ).await?;
             let svc = match service.as_deref() {
                 Some(id) => resolved
                     .services

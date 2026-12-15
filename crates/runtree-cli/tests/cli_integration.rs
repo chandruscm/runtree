@@ -250,6 +250,66 @@ environments:
 }
 
 #[test]
+fn live_route_overrides_match_runner_env_exec_and_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path();
+    run_git(repo, &["init", "-b", "main"]);
+    fs::write(repo.join(".env"), "PORT=3100\nHOST=keep-me\nAPI_SECRET=hidden-value\n").unwrap();
+    let fixed = free_port();
+    fs::write(repo.join("runtree.yaml"), format!(r#"
+version: 1
+project: routeenv
+routing: {{ mode: direct, host: example.test }}
+envFiles: [.env]
+services:
+  app:
+    command: 'echo "$PORT:$HOST" > observed && sleep 60'
+    route: true
+    ready: {{ command: "test -s observed", timeout: 5s }}
+  custom:
+    command: 'echo "$WEB_PORT:$WEB_HOST" > custom && sleep 60'
+    route: {{ portVar: WEB_PORT, hostVar: WEB_HOST, appPort: {fixed} }}
+    ready: {{ command: "test -s custom", timeout: 5s }}
+environments:
+  local: {{ services: [app, custom] }}
+"#)).unwrap();
+    let run = |args: &[&str]| cli_json(repo, &state, args, 0);
+    assert_eq!(run(&["env", "app"])["variables"]["PORT"], "3100");
+    let started = run(&["start"]);
+    let port = started["services"][0]["allocatedPort"].as_u64().unwrap().to_string();
+    assert_eq!(fs::read_to_string(repo.join("observed")).unwrap().trim(), format!("{port}:keep-me"));
+    let app = run(&["env", "app"]);
+    assert_eq!(app["variables"]["PORT"], port);
+    assert_eq!(app["variables"]["HOST"], "keep-me");
+    assert!(!app.to_string().contains("hidden-value"));
+    let configured = run(&["env", "app", "--configured"]);
+    assert_eq!(configured["variables"]["PORT"], "3100");
+    assert_eq!(configured["variables"]["RUNTREE_PORT_APP"], port);
+    let custom = run(&["env", "custom"]);
+    assert_eq!(custom["variables"]["WEB_PORT"], fixed.to_string());
+    assert_eq!(custom["variables"]["WEB_HOST"], "example.test");
+    assert_eq!(custom["variables"]["PORT"], "3100");
+    assert_eq!(fs::read_to_string(repo.join("custom")).unwrap().trim(), format!("{fixed}:example.test"));
+    assert_eq!(run(&["exec", "-s", "app", "--", "printenv", "PORT"])["stdout"], port);
+    assert_eq!(run(&["exec", "-s", "app", "--configured", "--", "printenv", "PORT"])["stdout"], "3100");
+    assert_eq!(run(&["exec", "-s", "app", "--set", "PORT=9200", "--", "printenv", "PORT"])["stdout"], "9200");
+    let shell = repo.join("show-port");
+    fs::write(&shell, "#!/bin/sh\nprintf '%s' \"$PORT\"\n").unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    for (flags, expected) in [(&[][..], port.as_str()), (&["--configured"][..], "3100")] {
+        let out = Command::new(runtree_bin())
+            .env("SHELL", &shell)
+            .arg("--state-dir").arg(&state)
+            .args(["shell", "app"]).args(flags)
+            .current_dir(repo).output().unwrap();
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
 fn cli_docs_schema_completion_and_dry_run_contracts() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -5805,6 +5865,8 @@ services:
     envExclude: [BLOCKED_VAR]
     env:
       SERVICE_TAG: "api-svc"
+      PORT: "3100"
+      HOST: "configured-host"
     envJsonPatch:
       REGIONS:
         eu: "{{{{ origin }}}}"
@@ -5842,6 +5904,9 @@ environments:
     );
     let start_v: Value = serde_json::from_slice(&start.stdout).unwrap();
     let live_port = start_v["services"][0]["allocatedPort"].as_u64().unwrap();
+    let vars = cli_json(&repo, &state_dir, &["env", "api"], 0);
+    assert_eq!(vars["variables"]["PORT"], live_port.to_string());
+    assert_eq!(vars["variables"]["HOST"], "127.0.0.1");
 
     // 1. Passthrough mode (`-s api`, no `--json`): streams raw stdout (even when piped!), runs in `apps/api`,
     //    injects live RUNTREE_PORT_API, envCommand, envJsonPatch, --set override, and strips host+env `envExclude`.
