@@ -125,6 +125,28 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn identical_display_ids_do_not_share_processes_or_stops() {
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.path().join("runtree.yaml"), r#"
+version: 1
+project: collision
+services: { worker: { command: "sleep 30" } }
+environments:
+  api.local: { services: [worker] }
+  api-local: { services: [worker] }
+"#).unwrap();
+    let run = |args: &[&str]| cli_json(repo.path(), &state, args, 0);
+    let a = run(&["start", "-e", "api.local"]);
+    let b = run(&["start", "-e", "api-local"]);
+    assert_eq!(a["deploymentId"], b["deploymentId"]);
+    assert_ne!(a["services"][0]["pid"], b["services"][0]["pid"]);
+    run(&["stop", "-e", "api.local"]);
+    assert_eq!(run(&["start", "-e", "api-local"])["services"][0]["pid"], b["services"][0]["pid"]);
+}
+
+#[test]
 fn persistent_daemon_does_not_supply_an_earlier_callers_environment() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");

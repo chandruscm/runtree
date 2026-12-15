@@ -3755,7 +3755,7 @@ environments:
         };
         let mut panes_by_svc = BTreeMap::new();
         panes_by_svc.insert(
-            (resolved_local.deployment_id.clone(), "api".into()),
+            (pane.deployment_key(), "api".into()),
             vec![pane.clone()],
         );
         let snap_deg = detector::evaluate_deployment_status(
@@ -3778,7 +3778,7 @@ environments:
         pane.consecutive_failures = 3;
         pane.restart_count = 1;
         panes_by_svc.insert(
-            (resolved_local.deployment_id.clone(), "api".into()),
+            (pane.deployment_key(), "api".into()),
             vec![pane],
         );
         let snap_unhealthy = detector::evaluate_deployment_status(

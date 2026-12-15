@@ -83,7 +83,7 @@ pub fn extract_live_allocated_ports(
             .get(&p.service_id)
             .map(|s| s.scope == ServiceScope::Shared)
             .unwrap_or(false);
-        if is_shared || p.worktree_slug == worktree_slug {
+        if (p.scope == ServiceScope::Shared) == is_shared && (is_shared || p.worktree_slug == worktree_slug) {
             if let Some(rp) = p.route_port {
                 route_ports.entry(p.service_id.clone()).or_insert(rp);
             }

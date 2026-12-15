@@ -7,7 +7,37 @@ use crate::status::{
     DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Public deployment IDs are display labels. Only the exact environment and
+/// checkout path (None for repository-wide services) identify an owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentKey {
+    pub repo_root: String,
+    pub env_name: String,
+    pub worktree_path: Option<String>,
+}
+
+impl DeploymentKey {
+    pub fn new(repo: &str, env: &str, path: &str, scope: ServiceScope) -> Self {
+        Self {
+            repo_root: repo.into(),
+            env_name: env.into(),
+            worktree_path: (scope == ServiceScope::Worktree).then(|| path.into()),
+        }
+    }
+
+    pub fn lock_key(&self) -> String {
+        serde_json::to_string(self).expect("deployment key contains only strings")
+    }
+}
+
+impl PaneInfo {
+    pub fn deployment_key(&self) -> DeploymentKey {
+        DeploymentKey::new(&self.repo_root, &self.env_name, &self.worktree_path, self.scope)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,9 +128,9 @@ pub struct StartServiceResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopServiceRequest {
+    // Let older requests reach the server's protocol mismatch response.
     #[serde(default)]
-    pub repo_root: String,
-    pub deployment_id: String,
+    pub deployment: DeploymentKey,
     pub service_id: String,
     pub force: bool,
 }

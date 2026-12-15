@@ -436,12 +436,15 @@ impl PtyManager {
         } else {
             None
         };
+        let deployment = runtree_protocol::DeploymentKey::new(
+            &req.repo_root, &req.env_name, &req.worktree_path, req.scope,
+        );
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.repo_root == req.repo_root && g.info.deployment_id == req.deployment_id
+                    if g.info.deployment_key() == deployment
                         && g.info.service_id == req.service_id {
                         Some(g.info.pane_id.clone())
                     } else {
@@ -1275,7 +1278,7 @@ impl PtyManager {
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.repo_root == req.repo_root && g.info.deployment_id == req.deployment_id
+                    if g.info.deployment_key() == req.deployment
                         && g.info.service_id == req.service_id
                     {
                         Some(g.info.pane_id.clone())

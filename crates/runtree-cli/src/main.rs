@@ -33,7 +33,7 @@ use runtree_core::prompt::{
 };
 use runtree_core::resolver::{
     EnvFilePreview, ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
-    make_deployment_id, make_shared_deployment_id, resolve_deployment, resolve_exec_target,
+    resolve_deployment, resolve_exec_target,
     resolve_deployment_with_preview, resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
@@ -3849,13 +3849,10 @@ async fn find_target_pane_id(
             format!("Service \"{svc_id}\" not found in {} ({env})", wt.slug),
             ExitCode::NotFound,
         ))?;
-    let deployment = match svc.scope {
-        ServiceScope::Shared => make_shared_deployment_id(&config.project, env),
-        ServiceScope::Worktree => make_deployment_id(&config.project, &wt.slug, env),
-    };
+    let deployment = runtree_protocol::DeploymentKey::new(&ctx.repo_root, env, &wt.path, svc.scope);
     let panes = client.list_panes().await?;
     let mut matching = panes.iter().filter(|p| {
-        p.repo_root == ctx.repo_root && p.deployment_id == deployment && p.service_id == svc_id
+        p.deployment_key() == deployment && p.service_id == svc_id
     });
     let pane = match pane_name {
         Some(name) => matching.find(|p| p.name == name),

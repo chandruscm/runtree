@@ -7,12 +7,12 @@ use runtree_core::detector::{RuntimeSnapshot, build_workspace_snapshot};
 use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
     ENV_CMD_SCOPE_ROOT, ResolveOptions, contains_unallocated_port, env_cmd_scope_env,
-    env_cmd_scope_override, env_cmd_scope_service, extract_live_allocated_ports, make_deployment_id,
+    env_cmd_scope_override, env_cmd_scope_service, extract_live_allocated_ports,
     resolve_deployment, resolve_task, with_resolution_context,
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
-    EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
+    DeploymentKey, EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
     ResolvedLink, ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig,
     RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
     StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_text,
@@ -280,8 +280,8 @@ pub struct StopOptions {
 
 const START_LOCK_WAIT_MS: u64 = 30_000;
 
-fn lock_key(repo_root: &str, deployment: &str) -> String {
-    format!("{repo_root}::{deployment}")
+fn deployment_key(dep: &ResolvedDeployment, scope: ServiceScope) -> DeploymentKey {
+    DeploymentKey::new(&dep.repo_root, &dep.env_name, &dep.worktree.path, scope)
 }
 
 async fn acquire_op_lock_with_notice(
@@ -678,11 +678,8 @@ async fn prepare_allocated_ports(
                             .find(|p| {
                                 p.running
                                     && p.kind == PaneKind::Runner
-                                    && p.repo_root == repo_root
-                                    && p.env_name == env_name
+                                    && p.deployment_key() == deployment_key(initial, svc.scope)
                                     && p.service_id == svc.id
-                                    && (svc.scope == ServiceScope::Shared
-                                        || p.worktree_slug == worktree_slug)
                             })
                             .and_then(|p| p.route_port)
                     });
@@ -703,11 +700,8 @@ async fn prepare_allocated_ports(
                     .find(|p| {
                         p.running
                             && p.kind == PaneKind::Runner
-                            && p.repo_root == repo_root
-                            && p.env_name == env_name
+                            && p.deployment_key() == deployment_key(initial, svc.scope)
                             && p.service_id == svc.id
-                            && (svc.scope == ServiceScope::Shared
-                                || p.worktree_slug == worktree_slug)
                     })
                     .map(|p| &p.allocated_ports)
             } else {
@@ -790,8 +784,8 @@ async fn start_prepared(
 
     let mut client = DaemonClient::connect_or_spawn().await?;
 
-    let dep_lock = lock_key(&ctx.repo_root, &initial.deployment_id);
-    let shared_lock = lock_key(&ctx.repo_root, &initial.shared_deployment_id);
+    let dep_lock = deployment_key(initial, ServiceScope::Worktree).lock_key();
+    let shared_lock = deployment_key(initial, ServiceScope::Shared).lock_key();
     acquire_op_lock_with_notice(
         &mut client,
         &dep_lock,
@@ -1192,7 +1186,7 @@ pub async fn restart_service_or_deployment_with_refresh(
 
     if !services.is_empty() {
         validate_requested_services(&initial, services)?;
-        let dep_lock = lock_key(&ctx.repo_root, &initial.deployment_id);
+        let dep_lock = deployment_key(&initial, ServiceScope::Worktree).lock_key();
         acquire_op_lock_with_notice(
             &mut client,
             &dep_lock,
@@ -1266,18 +1260,13 @@ pub async fn restart_service_or_deployment_with_refresh(
 
         let mut results = Vec::new();
         for svc in targets {
-            let shared_lock = lock_key(&ctx.repo_root, &resolved.shared_deployment_id);
+            let shared_lock = deployment_key(&resolved, ServiceScope::Shared).lock_key();
             if svc.scope == ServiceScope::Shared {
                 acquire_op_lock_with_notice(&mut client, &shared_lock, "restart", START_LOCK_WAIT_MS, false).await?;
             }
-            let eff_dep_id = match svc.scope {
-                ServiceScope::Shared => resolved.shared_deployment_id.clone(),
-                ServiceScope::Worktree => resolved.deployment_id.clone(),
-            };
             client
                 .stop_service(StopServiceRequest {
-                    repo_root: ctx.repo_root.clone(),
-                    deployment_id: eff_dep_id,
+                    deployment: deployment_key(&resolved, svc.scope),
                     service_id: svc.id.clone(),
                     force: false,
                 })
@@ -1437,8 +1426,8 @@ pub async fn stop_deployment(
     let held_dep_lock = !opts.force;
     let (panes, routes) = if let Some(c) = client.as_mut() {
         if held_dep_lock {
-            let id = make_deployment_id(&config.project, &worktree.slug, env_name);
-            c.acquire_op_lock(&lock_key(&ctx.repo_root, &id), "stop", 0).await?;
+            let key = DeploymentKey::new(&ctx.repo_root, env_name, &worktree.path, ServiceScope::Worktree);
+            c.acquire_op_lock(&key.lock_key(), "stop", 0).await?;
         }
         (c.list_panes().await?, c.list_routes().await?)
     } else {
@@ -1492,7 +1481,7 @@ pub async fn stop_deployment(
                 .unwrap_or(true)
         })
         .collect();
-    let shared_lock = lock_key(&ctx.repo_root, &resolved.shared_deployment_id);
+    let shared_lock = deployment_key(&resolved, ServiceScope::Shared).lock_key();
     let waves = compute_reverse_stop_waves(&target_svcs);
 
     let owner_tag = format!("{}@{}", worktree.slug, env_name);
@@ -1518,7 +1507,7 @@ pub async fn stop_deployment(
         let mut to_stop: Vec<(
             String,
             ServiceScope,
-            String,
+            DeploymentKey,
             usize,
             bool,
         )> = Vec::new();
@@ -1576,14 +1565,10 @@ pub async fn stop_deployment(
             let service_was_running = existing_svc
                 .map(|s| s.state == ServiceState::Running)
                 .unwrap_or(false);
-            let eff_dep_id = match svc.scope {
-                ServiceScope::Shared => resolved.shared_deployment_id.clone(),
-                ServiceScope::Worktree => resolved.deployment_id.clone(),
-            };
             to_stop.push((
                 svc.id.clone(),
                 svc.scope,
-                eff_dep_id,
+                deployment_key(&resolved, svc.scope),
                 pane_count,
                 service_was_running,
             ));
@@ -1597,15 +1582,14 @@ pub async fn stop_deployment(
         }
 
         if to_stop.len() == 1 {
-            let (svc_id, scope, eff_dep_id, pane_count, was_running) = to_stop.remove(0);
+            let (svc_id, scope, deployment, pane_count, was_running) = to_stop.remove(0);
             let t0 = std::time::Instant::now();
             if opts.show_progress && (was_running || pane_count > 0) {
                 eprintln!("  stopping {svc_id}...");
             }
             client
                 .stop_service(StopServiceRequest {
-                    repo_root: ctx.repo_root.clone(),
-                    deployment_id: eff_dep_id,
+                    deployment,
                     service_id: svc_id.clone(),
                     force: opts.force,
                 })
@@ -1643,18 +1627,16 @@ pub async fn stop_deployment(
             let mut join_set = tokio::task::JoinSet::new();
             let show_progress = opts.show_progress;
             let force = opts.force;
-            for (svc_id, scope, eff_dep_id, pane_count, was_running) in to_stop {
+            for (svc_id, scope, deployment, pane_count, was_running) in to_stop {
                 if show_progress && (was_running || pane_count > 0) {
                     eprintln!("  stopping {svc_id}...");
                 }
-                let repo_root = ctx.repo_root.clone();
                 join_set.spawn(async move {
                     let t0 = std::time::Instant::now();
                     if let Some(mut sub_client) = DaemonClient::try_connect().await? {
                         sub_client
                             .stop_service(StopServiceRequest {
-                                repo_root,
-                                deployment_id: eff_dep_id,
+                                deployment,
                                 service_id: svc_id.clone(),
                                 force,
                             })
@@ -1714,7 +1696,7 @@ pub async fn stop_deployment(
     }
 
     if held_dep_lock {
-        let _ = client.release_op_lock(&lock_key(&ctx.repo_root, &resolved.deployment_id)).await;
+        let _ = client.release_op_lock(&deployment_key(&resolved, ServiceScope::Worktree).lock_key()).await;
     }
 
     Ok(StopDeploymentResult {

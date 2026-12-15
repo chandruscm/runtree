@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use runtree_protocol::{
-    DaemonInfo, DeploymentStatus, PaneInfo, PaneKind, RepoContext, RepoStatusSnapshot,
+    DaemonInfo, DeploymentKey, DeploymentStatus, PaneInfo, PaneKind, RepoContext, RepoStatusSnapshot,
     ResolvedDeployment, ResolvedService, RouteInfo, RuntreeConfig, RuntreeResult, ServiceOrigin,
     ServiceRuntimeStatus, ServiceScope, ServiceState, WorktreeStatusGroup,
 };
@@ -34,7 +34,7 @@ pub struct StatusSnapshotFilter {
 pub struct RuntimeSnapshot {
     sys_snap: SystemProcessSnapshot,
     managed_pid_tree: BTreeSet<u32>,
-    panes_by_svc: BTreeMap<(String, String), Vec<PaneInfo>>,
+    panes_by_svc: BTreeMap<(DeploymentKey, String), Vec<PaneInfo>>,
     routes_by_svc: BTreeMap<(String, String, String, String), RouteInfo>,
     shared_owners: BTreeMap<String, Vec<String>>,
 }
@@ -91,7 +91,7 @@ impl RuntimeSnapshot {
         let mut panes_by_svc: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for p in panes.iter().filter(|p| p.repo_root == repo_root) {
             panes_by_svc
-                .entry((p.deployment_id.clone(), p.service_id.clone()))
+                .entry((p.deployment_key(), p.service_id.clone()))
                 .or_default()
                 .push(p.clone());
         }
@@ -313,7 +313,7 @@ pub fn build_workspace_snapshot(
 
 pub fn evaluate_deployment_status(
     resolved: &ResolvedDeployment,
-    panes_by_svc: &BTreeMap<(String, String), Vec<PaneInfo>>,
+    panes_by_svc: &BTreeMap<(DeploymentKey, String), Vec<PaneInfo>>,
     routes_by_svc: &BTreeMap<(String, String, String, String), RouteInfo>,
     sys_snap: &SystemProcessSnapshot,
     managed_pid_tree: &BTreeSet<u32>,
@@ -389,14 +389,14 @@ fn evaluate_service_status(
     resolved: &ResolvedDeployment,
     svc: &ResolvedService,
     effective_dep_id: &str,
-    panes_by_svc: &BTreeMap<(String, String), Vec<PaneInfo>>,
+    panes_by_svc: &BTreeMap<(DeploymentKey, String), Vec<PaneInfo>>,
     routes_by_svc: &BTreeMap<(String, String, String, String), RouteInfo>,
     sys_snap: &SystemProcessSnapshot,
     managed_pid_tree: &BTreeSet<u32>,
     shared_owners_map: &BTreeMap<String, Vec<String>>,
 ) -> ServiceRuntimeStatus {
     let svc_panes = panes_by_svc
-        .get(&(effective_dep_id.to_string(), svc.id.clone()))
+        .get(&(DeploymentKey::new(&resolved.repo_root, &resolved.env_name, &resolved.worktree.path, svc.scope), svc.id.clone()))
         .cloned()
         .unwrap_or_default();
 

@@ -1124,8 +1124,7 @@ print(msg)
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t0 = std::time::Instant::now();
         mgr.stop_service(&runtree_protocol::StopServiceRequest {
-            repo_root: "/tmp".into(),
-            deployment_id: "rt-faststop-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new("/tmp", "local", "/tmp", ServiceScope::Worktree),
             service_id: "web".into(),
             force: false,
         })
@@ -1842,7 +1841,7 @@ print(msg)
                     deployment_id: format!("rt-direct-{slug}-local"),
                     repo_root: cwd.clone(),
                     worktree_slug: slug.into(),
-                    worktree_path: cwd.clone(),
+                    worktree_path: format!("{cwd}/{slug}"),
                     env_name: "local".into(),
                     service_id: "webapp".into(),
                     scope: ServiceScope::Worktree,
@@ -1978,8 +1977,7 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let _ = pty
                 .stop_service(&runtree_protocol::StopServiceRequest {
-                    repo_root: cwd.clone(),
-                    deployment_id: format!("rt-direct-{slug}-local"),
+                    deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &format!("{cwd}/{slug}"), ServiceScope::Worktree),
                     service_id: "webapp".into(),
                     force: true,
                 })
@@ -2117,8 +2115,7 @@ print(msg)
         assert!(recovered, "expected warn-svc to recover back to Healthy");
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            repo_root: cwd.clone(),
-            deployment_id: "rt-health-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
             service_id: "warn-svc".into(),
             force: true,
         })
@@ -2232,8 +2229,7 @@ print(msg)
         );
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            repo_root: cwd.clone(),
-            deployment_id: "rt-health-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
             service_id: "restart-svc".into(),
             force: true,
         })
