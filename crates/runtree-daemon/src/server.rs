@@ -837,7 +837,9 @@ async fn process_client_line(
 
     let req_id = req.id;
     let outcome: RuntreeResult<RpcResultData> = match req.method {
-        ref method if method.requires_current_protocol()
+        // Legacy `stop --force` edits the owner ledger after listing panes,
+        // before sending any mutating RPC. Reject its snapshot request first.
+        ref method if (method.requires_current_protocol() || matches!(method, RpcMethod::ListPanes))
             && req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
         {
             Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH", "This client cannot safely manage services on this daemon", ExitCode::Conflict)

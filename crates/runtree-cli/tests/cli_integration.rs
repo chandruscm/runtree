@@ -323,6 +323,41 @@ environments: { local: { services: [cache] } }
 }
 
 #[test]
+fn legacy_forced_stops_cannot_obtain_an_ownership_snapshot() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.path().join("runtree.yaml"), r#"
+version: 1
+project: compatibility
+services: { cache: { command: "sleep 30", scope: shared } }
+environments: { local: { services: [cache] } }
+"#).unwrap();
+    let start = || cli_json(repo.path(), &state, &["start"], 0)["services"][0]["pid"].clone();
+    let pid = start();
+    let mut socket = UnixStream::connect(state.join("daemon.sock")).unwrap();
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    // Both unversioned and v2 clients require listPanes to succeed before
+    // releasing shared references, even when they skip the operation lock.
+    for request in [
+        serde_json::json!({"id": 1, "method": "listPanes"}),
+        serde_json::json!({"id": 2, "method": "listPanes", "protocolVersion": 2}),
+    ] {
+        writeln!(socket, "{request}").unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "DAEMON_PROTOCOL_MISMATCH");
+        assert!(response.get("result").is_none());
+    }
+    assert_eq!(start(), pid);
+}
+
+#[test]
 fn identical_display_ids_do_not_share_processes_or_stops() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
