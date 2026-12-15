@@ -1231,6 +1231,8 @@ pub struct PostCreateHookRun {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostCreateDecision {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     pub command: String,
     pub action: &'static str,
     pub reason: &'static str,
@@ -1800,22 +1802,10 @@ fn is_venv_clone_path(rel: &str) -> bool {
     matches!(last.as_str(), ".venv" | "venv" | ".virtualenv")
 }
 
-fn rel_parent_dir(rel: &str) -> &str {
-    let clean = rel.trim().trim_start_matches("./").trim_end_matches('/');
-    match clean.rsplit_once('/') {
-        Some((parent, _)) => parent,
-        None => "",
-    }
-}
-
-fn clone_matches_hook_inputs(cloned_paths: &BTreeSet<String>, tracked_inputs: &[String]) -> bool {
-    if cloned_paths.is_empty() || tracked_inputs.is_empty() {
-        return false;
-    }
-    let cloned_dirs: BTreeSet<&str> = cloned_paths.iter().map(|p| rel_parent_dir(p)).collect();
-    tracked_inputs
-        .iter()
-        .any(|inp| cloned_dirs.contains(rel_parent_dir(inp)))
+fn clone_covers_outputs(cloned_paths: &BTreeSet<String>, outputs: &[String]) -> bool {
+    !outputs.is_empty() && outputs.iter().all(|out| {
+        cloned_paths.iter().any(|p| Path::new(p.trim().trim_start_matches("./")) == Path::new(out))
+    })
 }
 
 fn check_copy_symlink_fresh(
@@ -1870,6 +1860,8 @@ fn check_copy_symlink_fresh(
 }
 
 struct PreparedPostCreateHook {
+    outputs: Vec<String>,
+    skip_on_clone: bool,
     key: String,
     rendered_cmd: String,
     effective_cmd: String,
@@ -1881,6 +1873,14 @@ struct PreparedPostCreateHook {
     changed_inputs: Vec<String>,
 }
 
+fn hook_hash(command: &str, inputs: &str, outputs: &[String], skip_on_clone: bool) -> String {
+    let mut definition = format!("{command}\n--inputs--\n{inputs}");
+    if !outputs.is_empty() {
+        definition.push_str(&format!("\n--outputs--\n{outputs:?}:{skip_on_clone}"));
+    }
+    format!("fnv1a64:{}", fnv1a64_hex(&definition))
+}
+
 impl PreparedPostCreateHook {
     fn preview(&self, existing_dirs: &BTreeSet<String>) -> PostCreateDecision {
         let inputs = self.per_file_hashes.keys().cloned().collect::<Vec<_>>();
@@ -1890,13 +1890,14 @@ impl PreparedPostCreateHook {
             "inputs-changed" => ("inputs-changed", "Watched inputs changed since the last successful setup."),
             "config-changed" => ("config-changed", "The hook definition or effective command changed."),
             "seeded-by-clone" => ("seeded-by-clone", "Matching inputs allow a skip if the planned CoW clone succeeds."),
-            _ if clone_matches_hook_inputs(existing_dirs, &inputs) => (
+            _ if clone_covers_outputs(existing_dirs, &self.outputs) => (
                 "untracked-existing-directory",
                 "A configured clone directory already exists, but no successful setup stamp verifies this hook.",
             ),
             _ => ("initial", "No successful setup stamp for this hook."),
         };
         PostCreateDecision {
+            outputs: self.outputs.clone(),
             command: runtree_protocol::scrub_text(&self.effective_cmd),
             action: if self.should_run { "run" } else { "skip" },
             reason,
@@ -1940,11 +1941,14 @@ fn build_post_create_plan(
             None => infer_post_create_inputs(&rendered_cmd),
         };
         let (inputs_agg, per_file_hashes) = hash_worktree_input_files(wt_dir, &tracked_inputs);
+        let outputs: Vec<_> = hook.outputs().iter()
+            .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/').to_owned())
+            .collect();
+        for out in &outputs {
+            resolve_confined_path(wt_dir, out)?;
+        }
         let key = format!("{idx}:{raw_cmd}");
-        let composite_hash = format!(
-            "fnv1a64:{}",
-            fnv1a64_hex(&format!("{effective_cmd}\n--inputs--\n{inputs_agg}"))
-        );
+        let composite_hash = hook_hash(&effective_cmd, &inputs_agg, &outputs, hook.skip_on_clone());
 
         let (mut should_run, mut reason, changed_inputs) = if force {
             (true, "forced".to_string(), Vec::new())
@@ -1992,7 +1996,7 @@ fn build_post_create_plan(
             && !wt.is_main
             && reason == "initial"
             && hook.skip_on_clone()
-            && clone_matches_hook_inputs(seeded_clones, &tracked_inputs)
+            && clone_covers_outputs(seeded_clones, &outputs)
         {
             let has_present_input = per_file_hashes
                 .values()
@@ -2023,6 +2027,8 @@ fn build_post_create_plan(
         }
 
         plan.push(PreparedPostCreateHook {
+            outputs,
+            skip_on_clone: hook.skip_on_clone(),
             key,
             rendered_cmd,
             effective_cmd,
@@ -2834,10 +2840,7 @@ pub fn hydrate_worktree(
 
             let tracked_after: Vec<String> = h.per_file_hashes.keys().cloned().collect();
             let (after_agg, after_files) = hash_worktree_input_files(wt_dir, &tracked_after);
-            let final_hash = format!(
-                "fnv1a64:{}",
-                fnv1a64_hex(&format!("{}\n--inputs--\n{after_agg}", h.effective_cmd))
-            );
+            let final_hash = hook_hash(&h.effective_cmd, &after_agg, &h.outputs, h.skip_on_clone);
             next_post_hashes.insert(h.key.clone(), final_hash);
             next_input_hashes.insert(h.key.clone(), after_files);
 

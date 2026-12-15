@@ -1106,6 +1106,9 @@ impl RoutingGlobalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PostCreateHookObject {
+    /// Repo-relative output directories. Only a successful clone of every declared output can satisfy the initial hook; omitted or empty outputs disable clone-based skipping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     /// Shell command executed inside the worktree root.
     pub command: String,
     /// Optional repo-relative file paths (e.g. `["frontend/pnpm-lock.yaml", "frontend/.npmrc"]`) hashed to detect lockfile/config drift across `git pull` or branch switches. When omitted, `runtree` infers lockfiles and config files automatically across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`, `bundle`, `go`, and `composer`.
@@ -1114,12 +1117,12 @@ pub struct PostCreateHookObject {
     /// Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub inject_flags: bool,
-    /// When `true` (default), skip running this hook on initial linked-worktree hydration if a matching `worktree.clone:` directory was CoW-cloned from `main` and all watched `inputs` match `main`'s file hashes. Set `false` to always execute this hook.
+    /// Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub skip_on_clone: bool,
 }
 
-/// Accepts either a plain shell command string (`"pnpm install --frozen-lockfile"`) or `{ command, inputs, injectFlags }`.
+/// Accepts a plain command string or `{ command, inputs, outputs, injectFlags, skipOnClone }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PostCreateHook {
@@ -1130,6 +1133,13 @@ pub enum PostCreateHook {
 }
 
 impl PostCreateHook {
+    pub fn outputs(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Object(o) => &o.outputs,
+        }
+    }
+
     pub fn command(&self) -> &str {
         match self {
             Self::Command(s) => s.as_str(),
@@ -1185,7 +1195,7 @@ pub struct WorktreeHooksConfig {
     /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands (or `{ command, inputs, injectFlags }` objects) executed sequentially after copy/symlink and re-run selectively when watched lockfile/config `inputs` change (e.g. `pnpm install --frozen-lockfile`, `uv sync --frozen`). Supports `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}`.
+    /// Shell commands or `{ command, inputs, outputs, injectFlags, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create: Vec<PostCreateHook>,
     /// Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).
@@ -1399,6 +1409,15 @@ impl RuntreeConfig {
             }
         }
         for (idx, hook) in self.worktree.post_create.iter().enumerate() {
+            for output in hook.outputs() {
+                let path = std::path::Path::new(output.trim());
+                if path.is_absolute() || path.file_name().is_none()
+                    || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    return Err(RuntreeError::new("CONFIG_INVALID",
+                        format!("worktree.postCreate[{idx}].outputs must be relative directories inside the repository"),
+                        ExitCode::InvalidArgs));
+                }
+            }
             if hook.command().trim().is_empty() {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",

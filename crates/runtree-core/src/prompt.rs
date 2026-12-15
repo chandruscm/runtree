@@ -367,7 +367,7 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
 - **Fast, isolated worktree setup:**
    - Use `worktree.copy` for small gitignored config, certificate and env files. Prefer `worktree.clone` for reusable dependency trees or caches (e.g. `clone: [node_modules, apps/web/.next/cache]`). Copy-on-Write (CoW) seeds linked worktrees from the main checkout without sharing writes. Never byte-copy or symlink dependency trees. Rebuild Python `.venv` locally (absolute shebangs), e.g. with `uv sync --frozen`.
    - Pair each dependency clone with a `worktree.postCreate` install for fresh checkouts, missing sources, unsupported filesystems and cross-volume worktrees. Use inferred inputs or explicit repo-relative paths, e.g. `{{ command: "cd apps/web && npm ci", inputs: [apps/web/package-lock.json, apps/web/package.json] }}` for `apps/web/node_modules`.
-   - A matching clone and identical watched inputs can skip the initial install. Split out code generation and other steps the clone cannot satisfy; set `skipOnClone: false` on those hooks. Later input changes still trigger the relevant hooks.
+   - Declare `outputs` on a structured `postCreate` hook only when cloning every listed directory and matching watched inputs fully satisfy it. Without outputs the hook runs initially. Split out code generation and other steps the clone cannot satisfy; set `skipOnClone: false` on those hooks.
 
 ### Phase 3 — Validate & Verify Live
 1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets). Trace dependencies using symbolic ports like `<api-port>` and `<api-metrics-port>`; use real URLs only after startup.

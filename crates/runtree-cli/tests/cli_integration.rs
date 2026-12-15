@@ -297,6 +297,7 @@ worktree:
   postCreate:
     - command: "touch installed"
       inputs: [api/lock]
+      outputs: [api/deps]
 services:
   api:
     dir: api
@@ -5699,6 +5700,7 @@ worktree:
   postCreate:
     - command: "touch backend/.install_ran"
       inputs: ["backend/package-lock.json"]
+      outputs: [backend/node_modules]
   preRemove:
     - "echo {{ worktree.slug }} >> {{ worktree.mainPath }}/pre_remove_log.txt"
 "#,

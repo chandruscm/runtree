@@ -173,8 +173,8 @@ pub(crate) fn clone_guidance(config: &RuntreeConfig) -> Option<String> {
     if hooks.post_create.is_empty() {
         note.push_str(" No `postCreate` fallback is configured. If cloning is skipped, check whether dependencies need installing locally.");
     } else {
-        if hooks.post_create.iter().any(|hook| hook.skip_on_clone()) {
-            note.push_str(" A matching clone with identical watched inputs can skip an initial `postCreate` hook (`postCreateSkippedByClone`); otherwise the hook runs. Changed inputs trigger a re-run.");
+        if hooks.post_create.iter().any(|hook| hook.skip_on_clone() && !hook.outputs().is_empty()) {
+            note.push_str(" Cloning all declared `outputs` with matching watched inputs can skip an initial `postCreate` hook (`postCreateSkippedByClone`); otherwise the hook runs. Changed inputs trigger a re-run.");
         }
         if hooks.post_create.iter().any(|hook| !hook.skip_on_clone()) {
             note.push_str(" Hooks with `skipOnClone: false` still run on initial setup after a successful clone.");

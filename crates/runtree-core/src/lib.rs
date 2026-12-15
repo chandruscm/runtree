@@ -3312,6 +3312,7 @@ worktree:
             r#"
 - command: cd web && npm ci
   inputs: [web/package-lock.json]
+  outputs: [web/node_modules]
 - command: generate
   skipOnClone: false
 "#,
@@ -3390,9 +3391,16 @@ worktree:
   postCreate:
     - command: "echo RAN >> install_ran.txt"
       inputs: ["backend/package-lock.json"]
+      outputs: [backend/node_modules]
     - command: "echo ALWAYS >> always_ran.txt"
       inputs: ["backend/package-lock.json"]
+      outputs: [backend/node_modules]
       skipOnClone: false
+    - command: "touch unrelated"
+      inputs: ["backend/package-lock.json"]
+    - command: "touch partial"
+      inputs: ["backend/package-lock.json"]
+      outputs: [backend/node_modules, backend/generated]
 services:
   api:
     command: "echo ok"
@@ -3444,6 +3452,8 @@ environments:
             );
             // `skipOnClone: false` hook ALWAYS runs
             assert!(wt_same.join("always_ran.txt").is_file());
+            assert!(wt_same.join("unrelated").is_file());
+            assert!(wt_same.join("partial").is_file());
             if outcome == cow::CowOutcome::Cloned {
                 assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
                 assert!(
