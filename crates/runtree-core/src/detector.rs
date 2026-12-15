@@ -523,7 +523,7 @@ fn evaluate_service_status(
     }
 
     // Signal 2 & 3: Detect externally started process (never matches our own managed PID tree)
-    if let Some((ext_pid, ext_port, ext_cmd)) =
+    if let Some((ext_pid, ext_port, _)) =
         detect_external_service(svc, sys_snap, managed_pid_tree)
     {
         let direct = svc.route.as_ref().filter(|r| r.mode == RouteMode::Direct
@@ -542,7 +542,7 @@ fn evaluate_service_status(
             hostname: direct.map(|r| r.hostname.clone()),
             deployment_id: effective_dep_id.to_string(),
             panes: svc_panes,
-            external_command: ext_cmd,
+            external_command: ext_pid.map(|pid| format!("external PID {pid}")),
             shared_owners,
             links: if svc.route.is_some() && direct.is_none() { Vec::new() } else { svc.links.clone() },
             health: None,

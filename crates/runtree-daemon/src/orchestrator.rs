@@ -15,7 +15,7 @@ use runtree_protocol::{
     DeploymentKey, EnsureProxyRequest, ExitCode, PaneKind, RepoContext, ResolvedDeployment, ResolvedExec,
     ResolvedLink, ResolvedService, ResolvedTask, RouteMode, RouteRegistrationSpec, RuntreeConfig,
     RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, SplitLaunchSpec,
-    StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_text,
+    StartServiceRequest, StopServiceRequest, WorktreeInfo, scrub_argv, scrub_text,
 };
 
 use crate::client::DaemonClient;
@@ -474,7 +474,7 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
     Ok(TaskExecutionResult {
         task_id: task.id.clone(),
         cwd: task.cwd.clone(),
-        command: task.command.clone(),
+        command: scrub_text(&task.command),
         exit_code: code,
         duration_ms,
         output: scrubbed,
@@ -503,7 +503,7 @@ pub async fn execute_adhoc_passthrough(
     timeout_ms: Option<u64>,
 ) -> RuntreeResult<i32> {
     let mut cmd = build_exec_command(exec);
-    let display_cmd = exec.command.join(" ");
+    let display_cmd = scrub_argv(&exec.command).join(" ");
 
     match timeout_ms {
         None => {
@@ -561,7 +561,7 @@ pub async fn execute_adhoc_passthrough(
                         format!("Command `{display_cmd}` timed out after {ms}ms"),
                         ExitCode::ReadyTimeout,
                     )
-                    .with_detail("command", serde_json::json!(exec.command))
+                    .with_detail("command", serde_json::json!(scrub_argv(&exec.command)))
                     .with_detail("cwd", serde_json::json!(exec.cwd))
                     .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 5m`) if this command is expected to run longer."))
                 }
@@ -578,7 +578,7 @@ pub async fn execute_adhoc_captured(
 ) -> RuntreeResult<ExecResult> {
     let started = std::time::Instant::now();
     let cmd = build_exec_command(exec);
-    let display_cmd = exec.command.join(" ");
+    let display_cmd = scrub_argv(&exec.command).join(" ");
 
     let output = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
         .await
@@ -596,7 +596,7 @@ pub async fn execute_adhoc_captured(
                 format!("Command `{display_cmd}` timed out after {timeout_ms}ms"),
                 ExitCode::ReadyTimeout,
             )
-            .with_detail("command", serde_json::json!(exec.command))
+            .with_detail("command", serde_json::json!(scrub_argv(&exec.command)))
             .with_detail("cwd", serde_json::json!(exec.cwd))
             .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 10m`) if this command is expected to run longer."),
             CommandTimeoutError::Wait(err) => RuntreeError::new(
@@ -619,7 +619,7 @@ pub async fn execute_adhoc_captured(
         )
         .with_detail("service", serde_json::json!(exec.service_id))
         .with_detail("cwd", serde_json::json!(exec.cwd))
-        .with_detail("command", serde_json::json!(exec.command))
+        .with_detail("command", serde_json::json!(scrub_argv(&exec.command)))
         .with_detail("shell", serde_json::json!(exec.shell))
         .with_detail("processExitCode", serde_json::json!(code))
         .with_detail("durationMs", serde_json::json!(duration_ms))
@@ -630,7 +630,7 @@ pub async fn execute_adhoc_captured(
     Ok(ExecResult {
         service: exec.service_id.clone(),
         cwd: exec.cwd.clone(),
-        command: exec.command.clone(),
+        command: scrub_argv(&exec.command),
         shell: exec.shell.clone(),
         exit_code: code,
         duration_ms,
@@ -995,7 +995,7 @@ async fn start_prepared(
 
         let (eff_cmd, _, injected_flags) = preview_dry_run_command(svc);
         let effective_command = if !injected_flags.is_empty() {
-            Some(eff_cmd)
+            Some(scrub_text(&eff_cmd))
         } else {
             None
         };
@@ -1271,7 +1271,7 @@ pub async fn restart_service_or_deployment_with_refresh(
 
             let (eff_cmd, _, injected_flags) = preview_dry_run_command(svc);
             let effective_command = if !injected_flags.is_empty() {
-                Some(eff_cmd)
+                Some(scrub_text(&eff_cmd))
             } else {
                 None
             };

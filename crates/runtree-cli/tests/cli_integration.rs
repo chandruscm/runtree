@@ -136,7 +136,7 @@ import http.server
 server = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)
 print(server.server_port, flush=True)
 server.serve_forever()
-"#]).current_dir(repo.path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+"#, "private-argv-marker"]).current_dir(repo.path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let _server = ChildGuard::new(child);
     let port: u16 = BufReader::new(stdout).lines().next().unwrap().unwrap().parse().unwrap();
@@ -171,11 +171,37 @@ environments: {{ local: {{ services: [upstream, queue, worker] }} }}
     assert_eq!(start["services"][1]["allocatedPorts"]["rpc"], tcp);
     assert_eq!(run(&["env", "worker"])["variables"]["ENDPOINT"], format!("http://127.0.0.1:{port}"));
     assert_eq!(run(&["start", "--dry-run"])["services"][0]["route"]["url"], start["services"][0]["url"]);
-    assert_eq!(run(&["status"])["worktrees"][0]["deployments"][0]["services"][0]["url"], start["services"][0]["url"]);
+    let status = run(&["status"]);
+    assert!(!status.to_string().contains("private-argv-marker"));
+    assert_eq!(status["worktrees"][0]["deployments"][0]["services"][0]["url"], start["services"][0]["url"]);
     for unsupported in [yaml.replace("mode: direct", "mode: proxy"), yaml.replace("[rpc]", "[rpc, metrics]")] {
         fs::write(&config, unsupported).unwrap();
         let err = cli_json(repo.path(), &state, &["start", "--no-wait"], 5);
         assert_eq!(err["error"]["code"], "EXTERNAL_ENDPOINT_CONFLICT");
+    }
+}
+
+#[test]
+fn hook_and_service_diagnostics_scrub_commands_without_changing_execution() {
+    let repo = TempDir::new().unwrap();
+    run_git(repo.path(), &["init", "-b", "main"]);
+    run_git(repo.path(), &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "--allow-empty", "-m", "fixture"]);
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    for (end, code) in [("true", 0), ("false", 7)] {
+        fs::write(repo.path().join("runtree.yaml"), format!(r#"
+version: 1
+project: redaction
+worktree:
+  postCreate: ['echo --token "private-value" > marker && {end}']
+services: {{ worker: {{ command: "API_KEY=private-value sleep 30" }} }}
+environments: {{ local: {{ services: [worker] }} }}
+"#)).unwrap();
+        let hook = cli_json(repo.path(), &state, &["wt", "setup", "--only", "postCreate"], code);
+        assert!(!hook.to_string().contains("private-value"), "{hook}");
+        assert!(fs::read_to_string(repo.path().join("marker")).unwrap().contains("private-value"));
+        let dry = cli_json(repo.path(), &state, &["start", "--dry-run", "--no-setup"], 0);
+        assert!(!dry.to_string().contains("private-value"));
     }
 }
 

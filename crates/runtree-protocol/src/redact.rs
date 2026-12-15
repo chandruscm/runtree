@@ -47,6 +47,21 @@ static INLINE_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})").expect("valid bearer regex")
 });
 
+static SECRET_OPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(--(?:[\w-]*[-_])?(?:token|secret|password|passwd|api[-_]?key|access[-_]?key|credential|auth|cookie))([= \t]+)(?:"[^"]*"|'[^']*'|[^\s;]+)"#)
+        .expect("valid secret option regex")
+});
+
+/// Keep argument boundaries, including a quoted value containing whitespace.
+pub fn scrub_argv(args: &[String]) -> Vec<String> {
+    let mut hide_next = false;
+    args.iter().map(|arg| {
+        let hidden = hide_next;
+        hide_next = !hidden && arg.starts_with("--") && !arg.contains(['=', ' ']) && is_secret_key(arg);
+        if hidden { REDACTED.into() } else { scrub_text(arg) }
+    }).collect()
+}
+
 static INLINE_KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b",
@@ -69,7 +84,7 @@ pub fn scrub_text(input: &str) -> String {
     let s3 = INLINE_BEARER_RE.replace_all(&s2, format!("$1{REDACTED}"));
     let s4 = INLINE_KNOWN_TOKEN_RE.replace_all(&s3, REDACTED);
     let s5 = INLINE_KV_SECRET_RE.replace_all(&s4, format!("$1$2{REDACTED}"));
-    s5.into_owned()
+    SECRET_OPTION_RE.replace_all(&s5, format!("$1$2{REDACTED}")).into_owned()
 }
 
 /// Redacts secret environment keys and scrubs inline credentials in remaining values.

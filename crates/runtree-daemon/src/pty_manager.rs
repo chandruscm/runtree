@@ -371,14 +371,7 @@ impl PtyManager {
                 let snap = SystemProcessSnapshot::capture();
                 let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
                 let (owner_desc, ext_pid) = match ext {
-                    Some(l) => {
-                        let cmd = snap
-                            .processes
-                            .get(&l.pid)
-                            .map(|p| p.command.as_str())
-                            .unwrap_or(l.process_name.as_str());
-                        (format!("PID {} ({cmd})", l.pid), Some(l.pid))
-                    }
+                    Some(l) => (format!("PID {}", l.pid), Some(l.pid)),
                     None => ("another local process".to_string(), None),
                 };
                 let mut rerr = RuntreeError::new(
@@ -551,8 +544,8 @@ impl PtyManager {
             };
 
             let display_cmd = match &launch {
-                LaunchCommand::Direct(argv) => argv.join(" "),
-                LaunchCommand::Shell(s) => s.clone(),
+                LaunchCommand::Direct(argv) => runtree_protocol::scrub_argv(argv).join(" "),
+                LaunchCommand::Shell(s) => scrub_text(s),
             };
 
             let pane_info = self.spawn_pty_pane(
@@ -920,8 +913,8 @@ impl PtyManager {
             (LaunchCommand::Direct(vec![default_interactive_shell()]), PaneKind::Shell)
         };
         let display_cmd = match &launch {
-            LaunchCommand::Direct(argv) => argv.join(" "),
-            LaunchCommand::Shell(s) => s.clone(),
+            LaunchCommand::Direct(argv) => runtree_protocol::scrub_argv(argv).join(" "),
+            LaunchCommand::Shell(s) => scrub_text(s),
         };
         self.spawn_pty_pane(
             &req.deployment_id,

@@ -1103,7 +1103,7 @@ fn run_shell_hook_with_timeout(
     let mut child = cmd.spawn().map_err(|e| {
         RuntreeError::new(
             format!("{hook_kind}_ERROR"),
-            format!("Failed executing {hook_kind} hook \"{cmd_str}\": {e}"),
+            format!("Failed executing {hook_kind} hook \"{}\": {e}", scrub_text(cmd_str)),
             ExitCode::GeneralError,
         )
     })?;
@@ -1166,10 +1166,10 @@ fn run_shell_hook_with_timeout(
         Some(code) => Ok((code, clean_out)),
         None => Err(RuntreeError::new(
             "WORKTREE_HOOK_TIMEOUT",
-            format!("{hook_kind} hook \"{cmd_str}\" timed out after {timeout_ms}ms"),
+            format!("{hook_kind} hook \"{}\" timed out after {timeout_ms}ms", scrub_text(cmd_str)),
             ExitCode::ReadyTimeout,
         )
-        .with_detail("command", serde_json::json!(cmd_str))
+        .with_detail("command", serde_json::json!(scrub_text(cmd_str)))
         .with_detail("timeoutMs", serde_json::json!(timeout_ms))
         .with_detail("output", serde_json::json!(clean_out))
         .with_hint("Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.")),
@@ -1962,7 +1962,8 @@ fn build_post_create_plan(
         for out in &outputs {
             resolve_confined_path(wt_dir, out)?;
         }
-        let key = format!("{idx}:{raw_cmd}");
+        // The composite hash tracks the exact command. Never persist its credentials in map keys.
+        let key = format!("{idx}:{}", scrub_text(raw_cmd));
         let composite_hash = hook_hash(&effective_cmd, &inputs_agg, &outputs, hook.skip_on_clone());
 
         let (mut should_run, mut reason, changed_inputs) = if force {
@@ -2698,11 +2699,13 @@ pub fn hydrate_worktree(
         next_input_hashes.retain(|k, _| active_keys.contains(k.as_str()));
 
         for h in &post_plan {
+            let display = scrub_text(&h.rendered_cmd);
+            let effective = scrub_text(&h.effective_cmd);
             if !h.should_run {
                 next_post_hashes.insert(h.key.clone(), h.composite_hash.clone());
                 next_input_hashes.insert(h.key.clone(), h.per_file_hashes.clone());
                 if h.reason == "seeded-by-clone" {
-                    post_create_skipped_by_clone.push(h.rendered_cmd.clone());
+                    post_create_skipped_by_clone.push(display);
                 }
                 continue;
             }
@@ -2712,10 +2715,10 @@ pub fn hydrate_worktree(
                         "  running postCreate ({}: {}): `{}`...",
                         h.reason,
                         h.changed_inputs.join(", "),
-                        h.effective_cmd
+                        effective
                     );
                 } else {
-                    eprintln!("  running postCreate: `{}`...", h.effective_cmd);
+                    eprintln!("  running postCreate: `{effective}`...");
                 }
             }
             let hook_t0 = Instant::now();
@@ -2761,7 +2764,7 @@ pub fn hydrate_worktree(
             if code != 0 {
                 let err_msg = format!(
                     "postCreate hook \"{}\" exited with code {code}",
-                    h.effective_cmd
+                    effective
                 );
                 let failed_rec = WorktreeStateRecord {
                     worktree_path: wt.path.clone(),
@@ -2788,8 +2791,8 @@ pub fn hydrate_worktree(
                 };
                 let _ = save_worktree_state(&failed_rec);
                 let mut err = RuntreeError::new("POST_CREATE_FAILED", err_msg, ExitCode::ServiceExited)
-                    .with_detail("command", serde_json::json!(h.rendered_cmd))
-                    .with_detail("effectiveCommand", serde_json::json!(h.effective_cmd))
+                    .with_detail("command", serde_json::json!(display))
+                    .with_detail("effectiveCommand", serde_json::json!(effective))
                     .with_detail("exitCode", serde_json::json!(code))
                     .with_detail("durationMs", serde_json::json!(hook_duration_ms));
                 if !output.is_empty() {
@@ -2810,7 +2813,7 @@ pub fn hydrate_worktree(
                 NonInteractivePromptCheck::Aborted(reason) => {
                     let err_msg = format!(
                         "postCreate hook \"{}\" aborted an interactive prompt on non-TTY stdin ({reason})",
-                        h.effective_cmd
+                        effective
                     );
                     let failed_rec = WorktreeStateRecord {
                         worktree_path: wt.path.clone(),
@@ -2841,8 +2844,8 @@ pub fn hydrate_worktree(
                         err_msg,
                         ExitCode::ServiceExited,
                     )
-                    .with_detail("command", serde_json::json!(h.rendered_cmd))
-                    .with_detail("effectiveCommand", serde_json::json!(h.effective_cmd))
+                    .with_detail("command", serde_json::json!(display))
+                    .with_detail("effectiveCommand", serde_json::json!(effective))
                     .with_detail("durationMs", serde_json::json!(hook_duration_ms));
                     if !output.is_empty() {
                         err = err.with_detail("output", serde_json::json!(output));
@@ -2859,11 +2862,11 @@ pub fn hydrate_worktree(
             next_post_hashes.insert(h.key.clone(), final_hash);
             next_input_hashes.insert(h.key.clone(), after_files);
 
-            post_create_ran.push(h.rendered_cmd.clone());
+            post_create_ran.push(display.clone());
             post_create_details.push(PostCreateHookRun {
-                command: h.rendered_cmd.clone(),
+                command: display,
                 effective_command: (h.effective_cmd != h.rendered_cmd)
-                    .then(|| h.effective_cmd.clone()),
+                    .then_some(effective),
                 reason: h.reason.clone(),
                 changed_inputs: h.changed_inputs.clone(),
                 duration_ms: hook_duration_ms,
@@ -2971,8 +2974,9 @@ pub fn run_post_remove_hooks(
             deleted_slot,
             Some(repo_root),
         );
+        let display = scrub_text(&cmd);
         if show_progress {
-            eprintln!("  running postRemove for `{deleted_slug}`: `{cmd}`...");
+            eprintln!("  running postRemove for `{deleted_slug}`: `{display}`...");
         }
         let (code, output) = run_shell_hook_with_timeout(
             "POST_REMOVE",
@@ -2985,17 +2989,17 @@ pub fn run_post_remove_hooks(
         if code != 0 {
             let mut err = RuntreeError::new(
                 "POST_REMOVE_FAILED",
-                format!("postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"),
+                format!("postRemove hook \"{display}\" for `{deleted_slug}` exited with code {code}"),
                 ExitCode::GeneralError,
             )
-            .with_detail("command", serde_json::json!(cmd))
+            .with_detail("command", serde_json::json!(display))
             .with_detail("exitCode", serde_json::json!(code));
             if !output.is_empty() {
                 err = err.with_detail("output", serde_json::json!(output));
             }
             return Err(err);
         }
-        ran.push(cmd);
+        ran.push(display);
     }
     Ok(ran)
 }

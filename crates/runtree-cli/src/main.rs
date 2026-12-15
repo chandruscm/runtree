@@ -1357,7 +1357,7 @@ async fn handle_exec_cmd(
                     "env": env,
                     "service": resolved_exec.service_id,
                     "cwd": resolved_exec.cwd,
-                    "command": resolved_exec.command,
+                    "command": runtree_protocol::scrub_argv(&resolved_exec.command),
                     "shell": resolved_exec.shell,
                     "confirmRequired": resolved_exec.confirm,
                     "variables": redact_env_map(&resolved_exec.env, false),
@@ -1881,9 +1881,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                             let mut obj = serde_json::Map::new();
                             obj.insert("id".into(), json!(s.id));
                             obj.insert("dir".into(), json!(s.dir));
-                            obj.insert("command".into(), json!(s.command));
+                            obj.insert("command".into(), json!(scrub_text(&s.command)));
                             if eff_cmd != s.command {
-                                obj.insert("effectiveCommand".into(), json!(eff_cmd));
+                                obj.insert("effectiveCommand".into(), json!(scrub_text(&eff_cmd)));
                             }
                             if let Some(fw) = fw_detected {
                                 obj.insert("frameworkDetected".into(), json!(fw));
@@ -1926,8 +1926,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                                 "id": s.id,
                                 "dir": s.dir,
                                 "cwd": s.cwd,
-                                "command": s.command,
-                                "effectiveCommand": eff_cmd,
+                                "command": scrub_text(&s.command),
+                                "effectiveCommand": scrub_text(&eff_cmd),
                                 "frameworkDetected": fw_detected,
                                 "injectedFlags": injected_flags,
                                 "scope": s.scope,
@@ -1984,7 +1984,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                             "bodyContains": v.body_contains,
                             "bodyNotContains": v.body_not_contains,
                             "json": v.json,
-                            "command": v.command,
+                            "command": v.command.as_deref().map(scrub_text),
                             "shell": v.shell,
                             "timeoutMs": v.timeout_ms,
                         })).collect::<Vec<_>>(),
@@ -2742,7 +2742,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                             "dryRun": true,
                             "task": resolved_task.id,
                             "cwd": resolved_task.cwd,
-                            "command": resolved_task.command,
+                            "command": scrub_text(&resolved_task.command),
                             "shell": resolved_task.shell,
                             "file": resolved_task.file,
                             "confirmRequired": resolved_task.confirm,
@@ -2753,7 +2753,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 } else if !g_quiet {
                     println!(
                         "Dry run task `{}` in {} ({}): `{}`",
-                        resolved_task.id, resolved_task.cwd, env, resolved_task.command
+                        resolved_task.id, resolved_task.cwd, env, scrub_text(&resolved_task.command)
                     );
                 }
                 return Ok(ExitCode::Ok);
