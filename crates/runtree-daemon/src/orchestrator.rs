@@ -200,6 +200,11 @@ pub async fn resolve_env_commands_for_config(
 
     let caller_path = std::env::var("PATH").ok();
     let caller_env: BTreeMap<String, String> = std::env::vars().collect();
+    // Include inherited inputs without storing the caller's secrets in cache keys.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    caller_env.hash(&mut hasher);
+    let caller_fingerprint = hasher.finish();
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut missing: Vec<String> = Vec::new();
 
@@ -209,13 +214,11 @@ pub async fn resolve_env_commands_for_config(
         );
         let ttl_ms = runtree_protocol::parse_duration_ms(ec.ttl()).map_err(context)?;
         let timeout_ms = runtree_protocol::parse_duration_ms(ec.timeout()).map_err(context)?;
-        // Share RAM cache across sibling worktrees unless the command references worktree-specific context
-        let wt_part = if ec.command().contains("worktree") || ec.command().contains("PWD") {
-            worktree.slug.as_str()
-        } else {
-            "*"
-        };
-        let cache_key = format!("{repo_root}::{wt_part}::{env_name}::{scope_key}::{}", ec.command());
+        // Even an opaque executable can read relative files in its working directory.
+        let cache_key = serde_json::json!([
+            repo_root, cwd, env_name, scope_key, ec.command(), ec.shell(), ec.format(),
+            ttl_ms, caller_fingerprint
+        ]).to_string();
 
         let eval_res = if let Some(client) = daemon_client.as_deref_mut() {
             client

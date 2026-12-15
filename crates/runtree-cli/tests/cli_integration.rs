@@ -370,6 +370,7 @@ fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
 version: 1
 project: isolation
 routing: { enabled: false }
+envCommand: "cat local.vars"
 services:
   helper:
     scope: shared
@@ -388,6 +389,8 @@ environments:
     run_git(&repo, &["commit", "-m", "fixture"]);
     run_git(&repo, &["worktree", "add", "-b", "cold", "../cold"]);
     let file = repo.join("api/.env.base");
+    fs::write(repo.join("local.vars"), "SOURCE_LABEL=main\n").unwrap();
+    fs::write(tmp.path().join("cold/local.vars"), "SOURCE_LABEL=cold\n").unwrap();
     fs::write(&file, "ISOLATION_REQUIRED=one\n").unwrap();
     let run = |args: &[&str], exit| cli_json(&repo, &state, args, exit);
     let preview = run(&["start", "api", "-e", "other", "--dry-run"], 0);
@@ -407,6 +410,8 @@ environments:
     let sibling_file = tmp.path().join("cold/api/.env.base");
     assert!(!sibling_file.exists());
     fs::write(&sibling_file, "ISOLATION_REQUIRED=two\n").unwrap();
+    let sibling_env = run(&["env", "api", "-w", "cold", "-e", "other", "--reveal"], 0);
+    assert_eq!(sibling_env["variables"]["SOURCE_LABEL"], "cold");
     let shared = run(&["start", "helper", "-w", "cold", "-e", "other"], 0);
     assert_eq!(shared["services"][0]["action"], "reused");
     fs::remove_file(sibling_file).unwrap();
