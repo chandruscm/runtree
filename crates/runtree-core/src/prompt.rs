@@ -15,8 +15,10 @@ use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
 
-#[derive(Debug, Default)]
-struct RepoSetupHints {
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoSetupHints {
+    candidate_dirs: BTreeSet<String>,
     env_files: BTreeSet<String>,
     lockfiles: BTreeSet<String>,
     clone_candidates: BTreeSet<String>,
@@ -49,7 +51,8 @@ fn collect_candidate_dirs(repo_root: &Path) -> Vec<(String, PathBuf)> {
     dirs
 }
 
-fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
+/// Path-only setup hints shared by `prompt setup` and `init --dry-run --json`.
+pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
     let mut hints = RepoSetupHints::default();
 
     if repo_root.join("Procfile").is_file() || repo_root.join("Procfile.dev").is_file() {
@@ -65,6 +68,7 @@ fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         ".env.local",
         ".env.development",
         ".env.sample",
+        ".env.template",
     ];
     let lockfile_names = [
         "uv.lock",
@@ -73,6 +77,11 @@ fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         "bun.lockb",
         "yarn.lock",
         "package-lock.json",
+        "Cargo.lock",
+        "poetry.lock",
+        "go.sum",
+        "Gemfile.lock",
+        "composer.lock",
     ];
     let proxy_config_names = [
         "vite.config.ts",
@@ -93,6 +102,9 @@ fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
     ];
 
     for (prefix, dir) in collect_candidate_dirs(repo_root) {
+        if !prefix.is_empty() {
+            hints.candidate_dirs.insert(prefix.trim_end_matches('/').into());
+        }
         for env_name in env_file_names {
             if dir.join(env_name).is_file() {
                 hints.env_files.insert(format!("{prefix}{env_name}"));
@@ -266,7 +278,7 @@ Never silently modify application code to make verification pass.
 2. Inspect the repository's actual stack, scripts, manifests, environment loading, domains/TLS, and external dependencies without forcing assumptions:
    - Identify every runnable service, background worker, shared/external dependency (local DBs, SSH tunnels, remote staging services, Docker containers), and existing setup/sync scripts.
    - Check how services bind ports and hosts (`PORT`, custom env vars, CLI flags, custom local domains, existing HTTPS certificates).
-   - Search config & env files for hardcoded self-URLs, CORS/auth/redirect URLs, JSON-encoded service URL maps, and hardcoded source literals.
+   - Search config, env files and application code for hardcoded development origins, CORS allowlists, OAuth/SSO callbacks and redirects, invitation/share links, WebSocket endpoints, JSON-encoded service URL maps and fallback port literals. Trace actual runtime use before flagging a hit; distinguish examples, tests and intentional external URLs.
    - Check machine prerequisites (required tool versions, auth sessions, cert files, `/etc/hosts` entries) and what a fresh git worktree needs (`worktree.copy` / `worktree.clone` / `worktree.postCreate`).
 
 ### Phase 2 — Author `runtree.yaml` (Single-File Principle)

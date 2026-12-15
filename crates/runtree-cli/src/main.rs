@@ -30,7 +30,7 @@ use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{
-    build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt,
+    build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt, scan_repo_hints,
 };
 use runtree_core::resolver::{
     ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
@@ -84,6 +84,13 @@ reverse proxy, and 60fps interactive TUI.
 Offline reference & JSON Schema: `runtree docs` (`--section list` | `--schema list`).
 
 Usage: runtree [OPTIONS] [COMMAND]
+
+Getting Started:
+  runtree prompt setup --copy    Configure this repository with an AI coding agent
+  runtree init                   Set up a new project or onboard this machine
+  runtree init --dry-run --json  Discover services, env files and lockfiles
+  runtree prompt onboard         Get instructions for an already-configured project
+  runtree                        Open the interactive workspace across Git worktrees
 
 Core Workflow:
   start [SERVICES...]    Start stack or service(s) with deps (--compact) [alias: up]
@@ -1437,19 +1444,15 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 && !ctx.worktrees.iter().any(|w| find_config_file(Path::new(&w.path)).is_some())
                 && io::stdin().is_terminal()
             {
-                let answer = prompts::confirm(
-                    "No runtree config found in this repository. Set up runtree now?",
-                    true,
+                println!("No Runtree configuration found in this repository.");
+                let mut ctx = ctx;
+                ctx.current_worktree_path = wt.path.clone();
+                ctx.current_worktree = wt;
+                return handle_init_cmd(
+                    &ctx, None, None, false, false, false, false, false, false, false, false,
+                    false,
                 )
-                .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?;
-                if answer == Some(true) {
-                    return handle_init_cmd(
-                        &ctx, None, None, false, false, false, false, false, false, false, false,
-                        false,
-                    )
-                    .await;
-                }
-                return Ok(ExitCode::Ok);
+                .await;
             }
 
             run_tui(
@@ -3964,13 +3967,18 @@ async fn handle_init_cmd(
                 &[
                     prompts::SelectOption {
                         value: "prompt",
-                        label: "Copy AI setup prompt to clipboard",
+                        label: "Set up with an AI coding agent (runtree prompt setup --copy)",
                         hint: Some(prompt_hint),
                     },
                     prompts::SelectOption {
                         value: "scaffold",
                         label: "Scaffold starter runtree.yaml",
                         hint: Some("Creates a starter config you can edit directly"),
+                    },
+                    prompts::SelectOption {
+                        value: "docs",
+                        label: "View configuration documentation",
+                        hint: Some("Read the offline reference without creating files"),
                     },
                 ],
             )
@@ -3979,6 +3987,10 @@ async fn handle_init_cmd(
             let Some(mode) = choice else {
                 return Ok(ExitCode::Ok);
             };
+            if mode == "docs" {
+                println!("{}", render_built_in_docs());
+                return Ok(ExitCode::Ok);
+            }
             if mode == "prompt" {
                 let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
                 match copy_to_clipboard(&prompt) {
@@ -4131,8 +4143,15 @@ async fn handle_init_cmd(
                     "plannedFiles": planned_files,
                     "detectedServices": detected_services,
                     "environments": environments,
+                    "detected": {
+                        "project": summary.project,
+                        "packageManager": summary.package_manager,
+                        "isMonorepo": summary.is_monorepo,
+                        "hasDockerCompose": summary.has_docker_compose,
+                    },
+                    "discovery": scan_repo_hints(&wt_path),
                 }),
-                &[next_cmd],
+                &[next_cmd, "runtree prompt setup --copy".into()],
             );
         } else {
             println!("Dry run — files that would be created/updated:");

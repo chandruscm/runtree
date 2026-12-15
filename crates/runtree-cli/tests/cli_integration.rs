@@ -570,6 +570,7 @@ environments:
     let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
     assert!(help_out.status.success());
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_txt.split("Core Workflow:").next().unwrap().contains("runtree prompt setup --copy"));
     assert!(help_txt.contains("Core Workflow:"));
     assert!(help_txt.contains("Interactive & Inspection:"));
     assert!(help_txt.contains("Setup & Worktrees:"));
@@ -709,6 +710,9 @@ environments:
     fs::write(fresh.join("README.md"), "# fresh\n").unwrap();
     run_git(&fresh, &["add", "."]);
     run_git(&fresh, &["commit", "-m", "init"]);
+    fs::create_dir_all(fresh.join("apps/client/node_modules")).unwrap();
+    fs::write(fresh.join("apps/client/.env"), "SECRET=never-emit-this").unwrap();
+    fs::write(fresh.join("pnpm-lock.yaml"), "").unwrap();
 
     let init_dry = Command::new(runtree_bin())
         .args(["init", "--format", "jsonc", "--agents", "--dry-run", "--yes", "--json"])
@@ -717,6 +721,13 @@ environments:
         .unwrap();
     assert_eq!(init_dry.status.code(), Some(0));
     let init_dry_txt = String::from_utf8_lossy(&init_dry.stdout);
+    let preview: Value = serde_json::from_str(&init_dry_txt).unwrap();
+    assert_eq!(preview["detected"]["packageManager"], "pnpm");
+    assert_eq!(preview["discovery"]["candidateDirs"][0], "apps/client");
+    assert_eq!(preview["discovery"]["envFiles"][0], "apps/client/.env");
+    assert_eq!(preview["discovery"]["lockfiles"][0], "pnpm-lock.yaml");
+    assert_eq!(preview["discovery"]["cloneCandidates"][0], "apps/client/node_modules");
+    assert!(!init_dry_txt.contains("never-emit-this"));
     assert!(init_dry_txt.contains("runtree.jsonc"));
     assert!(init_dry_txt.contains(".agents/skills/runtree/SKILL.md"));
     assert!(init_dry_txt.contains("AGENTS.md"));
