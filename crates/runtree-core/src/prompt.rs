@@ -687,7 +687,7 @@ pub fn build_debug_prompt(
 3. Run `runtree verify -w {worktree_slug} -e {env_name} --json` to see which post-start health/smoke checks are failing.
 4. Check the most common root causes:
    - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), broken shims (`doctor --services`), missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).
-   - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` (failing JSON/body/command assertion) and `details.listeningPorts` (app ignoring `$PORT`/`--port`).
+   - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` and OS-observed `details.listeningPorts`. Treat `details.portsMentionedInLogs` as clues only; a logged URL can point to another process.
    - **`508 Loop Detected`:** frontend dev proxy forwarding to `$RUNTREE_URL_<SVC>` without `changeOrigin: true` (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
    - **Cross-worktree glitches:** hardcoded `localhost:<port>` in `APP_URL`/`CORS_ORIGIN`/`NEXTAUTH_URL` or shared Redis missing `/{{{{ worktree.slot % 16 }}}}` / key prefix.
 5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} -e {env_name} --compact --json`, re-run `runtree verify -w {worktree_slug} -e {env_name} --json`, and confirm `runtree status -w {worktree_slug} -e {env_name} --compact --json` reports the expected services running.

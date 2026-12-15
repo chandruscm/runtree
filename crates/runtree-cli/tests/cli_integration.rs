@@ -373,7 +373,8 @@ services:
     detect: {{ port: {port}, matchCwd: false }}
     ready: {{ command: "test -f allowed", timeout: 250ms }}
   managed:
-    command: "sleep 30"
+    command: "echo upstream=http://localhost:9123 && sleep 30"
+    route: {{ mode: direct }}
     ready: {{ command: "test -f allowed", timeout: 250ms }}
 environments:
   local: {{ services: [external, managed] }}
@@ -382,7 +383,10 @@ environments:
     assert_eq!(run(&["start", "external"], 6)["error"]["code"], "SERVICE_READY_TIMEOUT");
     assert_eq!(run(&["start", "external", "--no-wait"], 0)["services"][0]["action"], "reused");
     let first = run(&["start", "managed", "--no-wait"], 0);
-    assert_eq!(run(&["start", "managed"], 6)["error"]["code"], "SERVICE_READY_TIMEOUT");
+    let failed = run(&["start", "managed"], 6);
+    assert_eq!(failed["error"]["code"], "SERVICE_READY_TIMEOUT");
+    assert_eq!(failed["error"]["details"]["portsMentionedInLogs"][0], 9123);
+    assert!(failed["error"]["details"]["listeningPorts"].is_null());
     fs::write(repo.path().join("allowed"), "").unwrap();
     let again = run(&["start", "managed"], 0);
     assert_eq!(again["services"][0]["pid"], first["services"][0]["pid"]);

@@ -443,15 +443,15 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             .with_detail("recentLogs", serde_json::json!(recent))
             .with_detail("lastFailure", serde_json::json!(last_failure));
 
-            // Wrong-port diagnostic: check whether the runner's process tree is listening on another port
-            // (and fall back to scanning `recentLogs` for `http(s)://<host>:<port>` if process probing missed it).
+            // Logs can describe clients, dependencies or examples, not just this server.
+            let mentioned = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
+            if !mentioned.is_empty() {
+                err = err.with_detail("portsMentionedInLogs", serde_json::json!(mentioned));
+            }
             if let Some(expected_port) = ctx.allocated_port {
-                let mut listening_ports = known_pid
+                let listening_ports = known_pid
                     .map(|pid| SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid))
                     .unwrap_or_default();
-                if listening_ports.is_empty() {
-                    listening_ports = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
-                }
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
                     err = err.with_detail("listeningPorts", serde_json::json!(listening_ports));
