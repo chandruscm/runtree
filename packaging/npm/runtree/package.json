@@ -1,6 +1,6 @@
 {
   "name": "@runtree/cli",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI",
   "license": "MIT",
   "author": "Chandramohan Sudar",
@@ -27,10 +27,10 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@runtree/darwin-arm64": "0.1.0-alpha.2",
-    "@runtree/darwin-x64": "0.1.0-alpha.2",
-    "@runtree/linux-x64": "0.1.0-alpha.2",
-    "@runtree/linux-arm64": "0.1.0-alpha.2"
+    "@runtree/darwin-arm64": "0.1.0-alpha.3",
+    "@runtree/darwin-x64": "0.1.0-alpha.3",
+    "@runtree/linux-x64": "0.1.0-alpha.3",
+    "@runtree/linux-arm64": "0.1.0-alpha.3"
   },
   "keywords": [
     "runtree",
