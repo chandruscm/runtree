@@ -143,7 +143,8 @@ mod tests {
         assert!(text.contains("routing"));
         assert!(text.contains("environments"));
         assert!(text.contains("query"));
-        assert!(text.contains("pg_isready"));
+        assert!(schema["$defs"]["ReadyCheckConfig"]["properties"]["command"].is_object());
+        assert!(schema["$defs"]["PostCreateHookObject"]["properties"]["outputs"].is_object());
         assert!(text.contains("worktree.slug"));
         assert!(text.contains("RouteMode"));
         assert!(text.contains("PrerequisiteCheckConfig"));

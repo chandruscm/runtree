@@ -1263,7 +1263,8 @@ environments:
         let setup = prompt::build_setup_prompt(dir.path(), "my-app");
         // Repo-aware detected snapshot lines
         assert!(setup.contains("Detected env files: `.env.example`"), "setup={setup}");
-        assert!(setup.contains("Detected ORM / migration tools: `typeorm`"), "setup={setup}");
+        assert!(!setup.contains("typeorm"));
+        assert!(setup.contains("deterministic infrastructure primitives"));
         assert!(
             setup.contains("Detected frontend/proxy configs: `apps/client/vite.config.ts`"),
             "setup={setup}"

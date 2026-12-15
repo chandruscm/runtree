@@ -60,6 +60,12 @@ struct SkillFeatures {
     has_worktree_hooks: bool,
 }
 
+pub(crate) fn uses_container_runtime(command: &str) -> bool {
+    crate::framework::extract_primary_executable(command).is_some_and(|bin| {
+        matches!(Path::new(&bin).file_name().and_then(|s| s.to_str()), Some("docker" | "podman"))
+    })
+}
+
 fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     let mut uses_proxy = false;
     let mut uses_direct = false;
@@ -86,10 +92,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
         .services
         .values()
         .any(|s| s.scope == ServiceScope::Shared || s.detect.is_some());
-    let uses_docker = config.services.values().any(|s| {
-        let lower = s.command.to_ascii_lowercase();
-        lower.contains("docker") || lower.contains("podman")
-    });
+    let uses_docker = config.services.values().any(|s| uses_container_runtime(&s.command));
     let has_env_files = !config.env_files.is_empty()
         || config.environments.values().any(|e| !e.env_files.is_empty())
         || config.services.values().any(|s| !s.env_files.is_empty());
@@ -262,7 +265,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         };
         sections.push(format!(
             "## Browser Cookie Scope (Direct Mode)\n\n\
-             - Direct-mode services share host `{host_label}` across dynamic per-worktree ports: browser cookies carry across worktrees automatically (sign in once), while `localStorage` remains isolated per port. Use separate browser profiles when testing multiple user accounts simultaneously."
+             - On `{host_label}`, ports alone do not isolate cookies. `localStorage` is origin-specific. Session reuse depends on browser policy and application state."
         ));
     } else if feat.uses_proxy && config.routing.share_cookies {
         let shared_domain = format!(
@@ -272,8 +275,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         );
         sections.push(format!(
             "## Browser Cookie Scope (`routing.shareCookies: true`)\n\n\
-             - Upstream `Set-Cookie` headers are scoped to `Domain={shared_domain}` (skipping `__Host-` cookies) so dev sign-in sessions carry across parallel worktrees of `{}` without re-logging in.",
-            config.project
+             - Eligible upstream `Set-Cookie` headers are scoped to `Domain={shared_domain}` (skipping `__Host-` cookies). Browser policy and application state determine session reuse."
         ));
     }
 
@@ -448,7 +450,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         );
     }
     cmd_lines.push(if feat.has_shared_or_detect {
-        "- **Stop current worktree cleanly:** `runtree stop --json` (shared/external services remain alive)"
+        "- **Stop current worktree cleanly:** `runtree stop --json` (external services and shared services with other owners remain alive)"
             .to_string()
     } else {
         "- **Stop current worktree cleanly:** `runtree stop --json`".to_string()

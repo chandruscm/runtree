@@ -5048,7 +5048,7 @@ async fn handle_doctor_cmd(
                     direct_hosts.into_iter().collect::<Vec<_>>().join(", ")
                 };
                 Some(format!(
-                    "Direct mode shares host `{hosts}` across per-worktree ports: browser cookies carry across worktrees automatically (sign in once), while localStorage stays isolated per port. Use separate browser profiles for multi-account or isolated-DB session testing."
+                    "Direct mode on `{hosts}`: ports alone do not isolate cookies. localStorage is origin-specific. Session reuse depends on browser policy and application state."
                 ))
             } else if uses_proxy_mode && loaded.config.routing.share_cookies {
                 let shared_dom = format!(
@@ -5056,15 +5056,9 @@ async fn handle_doctor_cmd(
                     runtree_core::worktrees::slugify(&loaded.config.project),
                     loaded.config.routing.tld
                 );
-                if loaded.config.routing.tld == "localhost" && !loaded.config.routing.https {
-                    Some(format!(
-                        "routing.shareCookies is enabled (rewriting Set-Cookie to Domain={shared_dom}, skipping __Host- cookies) for cross-worktree login sharing in Chrome/Firefox. For Safari, enable `routing.https: true` or set a custom `routing.tld` (e.g. `test`)."
-                    ))
-                } else {
-                    Some(format!(
-                        "routing.shareCookies is enabled (rewriting Set-Cookie to Domain={shared_dom}, skipping __Host- cookies) so browser logins carry across worktrees of this project."
-                    ))
-                }
+                Some(format!(
+                    "routing.shareCookies is enabled (rewriting eligible Set-Cookie headers to Domain={shared_dom}, skipping __Host- cookies). Session reuse depends on browser policy and application state."
+                ))
             } else {
                 None
             };

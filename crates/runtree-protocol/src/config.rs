@@ -244,7 +244,7 @@ pub enum PortSpec {
     Auto(String),
 }
 
-/// Named TCP ports allocated for non-HTTP / stateful services (e.g. per-worktree Postgres, Redis, gRPC, Docker Compose).
+/// Named TCP ports allocated for services with additional listeners (e.g. `rpc` and `metrics`).
 /// Accepts either a list of dynamic port names (`["db", "metrics"]`) or a map (`{ db: "auto", admin: 9090 }`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -275,16 +275,16 @@ impl ServicePortsConfig {
 pub enum LinkTarget {
     /// URL template opened in the default browser (supports `{{ url }}`, `{{ services.<id>.url }}`, `{{ env.<VAR> }}`, `{{ worktree.slug }}`).
     Url(String),
-    /// Structured link target with optional native macOS `app` (e.g. `"TablePlus"`) and display `label`.
+    /// Structured link target with optional native `app` and display `label`.
     Detailed(LinkTargetObject),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTargetObject {
-    /// URL or deep link template (e.g. `https://...`, `mongodb://...`, `postgresql://...`, `redis://...`).
+    /// URL or deep link template (e.g. `{{ origin }}/dashboard`).
     pub url: String,
-    /// Optional native macOS application name passed to `open -a` (e.g. `"TablePlus"`).
+    /// Optional native macOS application name passed to `open -a`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// Human-readable display label shown in the TUI and `runtree open --list`.
@@ -351,7 +351,7 @@ pub struct ServiceRouteObject {
     /// Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<RouteProtocol>,
-    /// Public hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `routing.host` or `"localhost"`).
+    /// Public hostname for `mode: direct` services (e.g. `"dev.example.test"`; defaults to `routing.host` or `"localhost"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `"/app"`). Distinct from proxy-mode `paths:`.
@@ -545,10 +545,10 @@ pub struct ReadyCheckConfig {
     /// TCP `host:port` readiness target (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:6379"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<String>,
-    /// Optional payload sent after connecting to `tcp` (e.g. `"PING\r\n"` for Redis or `"version\r\n"` for Memcached; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.
+    /// Optional payload sent after connecting to `tcp` (e.g. `"PING\r\n"`; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_send: Option<String>,
-    /// Optional substring expected in the TCP response or greeting banner (e.g. `"+PONG"` for Redis, `"VERSION "` for Memcached, `"220 "` for SMTP, `"INFO "` for NATS). Works with or without `tcpSend`. Requires `tcp`.
+    /// Optional substring expected in the TCP response or greeting banner (e.g. `"PONG"`). Works with or without `tcpSend`. Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_expect: Option<String>,
     /// HTTP/HTTPS readiness URL template (e.g. `"{{ internalUrl }}/api/health"`).
@@ -566,7 +566,7 @@ pub struct ReadyCheckConfig {
     /// Optional JSON dot-path assertions on the HTTP response body: exact equality (e.g. `{ "status": "ok", "info.database.status": "up" }`) or matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub json: BTreeMap<String, Value>,
-    /// Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment (or `envFrom` service env; e.g. `"pg_isready -h 127.0.0.1 -p 5432"` or `"redis-cli ping"`). Must exit 0 when ready.
+    /// Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment or `envFrom` service env. Must exit 0 when ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`). Runs `command` directly as an inline script with zero shell quoting.
@@ -753,7 +753,7 @@ pub struct ServiceConfig {
     pub dir: String,
     /// Command executed in this service's runner PTY pane.
     pub command: String,
-    /// `worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per environment (e.g. DB, Redis) and auto-reuses external instances.
+    /// `worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per repository and environment. External reuse requires `detect`.
     #[serde(default)]
     pub scope: ServiceScope,
     /// Split direction between the runner PTY pane and secondary debug shell pane(s).
@@ -793,7 +793,7 @@ pub struct ServiceConfig {
     /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command: Option<EnvCommandConfig>,
-    /// Optional env var names or trailing-wildcard prefixes (e.g. `DATABASE_URL`, `POSTGRES_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).
+    /// Optional env var names or trailing-wildcard prefixes (e.g. `API_TOKEN`, `PRIVATE_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_exclude: Vec<String>,
     /// Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).
@@ -923,7 +923,7 @@ pub struct EnvironmentConfig {
     /// Short description shown in interactive pickers and agent skill docs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// 6-hex-digit color exposed via `{{ env.color }}` (e.g. for TablePlus `statusColor`).
+    /// 6-hex-digit color exposed via `{{ env.color }}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     /// Ordered subset of service IDs enabled in this environment.
@@ -979,10 +979,10 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenPreferencesConfig {
-    /// Override the native application launched for a URI scheme (e.g. `{ postgresql: "DBeaver", redis: "none" }`). Set `"none"` to print/copy the URL instead of launching an external app.
+    /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub schemes: BTreeMap<String, String>,
-    /// Remap a native application name referenced by a repo's `links.<id>.app` (e.g. `{ TablePlus: "DBeaver" }` or `{ TablePlus: "none" }`).
+    /// Remap a native application name referenced by a repo's `links.<id>.app`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, String>,
 }
@@ -1003,7 +1003,7 @@ pub struct PrerequisiteCheckConfig {
     /// File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// Hostname that must resolve via OS DNS (e.g. `"local.condens.io"`).
+    /// Hostname that must resolve via OS DNS (e.g. `"dev.example.test"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).
@@ -1036,7 +1036,7 @@ pub struct RoutingGlobalConfig {
     /// Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy).
     #[serde(default, skip_serializing_if = "is_default_route_mode")]
     pub mode: RouteMode,
-    /// Default hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `"localhost"`).
+    /// Default hostname for `mode: direct` services (e.g. `"dev.example.test"`; defaults to `"localhost"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).
@@ -1063,7 +1063,7 @@ pub struct RoutingGlobalConfig {
     /// Optional custom TLS private key path; must be paired with `cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// When `true` in `proxy` mode, rewrites upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies) so browser login sessions carry across parallel worktrees of this project without re-authenticating. Defaults to `false` (opt-in; also supported in personal `~/.runtree/config.yaml`).
+    /// When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_cookies: bool,
 }

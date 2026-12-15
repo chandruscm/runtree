@@ -9,6 +9,8 @@ const HEADER_SECTION: &str = r#"# runtree — Built-in Reference
 
 `runtree` is a zero-dependency, single-binary local stack orchestrator for parallel git worktrees and multi-environment development (`local`, `staging`, `production`).
 
+Runtree provides deterministic infrastructure primitives: processes, ports, routing, environment resolution, dependency ordering and declared probes. Repository authors and coding agents define application topology, initialization, URL intent and correctness criteria.
+
 It runs a persistent background PTY daemon (`~/.runtree/daemon.sock`) with a **built-in HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy** and a **full-screen 60fps interactive split-pane TUI** — requiring **zero external runtime dependencies** (single self-contained native binary)."#;
 
 const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`concepts`)
@@ -16,7 +18,7 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
 - **Built-in PTY Split Panes:** Every service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
 - **Shared vs Worktree Scope & External Detection:**
   - `scope: worktree` (default) starts an isolated instance per worktree.
-  - `scope: shared` (databases, Redis) starts one ref-counted instance per environment and automatically reuses externally running instances without ever killing them (`start` explicitly notes when an external PID is reused and the configured command was not executed; pass `--no-reuse` to force starting your configured command).
+  - `scope: shared` starts one ref-counted instance per repository and environment. `start` reports external reuse; pass `--no-reuse` to request the configured command.
   - **External `detect:` rules:** Only explicit `detect` opts into external reuse. If you relied on shared `ready.tcp` for discovery, add `detect: { port: 8080, matchCwd: false }` with the actual listener port. `detect.process` strictly filters the listener on that port, including forwarders. Declare `ready` separately to test the endpoint.
   - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: shared` and `detect.port` are configured.
   - Reused services must pass declared readiness again unless `--no-wait` is set. Reuse skips `beforeStart` and `afterReady` tasks; external processes stay externally owned.
@@ -43,7 +45,7 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
   - **Readiness probe tip:** For path-mounted backends, prefer `ready: { http: "{{ internalUrl }}/api/health" }` (hits `127.0.0.1:<port>` directly, completely unambiguous) or include a mounted prefix (`{{ url }}/api/health`), never bare `{{ url }}/`.
   - **Auto-links:** Path-mounted services auto-link to their first prefix (`http://<host>/api`), or set `route.link: false` to hide internal API mounts from `runtree open`.
 - **Dev Reverse-Proxy Gotcha (`changeOrigin: true`):** If you do keep a frontend dev proxy forwarding to `$RUNTREE_URL_API`, it MUST set `changeOrigin: true` (or target `{{ services.<api>.internalUrl }}`), otherwise the preserved `Host` header triggers `508 Loop Detected`.
-- **Built-In Reverse Proxy Cookie Sharing (`routing.shareCookies: true`, opt-in):** In `proxy` mode, worktrees get separate subdomains (`feat-a.myapp.localhost` vs `feat-b.myapp.localhost`), so host-only session cookies normally isolate per worktree. Set `routing.shareCookies: true` (in `runtree.yaml` or personal `~/.runtree/config.yaml`) to rewrite upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (automatically skipping `__Host-` prefixed cookies and unrelated external domains) so dev login sessions carry across parallel worktrees of the same project without re-authenticating. (In `mode: direct`, cookies already carry across ports on the shared host automatically per RFC 6265; `doctor` and `prompt operate` surface this advisory.)
+- **Cookie scope (`routing.shareCookies: true`, opt-in):** The proxy rewrites eligible `Set-Cookie` headers to `Domain=<project>.<tld>`, skipping `__Host-` cookies and unrelated external domains. In direct mode, ports alone do not isolate cookies on the same host. Session reuse depends on browser policy, cookie attributes and the application's session validation.
 - **Cloud Sandboxes, Containers, Dual-Stack Loopback & Remote Linux:** Locally binds dual-stack loopback (`127.0.0.1` + best-effort `[::1]`) and tries `[::1]` upstream fallback so `*.localhost` works smoothly across macOS, Linux (`systemd-resolved`), and WSL2 without IPv6 refusal or Happy Eyeballs stalls. Automatically binds `0.0.0.0` inside cloud sandboxes/containers (`routing.bind` / `RUNTREE_BIND`), auto-detects preview URLs for GitHub Codespaces, E2B, Daytona, Gitpod/Ona, and Fly.io (`routing.publicUrl` / `RUNTREE_PUBLIC_URL`), rewrites upstream `Host` to `localhost:<port>` for external cloud `Host` headers (preventing Vite/Webpack/Next `allowedHosts` rejections), scans Linux sockets natively via `/proc/net/tcp` (no `lsof` needed), supports non-git directories, and uses native OS/WSL2/OSC 52 clipboard & graceful link fallbacks."#;
 
 const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`env`)
@@ -111,7 +113,7 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
-  - Attach DB init & migrations to `services.<id>.beforeStart` (runs after `dependsOn` are ready and right before launching the service — NEVER attach to a `scope: shared` DB service, which skips hooks when reused!).
+  - Attach initialization to `services.<id>.beforeStart` to run after dependencies are ready, immediately before launch. Reused services skip lifecycle hooks.
   - Attach post-boot tasks that need the service itself running (like `seed` calling `/api/auth/setup` or webhook warmup) to **`services.<id>.afterReady`** (runs right after the service passes `ready:`, before dependent services start and before `verify:` runs; clear in staging via `serviceOverrides.<svc>.afterReady: []`).
   - **Interaction with `runtree restart`:** Running `runtree restart` (full deployment) stops and starts the stack, **re-running** `beforeStart`, `afterReady`, and `verify:` — making `runtree run drop-db && runtree restart` a clean one-line fresh-DB verification! Running `runtree restart <service>` (specific service(s)) performs a fast hot-restart of only those PTYs and **skips** `beforeStart`/`afterReady`/`verify:`.
   - Run any task manually with `runtree run <task> [--set 'KEY=VAL']`, or inspect its resolved command & redacted env without running via `runtree run <task> --dry-run --json`.
@@ -224,7 +226,7 @@ const RECIPES_SECTION: &str = r#"## Common Recipes (`recipes`)
 
 ### 1. Single-File Full-Stack Setup (`route.paths` + Top-Level `env:` + Inline `shell:` DB Tasks)
 
-> **Frameworks that don't auto-migrate in dev & `docker run` vs `docker compose`:** Many backends (NestJS/TypeORM, Prisma, Rails, Django, Alembic) disable automatic migrations when `NODE_ENV=development`. Attach idempotent `beforeStart: [ensure-db, migrate]` and optional `afterReady: [seed]` to your **backend** (NOT `postgres`, because shared/external DBs skip hooks when reused!), clear them in `staging` via `serviceOverrides.<svc>.beforeStart: []` / `afterReady: []`, and add a `verify:` smoke check. If the repo's `docker-compose.yml` is production-only (no dev DB service), run foreground `docker run --rm --name {{ project }}-postgres -p 5432:5432 -v {{ project }}_pgdata:/var/lib/postgresql/data ...` — named volumes persist data and `runtree stop` cleans up `--rm` containers automatically on `SIGINT`/`SIGTERM`.
+> This example assumes a specific application workflow. Verify the actual service commands, ports, required initialization and smoke checks before adapting it. Use environment overrides to clear hooks that do not apply.
 
 ```yaml
 version: 1

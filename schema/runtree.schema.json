@@ -142,7 +142,7 @@
       "description": "Deployment topology (e.g. `local`, `staging`, `production`).",
       "properties": {
         "color": {
-          "description": "6-hex-digit color exposed via `{{ env.color }}` (e.g. for TablePlus `statusColor`).",
+          "description": "6-hex-digit color exposed via `{{ env.color }}`.",
           "type": [
             "string",
             "null"
@@ -263,7 +263,7 @@
         },
         {
           "$ref": "#/$defs/LinkTargetObject",
-          "description": "Structured link target with optional native macOS `app` (e.g. `\"TablePlus\"`) and display `label`."
+          "description": "Structured link target with optional native `app` and display `label`."
         }
       ],
       "description": "Clickable link or native app deep link opened via `runtree open <id>`."
@@ -271,7 +271,7 @@
     "LinkTargetObject": {
       "properties": {
         "app": {
-          "description": "Optional native macOS application name passed to `open -a` (e.g. `\"TablePlus\"`).",
+          "description": "Optional native macOS application name passed to `open -a`.",
           "type": [
             "string",
             "null"
@@ -292,7 +292,7 @@
           "type": "object"
         },
         "url": {
-          "description": "URL or deep link template (e.g. `https://...`, `mongodb://...`, `postgresql://...`, `redis://...`).",
+          "description": "URL or deep link template (e.g. `{{ origin }}/dashboard`).",
           "type": "string"
         }
       },
@@ -308,14 +308,14 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Remap a native application name referenced by a repo's `links.<id>.app` (e.g. `{ TablePlus: \"DBeaver\" }` or `{ TablePlus: \"none\" }`).",
+          "description": "Remap a native application name referenced by a repo's `links.<id>.app`.",
           "type": "object"
         },
         "schemes": {
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Override the native application launched for a URI scheme (e.g. `{ postgresql: \"DBeaver\", redis: \"none\" }`). Set `\"none\"` to print/copy the URL instead of launching an external app.",
+          "description": "Override the native application launched for a URI scheme. Set `\"none\"` to print/copy the URL instead of launching an external app.",
           "type": "object"
         }
       },
@@ -430,7 +430,7 @@
           ]
         },
         "host": {
-          "description": "Hostname that must resolve via OS DNS (e.g. `\"local.condens.io\"`).",
+          "description": "Hostname that must resolve via OS DNS (e.g. `\"dev.example.test\"`).",
           "type": [
             "string",
             "null"
@@ -517,7 +517,7 @@
           "description": "Optional substring(s) that MUST NOT appear in the HTTP response body (e.g. `\"Something went wrong\"`)."
         },
         "command": {
-          "description": "Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment (or `envFrom` service env; e.g. `\"pg_isready -h 127.0.0.1 -p 5432\"` or `\"redis-cli ping\"`). Must exit 0 when ready.",
+          "description": "Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment or `envFrom` service env. Must exit 0 when ready.",
           "type": [
             "string",
             "null"
@@ -589,14 +589,14 @@
           ]
         },
         "tcpExpect": {
-          "description": "Optional substring expected in the TCP response or greeting banner (e.g. `\"+PONG\"` for Redis, `\"VERSION \"` for Memcached, `\"220 \"` for SMTP, `\"INFO \"` for NATS). Works with or without `tcpSend`. Requires `tcp`.",
+          "description": "Optional substring expected in the TCP response or greeting banner (e.g. `\"PONG\"`). Works with or without `tcpSend`. Requires `tcp`.",
           "type": [
             "string",
             "null"
           ]
         },
         "tcpSend": {
-          "description": "Optional payload sent after connecting to `tcp` (e.g. `\"PING\\r\\n\"` for Redis or `\"version\\r\\n\"` for Memcached; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.",
+          "description": "Optional payload sent after connecting to `tcp` (e.g. `\"PING\\r\\n\"`; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.",
           "type": [
             "string",
             "null"
@@ -683,7 +683,7 @@
           "type": "boolean"
         },
         "host": {
-          "description": "Default hostname for `mode: direct` services (e.g. `\"local.condens.io\"`; defaults to `\"localhost\"`).",
+          "description": "Default hostname for `mode: direct` services (e.g. `\"dev.example.test\"`; defaults to `\"localhost\"`).",
           "type": [
             "string",
             "null"
@@ -723,7 +723,7 @@
           ]
         },
         "shareCookies": {
-          "description": "When `true` in `proxy` mode, rewrites upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies) so browser login sessions carry across parallel worktrees of this project without re-authenticating. Defaults to `false` (opt-in; also supported in personal `~/.runtree/config.yaml`).",
+          "description": "When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.",
           "type": "boolean"
         },
         "tld": {
@@ -801,7 +801,7 @@
           "description": "Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM."
         },
         "envExclude": {
-          "description": "Optional env var names or trailing-wildcard prefixes (e.g. `DATABASE_URL`, `POSTGRES_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).",
+          "description": "Optional env var names or trailing-wildcard prefixes (e.g. `API_TOKEN`, `PRIVATE_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).",
           "items": {
             "type": "string"
           },
@@ -909,7 +909,7 @@
         "scope": {
           "$ref": "#/$defs/ServiceScope",
           "default": "worktree",
-          "description": "`worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per environment (e.g. DB, Redis) and auto-reuses external instances."
+          "description": "`worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per repository and environment. External reuse requires `detect`."
         },
         "splits": {
           "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
@@ -1233,7 +1233,7 @@
           "type": "object"
         }
       ],
-      "description": "Named TCP ports allocated for non-HTTP / stateful services (e.g. per-worktree Postgres, Redis, gRPC, Docker Compose).\nAccepts either a list of dynamic port names (`[\"db\", \"metrics\"]`) or a map (`{ db: \"auto\", admin: 9090 }`)."
+      "description": "Named TCP ports allocated for services with additional listeners (e.g. `rpc` and `metrics`).\nAccepts either a list of dynamic port names (`[\"db\", \"metrics\"]`) or a map (`{ db: \"auto\", admin: 9090 }`)."
     },
     "ServiceRouteConfig": {
       "anyOf": [
@@ -1266,7 +1266,7 @@
           ]
         },
         "host": {
-          "description": "Public hostname for `mode: direct` services (e.g. `\"local.condens.io\"`; defaults to `routing.host` or `\"localhost\"`).",
+          "description": "Public hostname for `mode: direct` services (e.g. `\"dev.example.test\"`; defaults to `routing.host` or `\"localhost\"`).",
           "type": [
             "string",
             "null"
