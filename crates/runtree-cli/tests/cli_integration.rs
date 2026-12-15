@@ -206,6 +206,41 @@ environments: {{ local: {{ services: [worker] }} }}
 }
 
 #[test]
+fn deleted_shared_only_owner_releases_its_reference() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: orphan
+services: { cache: { command: "sleep 30", scope: shared } }
+environments: { local: { services: [cache] } }
+"#).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
+    let start = Command::new(runtree_bin()).current_dir(&repo)
+        .arg("--state-dir").arg(&state).args(["start", "--json"])
+        .env("RUNTREE_DAEMON_WATCHDOG_MS", "100").env("RUNTREE_DAEMON_RECONCILE_MS", "100")
+        .output().unwrap();
+    assert!(start.status.success(), "{start:?}");
+    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"][0].clone();
+    let reused = run(&["start", "-w", "linked"]);
+    assert_eq!(reused["action"], "reused");
+    fs::remove_dir_all(tmp.path().join("linked")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_to_string(state.join("state.json")).unwrap().contains("linked@local") {
+        assert!(std::time::Instant::now() < deadline, "deleted owner retained");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(run(&["start"])["pid"], reused["pid"]);
+    assert_eq!(run(&["stop"])["action"], "stopped");
+}
+
+#[test]
 fn targeted_restart_preserves_shared_endpoints_and_adds_the_invoking_owner() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

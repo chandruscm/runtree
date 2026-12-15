@@ -5977,7 +5977,10 @@ async fn handle_wt_cmd(
             // 3. Live daemon panes belonging to deleted worktree directories
             let mut daemon_client = DaemonClient::try_connect().await.ok().flatten();
             let all_panes = match daemon_client.as_mut() {
-                Some(c) => c.list_panes().await.unwrap_or_default(),
+                Some(c) => {
+                    if !dry_run { c.ensure_compatible().await?; }
+                    c.list_panes().await?
+                }
                 None => vec![],
             };
             for pane in &all_panes {
@@ -6010,7 +6013,7 @@ async fn handle_wt_cmd(
                 if dry_run {
                     let would_run_post_remove = loaded_cfg
                         .as_ref()
-                        .map(|l| l.config.worktree.post_remove.clone())
+                        .map(|l| l.config.worktree.post_remove.iter().map(|s| scrub_text(s)).collect::<Vec<_>>())
                         .unwrap_or_default();
                     cleaned_reports.push(json!({
                         "slug": orphan.slug,
@@ -6024,7 +6027,13 @@ async fn handle_wt_cmd(
                 }
 
                 let mut stopped_panes = 0usize;
+                let shared_keys: BTreeSet<_> = all_panes.iter()
+                    .filter(|p| p.repo_root == ctx.repo_root && p.scope == ServiceScope::Shared)
+                    .map(|p| p.deployment_key().lock_key()).collect();
                 if let Some(ref mut client) = daemon_client {
+                    for key in &shared_keys {
+                        client.acquire_op_lock(key, "gc", 0).await?;
+                    }
                     for pid in &orphan.orphan_pane_ids {
                         if client.close_pane(pid).await.is_ok() {
                             stopped_panes += 1;
@@ -6033,9 +6042,9 @@ async fn handle_wt_cmd(
                 }
 
                 let mut stopped_shared_services: Vec<String> = Vec::new();
-                if let Ok(affected) =
-                    release_all_shared_owners_for_worktree(&ctx.repo_root, &orphan.slug)
                 {
+                    let affected = release_all_shared_owners_for_worktree(&ctx.repo_root, &orphan.slug,
+                        (!orphan.path.is_empty()).then_some(orphan.path.as_str()))?;
                     for (env_name, service_id, remaining) in affected {
                         if remaining.is_empty() {
                             if let Some(ref mut client) = daemon_client {
@@ -6060,6 +6069,9 @@ async fn handle_wt_cmd(
                     }
                 }
 
+                if let Some(ref mut client) = daemon_client {
+                    for key in &shared_keys { client.release_op_lock(key).await?; }
+                }
                 let post_remove_ran = if let Some(ref loaded) = loaded_cfg {
                     run_post_remove_hooks(
                         &loaded.config,

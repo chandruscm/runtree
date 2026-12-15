@@ -19,7 +19,7 @@ const MAX_ALLOCATE_PORTS_COUNT: usize = 128;
 
 use runtree_core::config::load_config;
 use runtree_core::paths::{daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir};
-use runtree_core::state::{release_all_shared_owners_for_worktree, release_worktree_slot};
+use runtree_core::state::{load_shared_state, release_all_shared_owners_for_worktree, release_worktree_slot, shared_service_key};
 use runtree_core::worktree_state::remove_worktree_state;
 use runtree_protocol::{
     DaemonInfo, ExitCode, RpcMethod, RpcPushEvent, RpcRequest, RpcResponse, RpcResultData,
@@ -306,18 +306,28 @@ fn configured_reconcile_interval() -> Duration {
 /// Stops orphaned panes & proxy routes, releases shared-service ref-counts (stopping `runtree`-owned
 /// shared services when their ref-count reaches `0`), and releases worktree slots & stamps unless
 /// `worktree.postRemove` hooks are configured (in which case the stamp is preserved for `runtree wt gc`).
-pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
+pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager) -> usize {
     let panes = pty.list_panes();
     if panes.is_empty() {
         return 0;
     }
 
     let mut vanished: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let state = load_shared_state().ok();
+    let missing = |path: &str| !path.is_empty() && matches!(Path::new(path).try_exists(), Ok(false));
     for p in &panes {
-        if p.scope == ServiceScope::Shared || p.worktree_path.is_empty() {
+        if p.scope == ServiceScope::Shared {
+            let key = shared_service_key(&p.repo_root, &p.env_name, &p.service_id);
+            if let Some(owners) = state.as_ref().and_then(|s| s.shared_owner_paths.get(&key)) {
+                for (owner, path) in owners {
+                    if let Some((slug, _)) = owner.rsplit_once('@').filter(|_| missing(path)) {
+                        vanished.entry((p.repo_root.clone(), slug.into(), path.clone())).or_default();
+                    }
+                }
+            }
             continue;
         }
-        if !Path::new(&p.worktree_path).is_dir() {
+        if missing(&p.worktree_path) {
             vanished
                 .entry((
                     p.repo_root.clone(),
@@ -335,13 +345,29 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
 
     let mut stopped_total = 0usize;
     for ((repo_root, wt_slug, wt_path), pane_ids) in vanished {
+        // Client connection IDs start at 1. The single-flight reconciler uses
+        // zero and retries on its next tick rather than waiting on a startup.
+        struct ReconcileGuard<'a>(&'a OpLockManager);
+        impl Drop for ReconcileGuard<'_> {
+            fn drop(&mut self) { self.0.release_all_for_conn(0); }
+        }
+        let _guard = ReconcileGuard(locks);
+        let mut busy = false;
+        for pane in panes.iter().filter(|p| p.repo_root == repo_root
+            && (p.scope == ServiceScope::Shared || p.worktree_path == wt_path)) {
+            if locks.acquire(0, &pane.deployment_key().lock_key(), "reconcile", 0).await.is_err() {
+                busy = true;
+                break;
+            }
+        }
+        if busy || !missing(&wt_path) { continue; }
         for pid in pane_ids {
             if pty.stop_and_remove_pane(&pid, false).await.is_ok() {
                 stopped_total += 1;
             }
         }
 
-        if let Ok(affected) = release_all_shared_owners_for_worktree(&repo_root, &wt_slug) {
+        if let Ok(affected) = release_all_shared_owners_for_worktree(&repo_root, &wt_slug, Some(&wt_path)) {
             for (env_name, service_id, remaining) in affected {
                 if remaining.is_empty() {
                     let shared_panes: Vec<String> = pty
@@ -530,7 +556,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                     let rec_ctx = Arc::clone(&ctx);
                     let rec_flag = Arc::clone(&reconcile_running);
                     tokio::spawn(async move {
-                        let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty).await;
+                        let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty, &rec_ctx.locks).await;
                         if cleaned > 0 {
                             rec_ctx.touch_activity();
                         }

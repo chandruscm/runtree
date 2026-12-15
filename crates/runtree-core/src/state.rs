@@ -48,6 +48,10 @@ pub struct SharedRefState {
     /// Map of `<repoRoot>::<envName>::<serviceId>` -> sorted list of owner keys (`<worktreeSlug>@<envName>`).
     #[serde(default)]
     pub shared_owners: BTreeMap<String, Vec<String>>,
+    /// The launching pane only records the first worktree. Track each owner's
+    /// path separately so a shared-only checkout can be reconciled too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_owner_paths: BTreeMap<String, BTreeMap<String, String>>,
     /// Map of `<repoRoot>` -> (`<worktreeSlug>` -> stable numeric worktree slot `1, 2, ...`). Main worktree is always `0`.
     #[serde(default)]
     pub worktree_slots: BTreeMap<String, BTreeMap<String, u32>>,
@@ -111,10 +115,13 @@ pub fn register_shared_owner(
     env_name: &str,
     service_id: &str,
     owner: &str,
+    worktree_path: &str,
 ) -> RuntreeResult<Vec<String>> {
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
+    state.shared_owner_paths.entry(key.clone()).or_default()
+        .insert(owner.into(), worktree_path.into());
     let owners = state.shared_owners.entry(key).or_default();
     if !owners.iter().any(|o| o == owner) {
         owners.push(owner.to_string());
@@ -135,6 +142,10 @@ pub fn release_shared_owner(
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
+    if let Some(paths) = state.shared_owner_paths.get_mut(&key) {
+        paths.remove(owner);
+        if paths.is_empty() { state.shared_owner_paths.remove(&key); }
+    }
     let remaining = if let Some(owners) = state.shared_owners.get_mut(&key) {
         owners.retain(|o| o != owner);
         let rem = owners.clone();
@@ -158,6 +169,7 @@ pub fn clear_shared_owners(
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
     state.shared_owners.remove(&key);
+    state.shared_owner_paths.remove(&key);
     save_shared_state(&state)
 }
 
@@ -232,6 +244,7 @@ pub fn list_worktree_slots_for_repo(repo_root: &str) -> BTreeMap<String, u32> {
 pub fn release_all_shared_owners_for_worktree(
     repo_root: &str,
     worktree_slug: &str,
+    expected_path: Option<&str>,
 ) -> RuntreeResult<Vec<(String, String, Vec<String>)>> {
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
@@ -243,10 +256,16 @@ pub fn release_all_shared_owners_for_worktree(
         let Some(rest) = key.strip_prefix(&prefix) else {
             continue;
         };
-        let Some((env_name, service_id)) = rest.split_once("::") else {
+        let Some((env_name, service_id)) = rest.split_once("::").filter(|(_, s)| !s.contains("::")) else {
             continue;
         };
         let owner_tag = format!("{worktree_slug}@{env_name}");
+        if let Some(paths) = state.shared_owner_paths.get_mut(key) {
+            if expected_path.is_some_and(|path| paths.get(&owner_tag).is_some_and(|p| p != path)) {
+                continue;
+            }
+            paths.remove(&owner_tag);
+        }
         let before = owners.len();
         owners.retain(|o| o != &owner_tag);
         if owners.len() != before {
@@ -260,6 +279,7 @@ pub fn release_all_shared_owners_for_worktree(
 
     for key in keys_to_remove {
         state.shared_owners.remove(&key);
+        state.shared_owner_paths.remove(&key);
     }
     if !affected.is_empty() {
         save_shared_state(&state)?;

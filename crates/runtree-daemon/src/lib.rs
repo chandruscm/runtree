@@ -1672,12 +1672,17 @@ print(msg)
         assert!(started.route.is_some());
 
         // While the directory exists, reconciler must not touch it
-        assert_eq!(server::reconcile_deleted_worktrees(&mgr).await, 0);
+        let locks = server::OpLockManager::new();
+        assert_eq!(server::reconcile_deleted_worktrees(&mgr, &locks).await, 0);
         assert_eq!(mgr.pane_count(), 1);
 
         // Simulate external harness deleting the worktree folder directly
         std::fs::remove_dir_all(&vanished_wt).unwrap();
-        let cleaned = server::reconcile_deleted_worktrees(&mgr).await;
+        let key = started.panes[0].deployment_key().lock_key();
+        locks.acquire(1, &key, "start", 0).await.unwrap();
+        assert_eq!(server::reconcile_deleted_worktrees(&mgr, &locks).await, 0);
+        locks.release(1, &key);
+        let cleaned = server::reconcile_deleted_worktrees(&mgr, &locks).await;
         assert_eq!(cleaned, 1, "reconciler should stop the vanished worktree pane");
         assert_eq!(mgr.pane_count(), 0);
         assert!(

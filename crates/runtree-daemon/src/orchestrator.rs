@@ -862,7 +862,7 @@ async fn start_prepared(
                         }
                     }
                     if svc.scope == ServiceScope::Shared && ex.origin == ServiceOrigin::Runtree {
-                        register_shared_owner(&ctx.repo_root, env_name, &svc.id, &owner_tag)?;
+                        register_shared_owner(&ctx.repo_root, env_name, &svc.id, &owner_tag, &worktree.path)?;
                     }
                     let reuse_note = if ex.origin == ServiceOrigin::External {
                         match ex.pid {
@@ -930,7 +930,7 @@ async fn start_prepared(
         let started = client.start_service(start_req).await?;
 
         if svc.scope == ServiceScope::Shared {
-            register_shared_owner(&ctx.repo_root, env_name, &svc.id, &owner_tag)?;
+            register_shared_owner(&ctx.repo_root, env_name, &svc.id, &owner_tag, &worktree.path)?;
         }
 
         let runner_pid = started
@@ -1214,7 +1214,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                 .start_service(build_start_service_request(&resolved, svc, &[]))
                 .await?;
             if svc.scope == ServiceScope::Shared {
-                register_shared_owner(&ctx.repo_root, env_name, &svc.id, &format!("{}@{env_name}", worktree.slug))?;
+                register_shared_owner(&ctx.repo_root, env_name, &svc.id, &format!("{}@{env_name}", worktree.slug), &worktree.path)?;
             }
 
             let runner_pid = started
