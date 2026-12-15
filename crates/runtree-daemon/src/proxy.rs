@@ -680,10 +680,10 @@ fn match_route(
         .filter(|r| r.is_default_fallback)
         .collect();
     if let Some(first) = fallback_routes.first() {
-        // Pick a single destination before matching paths. Otherwise `/api`
-        // could silently cross repositories even when `/` happens to work.
+        // Admission binds each hostname to one DeploymentKey. Shared paths
+        // can have different launching worktrees within that same deployment.
         if fallback_routes.iter().any(|r| r.repo_root != first.repo_root
-            || r.env_name != first.env_name || r.worktree_slug != first.worktree_slug
+            || r.env_name != first.env_name
             || !r.hostname.eq_ignore_ascii_case(&first.hostname)) {
             return RouteLookup::AmbiguousFallback;
         }

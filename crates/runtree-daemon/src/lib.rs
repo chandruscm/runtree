@@ -718,7 +718,8 @@ mod tests {
             url: format!("https://{proxy_port}-sbx1.e2b.app/api"),
             target_port: api_port,
             repo_root: "/tmp/r".into(),
-            worktree_slug: "main".into(),
+            // A linked worktree started this second path on the shared host.
+            worktree_slug: "linked".into(),
             env_name: "local".into(),
             service_id: "backend".into(),
             pane_id: None,
