@@ -356,6 +356,39 @@ environments:
 }
 
 #[test]
+fn reuse_checks_readiness_without_adopting_external_processes() {
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(repo.path().join("runtree.yaml"), format!(r#"
+version: 1
+project: reuse
+services:
+  external:
+    scope: shared
+    command: "exit 1"
+    detect: {{ port: {port}, matchCwd: false }}
+    ready: {{ command: "test -f allowed", timeout: 250ms }}
+  managed:
+    command: "sleep 30"
+    ready: {{ command: "test -f allowed", timeout: 250ms }}
+environments:
+  local: {{ services: [external, managed] }}
+"#)).unwrap();
+    let run = |args: &[&str], code| cli_json(repo.path(), &state, args, code);
+    assert_eq!(run(&["start", "external"], 6)["error"]["code"], "SERVICE_READY_TIMEOUT");
+    assert_eq!(run(&["start", "external", "--no-wait"], 0)["services"][0]["action"], "reused");
+    let first = run(&["start", "managed", "--no-wait"], 0);
+    assert_eq!(run(&["start", "managed"], 6)["error"]["code"], "SERVICE_READY_TIMEOUT");
+    fs::write(repo.path().join("allowed"), "").unwrap();
+    let again = run(&["start", "managed"], 0);
+    assert_eq!(again["services"][0]["pid"], first["services"][0]["pid"]);
+    assert_eq!(run(&["stop", "external"], 0)["services"][0]["action"], "kept-external");
+}
+
+#[test]
 fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

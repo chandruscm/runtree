@@ -801,6 +801,17 @@ async fn start_prepared(
     )
     .await?;
 
+    // Serialize port selection as well as launch: another worktree may have
+    // allocated shared ports while this one waited for the lock.
+    let last_shared = initial.services.iter().rev().find(|s| {
+        s.scope == ServiceScope::Shared
+            && selected_ids.as_ref().is_none_or(|ids| ids.contains(&s.id))
+    }).map(|s| &s.id);
+    if last_shared.is_some() {
+        acquire_op_lock_with_notice(
+            &mut client, &shared_lock, "start", START_LOCK_WAIT_MS, opts.show_progress,
+        ).await?;
+    }
     let panes = client.list_panes().await?;
     let routes = client.list_routes().await?;
 
@@ -883,30 +894,7 @@ async fn start_prepared(
     let mut completed_tasks: BTreeSet<String> = BTreeSet::new();
 
     for svc in target_services {
-        let mut held_shared_lock = false;
-        if svc.scope == ServiceScope::Shared {
-            acquire_op_lock_with_notice(
-                &mut client,
-                &shared_lock,
-                "start",
-                START_LOCK_WAIT_MS,
-                opts.show_progress,
-            )
-            .await?;
-            held_shared_lock = true;
-        }
-
-        // Refresh shared pane state after acquiring shared lock so concurrent worktrees reuse cleanly
-        let fresh_shared_snap = if held_shared_lock {
-            let p2 = client.list_panes().await?;
-            let r2 = client.list_routes().await?;
-            Some(RuntimeSnapshot::capture(config, &ctx.repo_root, &p2, &r2).evaluate(&resolved))
-        } else {
-            None
-        };
-        let existing_svc = fresh_shared_snap
-            .as_ref()
-            .unwrap_or(&existing_dep)
+        let existing_svc = existing_dep
             .services
             .iter()
             .find(|s| s.id == svc.id);
@@ -916,6 +904,28 @@ async fn start_prepared(
             if let Some(ex) = existing_svc {
                 let already_up = matches!(ex.state, ServiceState::Running | ServiceState::External);
                 if already_up {
+                    if opts.wait_ready {
+                        if let Some(ready) = &svc.ready {
+                            let runner = ex.panes.iter().find(|p| {
+                                ex.origin == ServiceOrigin::Runtree && p.kind == PaneKind::Runner
+                            });
+                            wait_for_service_ready(&ReadyProbeContext {
+                                service_id: &svc.id,
+                                runner_pane_id: runner.map(|p| p.pane_id.as_str()),
+                                runner_pid: ex.pid,
+                                allocated_port: ex.port,
+                                proxy_port: Some(resolved.routing_port),
+                                proxy_https: resolved.routing_https,
+                                route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
+                                public_url: svc.route.as_ref().and_then(|r| r.public_url.as_deref())
+                                    .or(resolved.routing_public_url.as_deref()),
+                                routing_tld: &resolved.routing_tld,
+                                cwd: &svc.cwd,
+                                env: &svc.env,
+                                ready,
+                            }).await?;
+                        }
+                    }
                     if svc.scope == ServiceScope::Shared && ex.origin == ServiceOrigin::Runtree {
                         let _ = register_shared_owner(&ctx.repo_root, env_name, &svc.id, &owner_tag);
                     }
@@ -967,7 +977,7 @@ async fn start_prepared(
                         effective_command: None,
                         injected_flags: vec![],
                     });
-                    if held_shared_lock {
+                    if last_shared == Some(&svc.id) {
                         let _ = client.release_op_lock(&shared_lock).await;
                     }
                     continue;
@@ -1011,7 +1021,7 @@ async fn start_prepared(
             if let Some(ref ready) = svc.ready {
                 wait_for_service_ready(&ReadyProbeContext {
                     service_id: &svc.id,
-                    runner_pane_id: &started.runner_pane_id,
+                    runner_pane_id: Some(&started.runner_pane_id),
                     runner_pid,
                     allocated_port: effective_allocated_port,
                     proxy_port: Some(resolved.routing_port),
@@ -1042,7 +1052,7 @@ async fn start_prepared(
             }
         }
 
-        if held_shared_lock {
+        if last_shared == Some(&svc.id) {
             let _ = client.release_op_lock(&shared_lock).await;
         }
 
@@ -1295,7 +1305,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                 if let Some(ref ready) = svc.ready {
                     wait_for_service_ready(&ReadyProbeContext {
                         service_id: &svc.id,
-                        runner_pane_id: &started.runner_pane_id,
+                        runner_pane_id: Some(&started.runner_pane_id),
                         runner_pid,
                         allocated_port: effective_allocated_port,
                         proxy_port: Some(resolved.routing_port),

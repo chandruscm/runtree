@@ -213,7 +213,7 @@ fn evaluate_http_assertions(
 
 pub struct ReadyProbeContext<'a> {
     pub service_id: &'a str,
-    pub runner_pane_id: &'a str,
+    pub runner_pane_id: Option<&'a str>,
     pub runner_pid: Option<u32>,
     pub allocated_port: Option<u16>,
     pub proxy_port: Option<u16>,
@@ -377,21 +377,23 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
     let mut sub = DaemonClient::connect_or_spawn().await?;
     // Subscribe in status-only mode so high-volume boot logs (`PaneOutput`) never flood the socket
     // or prematurely wake the readiness probe loop.
-    sub.subscribe_status_only(vec![ctx.runner_pane_id.to_string()])
-        .await?;
+    if let Some(id) = ctx.runner_pane_id {
+        sub.subscribe_status_only(vec![id.to_string()]).await?;
+    }
 
     // Check immediately in case the process already crashed before subscribe completed
     let mut query = DaemonClient::connect_or_spawn().await?;
     let mut known_pid = ctx.runner_pid;
-    if let Ok(panes) = query.list_panes().await {
-        if let Some(p) = panes.iter().find(|p| p.pane_id == ctx.runner_pane_id) {
+    if let Some(id) = ctx.runner_pane_id {
+        let panes = query.list_panes().await?;
+        if let Some(p) = panes.iter().find(|p| p.pane_id == id) {
             if known_pid.is_none() {
                 known_pid = p.pid;
             }
             if !p.running {
                 return Err(build_early_exit_error(
                     ctx.service_id,
-                    ctx.runner_pane_id,
+                    id,
                     p.exit_code,
                     &mut query,
                 )
@@ -404,7 +406,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ctx.ready.timeout_ms);
     let interval = Duration::from_millis(ctx.ready.interval_ms.max(100));
-    let mut sub_alive = true;
+    let mut sub_alive = ctx.runner_pane_id.is_some();
 
     loop {
         let last_failure = match check_probe_once(
@@ -422,16 +424,13 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let recent = query
-                .read_logs(ctx.runner_pane_id, 25, true)
-                .await
-                .map(|s| scrub_text(&s))
-                .unwrap_or_default();
-
-            let mut hint = format!(
-                "Last readiness probe failed: {last_failure}. Inspect logs with `runtree logs {} --plain`.",
-                ctx.service_id
-            );
+            let (recent, mut hint) = if let Some(id) = ctx.runner_pane_id {
+                let logs = query.read_logs(id, 25, true).await
+                    .map(|s| scrub_text(&s)).unwrap_or_default();
+                (logs, format!("Last readiness probe failed: {last_failure}. Inspect logs with `runtree logs {} --plain`.", ctx.service_id))
+            } else {
+                (String::new(), format!("External service failed readiness: {last_failure}. Check the external process and detect rule."))
+            };
             let mut err = RuntreeError::new(
                 "SERVICE_READY_TIMEOUT",
                 format!(
@@ -487,11 +486,11 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                 ev = sub.next_event(), if sub_alive => {
                     match ev {
                         Ok(Some(RpcPushEvent::PaneStatus { pane_id, running: false, exit_code, .. }))
-                            if pane_id == ctx.runner_pane_id =>
+                            if Some(pane_id.as_str()) == ctx.runner_pane_id =>
                         {
                             return Err(build_early_exit_error(
                                 ctx.service_id,
-                                ctx.runner_pane_id,
+                                &pane_id,
                                 exit_code,
                                 &mut query,
                             )
