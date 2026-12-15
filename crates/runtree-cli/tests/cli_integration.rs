@@ -3869,10 +3869,11 @@ environments:
         serde_json::json!([".env", "backend/.env"])
     );
 
-    // Verify `COREPACK_ENABLE_AUTO_PIN=0` and `{{ worktree.mainPath }}` in postCreate
+    // An ordinary shell hook gets no package manager defaults.
     let marker = fs::read_to_string(ext_wt.join("hydrated.marker")).unwrap();
     assert!(
-        marker.contains("PIN=0") && marker.contains("SLUG=feat-external"),
+        marker.contains(&format!("PIN={} ", std::env::var("COREPACK_ENABLE_AUTO_PIN").unwrap_or_default()))
+            && marker.contains("SLUG=feat-external"),
         "unexpected postCreate marker: {marker}"
     );
     // Verify out-of-tree stamp leaves zero untracked stamp files in `git status`
@@ -4573,7 +4574,7 @@ if [ -f "frontend/.npmrc" ] && grep -q "public-hoist-pattern" "frontend/.npmrc";
       exit 0
       ;;
     *)
-      printf '? The modules directory at "frontend/node_modules" will be removed and reinstalled from scratch. Proceed? (Y/n) ‣ true\nAborted.\n'
+      printf 'ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY\n'
       exit 0
       ;;
   esac
@@ -4665,7 +4666,7 @@ environments:
 
     let log1 = fs::read_to_string(&hook_log).unwrap();
     assert!(
-        log1.contains("PNPM:--config.confirmModulesPurge=false --dir frontend install --frozen-lockfile|DL=0|PIN=0|YES=true|PIP=1"),
+        log1.contains(&format!("PNPM:--config.confirmModulesPurge=false --dir frontend install --frozen-lockfile|DL=0|PIN=0|YES=true|PIP={}\n", std::env::var("PIP_NO_INPUT").unwrap_or_default())),
         "expected injected pnpm flag + non-interactive env vars, got:\n{log1}"
     );
     assert!(log1.contains("UV:sync --frozen --directory backend"));

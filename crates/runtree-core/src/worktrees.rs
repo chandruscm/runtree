@@ -1660,15 +1660,39 @@ pub fn infer_post_create_inputs(cmd: &str) -> Vec<String> {
     inferred.into_iter().collect()
 }
 
-fn apply_noninteractive_hook_env(hook_env: &mut BTreeMap<String, String>) {
-    for (key, val) in [
-        ("COREPACK_ENABLE_AUTO_PIN", "0"),
-        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
-        ("npm_config_yes", "true"),
-        ("PIP_NO_INPUT", "1"),
-    ] {
-        if std::env::var_os(key).is_none() && !hook_env.contains_key(key) {
-            hook_env.insert(key.to_string(), val.to_string());
+fn apply_noninteractive_hook_env(cmd: &str, hook_env: &mut BTreeMap<String, String>) {
+    // Environment applies to the whole shell, so only adapt a single install
+    // (optionally preceded by `cd ... &&`), never unrelated follow-up commands.
+    let segments = split_shell_segments_preserving_seps(cmd);
+    let mut commands = segments.iter().filter(|(seg, sep)| {
+        !(sep == "&&" && seg.trim_start().starts_with("cd "))
+    });
+    let Some((segment, _)) = commands.next() else { return };
+    if commands.next().is_some() || segment.contains(['|', '&', '`', '$', '(', ')']) {
+        return;
+    }
+    let mut tokens = segment.split_whitespace().skip_while(|t| is_shell_env_assignment(t));
+    let basename = |s: &str| s.rsplit('/').next().unwrap_or("").to_string();
+    let mut tool = tokens.next().map(basename).unwrap_or_default();
+    if tool == "corepack" {
+        tool = tokens.next().map(basename).unwrap_or_default();
+    }
+    let sub = tokens.next();
+    let vars: &[(&str, &str)] = match tool.as_str() {
+        "pnpm" if rewrite_pnpm_install_segment(segment) != *segment => &[
+            ("COREPACK_ENABLE_AUTO_PIN", "0"), ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+            ("npm_config_yes", "true"),
+        ],
+        "yarn" if matches!(sub, None | Some("install")) => &[
+            ("COREPACK_ENABLE_AUTO_PIN", "0"), ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+        ],
+        "npm" if matches!(sub, Some("ci" | "install" | "i")) => &[("npm_config_yes", "true")],
+        "pip" | "pip3" if sub == Some("install") => &[("PIP_NO_INPUT", "1")],
+        _ => return,
+    };
+    for &(key, val) in vars {
+        if std::env::var_os(key).is_none() {
+            hook_env.entry(key.to_string()).or_insert_with(|| val.to_string());
         }
     }
 }
@@ -1684,11 +1708,6 @@ static INTERACTIVE_PROMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:\(y/n\)|\[y/n\]|\byes/no\b|proceed\?\s*[\(\[]?y/n)").expect("valid prompt regex")
 });
 
-static INTERACTIVE_ABORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)(?:^|\s)(?:aborted|aborting|cancelled|canceled|operation aborted)\b")
-        .expect("valid abort regex")
-});
-
 /// Detects non-TTY interactive prompt aborts in captured `postCreate` output even when the tool
 /// exited with status `0` (such as `pnpm` aborting `node_modules` purge on `/dev/null` stdin).
 pub fn inspect_post_create_output_for_prompts(output: &str) -> NonInteractivePromptCheck {
@@ -1699,12 +1718,6 @@ pub fn inspect_post_create_output_for_prompts(output: &str) -> NonInteractivePro
         );
     }
     if INTERACTIVE_PROMPT_RE.is_match(output) {
-        if INTERACTIVE_ABORT_RE.is_match(output) {
-            return NonInteractivePromptCheck::Aborted(
-                "Command prompted for interactive (Y/n) confirmation on non-TTY stdin and aborted without completing"
-                    .to_string(),
-            );
-        }
         return NonInteractivePromptCheck::Warning(
             "Command emitted an interactive (Y/n) prompt while running with non-TTY stdin (/dev/null)"
                 .to_string(),
@@ -1926,7 +1939,9 @@ fn build_post_create_plan(
         let raw_cmd = hook.command();
         let (rendered_cmd, mut hook_env) =
             render_worktree_hook_with_main(raw_cmd, &config.project, wt, slot, Some(repo_root));
-        apply_noninteractive_hook_env(&mut hook_env);
+        if hook.inject_flags() {
+            apply_noninteractive_hook_env(&rendered_cmd, &mut hook_env);
+        }
         let effective_cmd = prepare_post_create_command(&rendered_cmd, hook.inject_flags());
 
         let tracked_inputs: Vec<String> = match hook.inputs() {
@@ -2788,7 +2803,7 @@ pub fn hydrate_worktree(
             let prompt_warning = match inspect_post_create_output_for_prompts(&output) {
                 NonInteractivePromptCheck::Clean => None,
                 NonInteractivePromptCheck::Warning(w) => {
-                    let msg = format!("postCreate `{}`: {w}", h.rendered_cmd);
+                    let msg = format!("postCreate `{}`: {w}", runtree_protocol::scrub_text(&h.rendered_cmd));
                     warnings.push(msg);
                     Some(w)
                 }

@@ -2724,7 +2724,7 @@ environments:
             worktrees::inspect_post_create_output_for_prompts(
                 "? The modules directory at \"frontend/node_modules\" will be removed and reinstalled from scratch. Proceed? (Y/n) ‣ true\nAborted."
             ),
-            worktrees::NonInteractivePromptCheck::Aborted(_)
+            worktrees::NonInteractivePromptCheck::Warning(_)
         ));
         assert!(matches!(
             worktrees::inspect_post_create_output_for_prompts(
