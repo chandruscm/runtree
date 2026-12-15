@@ -1646,6 +1646,10 @@ environments:
         )
         .unwrap_err();
         assert_eq!(err_file.code, "REQUIRED_ENV_FILE_MISSING");
+        let details = err_file.details.unwrap();
+        assert_eq!(details["scope"], "environments.staging-req-file.envFiles");
+        assert_eq!(details["searchedPaths"].as_array().unwrap().len(), 1);
+        assert!(!details.contains_key("service"));
 
         // Creating `.env.staging` allows `staging-req-file` to resolve and clears `afterReady: []`
         fs::write(dir.path().join(".env.staging"), "STAGING_MARKER=1\n").unwrap();
@@ -1670,6 +1674,9 @@ environments:
         .unwrap_err();
         assert_eq!(err_var.code, "REQUIRED_ENV_MISSING");
         assert!(err_var.message.contains("Set STAGING_DB_URL in .env.staging"));
+        let details = err_var.details.unwrap();
+        assert_eq!(details["scope"], "environments.staging-req-var");
+        assert_eq!(details["variable"], "STAGING_DB_URL");
     }
 
     #[test]
@@ -2966,6 +2973,10 @@ environments:
         .unwrap_err();
         assert_eq!(err.code, "ENV_JSON_PATCH_ERROR");
         assert_eq!(err.exit_code, ExitCode::InvalidArgs.as_i32());
+        let details = err.details.unwrap();
+        assert_eq!(details["service"], "webapp");
+        assert_eq!(details["variable"], "REGIONS");
+        assert_eq!(details["scope"], "services.webapp");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
     ENV_CMD_SCOPE_ROOT, ResolveOptions, contains_unallocated_port, env_cmd_scope_env,
     env_cmd_scope_override, env_cmd_scope_service, extract_live_allocated_ports, make_deployment_id,
-    resolve_deployment, resolve_task,
+    resolve_deployment, resolve_task, with_resolution_context,
 };
 use runtree_core::state::{clear_shared_owners, register_shared_owner, release_shared_owner};
 use runtree_protocol::{
@@ -137,13 +137,14 @@ pub async fn resolve_env_commands_for_config(
 
     let wt_path = Path::new(&worktree.path);
     let root_path = Path::new(repo_root);
-    let mut specs: Vec<(String, String, String, &runtree_protocol::EnvCommandConfig)> = Vec::new();
+    let mut specs = Vec::new();
 
     if let Some(ref ec) = config.env_command {
         specs.push((
             ENV_CMD_SCOPE_ROOT.to_string(),
             "envCommand".to_string(),
             worktree.path.clone(),
+            None,
             ec,
         ));
     }
@@ -152,6 +153,7 @@ pub async fn resolve_env_commands_for_config(
             env_cmd_scope_env(env_name),
             format!("environments.{env_name}.envCommand"),
             worktree.path.clone(),
+            None,
             ec,
         ));
     }
@@ -173,6 +175,7 @@ pub async fn resolve_env_commands_for_config(
                 env_cmd_scope_service(svc_id),
                 format!("services.{svc_id}.envCommand"),
                 svc_cwd.clone(),
+                Some(svc_id.as_str()),
                 ec,
             ));
         }
@@ -185,6 +188,7 @@ pub async fn resolve_env_commands_for_config(
                 env_cmd_scope_override(env_name, svc_id),
                 format!("environments.{env_name}.serviceOverrides.{svc_id}.envCommand"),
                 svc_cwd,
+                Some(svc_id.as_str()),
                 ec,
             ));
         }
@@ -199,9 +203,12 @@ pub async fn resolve_env_commands_for_config(
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut missing: Vec<String> = Vec::new();
 
-    for (scope_key, label, cwd, ec) in specs {
-        let ttl_ms = runtree_protocol::parse_duration_ms(ec.ttl())?;
-        let timeout_ms = runtree_protocol::parse_duration_ms(ec.timeout())?;
+    for (scope_key, label, cwd, service_id, ec) in specs {
+        let context = |err| with_resolution_context(
+            err, worktree, env_name, service_id, &label, "envCommand",
+        );
+        let ttl_ms = runtree_protocol::parse_duration_ms(ec.ttl()).map_err(context)?;
+        let timeout_ms = runtree_protocol::parse_duration_ms(ec.timeout()).map_err(context)?;
         // Share RAM cache across sibling worktrees unless the command references worktree-specific context
         let wt_part = if ec.command().contains("worktree") || ec.command().contains("PWD") {
             worktree.slug.as_str()
@@ -249,7 +256,7 @@ pub async fn resolve_env_commands_for_config(
                 if allow_missing || !ec.is_required() {
                     missing.push(format!("{label}: {}", err.message));
                 } else {
-                    return Err(err);
+                    return Err(context(err));
                 }
             }
         }

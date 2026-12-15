@@ -186,7 +186,17 @@ environments:
         &["start", "-e", "other"],
         &["restart", "-e", "other"],
     ] {
-        assert_eq!(run(args, 2)["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
+        let error = &run(args, 2)["error"];
+        assert_eq!(error["code"], "REQUIRED_ENV_FILE_MISSING");
+        let details = &error["details"];
+        assert_eq!(details["service"], "api");
+        assert_eq!(details["env"], "other");
+        assert_eq!(details["worktree"], started["worktreeSlug"]);
+        assert_eq!(details["phase"], "resolve");
+        assert_eq!(details["scope"], "services.api.envFiles");
+        let root = repo.canonicalize().unwrap();
+        assert_eq!(details["resolvedPath"], root.join("api/.env.base").to_str().unwrap());
+        assert_eq!(details["searchedPaths"][1], root.join(".env.base").to_str().unwrap());
     }
     let live = run(&["status", "-w", "current", "-e", "other", "--compact"], 0);
     assert_eq!(live["services"]["api"]["pid"], pid, "failed restart must preserve the runner");
@@ -195,6 +205,48 @@ environments:
     assert_eq!(run(&["stop", "api", "-e", "other"], 0)["services"][0]["action"], "stopped");
     run(&["stop", "--all"], 0);
     assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
+}
+
+#[test]
+fn resolution_errors_preserve_scope_without_echoing_secret_commands() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    run_git(repo, &["init", "-b", "main"]);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: context
+envFiles: [{path: .env.base, required: true}]
+services:
+  app: { command: "sleep 30" }
+environments:
+  local:
+    services: [app]
+    serviceOverrides:
+      app:
+        env: { KEY: "${MISSING_CONTEXT_VAR:?supply this variable}" }
+  remote:
+    services: [app]
+    serviceOverrides:
+      app:
+        envCommand:
+          command: "echo sensitive-stdout-123; exit 9"
+          hint: "Refresh your session"
+"#).unwrap();
+    let dry = |env| cli_json(repo, &state, &["start", "--dry-run", "-e", env], 2);
+    let root = dry("local");
+    assert_eq!(root["error"]["details"]["scope"], "envFiles");
+    fs::write(repo.join(".env.base"), "EXAMPLE=ok").unwrap();
+    let local = dry("local");
+    assert_eq!(local["error"]["details"]["scope"], "environments.local.serviceOverrides.app");
+    assert!(local["error"]["message"].as_str().unwrap().contains("supply this variable"));
+    let remote = dry("remote");
+    assert_eq!(remote["error"]["code"], "ENV_COMMAND_FAILED");
+    assert_eq!(remote["error"]["hint"], "Refresh your session");
+    assert_eq!(remote["error"]["details"]["phase"], "envCommand");
+    assert_eq!(remote["error"]["details"]["service"], "app");
+    assert_eq!(remote["error"]["details"]["processExitCode"], 9);
+    assert!(!remote.to_string().contains("sensitive-stdout-123"));
 }
 
 #[test]

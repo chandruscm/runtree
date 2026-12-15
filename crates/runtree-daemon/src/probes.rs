@@ -1024,18 +1024,12 @@ pub async fn eval_env_command_direct(
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_FAILED",
                 if stderr_clean.is_empty() {
-                    format!(
-                        "envCommand `{}` exited with status {code}",
-                        scrub_text(command)
-                    )
+                    format!("envCommand exited with status {code}")
                 } else {
-                    format!(
-                        "envCommand `{}` exited with status {code}: {stderr_clean}",
-                        scrub_text(command)
-                    )
+                    format!("envCommand exited with status {code}: {stderr_clean}")
                 },
                 ExitCode::InvalidArgs,
-            );
+            ).with_detail("processExitCode", serde_json::json!(code));
             if let Some(h) = hint {
                 err = err.with_hint(h.to_string());
             } else {
@@ -1048,11 +1042,7 @@ pub async fn eval_env_command_direct(
         Err(CommandTimeoutError::TimedOut) => {
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_TIMEOUT",
-                format!(
-                    "envCommand `{}` timed out after {}ms",
-                    scrub_text(command),
-                    timeout_ms
-                ),
+                format!("envCommand timed out after {timeout_ms}ms"),
                 ExitCode::GeneralError,
             );
             if let Some(h) = hint {

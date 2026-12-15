@@ -103,6 +103,26 @@ pub fn env_cmd_scope_override(env_name: &str, svc_id: &str) -> String {
     format!("override:{env_name}:{svc_id}")
 }
 
+/// Enrich a resolution error at its source, without carrying the input value,
+/// command or environment into user-facing diagnostics.
+pub fn with_resolution_context(
+    mut err: RuntreeError,
+    worktree: &WorktreeInfo,
+    env: &str,
+    service: Option<&str>,
+    scope: &str,
+    phase: &str,
+) -> RuntreeError {
+    err.message.push_str(&format!(" ({}@{env}, {scope})", worktree.slug));
+    if let Some(id) = service {
+        err = err.with_detail("service", id.into());
+    }
+    err.with_detail("worktree", worktree.slug.as_str().into())
+        .with_detail("env", env.into())
+        .with_detail("scope", scope.into())
+        .with_detail("phase", phase.into())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
     pub proxy_override: Option<bool>,
@@ -487,6 +507,8 @@ struct ServiceEndpointRef {
 #[derive(Debug, Clone, Copy)]
 struct TemplateCtx<'a> {
     project: &'a str,
+    service_id: Option<&'a str>,
+    scope: &'a str,
     worktree: &'a WorktreeInfo,
     worktree_db_slug: &'a str,
     worktree_slot: &'a str,
@@ -509,6 +531,10 @@ struct TemplateCtx<'a> {
 impl<'a> TemplateCtx<'a> {
     fn with_env<'b>(&'b self, env_map: &'b BTreeMap<String, String>) -> TemplateCtx<'b> {
         TemplateCtx { env_map, ..*self }
+    }
+
+    fn error(&self, err: RuntreeError) -> RuntreeError {
+        with_resolution_context(err, self.worktree, self.env_name, self.service_id, self.scope, "resolve")
     }
 }
 
@@ -572,6 +598,7 @@ fn expand_shell_vars(
                     msg,
                     ExitCode::InvalidArgs,
                 )
+                .with_detail("variable", var.into())
                 .with_hint(format!(
                     "Define {var} in your environment's envFile (e.g. .env.staging) or pass it in the shell environment. To preview without local secrets, pass `--dry-run --allow-missing-env`."
                 )));
@@ -672,7 +699,8 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                 }
             })
             .into_owned();
-        let expanded = expand_shell_vars(&next, ctx.env_map, ctx.missing_required_vars)?;
+        let expanded = expand_shell_vars(&next, ctx.env_map, ctx.missing_required_vars)
+            .map_err(|err| ctx.error(err))?;
         if expanded == current {
             break;
         }
@@ -735,12 +763,12 @@ fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
 fn apply_env_json_and_patch(
     env_json: &BTreeMap<String, serde_json::Value>,
     env_json_patch: &BTreeMap<String, serde_json::Value>,
-    scope_label: &str,
     env_map: &mut BTreeMap<String, String>,
     explicit_keys: &mut BTreeSet<String>,
     env_warnings: &mut Vec<String>,
     base_ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<()> {
+    let scope_label = base_ctx.scope;
     for (k, raw_val) in env_json {
         let rendered = interpolate_json_value(raw_val, &base_ctx.with_env(env_map))?;
         let serialized = serde_json::to_string(&rendered).unwrap_or_default();
@@ -752,15 +780,14 @@ fn apply_env_json_and_patch(
         let mut base_val = match env_map.get(k) {
             Some(existing_str) if !existing_str.trim().is_empty() => {
                 serde_json::from_str::<serde_json::Value>(existing_str).map_err(|e| {
-                    RuntreeError::new(
+                    base_ctx.error(RuntreeError::new(
                         "ENV_JSON_PATCH_ERROR",
                         format!(
-                            "Cannot apply envJsonPatch to \"{k}\" ({scope_label}): existing value is not valid JSON ({e})"
+                            "Cannot apply envJsonPatch to \"{k}\": existing value is not valid JSON ({e})"
                         ),
                         ExitCode::InvalidArgs,
-                    )
+                    ))
                     .with_detail("variable", serde_json::json!(k))
-                    .with_detail("scope", serde_json::json!(scope_label))
                     .with_hint(format!(
                         "Ensure \"{k}\" in your envFiles/env contains valid JSON, or use `envJson` to define the full JSON value directly."
                     ))
@@ -884,9 +911,9 @@ fn resolve_env_files(
         let p2 = fallback_dir.join(rel);
         ensure_confined_env_file(rel, &p1, allowed_roots)?;
         ensure_confined_env_file(rel, &p2, allowed_roots)?;
-        let target = if p1.is_file() { p1 } else { p2 };
+        let target = if p1.is_file() { &p1 } else { &p2 };
         if target.is_file() {
-            for (k, v) in load_dotenv_file(&target) {
+            for (k, v) in load_dotenv_file(target) {
                 out.insert(k, v);
             }
         } else {
@@ -906,12 +933,18 @@ fn resolve_env_files(
                             "Create \"{rel}\" before running against this environment (or pass `--dry-run --allow-missing-env` to preview structure without local secrets)."
                         ),
                     };
+                    let mut paths = [p1, p2].map(|p| {
+                        normalize_lexical_path(&std::path::absolute(&p).unwrap_or(p))
+                    }).to_vec();
+                    paths.dedup();
                     return Err(RuntreeError::new(
                         "REQUIRED_ENV_FILE_MISSING",
-                        format!("Required envFile \"{rel}\" not found"),
+                        format!("Required envFile \"{rel}\" not found at {}", paths[0].display()),
                         ExitCode::InvalidArgs,
                     )
                     .with_detail("file", serde_json::json!(rel))
+                    .with_detail("resolvedPath", serde_json::json!(paths[0]))
+                    .with_detail("searchedPaths", serde_json::json!(paths))
                     .with_hint(hint));
                 }
             } else {
@@ -1195,7 +1228,7 @@ pub fn resolve_deployment(
         options.allow_missing_required_env,
         &mut missing_required_env_files,
         &mut missing_env_templates,
-    )?;
+    ).map_err(|err| with_resolution_context(err, worktree, env_name, None, "envFiles", "resolve"))?;
     if let Some(root_cmd_vars) = options.env_command_values.get(ENV_CMD_SCOPE_ROOT) {
         env_base.extend(root_cmd_vars.clone());
     }
@@ -1207,7 +1240,9 @@ pub fn resolve_deployment(
         options.allow_missing_required_env,
         &mut missing_required_env_files,
         &mut missing_env_templates,
-    )?;
+    ).map_err(|err| with_resolution_context(
+        err, worktree, env_name, None, &format!("environments.{env_name}.envFiles"), "resolve",
+    ))?;
     env_base.extend(env_level_files);
     env_missing_files.extend(env_level_missing);
     if let Some(env_cmd_vars) = options.env_command_values.get(&env_cmd_scope_env(env_name)) {
@@ -1346,6 +1381,8 @@ pub fn resolve_deployment(
     let empty_tctx_env = BTreeMap::new();
     let root_tctx = TemplateCtx {
         project: &config.project,
+        service_id: None,
+        scope: "root",
         worktree,
         worktree_db_slug: &wt_db_slug,
         worktree_slot: &wt_slot_str,
@@ -1372,25 +1409,27 @@ pub fn resolve_deployment(
     apply_env_json_and_patch(
         &config.env_json,
         &config.env_json_patch,
-        "root",
         &mut env_resolved,
         &mut base_explicit_keys,
         &mut env_warnings,
         &root_tctx,
     )?;
+    let env_ctx = TemplateCtx {
+        scope: &format!("environments.{env_name}"),
+        ..root_tctx
+    };
     for (k, v) in &env_cfg.env {
-        let rendered = interpolate_string(v, &root_tctx.with_env(&env_resolved))?;
+        let rendered = interpolate_string(v, &env_ctx.with_env(&env_resolved))?;
         env_resolved.insert(k.clone(), rendered);
         base_explicit_keys.insert(k.clone());
     }
     apply_env_json_and_patch(
         &env_cfg.env_json,
         &env_cfg.env_json_patch,
-        &format!("environments.{env_name}"),
         &mut env_resolved,
         &mut base_explicit_keys,
         &mut env_warnings,
-        &root_tctx,
+        &env_ctx,
     )?;
 
     // Second pass: resolve each service completely
@@ -1442,6 +1481,11 @@ pub fn resolve_deployment(
         let mut svc_explicit_keys = base_explicit_keys.clone();
         let mut svc_missing_files = Vec::new();
         let mut svc_missing_templates = BTreeMap::new();
+        let svc_scope = format!("services.{svc_id}");
+        let override_scope = format!("environments.{env_name}.serviceOverrides.{svc_id}");
+        let file_error = |err, scope: &str| with_resolution_context(
+            err, worktree, env_name, Some(svc_id), &format!("{scope}.envFiles"), "resolve",
+        );
         let (base_file_vars, base_missing) = resolve_env_files(
             &svc_cwd_path,
             service_base_root,
@@ -1450,7 +1494,7 @@ pub fn resolve_deployment(
             options.allow_missing_required_env,
             &mut missing_required_env_files,
             &mut svc_missing_templates,
-        )?;
+        ).map_err(|err| file_error(err, &svc_scope))?;
         svc_env.extend(base_file_vars);
         svc_missing_files.extend(base_missing);
         if let Some(ov_files) = ov.and_then(|o| o.env_files.as_ref()) {
@@ -1462,7 +1506,7 @@ pub fn resolve_deployment(
                 options.allow_missing_required_env,
                 &mut missing_required_env_files,
                 &mut svc_missing_templates,
-            )?;
+            ).map_err(|err| file_error(err, &override_scope))?;
             svc_env.extend(ov_file_vars);
             svc_missing_files.extend(ov_missing);
         }
@@ -1546,6 +1590,8 @@ pub fn resolve_deployment(
 
         let base_svc_tctx = TemplateCtx {
             project: &config.project,
+            scope: &svc_scope,
+            service_id: Some(svc_id),
             worktree,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
@@ -1573,15 +1619,15 @@ pub fn resolve_deployment(
         apply_env_json_and_patch(
             &base_svc.env_json,
             &base_svc.env_json_patch,
-            &format!("services.{svc_id}"),
             &mut svc_env,
             &mut svc_explicit_keys,
             &mut env_warnings,
             &base_svc_tctx,
         )?;
+        let override_ctx = TemplateCtx { scope: &override_scope, ..base_svc_tctx };
         if let Some(ov_env) = ov.and_then(|o| o.env.as_ref()) {
             for (k, v) in ov_env {
-                let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
+                let rendered = interpolate_string(v, &override_ctx.with_env(&svc_env))?;
                 svc_env.insert(k.clone(), rendered);
                 svc_explicit_keys.insert(k.clone());
             }
@@ -1593,11 +1639,10 @@ pub fn resolve_deployment(
             apply_env_json_and_patch(
                 ov_json,
                 ov_patch,
-                &format!("environments.{env_name}.serviceOverrides.{svc_id}"),
                 &mut svc_env,
                 &mut svc_explicit_keys,
                 &mut env_warnings,
-                &base_svc_tctx,
+                &override_ctx,
             )?;
         }
 
@@ -1624,10 +1669,10 @@ pub fn resolve_deployment(
 
         let tctx = base_svc_tctx.with_env(&svc_env);
 
-        let raw_cmd = ov
-            .and_then(|o| o.command.as_deref())
-            .unwrap_or(base_svc.command.as_str());
-        let command = interpolate_string(raw_cmd, &tctx)?;
+        let command = match ov.and_then(|o| o.command.as_deref()) {
+            Some(cmd) => interpolate_string(cmd, &override_ctx.with_env(&svc_env))?,
+            None => interpolate_string(&base_svc.command, &tctx)?,
+        };
 
         // Splits: default to [runner (60%), debug shell (40%)]
         let splits: Vec<ResolvedSplit> = if let Some(ref custom_splits) = base_svc.splits {
@@ -2081,6 +2126,8 @@ pub fn resolve_deployment(
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
                     project: &config.project,
+                    service_id: Some(&resolved_services[svc_idx].id),
+                    scope: &format!("services.{}.ready", resolved_services[svc_idx].id),
                     worktree,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
@@ -2132,6 +2179,8 @@ pub fn resolve_deployment(
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
                     project: &config.project,
+                    service_id: Some(&resolved_services[svc_idx].id),
+                    scope: &format!("services.{}.health", resolved_services[svc_idx].id),
                     worktree,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
@@ -2163,6 +2212,8 @@ pub fn resolve_deployment(
     // Add environment-level links
     let env_tctx = TemplateCtx {
         project: &config.project,
+        scope: env_ctx.scope,
+        service_id: None,
         worktree,
         worktree_db_slug: &wt_db_slug,
         worktree_slot: &wt_slot_str,
@@ -2236,6 +2287,8 @@ pub fn resolve_deployment(
         }
         let chk_tctx = TemplateCtx {
             project: &config.project,
+            scope: &format!("verify.{check_id}"),
+            service_id: chk.env_from.as_deref(),
             worktree,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
@@ -2441,7 +2494,9 @@ pub fn resolve_task_with_overrides(
         false,
         &mut task_missing_req,
         &mut task_missing_tpl,
-    )?;
+    ).map_err(|err| with_resolution_context(
+        err, &deployment.worktree, &deployment.env_name, None, &format!("tasks.{task_id}.envFiles"), "resolve",
+    ))?;
     env_map.extend(task_file_vars);
 
     let task_db_slug = db_slug(&deployment.worktree.slug);
@@ -2500,6 +2555,8 @@ pub fn resolve_task_with_overrides(
     let empty_task_env = BTreeMap::new();
     let base_task_tctx = TemplateCtx {
         project: &deployment.project,
+        scope: &format!("tasks.{task_id}"),
+        service_id: task_cfg.env_from.as_deref(),
         worktree: &deployment.worktree,
         worktree_db_slug: &task_db_slug,
         worktree_slot: &task_slot_str,
@@ -2528,7 +2585,6 @@ pub fn resolve_task_with_overrides(
     apply_env_json_and_patch(
         &task_cfg.env_json,
         &task_cfg.env_json_patch,
-        &format!("tasks.{task_id}"),
         &mut env_map,
         &mut task_explicit,
         &mut task_warnings,

@@ -4592,6 +4592,7 @@ async fn handle_doctor_cmd(
     };
 
     let cfg_check = load_config(&wt_path, &repo_root, explicit_cfg);
+    let mut env_error_details = BTreeMap::new();
     let default_routing_cfg = runtree_protocol::RoutingGlobalConfig::default();
     let proc_probe_snap = SystemProcessSnapshot::capture();
     let (
@@ -4672,11 +4673,13 @@ async fn handle_doctor_cmd(
                                 json!({
                                     "code": err.code,
                                     "message": err.message,
+                                    "details": err.details,
                                     "expectedLocally": true,
                                 }),
                             );
                         } else {
                             errors_by_env.insert(env_key.clone(), err.message.clone());
+                            env_error_details.insert(env_key.clone(), err);
                         }
                     }
                 }
@@ -5147,6 +5150,9 @@ async fn handle_doctor_cmd(
             "cookieScope": cookie_advisory,
             "agentSkill": skill_sync,
         });
+        if !env_error_details.is_empty() {
+            checks_obj["envErrorDetailsByEnv"] = json!(env_error_details);
+        }
         if let Some(ref svc_list) = service_checks {
             if let Some(map) = checks_obj.as_object_mut() {
                 map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
