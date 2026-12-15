@@ -3465,6 +3465,8 @@ worktree:
         }
         // Main has warm `backend/node_modules` and `backend/package-lock.json`
         fs::create_dir_all(main_dir.join("backend/node_modules/pkg")).unwrap();
+        fs::write(main_dir.join("backend/plain"), "file").unwrap();
+        std::os::unix::fs::symlink("node_modules", main_dir.join("backend/alias")).unwrap();
         fs::write(main_dir.join("backend/node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
         fs::write(main_dir.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#).unwrap();
         // `wt_same` has identical lockfile; `wt_diff` has modified lockfile!
@@ -3478,6 +3480,8 @@ worktree:
   clone:
     - backend/node_modules
     - backend/.venv
+    - backend/plain
+    - backend/alias
   postCreate:
     - command: "echo RAN >> install_ran.txt"
       inputs: ["backend/package-lock.json"]
@@ -3491,6 +3495,12 @@ worktree:
     - command: "touch partial"
       inputs: ["backend/package-lock.json"]
       outputs: [backend/node_modules, backend/generated]
+    - command: "touch file-hook"
+      inputs: ["backend/package-lock.json"]
+      outputs: [backend/plain]
+    - command: "touch link-hook"
+      inputs: ["backend/package-lock.json"]
+      outputs: [backend/alias]
 services:
   api:
     command: "echo ok"
@@ -3527,6 +3537,11 @@ environments:
 
         let test_home = tmp.path().join("runtree_home");
         paths::with_test_home(&test_home, || {
+            let preview = worktrees::hydrate_worktree(&ctx, &cfg, None, &wt_s,
+                &worktrees::HydrateOptions { dry_run: true, ..Default::default() }).unwrap();
+            for cmd in ["touch file-hook", "touch link-hook"] {
+                assert!(preview.would_run_post_create.iter().any(|c| c == cmd));
+            }
             let res_same = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
@@ -3544,6 +3559,8 @@ environments:
             assert!(wt_same.join("always_ran.txt").is_file());
             assert!(wt_same.join("unrelated").is_file());
             assert!(wt_same.join("partial").is_file());
+            assert!(wt_same.join("file-hook").is_file());
+            assert!(wt_same.join("link-hook").is_file());
             if outcome == cow::CowOutcome::Cloned {
                 assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
                 assert!(

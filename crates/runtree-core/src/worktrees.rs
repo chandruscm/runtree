@@ -1815,6 +1815,22 @@ fn is_venv_clone_path(rel: &str) -> bool {
     matches!(last.as_str(), ".venv" | "venv" | ".virtualenv")
 }
 
+// A clone can also succeed for files and symlinks. Only a directory reached
+// without traversing links can satisfy a declared output. Its contents may
+// include symlinks (e.g. package manager bins).
+fn isolated_directory(root: &Path, rel: &str) -> bool {
+    let mut path = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => path.push(name),
+            _ => return false,
+        }
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+    }
+    path != root
+}
+
 fn clone_covers_outputs(cloned_paths: &BTreeSet<String>, outputs: &[String]) -> bool {
     !outputs.is_empty() && outputs.iter().all(|out| {
         cloned_paths.iter().any(|p| Path::new(p.trim().trim_start_matches("./")) == Path::new(out))
@@ -2230,8 +2246,8 @@ pub fn hydrate_worktree(
                 resolve_confined_path(main_repo_root, rel),
                 resolve_confined_path(wt_dir, rel),
             ) {
-                if src.exists()
-                    && (!dst.exists() || opts.force)
+                if isolated_directory(main_repo_root, rel)
+                    && (dst.symlink_metadata().is_err() || opts.force)
                     && is_same_filesystem(&src, wt_dir)
                 {
                     simulated_clones.insert(rel.clone());
@@ -2322,7 +2338,7 @@ pub fn hydrate_worktree(
         let mut post_create_plan = Vec::new();
         if run_post {
             let existing_dirs = effective_clone_entries.iter()
-                .filter(|rel| resolve_confined_path(wt_dir, rel).is_ok_and(|p| p.is_dir()))
+                .filter(|rel| isolated_directory(wt_dir, rel))
                 .cloned()
                 .collect();
             for h in &pre_plan {
@@ -2564,7 +2580,9 @@ pub fn hydrate_worktree(
                     match cow_clone_tree_strict(&src, &dst) {
                         Ok(CowOutcome::Cloned) => {
                             cloned.push(rel.clone());
-                            seeded_clones.insert(rel.clone());
+                            if isolated_directory(main_repo_root, rel) && isolated_directory(wt_dir, rel) {
+                                seeded_clones.insert(rel.clone());
+                            }
                         }
                         Ok(CowOutcome::Unsupported) => {
                             clone_skipped_unsupported.push(rel.clone());
