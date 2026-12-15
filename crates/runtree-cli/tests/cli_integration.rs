@@ -125,6 +125,55 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn targeted_commands_use_the_selected_checkouts_config_and_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("main");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "feat/app", "../app"]);
+    let app = tmp.path().join("app");
+    let config = r#"
+version: 1
+project: selected
+worktree:
+  postCreate: ["touch prepared"]
+services:
+  api:
+    command: "echo $SOURCE && sleep 60"
+    ready: { command: "test -f prepared" }
+environments:
+  dev: { services: [api] }
+"#;
+    fs::write(app.join("runtree.yaml"), config).unwrap();
+    fs::write(app.join("runtree.local.yaml"), "env: { SOURCE: linked }").unwrap();
+    fs::write(repo.join("runtree.local.yaml"), "env: { SOURCE: main }").unwrap();
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+    assert_eq!(run(&["start"], 3)["error"]["code"], "CONFIG_NOT_FOUND");
+    run(&["wt", "setup", "-w", "feat/app"], 0);
+    assert!(app.join("prepared").is_file());
+    assert!(!repo.join("prepared").exists());
+    let start = run(&["start", "-w", "feat-app", "--compact"], 0);
+    assert_eq!(start["env"], "dev");
+    assert_eq!(start["services"]["api"]["action"], "started");
+    let exec = run(&["exec", "-w", "feat/app", "-s", "api", "--", "printenv", "SOURCE"], 0);
+    assert_eq!(exec["stdout"], "linked");
+    fs::write(repo.join("runtree.yaml"), config.replace("api", "worker")).unwrap();
+    assert_eq!(run(&["env", "api", "-w", "feat/app"], 0)["variables"]["SOURCE"], "linked");
+    let explicit = run(&["env", "worker", "-w", "feat/app", "--config", "runtree.yaml"], 0);
+    assert_eq!(explicit["variables"]["SOURCE"], "linked");
+    fs::write(repo.join("runtree.yaml"), "invalid: [").unwrap();
+    assert_eq!(run(&["restart", "api", "-w", "feat/app"], 0)["services"][0]["action"], "restarted");
+    let logs = run(&["logs", "api", "-w", "feat/app"], 0);
+    assert!(logs["content"].as_str().unwrap().contains("linked"));
+    run(&["stop", "-w", "feat/app"], 0);
+}
+
+#[test]
 fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

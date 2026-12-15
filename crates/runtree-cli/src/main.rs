@@ -1219,10 +1219,8 @@ async fn handle_exec_cmd(
     let proc_cwd = std::env::current_dir()
         .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
     let ctx = discover_repo_context(&proc_cwd)?;
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
-    let repo_root = PathBuf::from(&ctx.repo_root);
-    let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
     let wt = resolve_worktree(&ctx, g_wt)?;
+    let loaded = load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), g_cfg)?;
     let env = g_env
         .map(str::to_string)
         .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -1413,7 +1411,10 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
     }
 
     let ctx = discover_repo_context(&cwd)?;
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
+    // Resolve the target before loading either the base file or runtree.local.*.
+    // Keep ctx.current_worktree as the actual caller (e.g. for wt rm/gc guards).
+    let wt = resolve_worktree(&ctx, g_wt)?;
+    let wt_path = PathBuf::from(&wt.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
 
     match cli.command {
@@ -1455,16 +1456,12 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             }
 
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt_slug = match g_wt {
-                Some(sel) => Some(resolve_worktree(&ctx, Some(sel))?.slug),
-                None => Some(ctx.current_worktree.slug.clone()),
-            };
             run_tui(
                 ctx,
                 loaded.config,
                 loaded.config_path,
                 TuiLaunchOptions {
-                    initial_worktree_slug: wt_slug,
+                    initial_worktree_slug: Some(wt.slug),
                     initial_env_name: g_env.map(str::to_string),
                     initial_service_id: None,
                 },
@@ -1483,6 +1480,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             dry_run,
             copy_prompt,
         }) => {
+            let mut ctx = ctx;
+            ctx.current_worktree_path = wt.path.clone();
+            ctx.current_worktree = wt;
             handle_init_cmd(
                 &ctx,
                 g_cfg,
@@ -1509,7 +1509,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 g_cfg,
                 &kind,
                 service.as_deref(),
-                g_wt,
+                &wt,
                 g_env,
                 copy,
                 g_json,
@@ -1517,7 +1517,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             .await
         }
         Some(Commands::Doctor { services }) => {
-            handle_doctor_cmd(&ctx, g_cfg, g_wt, g_env, services, g_json).await
+            handle_doctor_cmd(&ctx, g_cfg, &wt, g_env, services, g_json).await
         }
         Some(Commands::Start {
             services,
@@ -1546,7 +1546,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 ));
             }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2222,7 +2221,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 }
                 return Ok(ExitCode::Ok);
             }
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2262,7 +2260,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             refresh_env,
         }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2357,7 +2354,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Verify) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2495,7 +2491,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 env_overrides.insert(k.to_string(), v.to_string());
             }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2650,7 +2645,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             pane,
         }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2680,7 +2674,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Attach { service, pane, raw }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2721,7 +2714,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Shell { service, configured }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2768,7 +2760,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Open { target, list }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -2929,7 +2920,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
         }
         Some(Commands::Url { target }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -3056,7 +3046,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             refresh_env,
         }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let wt = resolve_worktree(&ctx, g_wt)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -3104,7 +3093,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             Ok(ExitCode::Ok)
         }
         Some(Commands::Wt { action }) => {
-            handle_wt_cmd(&ctx, g_cfg, g_wt, action, g_json, g_quiet).await
+            handle_wt_cmd(&ctx, g_cfg, &wt, action, g_json, g_quiet).await
         }
         Some(Commands::InternalDaemon)
         | Some(Commands::Docs { .. })
@@ -3953,7 +3942,7 @@ async fn handle_init_cmd(
                             println!("✓ Checkout `{}` is already bootstrapped.", res.worktree_slug);
                         }
                         println!();
-                        let _ = handle_doctor_cmd(ctx, explicit_cfg, None, None, true, false).await;
+                        let _ = handle_doctor_cmd(ctx, explicit_cfg, &ctx.current_worktree, None, true, false).await;
                         println!("\nNext: review any initialized `.env` values, then run `runtree start` or `runtree`.");
                         return Ok(ExitCode::Ok);
                     }
@@ -4286,23 +4275,22 @@ async fn handle_prompt_cmd(
     explicit_cfg: Option<&Path>,
     kind: &str,
     service: Option<&str>,
-    worktree_sel: Option<&str>,
+    wt: &WorktreeInfo,
     env_name: Option<&str>,
     copy: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
     let repo_root = PathBuf::from(&ctx.repo_root);
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
+    let wt_path = PathBuf::from(&wt.path);
 
     let prompt_text = match kind.to_ascii_lowercase().as_str() {
         "setup" => build_setup_prompt(&wt_path, &ctx.repo_name),
         "onboard" | "onboarding" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            let wt = resolve_worktree(ctx, worktree_sel)?;
             build_onboard_prompt(
                 &repo_root,
                 &wt_path,
-                &wt,
+                wt,
                 &loaded.config,
                 &loaded.config_path,
             )
@@ -4313,7 +4301,6 @@ async fn handle_prompt_cmd(
         }
         "debug" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            let wt = resolve_worktree(ctx, worktree_sel)?;
             let env = env_name
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -4344,7 +4331,7 @@ async fn handle_prompt_cmd(
                 if let Ok(pid) = find_target_pane_id(
                     ctx,
                     &loaded.config,
-                    &wt,
+                    wt,
                     &env,
                     svc_id,
                     None,
@@ -4563,12 +4550,12 @@ async fn evaluate_prerequisites(
 async fn handle_doctor_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
-    worktree_sel: Option<&str>,
+    target_wt: &WorktreeInfo,
     env_sel: Option<&str>,
     check_services: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
+    let wt_path = PathBuf::from(&target_wt.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
 
     let git_version = Command::new("git")
@@ -4620,8 +4607,6 @@ async fn handle_doctor_cmd(
         cookie_advisory,
     ) = match cfg_check {
         Ok(loaded) => {
-            let target_wt = resolve_worktree(ctx, worktree_sel)
-                .unwrap_or_else(|_| ctx.current_worktree.clone());
             let target_env = env_sel
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
@@ -4634,7 +4619,7 @@ async fn handle_doctor_cmd(
             for env_key in loaded.config.environments.keys() {
                 match resolve_deployment(
                     &loaded.config,
-                    &target_wt,
+                    target_wt,
                     env_key,
                     &ctx.repo_root,
                     &ResolveOptions::default(),
@@ -5387,7 +5372,7 @@ async fn handle_doctor_cmd(
 async fn handle_wt_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
-    worktree_sel: Option<&str>,
+    target: &WorktreeInfo,
     action: WtCommands,
     json_flag: bool,
     quiet: bool,
@@ -5400,7 +5385,7 @@ async fn handle_wt_cmd(
         )
         .with_hint("Initialize git (`git init`) to manage parallel worktrees with `runtree wt`."));
     }
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
+    let wt_path = PathBuf::from(&target.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
 
     let require_unrestricted_git = |op: &str| -> RuntreeResult<()> {
@@ -5531,7 +5516,6 @@ async fn handle_wt_cmd(
             dry_run,
         } => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            let target = resolve_worktree(ctx, worktree_sel)?;
             let step_filter = match only {
                 Some(ref raw) => Some(HydrateStepFilter::parse(raw).map_err(|msg| {
                     RuntreeError::new("INVALID_ARGS", msg, ExitCode::InvalidArgs)
@@ -5542,7 +5526,7 @@ async fn handle_wt_cmd(
                 ctx,
                 &loaded.config,
                 Some(&loaded.config_path),
-                &target,
+                target,
                 &HydrateOptions {
                     force,
                     only: step_filter,
@@ -5717,7 +5701,7 @@ async fn handle_wt_cmd(
         WtCommands::Rm { worktree, force } => {
             require_unrestricted_git("rm")?;
             let target = resolve_worktree(ctx, Some(&worktree))?;
-            let loaded_cfg = load_config(&wt_path, &repo_root, explicit_cfg).ok();
+            let loaded_cfg = load_config(Path::new(&target.path), &repo_root, explicit_cfg).ok();
             if let Some(ref loaded) = loaded_cfg {
                 for env_name in loaded.config.environments.keys() {
                     let _ = stop_deployment(
@@ -6004,6 +5988,7 @@ async fn handle_wt_cmd(
                         continue;
                     }
 
+                    let loaded_cfg = load_config(Path::new(&wt.path), &repo_root, explicit_cfg).ok();
                     let (apparent_bytes, allocated_bytes) = disk_usage_bytes(Path::new(&wt.path));
                     if dry_run {
                         let would_run_pre_remove = loaded_cfg
