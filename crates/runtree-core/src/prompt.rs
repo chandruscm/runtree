@@ -273,7 +273,7 @@ Never silently modify application code to make verification pass.
 ### Phase 1 — Learn Schema & Inspect This Repository
 1. Query `runtree`'s offline docs on demand instead of guessing schema keys:
    - `runtree docs --section list` and `runtree docs --section <name>` (`routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`).
-   - `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact`, or `runtree docs --schema <Def> --field <name> --compact`.
+   - `runtree docs --schema list`, `runtree docs --schema <Def> --fields-only --compact` for names/types/defaults, `runtree docs --schema <Def> --props --compact` for descriptions, or `runtree docs --schema <Def> --field <name> --compact`.
    - Do NOT invent an unpublished `$schema` URL in `runtree.yaml`.
 2. Inspect the repository's actual stack, scripts, manifests, environment loading, domains/TLS, and external dependencies without forcing assumptions:
    - Identify every runnable service, background worker, shared/external dependency (local DBs, SSH tunnels, remote staging services, Docker containers), and existing setup/sync scripts.

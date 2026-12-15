@@ -118,7 +118,7 @@ Setup & Worktrees:
 System & Agents:
   daemon                 Manage background daemon: status, stop, routes, tls
   prompt [KIND]          Generate or copy AI prompts (setup | onboard | operate | debug)
-  docs                   Offline reference (--section NAME) & JSON Schema (--schema)
+  docs                   Offline reference (--section NAME) & schema (--schema DEF --fields-only)
   completion <SHELL>     Generate shell completions (bash, zsh, fish)
 
 Global Options:
@@ -484,6 +484,9 @@ enum Commands {
         /// Emit a shallow summary of the definition's own properties (omits recursive `$defs`)
         #[arg(long)]
         props: bool,
+        /// List field names, types, required flags and defaults (table, or --json / --compact)
+        #[arg(long)]
+        fields_only: bool,
         /// Extract a single field from the definition (with only that field's referenced `$defs`)
         #[arg(long, value_name = "FIELD")]
         field: Option<String>,
@@ -866,11 +869,96 @@ fn find_property_on_schema<'a>(
     (None, available)
 }
 
+fn schema_type_label(schema: &serde_json::Value) -> String {
+    if let Some(name) = schema["$ref"].as_str() {
+        return name.trim_start_matches("#/$defs/").to_string();
+    }
+    if let Some(value) = schema.get("const") {
+        return value.to_string();
+    }
+    if let Some(values) = schema["enum"].as_array() {
+        return values.iter().map(ToString::to_string).collect::<Vec<_>>().join(" | ");
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema[key].as_array() {
+            return variants.iter()
+                .filter(|v| v["type"] != "null")
+                .map(schema_type_label).collect::<Vec<_>>().join(" | ");
+        }
+    }
+    let ty = &schema["type"];
+    let kind = ty.as_str().or_else(|| {
+        ty.as_array()?.iter().filter_map(|v| v.as_str()).find(|t| *t != "null")
+    });
+    match kind {
+        Some("array") => format!("{}[]", schema_type_label(&schema["items"])),
+        Some("object") if schema["additionalProperties"].is_object() =>
+            format!("map<{}>", schema_type_label(&schema["additionalProperties"])),
+        Some(t) => t.to_string(),
+        None => "any".into(),
+    }
+}
+
+fn render_schema_fields(
+    name: &str,
+    schema: &serde_json::Value,
+    defs: &serde_json::Map<String, serde_json::Value>,
+    as_json: bool,
+    compact: bool,
+) -> String {
+    // Definitions like `route` also accept a boolean; show their object
+    // variant's own fields without expanding referenced types recursively.
+    let object = schema["anyOf"].as_array().into_iter().flatten()
+        .filter_map(|v| v["$ref"].as_str()?.strip_prefix("#/$defs/"))
+        .filter_map(|name| defs.get(name))
+        .find(|v| v["properties"].is_object())
+        .unwrap_or(schema);
+    let required = object["required"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut fields = BTreeMap::new();
+    if let Some(properties) = object["properties"].as_object() {
+        for (field, prop) in properties {
+            let mut entry = json!({
+                "type": schema_type_label(prop),
+                "required": required.iter().any(|r| r == field),
+            });
+            if let Some(default) = prop.get("default") {
+                entry["default"] = default.clone();
+            }
+            fields.insert(field, entry);
+        }
+    }
+    let ty = schema_type_label(schema);
+    if as_json || compact {
+        let result = json!({"ok": true, "definition": name, "type": ty, "fields": fields});
+        return if compact {
+            result.to_string()
+        } else {
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        };
+    }
+    let mut text = if ty == "object" { String::new() } else { format!("{name}: {ty}\n") };
+    if !fields.is_empty() {
+        let width = fields.keys().map(|k| k.len()).max().unwrap_or(0).max(5);
+        let type_width = fields.values().filter_map(|v| v["type"].as_str())
+            .map(str::len).max().unwrap_or(0).max(4);
+        text.push_str(&format!("{:<width$}  {:<type_width$}  REQUIRED  DEFAULT\n", "FIELD", "TYPE"));
+        for (field, info) in fields {
+            let kind = info["type"].as_str().unwrap_or("any");
+            let req = if info["required"] == true { "yes" } else { "no" };
+            let default = info.get("default").map(ToString::to_string).unwrap_or_default();
+            text.push_str(&format!("{field:<width$}  {kind:<type_width$}  {req:<8}  {default}\n"));
+        }
+    }
+    text.trim_end().to_string()
+}
+
 fn render_schema_output(
     def: Option<&str>,
     compact: bool,
     props_only: bool,
     field: Option<&str>,
+    fields_only: bool,
+    as_json: bool,
 ) -> RuntreeResult<String> {
     let schema = build_runtree_json_schema();
     let val = serde_json::to_value(&schema).unwrap_or_else(|_| json!({}));
@@ -884,7 +972,7 @@ fn render_schema_output(
 
     let effective_def = match def {
         Some(d) => Some(d),
-        None if props_only || field.is_some() => Some("RuntreeConfig"),
+        None if fields_only || props_only || field.is_some() => Some("RuntreeConfig"),
         None => None,
     };
 
@@ -897,7 +985,7 @@ fn render_schema_output(
                 json!({
                     "root": "RuntreeConfig",
                     "definitions": names,
-                    "hint": "Run `runtree docs --schema <Name> --props --compact` for a shallow field list, or `--field <prop> --compact` for a single property."
+                    "hint": "Run `runtree docs --schema <Name> --fields-only` for types and defaults, `--props --compact` for descriptions, or `--field <prop> --compact` for a single property."
                 })
             } else {
                 let (resolved_name, target_schema): (String, serde_json::Value) =
@@ -937,6 +1025,11 @@ fn render_schema_output(
                         .with_hint(hint));
                     };
 
+                if fields_only {
+                    return Ok(render_schema_fields(
+                        &resolved_name, &target_schema, defs_map, as_json, compact,
+                    ));
+                }
                 if let Some(field_name) = field {
                     let (found, available) =
                         find_property_on_schema(&target_schema, defs_map, field_name);
@@ -1335,6 +1428,14 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             run_daemon_server(VERSION.to_string()).await?;
             return Ok(ExitCode::Ok);
         }
+        Some(Commands::Docs { fields_only: true, section, field, def, .. })
+            if section.is_some() || field.is_some() || def.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("list")) =>
+        {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS", "`--fields-only` expects a schema definition, not a section, list or single field.",
+                ExitCode::InvalidArgs,
+            ).with_hint("Run `runtree docs --schema ServiceConfig --fields-only --json`."));
+        }
         Some(Commands::Docs {
             section: Some(sec), ..
         }) => {
@@ -1382,16 +1483,17 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             schema,
             compact,
             props,
+            fields_only,
             field,
             def,
             ..
-        }) if schema || props || field.is_some() || def.is_some() => {
-            let text = render_schema_output(def.as_deref(), compact, props, field.as_deref())?;
+        }) if schema || props || fields_only || field.is_some() || def.is_some() => {
+            let text = render_schema_output(def.as_deref(), compact, props, field.as_deref(), fields_only, g_json)?;
             println!("{text}");
             return Ok(ExitCode::Ok);
         }
         Some(Commands::Schema) => {
-            let text = render_schema_output(None, false, false, None)?;
+            let text = render_schema_output(None, false, false, None, false, false)?;
             println!("{text}");
             return Ok(ExitCode::Ok);
         }

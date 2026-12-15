@@ -2885,6 +2885,31 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert!(props_v["properties"].get("health").is_some());
     assert!(props_v["properties"].get("envCommand").is_some());
 
+    let fields = Command::new(runtree_bin())
+        .args(["docs", "--schema", "service", "--fields-only", "--json", "--compact"])
+        .output().unwrap();
+    assert!(fields.status.success());
+    assert!(fields.stdout.len() < props_raw.len());
+    let raw = String::from_utf8_lossy(&fields.stdout);
+    assert!(!raw.contains("\"description\":") && !raw.contains("$defs"));
+    let summary: Value = serde_json::from_slice(&fields.stdout).unwrap();
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["definition"], "ServiceConfig");
+    let props = &summary["fields"];
+    assert_eq!(props["command"], serde_json::json!({"type": "string", "required": true}));
+    assert_eq!(props["scope"]["default"], "worktree");
+    assert_eq!(props["inheritEnv"]["default"], false);
+    assert_eq!(props["env"]["type"], "map<string>");
+    assert_eq!(props["splits"]["type"], "SplitConfig[]");
+    assert_eq!(props["ready"]["type"], "ReadyCheckConfig");
+    let route = Command::new(runtree_bin())
+        .args(["docs", "--schema", "route", "--fields-only"])
+        .output().unwrap();
+    let table = String::from_utf8_lossy(&route.stdout);
+    assert!(table.contains("boolean | ServiceRouteObject"));
+    assert!(table.contains("REQUIRED") && table.contains("DEFAULT"));
+    assert!(table.lines().any(|line| line.starts_with("paths ") && line.contains("string[]")));
+
     let field_out = Command::new(runtree_bin())
         .args([
             "docs",

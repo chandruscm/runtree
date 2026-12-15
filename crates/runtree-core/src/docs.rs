@@ -4,7 +4,7 @@ const HEADER_SECTION: &str = r#"# runtree — Built-in Reference
 
 > **Quick Schema, Section & Preflight Tips:**
 > - Read a single doc section without truncation: `runtree docs --section list` or `runtree docs --section <name>` (`routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`, `exit-codes`).
-> - Inspect exact JSON Schema definitions with minimal tokens: `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact` (shallow fields without recursive `$defs`), or `runtree docs --schema <Def> --field <name> --compact` (single field; e.g. `ServiceConfig`, `ReadyCheckConfig`, `VerifyCheckConfig`, `TaskConfig`, `WorktreeHooksConfig` — aliases like `WorktreeConfig` and fuzzy suggestions are supported).
+> - Inspect JSON Schema definitions with minimal tokens: `runtree docs --schema list`, `runtree docs --schema <Def> --fields-only` (names, types, required flags and defaults; `--json` for structured output or `--compact` for minified JSON), `runtree docs --schema <Def> --props --compact` (with descriptions), or `runtree docs --schema <Def> --field <name> --compact` (single field; e.g. `ServiceConfig`, `ReadyCheckConfig`, `VerifyCheckConfig`, `TaskConfig`, `WorktreeHooksConfig` — aliases like `WorktreeConfig` and fuzzy suggestions are supported).
 > - Preflight service binaries & preview compact config before starting: `runtree doctor --services --json` · `runtree start --dry-run --compact --json`.
 
 `runtree` is a zero-dependency, single-binary local stack orchestrator for parallel git worktrees and multi-environment development (`local`, `staging`, `production`).
