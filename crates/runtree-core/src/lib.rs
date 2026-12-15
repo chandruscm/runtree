@@ -1404,12 +1404,8 @@ environments:
         // Explicit env keys track root/env/svc overrides (NOT untouched .env vars!)
         assert!(web.explicit_env_keys.contains("APP_URL"));
         assert!(!web.explicit_env_keys.contains("SHARED_FROM_DOTENV"));
-        // env_warnings warns about unoverridden CORS_ORIGIN=http://localhost:3000, NOT APP_URL!
-        assert!(
-            local.env_warnings.iter().any(|w| w.contains("CORS_ORIGIN")),
-            "expected CORS_ORIGIN warning: {:?}",
-            local.env_warnings
-        );
+        assert_eq!(web.env["CORS_ORIGIN"], "http://localhost:3000");
+        assert!(!local.env_warnings.iter().any(|w| w.contains("CORS_ORIGIN")));
         assert!(
             !local.env_warnings.iter().any(|w| w.contains("APP_URL")),
             "overridden APP_URL must not warn: {:?}",

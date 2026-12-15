@@ -2474,7 +2474,7 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
 
     fs::write(
         repo.join(".env"),
-        "UNUSED_DOTENV_A=aaa\nUNUSED_DOTENV_B=bbb\nAPP_URL=http://localhost:3000\nCORS_ORIGIN=http://localhost:3000\n",
+        "UNUSED_DOTENV_A=aaa\nUNUSED_DOTENV_B=bbb\nAPP_URL=http://localhost:3000\nCORS_ORIGIN=http://localhost:3000/?key=private-marker\n",
     )
     .unwrap();
 
@@ -2525,7 +2525,7 @@ environments:
     .unwrap();
 
     // 3. `runtree start --dry-run --compact --json`:
-    //    omits UNUSED_DOTENV_A/B, warns on unoverridden CORS_ORIGIN, and flags infra `wouldReuse`!
+    //    omits inherited env values and flags infra `wouldReuse`!
     let dry_out = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -2550,13 +2550,7 @@ environments:
         dry_v["runtreeEnv"]["RUNTREE_PROJECT"].is_string(),
         "compact dry-run should lift shared RUNTREE_* vars once at top-level: {dry_v}"
     );
-    let env_warns = dry_v["envWarnings"].as_array().unwrap();
-    assert!(
-        env_warns
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("CORS_ORIGIN")),
-        "expected CORS_ORIGIN warning: {dry_v}"
-    );
+    assert!(!dry_v.to_string().contains("private-marker"));
     let web_svc = dry_v["services"]
         .as_array()
         .unwrap()

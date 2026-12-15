@@ -1554,17 +1554,6 @@ pub fn resolve_deployment_with_preview(
     let mut config_warnings: Vec<String> = Vec::new();
     let mut pending_ready_env_from: Vec<(usize, String, Option<String>, bool, bool)> = Vec::new();
     let mut pending_health_env_from: Vec<(usize, String, Option<String>, bool)> = Vec::new();
-    const SELF_URL_WARN_KEYS: &[&str] = &[
-        "APP_URL",
-        "NEXTAUTH_URL",
-        "BETTER_AUTH_URL",
-        "CORS_ORIGIN",
-        "FRONTEND_URL",
-        "PUBLIC_URL",
-        "SITE_URL",
-        "VITE_API_URL",
-        "NEXT_PUBLIC_API_URL",
-    ];
 
     // Lint tasks for `$${` inside `interpolate: false` blocks (leaves literal `$$` in scripts!)
     for (tid, tcfg) in &config.tasks {
@@ -1761,27 +1750,6 @@ pub fn resolve_deployment_with_preview(
                 &mut env_warnings,
                 &override_ctx,
             )?;
-        }
-
-        // Flag hardcoded `localhost:<port>` self-URL / CORS vars inherited from `.env` without override
-        if route_spec.is_some() {
-            for &warn_key in SELF_URL_WARN_KEYS {
-                if svc_explicit_keys.contains(warn_key) {
-                    continue;
-                }
-                if let Some(val) = svc_env.get(warn_key) {
-                    let lower = val.trim().to_ascii_lowercase();
-                    if lower.starts_with("http://localhost:")
-                        || lower.starts_with("https://localhost:")
-                        || lower.starts_with("http://127.0.0.1:")
-                        || lower.starts_with("https://127.0.0.1:")
-                    {
-                        env_warnings.push(format!(
-                            "Service \"{svc_id}\" inherits {warn_key}={val} from .env — consider overriding it with `{{{{ url }}}}` or `{{{{ services.<web>.url }}}}` in runtree.yaml so parallel worktrees do not collide."
-                        ));
-                    }
-                }
-            }
         }
 
         let tctx = base_svc_tctx.with_env(&svc_env);
