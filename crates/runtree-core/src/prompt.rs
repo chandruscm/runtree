@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use crate::framework::check_service_binary_preflight_with_external;
 use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
 use crate::process_probe::SystemProcessSnapshot;
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
-use crate::scaffolder::{detect_starter_config, discover_candidate_dirs};
+use crate::scaffolder::{MANIFEST_FILENAMES, discover_candidate_dirs};
 use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
@@ -18,6 +18,11 @@ use crate::worktrees::find_missing_env_template_pairs;
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSetupHints {
+    pub manifests: BTreeSet<String>,
+    pub scripts: BTreeMap<String, BTreeSet<String>>,
+    pub compose_files: BTreeSet<String>,
+    pub package_managers: BTreeSet<String>,
+    pub is_monorepo: bool,
     candidate_dirs: BTreeSet<String>,
     env_files: BTreeSet<String>,
     lockfiles: BTreeSet<String>,
@@ -28,32 +33,33 @@ pub struct RepoSetupHints {
     has_worktreeinclude: bool,
 }
 
+impl RepoSetupHints {
+    pub fn package_manager(&self) -> &str {
+        match self.package_managers.len() {
+            0 => "unknown",
+            1 => self.package_managers.first().unwrap(),
+            _ => "mixed",
+        }
+    }
+}
+
 fn collect_candidate_dirs(repo_root: &Path) -> Vec<(String, PathBuf)> {
     let mut dirs = vec![(String::new(), repo_root.to_path_buf())];
     for (_, rel_dir, path) in discover_candidate_dirs(repo_root) {
         dirs.push((format!("{rel_dir}/"), path));
     }
-    // Also inspect `packages/*` for env/lockfile/migration hints
-    let packages_dir = repo_root.join("packages");
-    if let Ok(entries) = fs::read_dir(&packages_dir) {
-        let mut subdirs: Vec<_> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
-            .collect();
-        subdirs.sort_by_key(|e| e.file_name());
-        for entry in subdirs {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                dirs.push((format!("packages/{name}/"), entry.path()));
-            }
-        }
-    }
     dirs
 }
 
-/// Path-only setup hints shared by `prompt setup` and `init --dry-run --json`.
+/// Repository evidence shared by `prompt setup` and `init --dry-run --json`.
+/// Report script names only: their bodies and env file contents can contain secrets.
 pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
     let mut hints = RepoSetupHints::default();
+    hints.is_monorepo = ["pnpm-workspace.yaml", "nx.json", "turbo.json"]
+        .iter().any(|name| repo_root.join(name).is_file());
+    if repo_root.join("pnpm-workspace.yaml").is_file() {
+        hints.package_managers.insert("pnpm".into());
+    }
 
     if repo_root.join("Procfile").is_file() || repo_root.join("Procfile.dev").is_file() {
         hints.has_procfile = true;
@@ -102,6 +108,30 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
     ];
 
     for (prefix, dir) in collect_candidate_dirs(repo_root) {
+        for &name in MANIFEST_FILENAMES {
+            if dir.join(name).is_file() {
+                hints.manifests.insert(format!("{prefix}{name}"));
+                match name {
+                    "Cargo.toml" => { hints.package_managers.insert("cargo".into()); }
+                    "go.mod" => { hints.package_managers.insert("go".into()); }
+                    "composer.json" => { hints.package_managers.insert("composer".into()); }
+                    "Gemfile" => { hints.package_managers.insert("bundler".into()); }
+                    "mix.exs" => { hints.package_managers.insert("mix".into()); }
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (name.starts_with("compose.") || name.starts_with("docker-compose."))
+                    && (name.ends_with(".yml") || name.ends_with(".yaml"))
+                    && entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    hints.compose_files.insert(format!("{prefix}{name}"));
+                }
+            }
+        }
         if !prefix.is_empty() {
             hints.candidate_dirs.insert(prefix.trim_end_matches('/').into());
         }
@@ -113,6 +143,20 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         for lf in lockfile_names {
             if dir.join(lf).is_file() {
                 hints.lockfiles.insert(format!("{prefix}{lf}"));
+                let manager = match lf {
+                    "uv.lock" => "uv",
+                    "pnpm-lock.yaml" => "pnpm",
+                    "bun.lock" | "bun.lockb" => "bun",
+                    "yarn.lock" => "yarn",
+                    "package-lock.json" => "npm",
+                    "Cargo.lock" => "cargo",
+                    "poetry.lock" => "poetry",
+                    "go.sum" => "go",
+                    "Gemfile.lock" => "bundler",
+                    "composer.lock" => "composer",
+                    _ => continue,
+                };
+                hints.package_managers.insert(manager.into());
             }
         }
         // Check a few known locations without walking large dependency trees or
@@ -145,6 +189,17 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         }
 
         if let Ok(pkg_raw) = fs::read_to_string(dir.join("package.json")) {
+            if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
+                hints.is_monorepo |= pkg.get("workspaces").is_some();
+                if let Some(manager) = pkg["packageManager"].as_str().and_then(|v| v.split('@').next())
+                    .filter(|v| matches!(*v, "npm" | "pnpm" | "bun" | "yarn")) {
+                    hints.package_managers.insert(manager.into());
+                }
+                if let Some(scripts) = pkg["scripts"].as_object() {
+                    hints.scripts.insert(format!("{prefix}package.json"), scripts.iter()
+                        .filter(|(_, v)| v.is_string()).map(|(name, _)| name.clone()).collect());
+                }
+            }
             let lower = pkg_raw.to_ascii_lowercase();
             for (needle, label) in [
                 ("\"prisma\"", "prisma"),
@@ -174,12 +229,15 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
         }
 
         if let Ok(cargo_raw) = fs::read_to_string(dir.join("Cargo.toml")) {
+            hints.is_monorepo |= cargo_raw.lines().any(|line| line.split('#').next().unwrap_or("").trim() == "[workspace]");
             if cargo_raw.contains("sqlx") {
                 hints.migration_tools.insert("sqlx".into());
             }
         }
     }
 
+    hints.is_monorepo |= hints.manifests.iter()
+        .filter_map(|p| p.rsplit_once('/').map(|(dir, _)| dir)).collect::<BTreeSet<_>>().len() > 1;
     hints
 }
 
@@ -187,7 +245,6 @@ pub fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
 /// and verify `runtree.yaml` for the current repository.
 pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
     let existing_cfg = find_config_file(repo_root);
-    let (_, summary) = detect_starter_config(repo_root, repo_name);
     let hints = scan_repo_hints(repo_root);
 
     let cfg_status = match existing_cfg {
@@ -198,7 +255,10 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
         None => "No `runtree.yaml` exists yet (create one at the repository root).".to_string(),
     };
 
-    let mut extra_snapshot = String::new();
+    let mut extra_snapshot = format!(
+        "\n- Manifests: {:?}\n- Declared script names by manifest: {:?}\n- Compose files: {:?}",
+        hints.manifests, hints.scripts, hints.compose_files
+    );
     if !hints.env_files.is_empty() {
         let joined: Vec<&str> = hints.env_files.iter().map(String::as_str).collect();
         extra_snapshot.push_str(&format!("\n- Detected env files: `{}`", joined.join(", ")));
@@ -211,7 +271,7 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
         ));
     }
     if !hints.clone_candidates.is_empty() {
-        let paths = hints.clone_candidates.into_iter().collect::<Vec<_>>();
+        let paths = hints.clone_candidates.iter().map(String::as_str).collect::<Vec<_>>();
         extra_snapshot.push_str(&format!(
             "\n- Existing `worktree.clone` candidates: `{}`. Verify they are gitignored, relocatable and useful in a fresh worktree.",
             paths.join("`, `")
@@ -268,7 +328,7 @@ Never silently modify application code to make verification pass.
 ### Current Repo Snapshot
 - {cfg_status}
 - Package manager: `{pm}` · Monorepo: `{mono}` · Docker Compose: `{compose}`
-- Candidate services: `{services}`{extra_snapshot}
+- Confirm runnable services from repository evidence:{extra_snapshot}
 
 ### Phase 1 — Learn Schema & Inspect This Repository
 1. Query `runtree`'s offline docs on demand instead of guessing schema keys:
@@ -319,10 +379,9 @@ Run `git status --short` and verify that **only `runtree.yaml`** was added or mo
 - [ ] Re-running `runtree start --compact --json` is idempotent, and `worktree:` hydration is configured for parallel worktrees where needed.
 - [ ] Any hardcoded source-code limitations that cannot be expressed in `runtree.yaml` are clearly reported (file:line + impact) without modifying source files.
 "#,
-        pm = summary.package_manager,
-        mono = summary.is_monorepo,
-        compose = summary.has_docker_compose,
-        services = summary.services.join(", ")
+        pm = hints.package_manager(),
+        mono = hints.is_monorepo,
+        compose = !hints.compose_files.is_empty(),
     )
 }
 

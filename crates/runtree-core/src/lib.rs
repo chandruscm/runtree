@@ -363,6 +363,25 @@ environments:
     }
 
     #[test]
+    fn setup_discovery_reports_evidence_without_inventing_a_runtime() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        assert_eq!(prompt::scan_repo_hints(dir).package_manager(), "unknown");
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []").unwrap();
+        let rust = prompt::scan_repo_hints(dir);
+        assert!(rust.is_monorepo);
+        assert_eq!(rust.package_manager(), "cargo");
+        fs::write(dir.join("compose.dev.yaml"), "services: {}").unwrap();
+        fs::write(dir.join("package.json"), r#"{"packageManager":"bun@1","scripts":{"worker":"secret-body"}}"#).unwrap();
+        let hints = prompt::scan_repo_hints(dir);
+        assert_eq!(hints.package_manager(), "mixed");
+        assert!(hints.scripts["package.json"].contains("worker"));
+        let setup = prompt::build_setup_prompt(dir, "sample");
+        assert!(setup.contains("compose.dev.yaml") && setup.contains("worker"));
+        assert!(!setup.contains("secret-body"));
+    }
+
+    #[test]
     fn scaffolds_monorepo_with_docker_compose() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();

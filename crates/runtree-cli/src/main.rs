@@ -3953,6 +3953,7 @@ async fn handle_init_cmd(
     }
 
     let (mut starter_cfg, summary) = detect_starter_config(&wt_path, &ctx.repo_name);
+    let discovery = scan_repo_hints(&wt_path);
 
     if interactive && format_flag.is_none() && !agents_only && !dry_run {
         if existing_any_cfg.is_some() {
@@ -4107,7 +4108,7 @@ async fn handle_init_cmd(
                 }
             }
         } else {
-            let prompt_hint = if summary.is_monorepo {
+            let prompt_hint = if discovery.is_monorepo {
                 "Recommended (monorepo detected) — paste into Antigravity, Claude Code, Codex, or Cursor"
             } else {
                 "Recommended — paste into Antigravity, Claude Code, Codex, or Cursor"
@@ -4295,11 +4296,11 @@ async fn handle_init_cmd(
                     "environments": environments,
                     "detected": {
                         "project": summary.project,
-                        "packageManager": summary.package_manager,
-                        "isMonorepo": summary.is_monorepo,
-                        "hasDockerCompose": summary.has_docker_compose,
+                        "packageManager": discovery.package_manager(),
+                        "isMonorepo": discovery.is_monorepo,
+                        "hasDockerCompose": !discovery.compose_files.is_empty(),
                     },
-                    "discovery": scan_repo_hints(&wt_path),
+                    "discovery": discovery,
                 }),
                 &[next_cmd, "runtree prompt setup --copy".into()],
             );
@@ -4371,9 +4372,9 @@ async fn handle_init_cmd(
                 "includeAgents": include_agents,
                 "detected": {
                     "project": summary.project,
-                    "packageManager": summary.package_manager,
-                    "isMonorepo": summary.is_monorepo,
-                    "hasDockerCompose": summary.has_docker_compose,
+                    "packageManager": discovery.package_manager(),
+                    "isMonorepo": discovery.is_monorepo,
+                    "hasDockerCompose": !discovery.compose_files.is_empty(),
                 }
             }),
             &next_actions,

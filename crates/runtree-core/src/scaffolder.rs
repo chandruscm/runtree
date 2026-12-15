@@ -121,7 +121,7 @@ fn detect_compose_infra(root: &Path) -> (bool, bool, bool) {
     (false, false, false)
 }
 
-const MANIFEST_FILENAMES: &[&str] = &[
+pub(crate) const MANIFEST_FILENAMES: &[&str] = &[
     "package.json",
     "pyproject.toml",
     "requirements.txt",
@@ -136,6 +136,7 @@ const IGNORED_TOP_LEVEL_DIRS: &[&str] = &[
     "apps",
     "services",
     "packages",
+    "crates",
     "node_modules",
     "target",
     "dist",
@@ -165,17 +166,20 @@ pub fn discover_candidate_dirs(repo_root: &Path) -> Vec<(String, String, PathBuf
     let mut candidate_dirs: Vec<(String, String, PathBuf)> = Vec::new();
     let mut seen_rel: BTreeSet<String> = BTreeSet::new();
 
-    for container in ["apps", "services"] {
+    for container in ["apps", "services", "packages", "crates"] {
         let dir = repo_root.join(container);
+        if dir.is_symlink() {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             let mut subdirs: Vec<_> = entries
                 .filter_map(Result::ok)
-                .filter(|e| e.path().is_dir())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 .collect();
             subdirs.sort_by_key(|e| e.file_name());
             for entry in subdirs {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
+                if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "vendor") {
                     continue;
                 }
                 let rel_dir = format!("{container}/{name}");
@@ -189,7 +193,7 @@ pub fn discover_candidate_dirs(repo_root: &Path) -> Vec<(String, String, PathBuf
     if let Ok(entries) = fs::read_dir(repo_root) {
         let mut top_subdirs: Vec<_> = entries
             .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .collect();
         top_subdirs.sort_by_key(|e| e.file_name());
         for entry in top_subdirs {
