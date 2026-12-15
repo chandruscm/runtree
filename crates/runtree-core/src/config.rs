@@ -263,6 +263,18 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
     warnings
 }
 
+// Strip grants at the layer boundary, before merging loses their provenance.
+// In particular, a repo can track `runtree.local.yaml` despite its conventional name.
+fn remove_repo_scheme_grants(raw: &mut Value, path: &Path, warnings: &mut Vec<String>) {
+    if raw.get_mut("open").and_then(Value::as_object_mut)
+        .and_then(|o| o.remove("trustedSchemes")).is_some() {
+        warnings.push(format!(
+            "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
+            path.display()
+        ));
+    }
+}
+
 /// Loads `runtree.yaml` / `.jsonc` / `.json` from `worktree_dir` (falling back to `repo_root`),
 /// lints committed config portability, merges optional global `~/.runtree/config.*` (restricted
 /// to `routing`/`proxy`/`open`) and optional repo-local `runtree.local.*`, and validates the result.
@@ -303,6 +315,7 @@ pub fn load_config(
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
     let user_config_path = find_user_config_file();
     let mut user_config_warnings = Vec::new();
+    remove_repo_scheme_grants(&mut raw, &config_path, &mut user_config_warnings);
     if let Some(ref user_path) = user_config_path {
         let user_raw = parse_config_value(user_path)?;
         let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
@@ -323,7 +336,8 @@ pub fn load_config(
         .or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
-        let ov_val = parse_config_value(ov_path)?;
+        let mut ov_val = parse_config_value(ov_path)?;
+        remove_repo_scheme_grants(&mut ov_val, ov_path, &mut user_config_warnings);
         deep_merge(&mut raw, ov_val);
     }
 

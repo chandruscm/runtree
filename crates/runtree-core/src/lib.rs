@@ -363,6 +363,39 @@ environments:
     }
 
     #[test]
+    fn only_personal_layers_authorize_custom_link_schemes() {
+        let repo = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        fs::write(repo.path().join("runtree.yaml"), r#"
+version: 1
+project: links
+open: { trustedSchemes: [committed] }
+services: { worker: { command: sleep } }
+environments: { local: { services: [worker] } }
+"#).unwrap();
+        fs::write(repo.path().join("runtree.local.yaml"), "open: { trustedSchemes: [local] }").unwrap();
+        paths::with_test_home(home.path(), || {
+            let load = || config::load_config(repo.path(), repo.path(), None);
+            let check = |url: &str| {
+                let loaded = load().unwrap();
+                opener::open_link_with_preferences(url, Some("none"), loaded.config.open.as_ref())
+            };
+            assert!(check("committed://target").is_err());
+            assert!(check("local://target").is_err());
+            fs::write(home.path().join("config.yaml"), "open: { trustedSchemes: [my-editor] }").unwrap();
+            assert_eq!(check("My-Editor://target").unwrap(), opener::OpenOutcome::PrintOnly);
+            assert!(check("my-editor://bad target").is_err());
+            let project = paths::project_user_config_path_hint(repo.path()).unwrap();
+            fs::create_dir_all(project.parent().unwrap()).unwrap();
+            fs::write(&project, "open: { trustedSchemes: [my+tool] }").unwrap();
+            assert!(check("my+tool://target").is_ok());
+            assert!(check("my-editor://target").is_err());
+            fs::write(project, "open: { trustedSchemes: [File] }").unwrap();
+            assert_eq!(load().unwrap_err().code, "CONFIG_INVALID");
+        });
+    }
+
+    #[test]
     fn setup_discovery_reports_evidence_without_inventing_a_runtime() {
         let root = TempDir::new().unwrap();
         let dir = root.path();
@@ -2418,6 +2451,7 @@ environments:
 
         // OpenPreferencesConfig precedence: schemes > apps > repo app, and "none" -> PrintOnly
         let prefs = runtree_protocol::OpenPreferencesConfig {
+            trusted_schemes: vec![],
             schemes: std::collections::BTreeMap::from([("redis".into(), "none".into())]),
             apps: std::collections::BTreeMap::from([("TablePlus".into(), "DBeaver".into())]),
         };

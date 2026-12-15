@@ -317,6 +317,13 @@
           },
           "description": "Override the native application launched for a URI scheme. Set `\"none\"` to print/copy the URL instead of launching an external app.",
           "type": "object"
+        },
+        "trustedSchemes": {
+          "description": "Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"

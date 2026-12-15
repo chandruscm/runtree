@@ -35,7 +35,7 @@ struct RefreshCoordinator {
 
 use runtree_core::config::LoadedConfig;
 use runtree_core::detector::{StatusSnapshotFilter, WorkspaceSnapshot, build_workspace_snapshot};
-use runtree_core::opener::open_link_target;
+use runtree_core::opener::open_link_with_preferences;
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
 };
@@ -1685,7 +1685,8 @@ fn handle_modal_key(
                                 link.id
                             );
                         } else {
-                            match open_link_target(&link.url, link.app.as_deref()) {
+                            let prefs = loaded.and_then(|l| l.config.open.as_ref());
+                            match open_link_with_preferences(&link.url, link.app.as_deref(), prefs) {
                                 Ok(runtree_core::opener::OpenOutcome::Launched) => {
                                     *status_message = format!("Opened {} ({})", link.id, link.url);
                                 }

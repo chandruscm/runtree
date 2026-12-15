@@ -77,9 +77,12 @@ pub fn resolve_preferred_app(
 }
 
 pub fn validate_link_url(url: &str) -> RuntreeResult<()> {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed
+    validate_with_preferences(url, None)
+}
+
+fn validate_with_preferences(url: &str, prefs: Option<&OpenPreferencesConfig>) -> RuntreeResult<()> {
+    if url.is_empty()
+        || url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
@@ -89,23 +92,22 @@ pub fn validate_link_url(url: &str) -> RuntreeResult<()> {
             ExitCode::InvalidArgs,
         ));
     }
-    let Some((scheme, rest)) = trimmed.split_once(':') else {
+    let Some((scheme, rest)) = url.split_once(':') else {
         return Err(RuntreeError::new(
             "UNSAFE_LINK_URI",
-            format!("Link URL \"{trimmed}\" must include an explicit URI scheme"),
+            "Link URL must include an explicit URI scheme",
             ExitCode::InvalidArgs,
         ));
     };
     let lower = scheme.to_ascii_lowercase();
-    if !ALLOWED_SCHEMES.contains(&lower.as_str()) || rest.trim().is_empty() {
+    let trusted = runtree_protocol::is_trustable_uri_scheme(scheme)
+        && prefs.is_some_and(|p| p.trusted_schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)));
+    if rest.is_empty() || !(ALLOWED_SCHEMES.contains(&lower.as_str()) || trusted) {
         return Err(RuntreeError::new(
             "UNSAFE_LINK_URI",
-            format!(
-                "Disallowed URI scheme \"{lower}\" in \"{trimmed}\". Allowed schemes: {}",
-                ALLOWED_SCHEMES.join(", ")
-            ),
+            "Link URI is empty or uses an untrusted scheme",
             ExitCode::InvalidArgs,
-        ));
+        ).with_hint("Check the link and, for a trusted native app, set open.trustedSchemes in ~/.runtree/config.yaml."));
     }
     Ok(())
 }
@@ -169,7 +171,15 @@ pub fn format_clickable_url(url: &str) -> String {
 ///   handler (e.g. `postgresql://` / `redis://`), falls back gracefully to default browser (HTTP/S)
 ///   or `OpenOutcome::AppFallback` instead of hard-failing with `OPEN_FAILED`.
 pub fn open_link_target(url: &str, app: Option<&str>) -> RuntreeResult<OpenOutcome> {
-    validate_link_url(url)?;
+    open_link_with_preferences(url, app, None)
+}
+
+pub fn open_link_with_preferences(
+    url: &str,
+    app: Option<&str>,
+    prefs: Option<&OpenPreferencesConfig>,
+) -> RuntreeResult<OpenOutcome> {
+    validate_with_preferences(url, prefs)?;
 
     if let Some(a) = app {
         if a.trim().eq_ignore_ascii_case("none") {

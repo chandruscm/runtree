@@ -25,7 +25,7 @@ use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_sec
 use runtree_core::framework::{
     ServicePreflightResult, check_service_binary_preflight_with_external, preview_dry_run_command,
 };
-use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
+use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_with_preferences};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{
@@ -2998,7 +2998,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 .with_detail("link", json!(link))
                 .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug)));
             }
-            let outcome = open_link_target(&link.url, link.app.as_deref())?;
+            let outcome = open_link_with_preferences(&link.url, link.app.as_deref(), loaded.config.open.as_ref())?;
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
                 OpenOutcome::HeadlessFallback => (true, None, false, false),

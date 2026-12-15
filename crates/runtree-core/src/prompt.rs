@@ -307,6 +307,7 @@ Choose only the `runtree.yaml` primitives that fit **this** repository:
   - Precedence (lowest → highest): `.env` files (`envFiles:`, use `{{ path: "...", required: true }}` to fail fast) → root `env:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`. Use `envExclude:` to keep backend secrets out of frontend services.
   - For JSON-encoded env vars (e.g. regional URL maps), use `envJson:` (define full JSON) or `envJsonPatch:` (RFC 7396 merge patch preserving existing keys from `envFiles`).
   - Never hardcode real secrets or personal host paths (`/Users/...`, `/home/...`, `proxy:`, `open:`) in committed `runtree.yaml`.
+  - For a custom native link, explain the optional `open.trustedSchemes` personal preference. Only out-of-tree personal config can authorize it.
 - **Shared/External Infra, Prerequisites, Tasks, Readiness & Verify:**
   - Use `scope: shared` only for instances that can be shared across worktrees. Declare `detect` for external reuse; confirm the actual listener and any `process` filter. Use `ready` to test the intended endpoint. External processes stay externally owned.
   - Declare repo-specific machine requirements under `prerequisites:` (`file`, `host`, `command`, `skipIfReused`, `hint`) so `runtree doctor --services` gives actionable onboarding errors.

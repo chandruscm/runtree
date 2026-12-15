@@ -979,12 +979,22 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenPreferencesConfig {
+    /// Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_schemes: Vec<String>,
     /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub schemes: BTreeMap<String, String>,
     /// Remap a native application name referenced by a repo's `links.<id>.app`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, String>,
+}
+
+pub fn is_trustable_uri_scheme(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        && !matches!(name.to_ascii_lowercase().as_str(),
+            "file" | "javascript" | "vbscript" | "data" | "blob" | "about" | "shell")
 }
 
 /// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
@@ -1290,6 +1300,11 @@ pub struct RuntreeConfig {
 impl RuntreeConfig {
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
+        if self.open.as_ref().is_some_and(|p| p.trusted_schemes.iter().any(|s| !is_trustable_uri_scheme(s))) {
+            return Err(RuntreeError::new("CONFIG_INVALID",
+                "open.trustedSchemes contains an invalid or prohibited URI scheme", ExitCode::InvalidArgs)
+                .with_hint("Use bare native scheme names such as `my-editor` in your personal preferences."));
+        }
         if self.version != 1 {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
