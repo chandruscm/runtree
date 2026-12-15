@@ -40,6 +40,26 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    pub fn process_probe(&self) -> &SystemProcessSnapshot {
+        &self.sys_snap
+    }
+
+    /// Use the same ownership and detection rules as start. Never include a
+    /// process command line in diagnostics: argv can contain credentials.
+    pub fn external_services(&self, resolved: &ResolvedDeployment) -> BTreeMap<String, String> {
+        self.evaluate(resolved).services.into_iter()
+            .filter(|s| s.origin == ServiceOrigin::External)
+            .map(|s| {
+                let description = match (s.pid, s.port) {
+                    (Some(pid), Some(port)) => format!("external PID {pid} on :{port}"),
+                    (_, Some(port)) => format!("external listener on :{port}"),
+                    (Some(pid), _) => format!("external PID {pid}"),
+                    _ => "external process".into(),
+                };
+                (s.id, description)
+            }).collect()
+    }
+
     pub fn capture(
         config: &RuntreeConfig,
         repo_root: &str,

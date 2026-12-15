@@ -20,7 +20,6 @@ use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{
     RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot,
-    detect_external_service,
 };
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
 use runtree_core::framework::{
@@ -30,7 +29,7 @@ use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_target};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{
-    build_debug_prompt, build_onboard_prompt, build_operate_prompt, build_setup_prompt, scan_repo_hints,
+    build_debug_prompt, build_onboard_prompt_with_runtime, build_operate_prompt, build_setup_prompt, scan_repo_hints,
 };
 use runtree_core::resolver::{
     EnvFilePreview, ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
@@ -66,7 +65,7 @@ use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
     DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode,
-    RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceRouteConfig,
+    RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin,
     ServiceScope, ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
     parse_age_duration_secs, parse_duration_ms, redact_env_map, scrub_text,
 };
@@ -3878,6 +3877,22 @@ async fn find_target_pane_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn build_onboard_prompt(
+    root: &Path,
+    path: &Path,
+    wt: &WorktreeInfo,
+    cfg: &RuntreeConfig,
+    cfg_path: &Path,
+) -> String {
+    let runtime = match DaemonClient::try_connect_probe().await {
+        Ok(DaemonConnectProbe::Connected(mut c)) => c.list_panes().await.ok()
+            .map(|panes| RuntimeSnapshot::capture(cfg, &root.to_string_lossy(), &panes, &[])),
+        Ok(DaemonConnectProbe::NotRunning) => Some(RuntimeSnapshot::capture(cfg, &root.to_string_lossy(), &[], &[])),
+        _ => None,
+    };
+    build_onboard_prompt_with_runtime(root, path, wt, cfg, cfg_path, runtime.as_ref())
+}
+
 async fn handle_init_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
@@ -3914,7 +3929,7 @@ async fn handle_init_cmd(
                         &ctx.current_worktree,
                         &loaded.config,
                         &loaded.config_path,
-                    ),
+                    ).await,
                 )
             } else {
                 ("setup", build_setup_prompt(&wt_path, &ctx.repo_name))
@@ -4027,7 +4042,7 @@ async fn handle_init_cmd(
                             &ctx.current_worktree,
                             &loaded.config,
                             &loaded.config_path,
-                        );
+                        ).await;
                         match copy_to_clipboard(&prompt) {
                             Ok(tool) => println!(
                                 "✓ Copied machine-onboarding prompt to clipboard via {tool} ({} chars).\nPaste it into Antigravity, Claude Code, Codex, or Cursor to onboard this machine.",
@@ -4466,7 +4481,7 @@ async fn handle_prompt_cmd(
                 wt,
                 &loaded.config,
                 &loaded.config_path,
-            )
+            ).await
         }
         "operate" | "instructions" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
@@ -4737,16 +4752,21 @@ async fn handle_doctor_cmd(
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-    let (daemon_info, daemon_permission_denied) = match DaemonClient::try_connect_probe().await? {
-        DaemonConnectProbe::Connected(mut c) => (c.ping().await.ok(), None),
-        DaemonConnectProbe::NotRunning => (None, None),
-        DaemonConnectProbe::PermissionDenied(msg) => (None, Some(msg)),
+    let (daemon_info, daemon_permission_denied, panes, routes) = match DaemonClient::try_connect_probe().await? {
+        DaemonConnectProbe::Connected(mut c) => (c.ping().await.ok(), None, c.list_panes().await.ok(), c.list_routes().await.unwrap_or_default()),
+        DaemonConnectProbe::NotRunning => (None, None, Some(vec![]), vec![]),
+        DaemonConnectProbe::PermissionDenied(msg) => (None, Some(msg), None, vec![]),
     };
 
     let cfg_check = load_config(&wt_path, &repo_root, explicit_cfg);
     let mut env_error_details = BTreeMap::new();
     let default_routing_cfg = runtree_protocol::RoutingGlobalConfig::default();
-    let proc_probe_snap = SystemProcessSnapshot::capture();
+    let runtime = cfg_check.as_ref().ok().map(|loaded| RuntimeSnapshot::capture(
+        &loaded.config, &ctx.repo_root, panes.as_deref().unwrap_or_default(), &routes,
+    ));
+    let empty_probe = SystemProcessSnapshot::default();
+    let proc_probe_snap = runtime.as_ref().map(RuntimeSnapshot::process_probe).unwrap_or(&empty_probe);
+    let mut tls_status = None;
     let (
         config_ok,
         config_path_str,
@@ -4770,7 +4790,7 @@ async fn handle_doctor_cmd(
         proxy_port_check,
         proxy_port_conflict,
         proxy_permission_denied,
-        mut service_checks,
+        service_checks,
         prereq_checks,
         service_check_env,
         wildcard_dns_ok,
@@ -4789,12 +4809,16 @@ async fn handle_doctor_cmd(
             let mut target_resolved: Option<ResolvedDeployment> = None;
 
             for env_key in loaded.config.environments.keys() {
+                let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
+                    &loaded.config, &ctx.repo_root, &target_wt.slug, env_key,
+                    panes.as_deref().unwrap_or_default(), &routes,
+                );
                 match resolve_deployment(
                     &loaded.config,
                     target_wt,
                     env_key,
                     &ctx.repo_root,
-                    &ResolveOptions::default(),
+                    &ResolveOptions { allocated_ports, allocated_named_ports, ..Default::default() },
                 ) {
                     Ok(dep) => {
                         let mut missing_set: std::collections::BTreeSet<String> =
@@ -4857,11 +4881,11 @@ async fn handle_doctor_cmd(
                 .map(|r| r.missing_env_templates.clone())
                 .unwrap_or_else(|| find_missing_env_template_pairs(&loaded.config, Path::new(&target_wt.path)));
 
-            let mut external_reused_services: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
+            let reused = runtime.as_ref().zip(target_resolved.as_ref())
+                .filter(|_| check_services && panes.is_some())
+                .map(|(snap, dep)| snap.external_services(dep)).unwrap_or_default();
             let svc_preflights: Option<Vec<ServicePreflightResult>> = if check_services {
                 let caller_path = std::env::var("PATH").ok();
-                let empty_managed = std::collections::BTreeSet::new();
                 Some(
                     target_resolved
                         .as_ref()
@@ -4869,26 +4893,13 @@ async fn handle_doctor_cmd(
                             dep.services
                                 .iter()
                                 .map(|svc| {
-                                    let ext_desc = if svc.scope == ServiceScope::Shared {
-                                        detect_external_service(svc, &proc_probe_snap, &empty_managed)
-                                            .map(|(_, port, cmd)| {
-                                                external_reused_services.insert(svc.id.clone());
-                                                match (port, cmd) {
-                                                    (Some(p), Some(c)) => format!("external {c} on :{p}"),
-                                                    (Some(p), None) => format!("external listener on :{p}"),
-                                                    _ => "external process".to_string(),
-                                                }
-                                            })
-                                    } else {
-                                        None
-                                    };
                                     check_service_binary_preflight_with_external(
                                         &svc.id,
                                         &svc.command,
                                         Path::new(&svc.cwd),
                                         &svc.env,
                                         caller_path.as_deref(),
-                                        ext_desc.as_deref(),
+                                        reused.get(&svc.id).map(String::as_str),
                                     )
                                 })
                                 .collect()
@@ -4906,7 +4917,7 @@ async fn handle_doctor_cmd(
                         Path::new(&target_wt.path),
                         &repo_root,
                         &target_env,
-                        &external_reused_services,
+                        &reused.keys().cloned().collect(),
                     )
                     .await,
                 )
@@ -4917,29 +4928,26 @@ async fn handle_doctor_cmd(
             let skill_base = loaded.config_path.parent().unwrap_or(&wt_path);
             let skill_st = check_skill_sync(skill_base, &loaded.config);
             let rt_env = detect_runtime_environment(&loaded.config.routing);
-            let port = loaded.config.routing.effective_port();
-            let bind_ip = rt_env.effective_bind.clone();
-            let proxy_already_ours = daemon_info
+            let target = target_resolved.as_ref();
+            let port = target.map(|d| d.routing_port).unwrap_or_else(|| loaded.config.routing.effective_port());
+            let bind_ip = target.map(|d| d.routing_bind.clone()).unwrap_or_else(|| rt_env.effective_bind.clone());
+            let uses_proxy_mode = target.is_some_and(|dep| dep.routing_enabled &&
+                dep.services.iter().any(|svc| svc.route.as_ref().is_some_and(|r| r.mode == RouteMode::Proxy)));
+            if uses_proxy_mode && target.is_some_and(|d| d.routing_https && d.routing_cert.is_none()) {
+                tls_status = get_tls_status().ok();
+            }
+            let proxy_already_ours = uses_proxy_mode && daemon_info
                 .as_ref()
                 .map(|d| d.proxy_listening && d.proxy_port == Some(port))
                 .unwrap_or(false);
 
-            let uses_proxy_mode = loaded.config.routing.enabled
-                && loaded.config.services.values().any(|s| match s.route.as_ref() {
-                    Some(ServiceRouteConfig::Enabled(true)) => {
-                        loaded.config.routing.mode == RouteMode::Proxy
-                    }
-                    Some(ServiceRouteConfig::Detailed(obj)) => {
-                        obj.mode.unwrap_or(loaded.config.routing.mode) == RouteMode::Proxy
-                    }
-                    _ => false,
-                });
-
             let (port_status, port_available, port_conflict, perm_denied, bind_err) =
                 if !loaded.config.routing.enabled {
                     ("disabled", true, false, false, None)
-                } else if !uses_proxy_mode && loaded.config.routing.mode == RouteMode::Direct {
+                } else if !uses_proxy_mode && target.is_some_and(|d| d.services.iter().any(|s| s.route.is_some())) {
                     ("direct_mode", true, false, false, None)
+                } else if !uses_proxy_mode {
+                    ("not_applicable", true, false, false, None)
                 } else if proxy_already_ours {
                     ("owned_by_runtree", true, false, false, None)
                 } else {
@@ -5017,7 +5025,7 @@ async fn handle_doctor_cmd(
             // Non-failing browser cookie scope advisory for direct mode or opt-in proxy shareCookies
             let mut direct_hosts: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
-            let mut has_direct_route = loaded.config.routing.mode == RouteMode::Direct;
+            let mut has_direct_route = false;
             if let Some(ref dep) = target_resolved {
                 for s in &dep.services {
                     if let Some(ref r) = s.route {
@@ -5042,7 +5050,7 @@ async fn handle_doctor_cmd(
                 Some(format!(
                     "Direct mode shares host `{hosts}` across per-worktree ports: browser cookies carry across worktrees automatically (sign in once), while localStorage stays isolated per port. Use separate browser profiles for multi-account or isolated-DB session testing."
                 ))
-            } else if loaded.config.routing.enabled && loaded.config.routing.share_cookies {
+            } else if uses_proxy_mode && loaded.config.routing.share_cookies {
                 let shared_dom = format!(
                     "{}.{}",
                     runtree_core::worktrees::slugify(&loaded.config.project),
@@ -5107,7 +5115,8 @@ async fn handle_doctor_cmd(
                 Some(skill_st),
                 rt_env,
                 json!({
-                    "enabled": loaded.config.routing.enabled,
+                    "enabled": uses_proxy_mode,
+                    "checked": uses_proxy_mode,
                     "mode": loaded.config.routing.mode,
                     "https": loaded.config.routing.https,
                     "bind": bind_ip,
@@ -5164,54 +5173,10 @@ async fn handle_doctor_cmd(
         ),
     };
 
-    let tls_status = get_tls_status().ok();
     let known_sandbox = daemon_permission_denied.is_some()
         || proxy_permission_denied
         || proc_probe_snap.probe_restricted
         || ctx.git_sandbox_restricted;
-    // When daemon/proxy/process probes already confirm we're in a restricted sandbox, an existing
-    // runtime binary failing `--version` (e.g. unreadable corepack/nvm cache) is treated as
-    // sandbox-unverified rather than a false-negative broken toolchain.
-    if known_sandbox {
-        if let Some(ref mut svc_list) = service_checks {
-            for s in svc_list.iter_mut() {
-                if !s.ok && !s.sandbox_restricted && s.resolved_path.is_some() {
-                    s.sandbox_restricted = true;
-                    s.status = "sandbox_restricted".to_string();
-                    let base_err = s.error.take().unwrap_or_default();
-                    let stripped_hint = base_err
-                        .split(" (if running inside a sandbox")
-                        .next()
-                        .unwrap_or(&base_err)
-                        .trim();
-                    let cleaned = if let Some(rest) = stripped_hint.strip_prefix("Broken ") {
-                        if let Some((_, detail)) = rest.split_once(": ") {
-                            format!(
-                                "Unverified `{}` runtime under sandbox restrictions: {detail} — re-run unsandboxed to verify",
-                                s.binary
-                            )
-                        } else {
-                            format!(
-                                "Unverified `{}` runtime under sandbox restrictions — re-run unsandboxed to verify",
-                                s.binary
-                            )
-                        }
-                    } else if stripped_hint.is_empty() {
-                        format!(
-                            "Unverified `{}` runtime under sandbox restrictions — re-run unsandboxed to verify",
-                            s.binary
-                        )
-                    } else {
-                        format!(
-                            "Unverified `{}` runtime under sandbox restrictions ({stripped_hint}) — re-run unsandboxed to verify",
-                            s.binary
-                        )
-                    };
-                    s.error = Some(cleaned);
-                }
-            }
-        }
-    }
     let any_service_sandbox_restricted = service_checks
         .as_ref()
         .map(|list| list.iter().any(|s| s.sandbox_restricted))

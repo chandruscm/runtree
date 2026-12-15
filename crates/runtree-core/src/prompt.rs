@@ -1,14 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use runtree_protocol::{RouteMode, RuntreeConfig, ServiceScope, WorktreeInfo};
 
 use crate::config::find_config_file;
-use crate::detector::detect_external_service;
+use crate::detector::RuntimeSnapshot;
 use crate::framework::check_service_binary_preflight_with_external;
 use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
-use crate::process_probe::SystemProcessSnapshot;
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::scaffolder::{MANIFEST_FILENAMES, discover_candidate_dirs};
 use crate::skill::{clone_guidance, render_operating_instructions};
@@ -414,6 +413,17 @@ pub fn build_onboard_prompt(
     config: &RuntreeConfig,
     config_path: &Path,
 ) -> String {
+    build_onboard_prompt_with_runtime(repo_root, wt_path, worktree, config, config_path, None)
+}
+
+pub fn build_onboard_prompt_with_runtime(
+    repo_root: &Path,
+    wt_path: &Path,
+    worktree: &WorktreeInfo,
+    config: &RuntreeConfig,
+    config_path: &Path,
+    runtime: Option<&RuntimeSnapshot>,
+) -> String {
     let default_env = get_default_env_name(config);
     let platform = describe_host_platform();
 
@@ -460,6 +470,7 @@ pub fn build_onboard_prompt(
 
     // Fast read-only preflight snapshot for the default environment
     let mut preflight_lines = Vec::new();
+    let mut uses_proxy = false;
     if let Ok(resolved) = resolve_deployment(
         config,
         worktree,
@@ -470,31 +481,19 @@ pub fn build_onboard_prompt(
             ..Default::default()
         },
     ) {
-        let snap = SystemProcessSnapshot::capture();
-        let empty_managed = std::collections::BTreeSet::new();
+        uses_proxy = resolved.routing_enabled && resolved.services.iter()
+            .any(|s| s.route.as_ref().is_some_and(|r| r.mode == RouteMode::Proxy));
+        let reused = runtime.map(|s| s.external_services(&resolved)).unwrap_or_default();
         let caller_path = std::env::var("PATH").ok();
-        let mut seen_bins: HashSet<String> = HashSet::new();
         for svc in &resolved.services {
-            let ext_desc = if svc.scope == ServiceScope::Shared {
-                detect_external_service(svc, &snap, &empty_managed).map(|(_, port, cmd)| {
-                    match (port, cmd) {
-                        (Some(p), Some(c)) => format!("external {c} on :{p}"),
-                        (Some(p), None) => format!("external listener on :{p}"),
-                        _ => "external process".to_string(),
-                    }
-                })
-            } else {
-                None
-            };
             let check = check_service_binary_preflight_with_external(
                 &svc.id,
                 &svc.command,
                 Path::new(&svc.cwd),
                 &svc.env,
                 caller_path.as_deref(),
-                ext_desc.as_deref(),
+                reused.get(&svc.id).map(String::as_str),
             );
-            let _ = seen_bins.insert(check.binary.clone());
             if check.ok {
                 let ver = check
                     .version
@@ -551,7 +550,6 @@ pub fn build_onboard_prompt(
         let lower = s.command.to_ascii_lowercase();
         lower.contains("docker") || lower.contains("podman")
     });
-    let uses_proxy = config.routing.enabled && config.routing.mode == RouteMode::Proxy;
     let has_env_files = !config.env_files.is_empty()
         || config.environments.values().any(|e| !e.env_files.is_empty())
         || config.services.values().any(|s| !s.env_files.is_empty());

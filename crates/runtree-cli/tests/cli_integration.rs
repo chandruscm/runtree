@@ -1909,6 +1909,38 @@ fn docs_schema_list_per_def_and_compact_lookup() {
 }
 
 #[test]
+fn doctor_checks_only_effective_routes_and_never_skips_for_managed_services() {
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = occupied.local_addr().unwrap().port();
+    let port = free_port();
+    fs::write(repo.path().join("runtree.yaml"), format!(r#"
+version: 1
+project: diagnostic
+routing: {{ port: {proxy}, https: true }}
+prerequisites:
+  gated: {{ file: absent, skipIfReused: shared }}
+services:
+  shared:
+    scope: shared
+    command: python3 -m http.server {port} --bind 127.0.0.1
+    detect: {{ port: {port}, matchCwd: false }}
+    ready: {{ tcp: "127.0.0.1:{port}" }}
+  web: {{ command: "sleep 30", route: true }}
+environments:
+  local: {{ default: true, services: [shared] }}
+  other: {{ services: [web] }}
+"#)).unwrap();
+    cli_json(repo.path(), &state, &["start"], 0);
+    let doc = cli_json(repo.path(), &state, &["doctor", "--services"], 1);
+    assert_eq!(doc["checks"]["routingProxy"]["checked"], false);
+    assert!(doc["checks"]["tls"].is_null());
+    assert_eq!(doc["checks"]["prerequisites"][0]["ok"], false);
+}
+
+#[test]
 fn doctor_services_preflight_detects_missing_and_broken_runtime_shims() {
     use std::os::unix::fs::PermissionsExt;
 
