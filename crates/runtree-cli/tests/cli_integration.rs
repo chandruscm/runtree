@@ -1173,18 +1173,29 @@ environments:
 
     // 2. Start `feat-auth-db` in `--foreground` mode, verify live TCP port in `runtree env`,
     //    verify `[pgmock]` and `[worker]` logs stream, then stop cleanly via SIGTERM!
+    use std::io::BufRead as _;
     use std::process::Stdio;
-    let fg_child = ChildGuard::new(
-        Command::new(runtree_bin())
-            .args(["start", "--foreground", "-w", "feat-auth-db", "-e", "local"])
-            .current_dir(&repo)
-            .env("RUNTREE_HOME", &home)
-            .env("RUNTREE_DAEMON_SOCKET", &sock)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut raw_fg = Command::new(runtree_bin())
+        .args(["start", "--foreground", "-w", "feat-auth-db", "-e", "local"])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &home)
+        .env("RUNTREE_DAEMON_SOCKET", &sock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fg_stdout_pipe = raw_fg.stdout.take().unwrap();
+    let fg_child = ChildGuard::new(raw_fg);
+    let fg_captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let fg_captured_bg = std::sync::Arc::clone(&fg_captured);
+    let fg_reader = std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(fg_stdout_pipe);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            fg_captured_bg.lock().unwrap().push_str(&line);
+            line.clear();
+        }
+    });
 
     let mut live_db_port: Option<String> = None;
     for _ in 0..40 {
@@ -1213,50 +1224,36 @@ environments:
     }
     let live_port = live_db_port.expect("expected live allocated TCP port for pgmock");
 
-    for _ in 0..30 {
-        let logs_out = Command::new(runtree_bin())
-            .args([
-                "logs",
-                "worker",
-                "-w",
-                "feat-auth-db",
-                "-e",
-                "local",
-                "--plain",
-            ])
-            .current_dir(&repo)
-            .env("RUNTREE_HOME", &home)
-            .env("RUNTREE_DAEMON_SOCKET", &sock)
-            .output()
-            .unwrap();
-        if logs_out.status.success()
-            && String::from_utf8_lossy(&logs_out.stdout).contains("WORKER_DB=")
-        {
+    let expected_pg = format!("DB_READY_PORT={live_port}");
+    let expected_worker = format!(
+        "WORKER_DB=postgresql://pg:***REDACTED***@127.0.0.1:{live_port}/isoapp_feat_auth_db"
+    );
+    for _ in 0..75 {
+        let seen = fg_captured.lock().unwrap().clone();
+        if seen.contains(&expected_pg) && seen.contains(&expected_worker) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = Command::new("kill")
         .args(["-TERM", &fg_child.id().to_string()])
         .status();
     let fg_out = fg_child.take().wait_with_output().unwrap();
+    let _ = fg_reader.join();
+    let fg_stdout = fg_captured.lock().unwrap().clone();
     assert!(
         fg_out.status.success(),
         "foreground SIGTERM should exit 0, got {:?}: stdout={} stderr={}",
         fg_out.status.code(),
-        String::from_utf8_lossy(&fg_out.stdout),
+        fg_stdout,
         String::from_utf8_lossy(&fg_out.stderr)
     );
-    let fg_stdout = String::from_utf8_lossy(&fg_out.stdout);
     assert!(
-        fg_stdout.contains(&format!("DB_READY_PORT={live_port}")),
+        fg_stdout.contains(&expected_pg),
         "foreground stdout missing pgmock log: {fg_stdout}"
     );
     assert!(
-        fg_stdout.contains(&format!(
-            "WORKER_DB=postgresql://pg:***REDACTED***@127.0.0.1:{live_port}/isoapp_feat_auth_db"
-        )),
+        fg_stdout.contains(&expected_worker),
         "foreground stdout missing worker log: {fg_stdout}"
     );
 

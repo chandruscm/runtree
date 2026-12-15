@@ -6297,32 +6297,99 @@ async fn run_foreground_log_stream(
         return Ok(ExitCode::Ok);
     }
 
-    let mut client = DaemonClient::connect_or_spawn().await?;
+    // Register SIGTERM handler BEFORE emitting any initial output so fast callers / CI tests
+    // sending SIGTERM as soon as a boot line appears always trigger graceful shutdown.
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    // Emit initial startup scrollback so early boot lines are visible immediately
+    // Subscribe BEFORE snapshotting so boot output emitted right after service launch can never
+    // fall through a read-then-subscribe gap; deduplicate overlap using each pane's monotonic `seq`.
+    let mut sub = DaemonClient::connect_or_spawn().await?;
+    sub.subscribe(pane_ids.clone()).await?;
+    let mut rpc = DaemonClient::connect_or_spawn().await?;
+
+    let mut active_panes: std::collections::BTreeSet<String> = pane_ids.iter().cloned().collect();
+    let mut line_buffers: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_seq: BTreeMap<String, u64> = BTreeMap::new();
+    let mut any_nonzero_exit = false;
+
+    // Emit initial startup scrollback atomically paired with each pane's `snap.seq`
     let mut stdout = io::stdout();
     for pid in &pane_ids {
-        if let Ok(initial) = client.read_logs(pid, 40, true).await {
-            if let Some((svc_name, color)) = pane_to_label.get(pid) {
-                for line in initial.lines() {
-                    let clean = scrub_text(line);
-                    if !clean.trim().is_empty() {
-                        write_prefixed_line(&mut stdout, svc_name, color, max_name_len, use_color, &clean);
+        if let Ok(snap) = rpc.snapshot_pane(pid).await {
+            last_seq.insert(pid.clone(), snap.seq);
+            if let (Ok(bytes), Some((svc_name, color))) =
+                (B64.decode(&snap.replay_b64), pane_to_label.get(pid))
+            {
+                let start_byte = bytes
+                    .iter()
+                    .position(|&b| (b & 0xC0) != 0x80)
+                    .unwrap_or(bytes.len());
+                let text = String::from_utf8_lossy(&bytes[start_byte..]);
+                let mut completed_lines: Vec<String> = Vec::new();
+                let mut pending = String::new();
+                for chunk in text.split_inclusive('\n') {
+                    if chunk.ends_with('\n') {
+                        let trimmed = chunk.trim_end_matches(&['\r', '\n'][..]);
+                        let clean = strip_ansi_escapes(&scrub_text(trimmed));
+                        if !clean.trim().is_empty() {
+                            completed_lines.push(clean);
+                        }
+                    } else {
+                        pending.push_str(chunk);
                     }
                 }
+                let start = completed_lines.len().saturating_sub(40);
+                for line in &completed_lines[start..] {
+                    write_prefixed_line(&mut stdout, svc_name, color, max_name_len, use_color, line);
+                }
+                if !pending.is_empty() {
+                    line_buffers.insert(pid.clone(), pending);
+                }
+            }
+            if !snap.pane.running {
+                if let Some((svc_name, color)) = pane_to_label.get(pid) {
+                    if let Some(rem) = line_buffers.remove(pid) {
+                        let trimmed = rem.trim_end_matches(&['\r', '\n'][..]);
+                        let clean = strip_ansi_escapes(&scrub_text(trimmed));
+                        if !clean.trim().is_empty() {
+                            write_prefixed_line(
+                                &mut stdout,
+                                svc_name,
+                                color,
+                                max_name_len,
+                                use_color,
+                                &clean,
+                            );
+                        }
+                    }
+                    let code = snap.pane.exit_code.unwrap_or(0);
+                    if code != 0 {
+                        any_nonzero_exit = true;
+                    }
+                    if !quiet {
+                        write_prefixed_line(
+                            &mut stdout,
+                            svc_name,
+                            color,
+                            max_name_len,
+                            use_color,
+                            &format!("exited with code {code}"),
+                        );
+                    }
+                }
+                active_panes.remove(pid);
             }
         }
     }
     let _ = stdout.flush();
-
-    client.subscribe(pane_ids.clone()).await?;
-
-    let mut active_panes: std::collections::BTreeSet<String> = pane_ids.into_iter().collect();
-    let mut line_buffers: BTreeMap<String, String> = BTreeMap::new();
-    let mut any_nonzero_exit = false;
-
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    if active_panes.is_empty() {
+        return Ok(if any_nonzero_exit {
+            ExitCode::ServiceExited
+        } else {
+            ExitCode::Ok
+        });
+    }
 
     loop {
         tokio::select! {
@@ -6372,9 +6439,14 @@ async fn run_foreground_log_stream(
                 .await;
                 return Ok(ExitCode::Ok);
             }
-            ev_res = client.next_event() => {
+            ev_res = sub.next_event() => {
                 match ev_res {
-                    Ok(Some(RpcPushEvent::PaneOutput { pane_id, data_b64, .. })) => {
+                    Ok(Some(RpcPushEvent::PaneOutput { pane_id, seq, data_b64 })) => {
+                        let seen = last_seq.get(&pane_id).copied().unwrap_or(0);
+                        if seq <= seen {
+                            continue;
+                        }
+                        last_seq.insert(pane_id.clone(), seq);
                         if let (Ok(bytes), Some((svc_name, color))) =
                             (B64.decode(&data_b64), pane_to_label.get(&pane_id))
                         {
@@ -6397,6 +6469,9 @@ async fn run_foreground_log_stream(
                         }
                     }
                     Ok(Some(RpcPushEvent::PaneStatus { pane_id, running: false, exit_code, .. })) => {
+                        if !active_panes.remove(&pane_id) {
+                            continue;
+                        }
                         if let Some((svc_name, color)) = pane_to_label.get(&pane_id) {
                             if let Some(rem) = line_buffers.remove(&pane_id) {
                                 let trimmed = rem.trim_end_matches(&['\r', '\n'][..]);
@@ -6420,7 +6495,6 @@ async fn run_foreground_log_stream(
                                 let _ = stdout.flush();
                             }
                         }
-                        active_panes.remove(&pane_id);
                         if active_panes.is_empty() {
                             return Ok(if any_nonzero_exit {
                                 ExitCode::ServiceExited

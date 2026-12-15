@@ -46,8 +46,9 @@ pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
 
     let (cols, rows) = size().unwrap_or((100, 30));
     let _ = rpc.resize_pane(pane_id, cols, rows).await;
-    let snap = rpc.snapshot_pane(pane_id).await?;
     sub.subscribe(vec![pane_id.to_string()]).await?;
+    let snap = rpc.snapshot_pane(pane_id).await?;
+    let mut last_seq = snap.seq;
 
     let _guard = RawModeGuard::enter().map_err(|e| {
         RuntreeError::new(
@@ -87,7 +88,11 @@ pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
             }
             push = sub.next_event() => {
                 match push {
-                    Ok(Some(RpcPushEvent::PaneOutput { pane_id: pid, data_b64, .. })) if pid == pane_id => {
+                    Ok(Some(RpcPushEvent::PaneOutput { pane_id: pid, seq, data_b64 })) if pid == pane_id => {
+                        if seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = seq;
                         if let Ok(bytes) = B64.decode(&data_b64) {
                             let _ = stdout.write_all(&bytes);
                             let _ = stdout.flush();
