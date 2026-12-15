@@ -778,12 +778,21 @@ environments:
     fn expanded_framework_and_serverless_flag_injection() {
         // Cloudflare Wrangler dev vs deploy (deploy must NOT receive flags)
         for cmd in ["vite build", "next lint", "astro check", "storybook build", "ng test",
-                    "wrangler deploy dev", "rails generate server", "uvicorn --help"] {
+                    "wrangler deploy dev", "rails generate server", "uvicorn --help",
+                    "flask --app run routes", "wrangler -c dev deploy", "vite --mode dev build",
+                    "vite optimize", "flask --app api routes run"] {
             let plan = framework::build_launch_plan(cmd, None, Some("4120"), "127.0.0.1", true);
             assert!(plan.injected_flags.is_empty(), "{cmd}: {plan:?}");
         }
         let explicit = framework::build_launch_plan("next dev -p3000 -Hlocalhost", None, Some("4120"), "127.0.0.1", true);
         assert!(explicit.injected_flags.is_empty());
+        for cmd in ["flask --app api run", "python3 -m flask --app=api --debug run",
+                    "wrangler --config dev.toml dev", "vite ./frontend", "vite frontend",
+                    "vite --mode dev ./frontend", "next dev -profile"] {
+            let plan = framework::build_launch_plan(cmd, None, Some("4120"), "127.0.0.1", true);
+            assert!(plan.injected_flags.iter().any(|s| s == "4120"), "{cmd}: {plan:?}");
+            assert!(plan.injected_flags.iter().any(|s| s == "127.0.0.1"), "{cmd}: {plan:?}");
+        }
         let p_wrangler = framework::build_launch_plan("wrangler dev", None, Some("4120"), "127.0.0.1", true);
         assert_eq!(p_wrangler.framework.as_deref(), Some("wrangler"));
         assert_eq!(p_wrangler.injected_flags, vec!["--port", "4120", "--ip", "127.0.0.1"]);

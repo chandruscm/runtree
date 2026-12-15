@@ -15,13 +15,35 @@ fn has_subcommand(tokens: &[String], candidates: &[&str]) -> bool {
     tokens.first().is_some_and(|t| candidates.contains(&t.as_str()))
 }
 
+// Consume only documented global options. Never search arbitrary positional
+// arguments for a subcommand (e.g. `wrangler deploy dev`).
+fn after_global_options<'a>(tool: &str, mut args: &'a [String]) -> Option<&'a [String]> {
+    while let Some(arg) = args.first() {
+        let (key, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(key, _)| (key, true));
+        let takes_value = match (tool, key) {
+            ("flask", "--app" | "-A" | "--env-file" | "-e")
+            | ("wrangler", "--config" | "-c" | "--cwd" | "--env" | "-e" | "--env-file")
+            | ("vite", "--config" | "-c" | "--mode" | "-m" | "--base" | "--logLevel" | "-l")
+            | ("hugo", "--config" | "--source" | "-s" | "--environment" | "-e") => true,
+            ("flask", "--debug" | "--no-debug")
+            | ("vite", "--force" | "--profile" | "--clearScreen" | "--no-clearScreen")
+            | ("next", "--turbo" | "--turbopack" | "--webpack") => false,
+            _ => break,
+        };
+        args = args.get(if takes_value && !inline { 2 } else { 1 }..)?;
+    }
+    Some(args)
+}
+
 fn classify_tool_with_tail(base: &str, tail: &[String]) -> Option<String> {
     if tail.iter().any(|t| matches!(t.as_str(), "--help" | "-h" | "--version" | "-V")) {
         return None;
     }
+    let tail = after_global_options(base, tail)?;
     let default_server = tail.first().is_none_or(|t| t.starts_with('-'));
     match base {
-        "vite" if default_server || has_subcommand(tail, &["dev", "serve", "preview"]) => Some(base.into()),
+        // `vite [root]` starts the server; build and optimize are separate commands.
+        "vite" if !has_subcommand(tail, &["build", "optimize", "help"]) => Some(base.into()),
         "next" if default_server || has_subcommand(tail, &["dev", "start"]) => Some(base.into()),
         "expo" if default_server || has_subcommand(tail, &["start"]) => Some(base.into()),
         "astro" | "nuxt" | "nuxi" | "svelte-kit"
@@ -526,7 +548,9 @@ fn has_flag(tokens: &[String], flags: &[&str]) -> bool {
     tokens
         .iter()
         .any(|t| flags.iter().any(|f| t == f || t.starts_with(&format!("{f}="))
-            || (f.len() == 2 && t.starts_with(f) && t.len() > 2)))
+            || (f.len() == 2 && t.strip_prefix(f).is_some_and(|v| {
+                !v.is_empty() && (*f != "-p" || v.bytes().all(|b| b.is_ascii_digit()))
+            }))))
 }
 
 fn compute_framework_flags(
