@@ -5295,7 +5295,7 @@ fn e2e_roadmap_health_recovery_env_command_and_share_cookies() {
     fs::write(
         repo.join("server.py"),
         format!(
-            r#"import http.server, json, os, pathlib, sys
+            r#"import http.server, json, os, pathlib, socketserver, sys
 port = int(os.environ["PORT"])
 marker = pathlib.Path({:?})
 marker.write_text(str(os.getpid()))
@@ -5328,7 +5328,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "regions": json.loads(os.environ.get("REGIONAL_URLS", "{{}}")),
             }}).encode())
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+Server(("127.0.0.1", port), Handler).serve_forever()
 "#,
             health_marker.to_string_lossy()
         ),
@@ -5629,7 +5633,7 @@ fn e2e_exec_adhoc_service_and_deployment_commands() {
 
     fs::write(
         repo.join("apps/api/server.py"),
-        r#"import http.server, os
+        r#"import http.server, os, socketserver
 port = int(os.environ["PORT"])
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -5637,7 +5641,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"ok")
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+Server(("127.0.0.1", port), H).serve_forever()
 "#,
     )
     .unwrap();
