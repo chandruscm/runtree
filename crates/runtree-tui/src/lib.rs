@@ -1,5 +1,6 @@
 pub mod app;
 pub mod input;
+pub mod palette;
 pub mod pane_view;
 pub mod ui;
 
@@ -11,31 +12,15 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use runtree_protocol::{
-        AgentOrigin, DeploymentStatus, PaneInfo, PaneKind, RepoStatusSnapshot, ServiceOrigin,
-        ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout, WorktreeInfo,
+        AgentOrigin, DeploymentStatus, PaneInfo, PaneKind, RepoStatusSnapshot, ResolvedLink,
+        ServiceOrigin, ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout, WorktreeInfo,
         WorktreeStatusGroup,
     };
     use std::collections::{BTreeMap, HashMap};
 
-    #[test]
-    fn encodes_terminal_keys_and_ctrl_backslash_exit() {
-        assert_eq!(
-            input::encode_key_event(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(vec![0x03])
-        );
-        assert_eq!(
-            input::encode_key_event(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
-            Some(b"\x1b[A".to_vec())
-        );
-        assert!(input::is_exit_input_mode(&KeyEvent::new(
-            KeyCode::Char('\\'),
-            KeyModifiers::CONTROL
-        )));
-    }
-
-    #[test]
-    fn renders_fullscreen_workspace_with_split_panes_and_hit_regions() {
+    fn sample_snapshot() -> RepoStatusSnapshot {
         let wt = WorktreeInfo {
             path: "/tmp/demo".into(),
             head: "abc123".into(),
@@ -83,7 +68,24 @@ mod tests {
             ..p_runner.clone()
         };
 
-        let snapshot = RepoStatusSnapshot {
+        let links = vec![
+            ResolvedLink {
+                id: "app".into(),
+                label: "app".into(),
+                url: "http://demo.localhost:1356".into(),
+                app: None,
+                service_id: Some("api".into()),
+            },
+            ResolvedLink {
+                id: "db".into(),
+                label: "db".into(),
+                url: "postgres://127.0.0.1:5432/demo_main".into(),
+                app: Some("TablePlus".into()),
+                service_id: None,
+            },
+        ];
+
+        RepoStatusSnapshot {
             project: "demo".into(),
             repo_root: "/tmp/demo".into(),
             config_path: "/tmp/demo/runtree.yaml".into(),
@@ -129,15 +131,50 @@ mod tests {
                         last_health_error: None,
                         restart_count: 0,
                     }],
-                    links: vec![],
+                    links,
                 }],
                 has_active_deployments: true,
             }],
             active_deployment_count: 1,
             shared_owners: BTreeMap::new(),
-            checked_at: "2026-12-11T00:00:00Z".into(),
-        };
+            checked_at: "2026-12-15T00:00:00Z".into(),
+        }
+    }
 
+    fn assert_no_rgb_colors(buf: &ratatui::buffer::Buffer) {
+        for cell in &buf.content {
+            assert!(
+                !matches!(cell.fg, Color::Rgb(_, _, _)),
+                "unexpected hardcoded RGB fg color: {:?}",
+                cell.fg
+            );
+            assert!(
+                !matches!(cell.bg, Color::Rgb(_, _, _)),
+                "unexpected hardcoded RGB bg color: {:?}",
+                cell.bg
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_terminal_keys_and_ctrl_backslash_exit() {
+        assert_eq!(
+            input::encode_key_event(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            input::encode_key_event(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert!(input::is_exit_input_mode(&KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL
+        )));
+    }
+
+    #[test]
+    fn renders_framed_top_tabs_sidebar_borderless_splits_and_solid_footer() {
+        let snapshot = sample_snapshot();
         let mut bufs = HashMap::new();
         let mut b1 = pane_view::LocalPaneBuffer::new(60, 20);
         b1.push_bytes(b"API READY ON 4100\r\n");
@@ -147,10 +184,10 @@ mod tests {
         bufs.insert("p2".into(), b2);
 
         let mut hits = ui::HitRegions::default();
-        let backend = TestBackend::new(120, 34);
+        let backend = TestBackend::new(140, 38);
         let mut terminal = Terminal::new(backend).unwrap();
         let filtered = vec![0usize];
-        let tasks = vec![];
+        let tasks = vec![("migrate".to_string(), Some("Run DB migrations".to_string()))];
         let modal = ui::ActiveModal::None;
         let view = ui::UiStateView {
             snapshot: &snapshot,
@@ -160,37 +197,48 @@ mod tests {
             selected_svc_idx: 0,
             compare_svc_idx: 0,
             focused_pane_id: Some("p1"),
-            focus: ui::FocusArea::Pane,
-            input_mode: true,
+            focus: ui::FocusArea::Worktrees,
+            input_mode: false,
             zoomed: false,
             compare_mode: false,
+            rail_hidden: false,
             mouse_enabled: true,
             filter_text: "",
-            status_message: "Ready",
+            status_message: "",
             busy_label: None,
             modal: &modal,
             task_ids: &tasks,
             pane_buffers: &bufs,
         };
 
-        terminal.draw(|f| ui::draw_workspace(f, &view, &mut hits)).unwrap();
+        terminal
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
         assert!(!hits.toolbar_buttons.is_empty());
         assert_eq!(hits.panes.len(), 2);
         assert_eq!(hits.worktree_rows.len(), 1);
-        assert_eq!(hits.service_rows.len(), 1);
+        assert_eq!(hits.service_tabs.len(), 1);
+        assert_eq!(hits.link_rows.len(), 2);
 
-        // Verify live PTY text actually rendered into the TestBackend buffer!
-        let rendered: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
+        let buffer = terminal.backend().buffer();
+        assert_no_rgb_colors(buffer);
+
+        // Verify bottom footer row uses solid ANSI DarkGray background across full width
+        for x in 0..140u16 {
+            let cell = &buffer[(x, 37)];
+            assert_eq!(cell.bg, Color::DarkGray, "footer cell ({x}, 37) must have DarkGray bg");
+        }
+
+        let rendered: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("runtree / demo"));
+        assert!(rendered.contains("1 ● api :4100"));
+        assert!(rendered.contains("Worktrees"));
+        assert!(rendered.contains("Routes & Links"));
+        assert!(rendered.contains("TablePlus"));
         assert!(rendered.contains("API READY ON 4100"));
         assert!(rendered.contains("zsh % echo hi"));
-        assert!(rendered.contains("[s] Start"));
-        assert!(rendered.contains("MODE: INPUT"));
+        assert!(rendered.contains("local ▾"));
+        assert!(rendered.contains("^p palette"));
 
         // Verify local scrollback clamping & tiny terminal safety
         let mut sb = pane_view::LocalPaneBuffer::new(40, 6);
@@ -204,6 +252,83 @@ mod tests {
 
         let tiny_backend = TestBackend::new(18, 6);
         let mut tiny_term = Terminal::new(tiny_backend).unwrap();
-        tiny_term.draw(|f| ui::draw_workspace(f, &view, &mut hits)).unwrap();
+        tiny_term
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
+    }
+
+    #[test]
+    fn renders_command_palette_overlay_and_fuzzy_matches() {
+        let snapshot = sample_snapshot();
+        let filtered = vec![0usize];
+        let tasks = vec![("migrate".to_string(), Some("Run DB migrations".to_string()))];
+        let bufs = HashMap::new();
+
+        // Empty query returns grouped two-section command list
+        let base = palette::build_palette_items(&snapshot, &filtered, 0, 0, 0, &tasks, "");
+        assert!(base
+            .iter()
+            .any(|i| i.section == palette::PaletteSection::ServiceAndStack));
+        assert!(base
+            .iter()
+            .any(|i| i.section == palette::PaletteSection::WorkspaceAndView));
+
+        // Fuzzy search finds dynamic tasks, links, services, and worktrees
+        let mig = palette::build_palette_items(&snapshot, &filtered, 0, 0, 0, &tasks, "mig");
+        assert!(mig
+            .iter()
+            .any(|i| i.command == palette::PaletteCommand::RunTask("migrate".into())));
+        let tp = palette::build_palette_items(&snapshot, &filtered, 0, 0, 0, &tasks, "tableplus");
+        assert!(tp
+            .iter()
+            .any(|i| matches!(i.command, palette::PaletteCommand::OpenLink(_))));
+
+        // Draw Command Palette overlay and assert pure ANSI + scrim + plain box
+        let mut hits = ui::HitRegions::default();
+        let backend = TestBackend::new(140, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let modal = ui::ActiveModal::CommandPalette {
+            query: String::new(),
+            selected: 0,
+        };
+        let view = ui::UiStateView {
+            snapshot: &snapshot,
+            filtered_wt_indices: &filtered,
+            selected_wt_pos: 0,
+            selected_dep_idx: 0,
+            selected_svc_idx: 0,
+            compare_svc_idx: 0,
+            focused_pane_id: Some("p1"),
+            focus: ui::FocusArea::Worktrees,
+            input_mode: false,
+            zoomed: false,
+            compare_mode: false,
+            rail_hidden: false,
+            mouse_enabled: true,
+            filter_text: "",
+            status_message: "",
+            busy_label: None,
+            modal: &modal,
+            task_ids: &tasks,
+            pane_buffers: &bufs,
+        };
+
+        terminal
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_no_rgb_colors(buffer);
+
+        // Background cell (top-left) should be dimmed by the monochrome DarkGray scrim
+        assert_eq!(buffer[(0, 0)].fg, Color::DarkGray);
+        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+
+        let rendered: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("Type a command, worktree, service, or link..."));
+        assert!(rendered.contains("Service & Stack"));
+        assert!(rendered.contains("Workspace & View"));
+        assert!(rendered.contains("Restart service"));
+        assert!(!rendered.contains("Command Palette"));
     }
 }

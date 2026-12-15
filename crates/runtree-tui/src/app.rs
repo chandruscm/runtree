@@ -15,7 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -48,11 +48,12 @@ use runtree_daemon::orchestrator::{
     stop_all_deployments, stop_deployment,
 };
 use runtree_protocol::{
-    CreateSplitRequest, ExitCode, PaneInfo, RepoContext, RepoStatusSnapshot, RpcPushEvent,
-    RuntreeConfig, RuntreeError, RuntreeResult, ServiceScope,
+    CreateSplitRequest, ExitCode, PaneInfo, RepoContext, RepoStatusSnapshot, ResolvedLink,
+    RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceScope,
 };
 
 use crate::input::{encode_key_event, is_exit_input_mode};
+use crate::palette::{PaletteCommand, build_palette_items};
 use crate::pane_view::LocalPaneBuffer;
 use crate::ui::{ActiveModal, FocusArea, HitRegions, ToolbarAction, UiStateView, draw_workspace};
 
@@ -190,13 +191,14 @@ pub async fn run_tui(
         .unwrap_or(0);
     let mut compare_svc_idx: usize = 1;
     let mut focused_pane_id: Option<String> = None;
-    let mut focus = FocusArea::Services;
+    let mut focus = FocusArea::Worktrees;
     let mut input_mode = false;
     let mut zoomed = false;
     let mut compare_mode = false;
+    let mut rail_hidden = false;
     let mut mouse_enabled = true;
     let mut filter_text = String::new();
-    let mut status_message = String::from("Ready");
+    let mut status_message = String::new();
     let mut busy_label: Option<String> = None;
     let mut modal = ActiveModal::None;
     let mut pane_buffers: HashMap<String, LocalPaneBuffer> = HashMap::new();
@@ -306,6 +308,7 @@ pub async fn run_tui(
                 input_mode,
                 zoomed,
                 compare_mode,
+                rail_hidden,
                 mouse_enabled,
                 filter_text: &filter_text,
                 status_message: &status_message,
@@ -352,9 +355,7 @@ pub async fn run_tui(
         };
 
         tokio::select! {
-            _ = frame_wait => {
-                // Frame pacing deadline reached; top of loop will draw if `dirty`.
-            }
+            _ = frame_wait => {}
             _ = reconnect_wait => {
                 reconnect_at = None;
                 match DaemonClient::try_connect().await {
@@ -414,6 +415,7 @@ pub async fn run_tui(
                             &mut input_mode,
                             &mut zoomed,
                             &mut compare_mode,
+                            &mut rail_hidden,
                             &mut mouse_enabled,
                             &mut term_guard,
                             &mut filter_text,
@@ -438,11 +440,28 @@ pub async fn run_tui(
                                 }
                                 send_pane_input(&mut rpc_client, pid, text.as_bytes()).await;
                             }
-                        } else if let ActiveModal::NewWorktree { ref mut input } | ActiveModal::Filter { ref mut input } = modal {
-                            for ch in text.chars() {
-                                if ch != '\r' && ch != '\n' && !ch.is_control() {
-                                    input.push(ch);
+                        } else {
+                            match modal {
+                                ActiveModal::NewWorktree { ref mut input }
+                                | ActiveModal::Filter { ref mut input } => {
+                                    for ch in text.chars() {
+                                        if ch != '\r' && ch != '\n' && !ch.is_control() {
+                                            input.push(ch);
+                                        }
+                                    }
                                 }
+                                ActiveModal::CommandPalette {
+                                    ref mut query,
+                                    ref mut selected,
+                                } => {
+                                    for ch in text.chars() {
+                                        if ch != '\r' && ch != '\n' && !ch.is_control() {
+                                            query.push(ch);
+                                        }
+                                    }
+                                    *selected = 0;
+                                }
+                                _ => {}
                             }
                         }
                         dirty = true;
@@ -471,6 +490,9 @@ pub async fn run_tui(
                                 &mut input_mode,
                                 &mut zoomed,
                                 &mut compare_mode,
+                                &mut rail_hidden,
+                                &mut mouse_enabled,
+                                &mut term_guard,
                                 &mut status_message,
                                 &mut busy_label,
                                 &mut modal,
@@ -568,8 +590,6 @@ pub async fn run_tui(
                         }
                     },
                     Ok(None) | Err(_) => {
-                        // Daemon disconnected or restarted: drop dead socket immediately and
-                        // backoff-reconnect so we NEVER busy-spin at 100% CPU on EOF!
                         sub_client = None;
                         rpc_client = None;
                         subscribed_pane_ids = None;
@@ -590,7 +610,6 @@ pub async fn run_tui(
                     BgOutcome::Snapshot(new_snap, new_ctx) => {
                         ctx = new_ctx;
                         snapshot = new_snap;
-                        // Evict dead/removed panes from `pane_buffers` to prevent unbounded RAM growth
                         let live_ids: HashSet<&str> = snapshot
                             .worktrees
                             .iter()
@@ -663,14 +682,11 @@ async fn send_pane_input(rpc_client: &mut Option<DaemonClient>, pane_id: &str, b
 fn spawn_snapshot_refresh(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     bg_tx: &mpsc::UnboundedSender<BgOutcome>,
     coord: &RefreshCoordinator,
     debounce_ms: u64,
 ) {
-    // Single-flight deduplication: coalesce bursts of push events (e.g. starting 4 services)
-    // into at most 1 active refresh + 1 trailing pass instead of spawning dozens of concurrent
-    // `git` + `sysinfo` + `lsof` tasks!
     if coord.in_flight.swap(true, Ordering::AcqRel) {
         coord.pending.store(true, Ordering::Release);
         return;
@@ -678,7 +694,7 @@ fn spawn_snapshot_refresh(
 
     let cwd = PathBuf::from(&ctx.current_worktree_path);
     let cfg = config.clone();
-    let cfg_path = config_path.clone();
+    let cfg_path = config_path.to_path_buf();
     let tx = bg_tx.clone();
     let fallback_ctx = ctx.clone();
     let coord_c = coord.clone();
@@ -692,7 +708,6 @@ fn spawn_snapshot_refresh(
             }
             coord_c.pending.store(false, Ordering::Release);
 
-            // Use `try_connect()` so periodic TUI polling never respawns an intentionally stopped daemon
             let (info, panes, routes) = match DaemonClient::try_connect().await {
                 Ok(Some(mut client)) => {
                     let info = client.ping().await.ok();
@@ -727,7 +742,6 @@ fn spawn_snapshot_refresh(
 
             if !coord_c.pending.swap(false, Ordering::AcqRel) {
                 coord_c.in_flight.store(false, Ordering::Release);
-                // Re-check in case another request raced right before clearing `in_flight`
                 if coord_c.pending.swap(false, Ordering::AcqRel)
                     && !coord_c.in_flight.swap(true, Ordering::AcqRel)
                 {
@@ -735,7 +749,6 @@ fn spawn_snapshot_refresh(
                 }
                 break;
             }
-            // Brief coalesce before trailing pass
             initial_debounce = PUSH_REFRESH_DEBOUNCE_MS;
         }
     });
@@ -854,19 +867,118 @@ fn collect_visible_pane_ids(
     ids
 }
 
+fn open_link_with_feedback(link: &ResolvedLink, status_message: &mut String) {
+    if contains_unallocated_port(&link.url) {
+        *status_message = format!(
+            "Start service before opening {} (dynamic port not allocated yet)",
+            link.id
+        );
+        return;
+    }
+    match open_link_target(&link.url, link.app.as_deref()) {
+        Ok(runtree_core::opener::OpenOutcome::Launched) => {
+            *status_message = format!("Opened {} ({})", link.id, link.url);
+        }
+        Ok(runtree_core::opener::OpenOutcome::HeadlessFallback) => {
+            *status_message = format!("Headless — open {}: {}", link.id, link.url);
+        }
+        Ok(runtree_core::opener::OpenOutcome::PrintOnly) => {
+            let copied = runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok();
+            *status_message = if copied {
+                format!("Copied {} URL to clipboard: {}", link.id, link.url)
+            } else {
+                format!("{}: {}", link.id, link.url)
+            };
+        }
+        Ok(runtree_core::opener::OpenOutcome::AppFallback { requested_app, .. }) => {
+            let copied = runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok();
+            let app_note = requested_app
+                .map(|a| format!("{a} unavailable — "))
+                .unwrap_or_default();
+            *status_message = if copied {
+                format!("{app_note}copied {} URL: {}", link.id, link.url)
+            } else {
+                format!("{app_note}{}: {}", link.id, link.url)
+            };
+        }
+        Err(e) => {
+            *status_message = format!("Open failed: {}", e.message);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_named_task(
+    task_id: &str,
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    snapshot: &RepoStatusSnapshot,
+    filtered: &[usize],
+    selected_wt_pos: usize,
+    selected_dep_idx: usize,
+    busy_label: &mut Option<String>,
+    modal: &mut ActiveModal,
+    bg_tx: &mpsc::UnboundedSender<BgOutcome>,
+) {
+    let cur_wg = filtered
+        .get(selected_wt_pos)
+        .and_then(|&idx| snapshot.worktrees.get(idx));
+    let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
+    let (Some(wg), Some(dep)) = (cur_wg, cur_dep) else {
+        return;
+    };
+
+    if let Ok(resolved) = resolve_deployment(
+        config,
+        &wg.worktree,
+        &dep.env_name,
+        &ctx.repo_root,
+        &ResolveOptions::default(),
+    ) {
+        if let Ok(task) = resolve_task(config, &resolved, task_id) {
+            if task.confirm {
+                *modal = ActiveModal::ConfirmTask {
+                    task_id: task_id.to_string(),
+                };
+            } else {
+                let tx = bg_tx.clone();
+                let tid = task_id.to_string();
+                *busy_label = Some(format!("Running task `{tid}`..."));
+                tokio::spawn(async move {
+                    match execute_task(&task).await {
+                        Ok(r) => {
+                            let _ = tx.send(BgOutcome::ActionDone {
+                                message: format!("Task `{}` completed ({}ms)", r.task_id, r.duration_ms),
+                                refresh: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgOutcome::ActionError(e.message));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn trigger_toolbar_action(
     action: ToolbarAction,
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: usize,
     selected_dep_idx: usize,
     selected_svc_idx: usize,
+    focus: &mut FocusArea,
     zoomed: &mut bool,
     compare_mode: &mut bool,
+    rail_hidden: &mut bool,
+    mouse_enabled: &mut bool,
+    term_guard: &mut TerminalGuard,
     status_message: &mut String,
     busy_label: &mut Option<String>,
     modal: &mut ActiveModal,
@@ -889,23 +1001,64 @@ async fn trigger_toolbar_action(
                 {
                     *modal = ActiveModal::ConfirmEnv { env_name };
                 } else if let Some(wg) = cur_wg {
-                    launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
+                    launch_start(
+                        ctx,
+                        config,
+                        config_path,
+                        &wg.worktree,
+                        &env_name,
+                        busy_label,
+                        status_message,
+                        bg_tx,
+                    );
                 }
             } else {
-                *modal = ActiveModal::EnvPicker { selected: 0 };
+                let active_idx = cur_dep
+                    .and_then(|d| {
+                        snapshot
+                            .available_envs
+                            .iter()
+                            .position(|e| e == &d.env_name)
+                    })
+                    .unwrap_or(0);
+                *modal = ActiveModal::EnvPicker {
+                    selected: active_idx,
+                };
             }
+        }
+        ToolbarAction::SwitchEnv => {
+            let active_idx = cur_dep
+                .and_then(|d| {
+                    snapshot
+                        .available_envs
+                        .iter()
+                        .position(|e| e == &d.env_name)
+                })
+                .unwrap_or(0);
+            *modal = ActiveModal::EnvPicker {
+                selected: active_idx,
+            };
         }
         ToolbarAction::Stop => {
             if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
                 let ctx_c = ctx.clone();
                 let cfg_c = config.clone();
-                let path_c = config_path.clone();
+                let path_c = config_path.to_path_buf();
                 let wt_c = wg.worktree.clone();
                 let env_c = dep.env_name.clone();
                 let tx = bg_tx.clone();
                 *busy_label = Some(format!("Stopping {} ({})...", wt_c.slug, env_c));
                 tokio::spawn(async move {
-                    match stop_deployment(&ctx_c, &cfg_c, &path_c, &wt_c, &env_c, &StopOptions::default()).await {
+                    match stop_deployment(
+                        &ctx_c,
+                        &cfg_c,
+                        &path_c,
+                        &wt_c,
+                        &env_c,
+                        &StopOptions::default(),
+                    )
+                    .await
+                    {
                         Ok(_) => {
                             let _ = tx.send(BgOutcome::ActionDone {
                                 message: format!("Stopped {} ({})", wt_c.slug, env_c),
@@ -924,7 +1077,7 @@ async fn trigger_toolbar_action(
                 let svc_id = dep.services.get(selected_svc_idx).map(|s| s.id.clone());
                 let ctx_c = ctx.clone();
                 let cfg_c = config.clone();
-                let path_c = config_path.clone();
+                let path_c = config_path.to_path_buf();
                 let wt_c = wg.worktree.clone();
                 let env_c = dep.env_name.clone();
                 let tx = bg_tx.clone();
@@ -972,7 +1125,8 @@ async fn trigger_toolbar_action(
                         &ctx.repo_root,
                         &ResolveOptions::default(),
                     ) {
-                        if let Some(svc_res) = resolved.services.iter().find(|s| s.id == svc_st.id) {
+                        if let Some(svc_res) = resolved.services.iter().find(|s| s.id == svc_st.id)
+                        {
                             let eff_dep_id = match svc_res.scope {
                                 ServiceScope::Shared => resolved.shared_deployment_id.clone(),
                                 ServiceScope::Worktree => resolved.deployment_id.clone(),
@@ -1022,6 +1176,9 @@ async fn trigger_toolbar_action(
         }
         ToolbarAction::Zoom => {
             *zoomed = !*zoomed;
+            if *zoomed {
+                *focus = FocusArea::Pane;
+            }
             *status_message = if *zoomed {
                 "Zoomed focused pane".into()
             } else {
@@ -1031,9 +1188,29 @@ async fn trigger_toolbar_action(
         ToolbarAction::Compare => {
             *compare_mode = !*compare_mode;
             *status_message = if *compare_mode {
-                "Compare mode ON (press ] to cycle right service)".into()
+                "Compare ON (] cycles right service)".into()
             } else {
-                "Compare mode OFF".into()
+                "Compare OFF".into()
+            };
+        }
+        ToolbarAction::ToggleRail => {
+            *rail_hidden = !*rail_hidden;
+            if *rail_hidden {
+                *focus = FocusArea::Pane;
+            }
+            *status_message = if *rail_hidden {
+                "Sidebar rail hidden".into()
+            } else {
+                "Sidebar rail shown".into()
+            };
+        }
+        ToolbarAction::ToggleMouse => {
+            *mouse_enabled = !*mouse_enabled;
+            term_guard.set_mouse(*mouse_enabled);
+            *status_message = if *mouse_enabled {
+                "Mouse capture ON".into()
+            } else {
+                "Mouse capture OFF (native copy)".into()
             };
         }
         ToolbarAction::NewWorktree => {
@@ -1044,7 +1221,7 @@ async fn trigger_toolbar_action(
         ToolbarAction::StopAll => {
             let ctx_c = ctx.clone();
             let cfg_c = config.clone();
-            let path_c = config_path.clone();
+            let path_c = config_path.to_path_buf();
             let tx = bg_tx.clone();
             *busy_label = Some("Stopping all deployments...".into());
             tokio::spawn(async move {
@@ -1061,6 +1238,15 @@ async fn trigger_toolbar_action(
                 }
             });
         }
+        ToolbarAction::OpenPalette => {
+            *modal = ActiveModal::CommandPalette {
+                query: String::new(),
+                selected: 0,
+            };
+        }
+        ToolbarAction::OpenHelp => {
+            *modal = ActiveModal::Help;
+        }
     }
 }
 
@@ -1068,7 +1254,7 @@ async fn trigger_toolbar_action(
 fn launch_start(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     worktree: &runtree_protocol::WorktreeInfo,
     env_name: &str,
     busy_label: &mut Option<String>,
@@ -1077,7 +1263,7 @@ fn launch_start(
 ) {
     let ctx_c = ctx.clone();
     let cfg_c = config.clone();
-    let path_c = config_path.clone();
+    let path_c = config_path.to_path_buf();
     let wt_c = worktree.clone();
     let env_c = env_name.to_string();
     let tx = bg_tx.clone();
@@ -1157,7 +1343,7 @@ async fn handle_key_event(
     key: KeyEvent,
     ctx: &mut RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     snapshot: &RepoStatusSnapshot,
     filtered: &mut Vec<usize>,
     selected_wt_pos: &mut usize,
@@ -1169,6 +1355,7 @@ async fn handle_key_event(
     input_mode: &mut bool,
     zoomed: &mut bool,
     compare_mode: &mut bool,
+    rail_hidden: &mut bool,
     mouse_enabled: &mut bool,
     term_guard: &mut TerminalGuard,
     filter_text: &mut String,
@@ -1190,14 +1377,23 @@ async fn handle_key_event(
             snapshot,
             filtered,
             selected_wt_pos,
-            *selected_dep_idx,
+            selected_dep_idx,
+            selected_svc_idx,
+            focused_pane_id,
+            focus,
+            zoomed,
+            compare_mode,
+            rail_hidden,
+            mouse_enabled,
+            term_guard,
             filter_text,
             status_message,
             busy_label,
             modal,
             task_ids,
             bg_tx,
-        );
+        )
+        .await;
         return false;
     }
 
@@ -1205,7 +1401,7 @@ async fn handle_key_event(
     if *input_mode {
         if is_exit_input_mode(&key) {
             *input_mode = false;
-            *status_message = "Exited Terminal Input Mode".into();
+            *status_message = String::new();
             return false;
         }
         // Allow Shift+PageUp / Shift+PageDown for local scrollback even while typing
@@ -1241,25 +1437,89 @@ async fn handle_key_event(
         return true;
     }
 
-    // 4. Workspace Navigation Mode
+    // 4. Command Palette (`Ctrl+P`)
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+    {
+        *modal = ActiveModal::CommandPalette {
+            query: String::new(),
+            selected: 0,
+        };
+        return false;
+    }
+
+    // 5. Workspace Navigation Mode
     match key.code {
+        // Direct service tab selection (`1`–`9`) from anywhere in NAV mode
+        KeyCode::Char(c @ '1'..='9') => {
+            let idx = (c as usize) - ('1' as usize);
+            let svc_len = filtered
+                .get(*selected_wt_pos)
+                .and_then(|&w_idx| snapshot.worktrees.get(w_idx))
+                .and_then(|wg| wg.deployments.get(*selected_dep_idx))
+                .map(|d| d.services.len())
+                .unwrap_or(0);
+            if idx < svc_len {
+                *selected_svc_idx = idx;
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
+            }
+        }
+        // `Tab` cycles cleanly: Worktrees → Pane[0] → Pane[1] → ... → Worktrees
+        // (or cycles Panes directly when sidebar rail is hidden / zoomed)
         KeyCode::Tab => {
-            *focus = match *focus {
-                FocusArea::Worktrees => FocusArea::Services,
-                FocusArea::Services => FocusArea::Pane,
-                FocusArea::Pane => FocusArea::Worktrees,
-            };
+            advance_focus(
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focused_pane_id,
+                focus,
+                *rail_hidden || *zoomed,
+                1,
+            );
+        }
+        KeyCode::BackTab => {
+            advance_focus(
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focused_pane_id,
+                focus,
+                *rail_hidden || *zoomed,
+                -1,
+            );
+        }
+        KeyCode::Esc => {
+            if *focus == FocusArea::Pane && !*rail_hidden && !*zoomed {
+                *focus = FocusArea::Worktrees;
+            } else if !filter_text.is_empty() {
+                filter_text.clear();
+                recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => match *focus {
             FocusArea::Worktrees => {
                 *selected_wt_pos = selected_wt_pos.saturating_sub(1);
                 *selected_dep_idx = 0;
                 *selected_svc_idx = 0;
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
-            }
-            FocusArea::Services => {
-                *selected_svc_idx = selected_svc_idx.saturating_sub(1);
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
             }
             FocusArea::Pane => {
                 if let Some(ref pid) = *focused_pane_id {
@@ -1275,19 +1535,14 @@ async fn handle_key_event(
                     *selected_wt_pos += 1;
                     *selected_dep_idx = 0;
                     *selected_svc_idx = 0;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
-                }
-            }
-            FocusArea::Services => {
-                let svc_len = filtered
-                    .get(*selected_wt_pos)
-                    .and_then(|&idx| snapshot.worktrees.get(idx))
-                    .and_then(|wg| wg.deployments.get(*selected_dep_idx))
-                    .map(|d| d.services.len())
-                    .unwrap_or(0);
-                if *selected_svc_idx + 1 < svc_len {
-                    *selected_svc_idx += 1;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                 }
             }
             FocusArea::Pane => {
@@ -1300,15 +1555,38 @@ async fn handle_key_event(
         },
         KeyCode::Left | KeyCode::Char('h') => {
             if *focus == FocusArea::Pane {
-                cycle_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id, -1);
+                cycle_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                    -1,
+                );
             } else {
                 *selected_svc_idx = selected_svc_idx.saturating_sub(1);
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
             }
         }
         KeyCode::Right | KeyCode::Char('l') => {
             if *focus == FocusArea::Pane {
-                cycle_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id, 1);
+                cycle_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                    1,
+                );
             } else {
                 let svc_len = filtered
                     .get(*selected_wt_pos)
@@ -1318,7 +1596,14 @@ async fn handle_key_event(
                     .unwrap_or(0);
                 if *selected_svc_idx + 1 < svc_len {
                     *selected_svc_idx += 1;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                 }
             }
         }
@@ -1340,26 +1625,176 @@ async fn handle_key_event(
             if focused_pane_id.is_some() {
                 *focus = FocusArea::Pane;
                 *input_mode = true;
-                *status_message = "Terminal Input Mode — press Ctrl+\\ to exit".into();
+                *status_message = String::new();
             }
         }
         KeyCode::Char('s') => {
-            trigger_toolbar_action(ToolbarAction::Start, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Start,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
+        }
+        KeyCode::Char('e') => {
+            trigger_toolbar_action(
+                ToolbarAction::SwitchEnv,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('x') => {
-            trigger_toolbar_action(ToolbarAction::Stop, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Stop,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('r') => {
-            trigger_toolbar_action(ToolbarAction::Restart, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Restart,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('t') => {
-            trigger_toolbar_action(ToolbarAction::Task, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Task,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('o') => {
-            trigger_toolbar_action(ToolbarAction::Open, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Open,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('+') => {
-            trigger_toolbar_action(ToolbarAction::AddSplit, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::AddSplit,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('w') => {
             if let Some(ref pid) = *focused_pane_id {
@@ -1383,10 +1818,76 @@ async fn handle_key_event(
             }
         }
         KeyCode::Char('z') => {
-            trigger_toolbar_action(ToolbarAction::Zoom, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Zoom,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('v') => {
-            trigger_toolbar_action(ToolbarAction::Compare, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::Compare,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
+        }
+        KeyCode::Char('b') => {
+            trigger_toolbar_action(
+                ToolbarAction::ToggleRail,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char(']') => {
             let svc_len = filtered
@@ -1399,19 +1900,76 @@ async fn handle_key_event(
             *compare_svc_idx = (*compare_svc_idx + 1) % svc_len;
         }
         KeyCode::Char('n') => {
-            trigger_toolbar_action(ToolbarAction::NewWorktree, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::NewWorktree,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('X') => {
-            trigger_toolbar_action(ToolbarAction::StopAll, ctx, config, config_path, snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed, compare_mode, status_message, busy_label, modal, bg_tx).await;
+            trigger_toolbar_action(
+                ToolbarAction::StopAll,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('m') => {
-            *mouse_enabled = !*mouse_enabled;
-            term_guard.set_mouse(*mouse_enabled);
-            *status_message = if *mouse_enabled {
-                "Mouse capture ON (click pills/panes & scroll)".into()
-            } else {
-                "Mouse capture OFF (native terminal text selection enabled)".into()
-            };
+            trigger_toolbar_action(
+                ToolbarAction::ToggleMouse,
+                ctx,
+                config,
+                config_path,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                focus,
+                zoomed,
+                compare_mode,
+                rail_hidden,
+                mouse_enabled,
+                term_guard,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         KeyCode::Char('/') => {
             *modal = ActiveModal::Filter {
@@ -1425,6 +1983,81 @@ async fn handle_key_event(
     }
 
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_focus(
+    snapshot: &RepoStatusSnapshot,
+    filtered: &[usize],
+    selected_wt_pos: usize,
+    selected_dep_idx: usize,
+    selected_svc_idx: usize,
+    focused_pane_id: &mut Option<String>,
+    focus: &mut FocusArea,
+    rail_unavailable: bool,
+    delta: isize,
+) {
+    let panes: &[PaneInfo] = filtered
+        .get(selected_wt_pos)
+        .and_then(|&idx| snapshot.worktrees.get(idx))
+        .and_then(|wg| wg.deployments.get(selected_dep_idx))
+        .and_then(|d| d.services.get(selected_svc_idx))
+        .map(|s| s.panes.as_slice())
+        .unwrap_or(&[]);
+
+    if panes.is_empty() {
+        *focus = if rail_unavailable {
+            FocusArea::Pane
+        } else {
+            FocusArea::Worktrees
+        };
+        return;
+    }
+
+    if rail_unavailable {
+        *focus = FocusArea::Pane;
+        cycle_pane(
+            snapshot,
+            filtered,
+            selected_wt_pos,
+            selected_dep_idx,
+            selected_svc_idx,
+            focused_pane_id,
+            delta,
+        );
+        return;
+    }
+
+    // Cycle order: Worktrees -> Pane[0] -> Pane[1] -> ... -> Worktrees
+    let cur_pane_idx = focused_pane_id
+        .as_deref()
+        .and_then(|id| panes.iter().position(|p| p.pane_id == id))
+        .unwrap_or(0);
+
+    match (*focus, delta >= 0) {
+        (FocusArea::Worktrees, true) => {
+            *focus = FocusArea::Pane;
+            *focused_pane_id = Some(panes[0].pane_id.clone());
+        }
+        (FocusArea::Worktrees, false) => {
+            *focus = FocusArea::Pane;
+            *focused_pane_id = Some(panes[panes.len() - 1].pane_id.clone());
+        }
+        (FocusArea::Pane, true) => {
+            if cur_pane_idx + 1 < panes.len() {
+                *focused_pane_id = Some(panes[cur_pane_idx + 1].pane_id.clone());
+            } else {
+                *focus = FocusArea::Worktrees;
+            }
+        }
+        (FocusArea::Pane, false) => {
+            if cur_pane_idx > 0 {
+                *focused_pane_id = Some(panes[cur_pane_idx - 1].pane_id.clone());
+            } else {
+                *focus = FocusArea::Worktrees;
+            }
+        }
+    }
 }
 
 fn cycle_pane(
@@ -1455,15 +2088,23 @@ fn cycle_pane(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_modal_key(
+async fn handle_modal_key(
     key: KeyEvent,
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     snapshot: &RepoStatusSnapshot,
     filtered: &mut Vec<usize>,
     selected_wt_pos: &mut usize,
-    selected_dep_idx: usize,
+    selected_dep_idx: &mut usize,
+    selected_svc_idx: &mut usize,
+    focused_pane_id: &mut Option<String>,
+    focus: &mut FocusArea,
+    zoomed: &mut bool,
+    compare_mode: &mut bool,
+    rail_hidden: &mut bool,
+    mouse_enabled: &mut bool,
+    term_guard: &mut TerminalGuard,
     filter_text: &mut String,
     status_message: &mut String,
     busy_label: &mut Option<String>,
@@ -1474,12 +2115,168 @@ fn handle_modal_key(
     let cur_wg = filtered
         .get(*selected_wt_pos)
         .and_then(|&idx| snapshot.worktrees.get(idx));
-    let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
+    let cur_dep = cur_wg.and_then(|w| w.deployments.get(*selected_dep_idx));
 
     match modal.clone() {
         ActiveModal::None => {}
+        ActiveModal::CommandPalette { mut query, selected } => {
+            let items = build_palette_items(
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                task_ids,
+                &query,
+            );
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Esc => *modal = ActiveModal::None,
+                KeyCode::Up => {
+                    *modal = ActiveModal::CommandPalette {
+                        query,
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Down => {
+                    let next = if items.is_empty() {
+                        0
+                    } else {
+                        (selected + 1).min(items.len() - 1)
+                    };
+                    *modal = ActiveModal::CommandPalette {
+                        query,
+                        selected: next,
+                    };
+                }
+                KeyCode::Char('p') if ctrl => {
+                    *modal = ActiveModal::CommandPalette {
+                        query,
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                KeyCode::Char('n') if ctrl => {
+                    let next = if items.is_empty() {
+                        0
+                    } else {
+                        (selected + 1).min(items.len() - 1)
+                    };
+                    *modal = ActiveModal::CommandPalette {
+                        query,
+                        selected: next,
+                    };
+                }
+                KeyCode::Char('u') if ctrl => {
+                    query.clear();
+                    *modal = ActiveModal::CommandPalette { query, selected: 0 };
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *modal = ActiveModal::CommandPalette { query, selected: 0 };
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    query.push(c);
+                    *modal = ActiveModal::CommandPalette { query, selected: 0 };
+                }
+                KeyCode::Enter => {
+                    *modal = ActiveModal::None;
+                    if let Some(item) = items.get(selected) {
+                        match item.command.clone() {
+                            PaletteCommand::Action(action) => {
+                                trigger_toolbar_action(
+                                    action,
+                                    ctx,
+                                    config,
+                                    config_path,
+                                    snapshot,
+                                    filtered,
+                                    *selected_wt_pos,
+                                    *selected_dep_idx,
+                                    *selected_svc_idx,
+                                    focus,
+                                    zoomed,
+                                    compare_mode,
+                                    rail_hidden,
+                                    mouse_enabled,
+                                    term_guard,
+                                    status_message,
+                                    busy_label,
+                                    modal,
+                                    bg_tx,
+                                )
+                                .await;
+                            }
+                            PaletteCommand::SelectWorktree(wt_idx) => {
+                                if !filtered.contains(&wt_idx) {
+                                    filter_text.clear();
+                                    recompute_filter(
+                                        snapshot,
+                                        filter_text,
+                                        filtered,
+                                        selected_wt_pos,
+                                    );
+                                }
+                                if let Some(pos) = filtered.iter().position(|&i| i == wt_idx) {
+                                    *selected_wt_pos = pos;
+                                    *selected_dep_idx = 0;
+                                    *selected_svc_idx = 0;
+                                    sync_focused_pane(
+                                        snapshot,
+                                        filtered,
+                                        *selected_wt_pos,
+                                        *selected_dep_idx,
+                                        *selected_svc_idx,
+                                        focused_pane_id,
+                                    );
+                                    if let Some(wg) = snapshot.worktrees.get(wt_idx) {
+                                        *status_message =
+                                            format!("Switched to worktree {}", wg.worktree.slug);
+                                    }
+                                }
+                            }
+                            PaletteCommand::SelectService(svc_idx) => {
+                                *selected_svc_idx = svc_idx;
+                                sync_focused_pane(
+                                    snapshot,
+                                    filtered,
+                                    *selected_wt_pos,
+                                    *selected_dep_idx,
+                                    *selected_svc_idx,
+                                    focused_pane_id,
+                                );
+                            }
+                            PaletteCommand::OpenLink(link_idx) => {
+                                if let Some(link) =
+                                    cur_dep.and_then(|d| d.links.get(link_idx))
+                                {
+                                    open_link_with_feedback(link, status_message);
+                                }
+                            }
+                            PaletteCommand::RunTask(task_id) => {
+                                run_named_task(
+                                    &task_id,
+                                    ctx,
+                                    config,
+                                    snapshot,
+                                    filtered,
+                                    *selected_wt_pos,
+                                    *selected_dep_idx,
+                                    busy_label,
+                                    modal,
+                                    bg_tx,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         ActiveModal::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 *modal = ActiveModal::None;
             }
         }
@@ -1496,13 +2293,48 @@ fn handle_modal_key(
             }
             KeyCode::Enter => {
                 if let Some(env_name) = snapshot.available_envs.get(selected).cloned() {
-                    if config.environments.get(&env_name).map(|e| e.confirm).unwrap_or(false) {
-                        *modal = ActiveModal::ConfirmEnv { env_name };
+                    if let Some(wg) = cur_wg {
+                        // If this environment is already active on the selected worktree, switch cleanly
+                        if let Some(existing_idx) = wg
+                            .deployments
+                            .iter()
+                            .position(|d| d.env_name == env_name && d.active)
+                        {
+                            *selected_dep_idx = existing_idx;
+                            *selected_svc_idx = 0;
+                            sync_focused_pane(
+                                snapshot,
+                                filtered,
+                                *selected_wt_pos,
+                                *selected_dep_idx,
+                                *selected_svc_idx,
+                                focused_pane_id,
+                            );
+                            *modal = ActiveModal::None;
+                            *status_message =
+                                format!("Switched to {} ({env_name})", wg.worktree.slug);
+                        } else if config
+                            .environments
+                            .get(&env_name)
+                            .map(|e| e.confirm)
+                            .unwrap_or(false)
+                        {
+                            *modal = ActiveModal::ConfirmEnv { env_name };
+                        } else {
+                            *modal = ActiveModal::None;
+                            launch_start(
+                                ctx,
+                                config,
+                                config_path,
+                                &wg.worktree,
+                                &env_name,
+                                busy_label,
+                                status_message,
+                                bg_tx,
+                            );
+                        }
                     } else {
                         *modal = ActiveModal::None;
-                        if let Some(wg) = cur_wg {
-                            launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
-                        }
                     }
                 }
             }
@@ -1512,7 +2344,16 @@ fn handle_modal_key(
             KeyCode::Char('y') | KeyCode::Enter => {
                 *modal = ActiveModal::None;
                 if let Some(wg) = cur_wg {
-                    launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
+                    launch_start(
+                        ctx,
+                        config,
+                        config_path,
+                        &wg.worktree,
+                        &env_name,
+                        busy_label,
+                        status_message,
+                        bg_tx,
+                    );
                 }
             }
             KeyCode::Char('n') | KeyCode::Esc => {
@@ -1534,41 +2375,19 @@ fn handle_modal_key(
             }
             KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let (Some((task_id, _)), Some(wg), Some(dep)) =
-                    (task_ids.get(selected), cur_wg, cur_dep)
-                {
-                    if let Ok(resolved) = resolve_deployment(
+                if let Some((task_id, _)) = task_ids.get(selected) {
+                    run_named_task(
+                        task_id,
+                        ctx,
                         config,
-                        &wg.worktree,
-                        &dep.env_name,
-                        &ctx.repo_root,
-                        &ResolveOptions::default(),
-                    ) {
-                        if let Ok(task) = resolve_task(config, &resolved, task_id) {
-                            if task.confirm {
-                                *modal = ActiveModal::ConfirmTask {
-                                    task_id: task_id.clone(),
-                                };
-                            } else {
-                                let tx = bg_tx.clone();
-                                let tid = task_id.clone();
-                                *busy_label = Some(format!("Running task `{tid}`..."));
-                                tokio::spawn(async move {
-                                    match execute_task(&task).await {
-                                        Ok(r) => {
-                                            let _ = tx.send(BgOutcome::ActionDone {
-                                                message: format!("Task `{}` completed ({}ms)", r.task_id, r.duration_ms),
-                                                refresh: false,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(BgOutcome::ActionError(e.message));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        busy_label,
+                        modal,
+                        bg_tx,
+                    );
                 }
             }
             _ => {}
@@ -1592,7 +2411,10 @@ fn handle_modal_key(
                                 match execute_task(&task).await {
                                     Ok(r) => {
                                         let _ = tx.send(BgOutcome::ActionDone {
-                                            message: format!("Task `{}` completed ({}ms)", r.task_id, r.duration_ms),
+                                            message: format!(
+                                                "Task `{}` completed ({}ms)",
+                                                r.task_id, r.duration_ms
+                                            ),
                                             refresh: false,
                                         });
                                     }
@@ -1627,51 +2449,7 @@ fn handle_modal_key(
                 KeyCode::Enter => {
                     *modal = ActiveModal::None;
                     if let Some(link) = links.get(selected) {
-                        if contains_unallocated_port(&link.url) {
-                            *status_message = format!(
-                                "Start service before opening {} (dynamic port not allocated yet)",
-                                link.id
-                            );
-                        } else {
-                            match open_link_target(&link.url, link.app.as_deref()) {
-                                Ok(runtree_core::opener::OpenOutcome::Launched) => {
-                                    *status_message = format!("Opened {} ({})", link.id, link.url);
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::HeadlessFallback) => {
-                                    *status_message =
-                                        format!("Headless — open {}: {}", link.id, link.url);
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::PrintOnly) => {
-                                    let copied =
-                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
-                                            .is_ok();
-                                    *status_message = if copied {
-                                        format!("Copied {} URL to clipboard: {}", link.id, link.url)
-                                    } else {
-                                        format!("{}: {}", link.id, link.url)
-                                    };
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::AppFallback {
-                                    requested_app,
-                                    ..
-                                }) => {
-                                    let copied =
-                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
-                                            .is_ok();
-                                    let app_note = requested_app
-                                        .map(|a| format!("{a} unavailable — "))
-                                        .unwrap_or_default();
-                                    *status_message = if copied {
-                                        format!("{app_note}copied {} URL: {}", link.id, link.url)
-                                    } else {
-                                        format!("{app_note}{}: {}", link.id, link.url)
-                                    };
-                                }
-                                Err(e) => {
-                                    *status_message = format!("Open failed: {}", e.message);
-                                }
-                            }
-                        }
+                        open_link_with_feedback(link, status_message);
                     }
                 }
                 _ => {}
@@ -1698,13 +2476,23 @@ fn handle_modal_key(
                     *busy_label = Some(format!("Creating worktree `{branch}`..."));
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            create_worktree(&ctx_c, &cfg_c, Some(cfg_path_c.as_path()), &branch, None, None)
+                            create_worktree(
+                                &ctx_c,
+                                &cfg_c,
+                                Some(cfg_path_c.as_path()),
+                                &branch,
+                                None,
+                                None,
+                            )
                         })
                         .await;
                         match res {
                             Ok(Ok(created)) => {
                                 let _ = tx.send(BgOutcome::ActionDone {
-                                    message: format!("Created worktree `{}`", created.worktree.slug),
+                                    message: format!(
+                                        "Created worktree `{}`",
+                                        created.worktree.slug
+                                    ),
                                     refresh: true,
                                 });
                             }
@@ -1751,7 +2539,7 @@ async fn handle_mouse_event(
     me: MouseEvent,
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: &mut usize,
@@ -1762,6 +2550,9 @@ async fn handle_mouse_event(
     input_mode: &mut bool,
     zoomed: &mut bool,
     compare_mode: &mut bool,
+    rail_hidden: &mut bool,
+    mouse_enabled: &mut bool,
+    term_guard: &mut TerminalGuard,
     status_message: &mut String,
     busy_label: &mut Option<String>,
     modal: &mut ActiveModal,
@@ -1797,7 +2588,7 @@ async fn handle_mouse_event(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            // 1. Check toolbar pills
+            // 1. Top bar controls, footer env/palette/help chips, and sidebar header actions
             for (rect, action) in &hits.toolbar_buttons {
                 if HitRegions::contains(*rect, col, row) {
                     *input_mode = false;
@@ -1811,8 +2602,12 @@ async fn handle_mouse_event(
                         *selected_wt_pos,
                         *selected_dep_idx,
                         *selected_svc_idx,
+                        focus,
                         zoomed,
                         compare_mode,
+                        rail_hidden,
+                        mouse_enabled,
+                        term_guard,
                         status_message,
                         busy_label,
                         modal,
@@ -1822,7 +2617,7 @@ async fn handle_mouse_event(
                     return;
                 }
             }
-            // 2. Check worktree rows
+            // 2. Sidebar worktree rows
             for (rect, idx) in &hits.worktree_rows {
                 if HitRegions::contains(*rect, col, row) {
                     *input_mode = false;
@@ -1830,27 +2625,54 @@ async fn handle_mouse_event(
                     *selected_wt_pos = *idx;
                     *selected_dep_idx = 0;
                     *selected_svc_idx = 0;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                     return;
                 }
             }
-            // 3. Check service rows & tabs
-            for (rect, idx) in hits.service_rows.iter().chain(hits.service_tabs.iter()) {
+            // 3. Sidebar Routes & Links rows -> open directly on click!
+            for (rect, link_idx) in &hits.link_rows {
                 if HitRegions::contains(*rect, col, row) {
                     *input_mode = false;
-                    *focus = FocusArea::Services;
-                    *selected_svc_idx = *idx;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    let cur_dep = filtered
+                        .get(*selected_wt_pos)
+                        .and_then(|&idx| snapshot.worktrees.get(idx))
+                        .and_then(|wg| wg.deployments.get(*selected_dep_idx));
+                    if let Some(link) = cur_dep.and_then(|d| d.links.get(*link_idx)) {
+                        open_link_with_feedback(link, status_message);
+                    }
                     return;
                 }
             }
-            // 4. Click inside any PTY pane -> focus pane AND immediately enter Terminal Input Mode!
+            // 4. Top-bar service tabs
+            for (rect, idx) in &hits.service_tabs {
+                if HitRegions::contains(*rect, col, row) {
+                    *input_mode = false;
+                    *selected_svc_idx = *idx;
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
+                    return;
+                }
+            }
+            // 5. Click inside any PTY pane -> focus pane AND enter Terminal Input Mode!
             for (outer, _, pane_id) in &hits.panes {
                 if HitRegions::contains(*outer, col, row) {
                     *focus = FocusArea::Pane;
                     *focused_pane_id = Some(pane_id.clone());
                     *input_mode = true;
-                    *status_message = "Terminal Input Mode — press Ctrl+\\ or click sidebar to exit".into();
+                    *status_message = String::new();
                     return;
                 }
             }
