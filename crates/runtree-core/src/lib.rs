@@ -393,6 +393,20 @@ environments: { local: { services: [worker] } }
             fs::write(project, "open: { trustedSchemes: [File] }").unwrap();
             assert_eq!(load().unwrap_err().code, "CONFIG_INVALID");
         });
+        fs::remove_file(repo.path().join("runtree.local.yaml")).unwrap();
+        let inside = repo.path().join("state");
+        fs::create_dir(&inside).unwrap();
+        fs::write(inside.join("config.yaml"), "open: { trustedSchemes: [editor] }").unwrap();
+        paths::with_test_home(&inside, || {
+            let load = || config::load_config(repo.path(), repo.path(), None);
+            assert!(load().unwrap().config.open.unwrap().trusted_schemes.is_empty());
+            for ext in ["yaml", "json", "jsonc"] {
+                let local = repo.path().join(format!("runtree.local.{ext}"));
+                fs::write(&local, r#"{"open":[["editor"],{},{}]}"#).unwrap();
+                assert_eq!(load().unwrap_err().code, "CONFIG_INVALID");
+                fs::remove_file(local).unwrap();
+            }
+        });
     }
 
     #[test]

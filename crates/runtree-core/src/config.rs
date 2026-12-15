@@ -263,16 +263,43 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
     warnings
 }
 
-// Strip grants at the layer boundary, before merging loses their provenance.
-// In particular, a repo can track `runtree.local.yaml` despite its conventional name.
-fn remove_repo_scheme_grants(raw: &mut Value, path: &Path, warnings: &mut Vec<String>) {
-    if raw.get_mut("open").and_then(Value::as_object_mut)
-        .and_then(|o| o.remove("trustedSchemes")).is_some() {
-        warnings.push(format!(
-            "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
-            path.display()
-        ));
+// Serde structs also accept positional sequences. Require maps at both
+// boundaries, and keep grants separate from the ordinary config merge.
+fn config_layer(
+    path: &Path,
+    personal_roots: Option<[&Path; 2]>,
+    grants: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> RuntreeResult<Value> {
+    let mut raw = parse_config_value(path)?;
+    let invalid = |field: &str| RuntreeError::new(
+        "CONFIG_INVALID", format!("Invalid {field} in {}", path.display()), ExitCode::InvalidArgs,
+    ).with_hint("Use a configuration object and an open mapping with a trustedSchemes list.");
+    if raw.is_null() && personal_roots.is_some() {
+        return Ok(serde_json::json!({}));
     }
+    let obj = raw.as_object_mut().ok_or_else(|| invalid("configuration object"))?;
+    if let Some(open) = obj.get_mut("open").filter(|o| !o.is_null()) {
+        let open = open.as_object_mut().ok_or_else(|| invalid("open mapping"))?;
+        if let Some(value) = open.remove("trustedSchemes") {
+            let personal = personal_roots.is_some_and(|roots| {
+                let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else { return false };
+                let Ok(parent) = parent.canonicalize() else { return false };
+                roots.iter().all(|r| r.canonicalize().is_ok_and(|root| {
+                    !file.starts_with(&root) && !parent.starts_with(&root)
+                }))
+            });
+            if personal {
+                *grants = serde_json::from_value(value).map_err(|_| invalid("open.trustedSchemes"))?;
+            } else {
+                warnings.push(format!(
+                    "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(raw)
 }
 
 /// Loads `runtree.yaml` / `.jsonc` / `.json` from `worktree_dir` (falling back to `repo_root`),
@@ -309,15 +336,16 @@ pub fn load_config(
         .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));
     };
 
-    let mut raw = parse_config_value(&config_path)?;
+    let mut grants = Vec::new();
+    let mut user_config_warnings = Vec::new();
+    let roots = Some([repo_root, worktree_dir]);
+    let mut raw = config_layer(&config_path, None, &mut grants, &mut user_config_warnings)?;
     let portability_warnings = lint_committed_config_portability(&raw);
 
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
     let user_config_path = find_user_config_file();
-    let mut user_config_warnings = Vec::new();
-    remove_repo_scheme_grants(&mut raw, &config_path, &mut user_config_warnings);
     if let Some(ref user_path) = user_config_path {
-        let user_raw = parse_config_value(user_path)?;
+        let user_raw = config_layer(user_path, roots, &mut grants, &mut user_config_warnings)?;
         let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
         user_config_warnings.extend(warns);
         deep_merge(&mut raw, filtered_user);
@@ -327,7 +355,7 @@ pub fn load_config(
     // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
     let project_override_path = find_project_user_config_file(repo_root);
     if let Some(ref proj_ov_path) = project_override_path {
-        let proj_ov_val = parse_config_value(proj_ov_path)?;
+        let proj_ov_val = config_layer(proj_ov_path, roots, &mut grants, &mut user_config_warnings)?;
         deep_merge(&mut raw, proj_ov_val);
     }
 
@@ -336,12 +364,11 @@ pub fn load_config(
         .or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
-        let mut ov_val = parse_config_value(ov_path)?;
-        remove_repo_scheme_grants(&mut ov_val, ov_path, &mut user_config_warnings);
+        let ov_val = config_layer(ov_path, None, &mut grants, &mut user_config_warnings)?;
         deep_merge(&mut raw, ov_val);
     }
 
-    let config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
+    let mut config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
         RuntreeError::new(
             "CONFIG_INVALID",
             format!("Invalid runtree config in {}: {e}", config_path.display()),
@@ -350,6 +377,9 @@ pub fn load_config(
         .with_hint("Run `runtree docs --schema` or `runtree docs` to inspect the valid configuration format.")
     })?;
 
+    if !grants.is_empty() {
+        config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
+    }
     config.validate()?;
 
     Ok(LoadedConfig {
