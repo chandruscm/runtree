@@ -387,7 +387,7 @@ environments:
         fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
         fs::write(
             dir.path().join("docker-compose.yml"),
-            "services:\n  postgres:\n    image: postgres:17\n  redis:\n    image: redis:7\n",
+            "services:\n  storage:\n    image: postgres:17\n    ports: ['12345:5432']\n# redis\n",
         )
         .unwrap();
         fs::create_dir_all(dir.path().join("apps/web")).unwrap();
@@ -402,12 +402,13 @@ environments:
         let (cfg, summary) = scaffolder::detect_starter_config(dir.path(), "Demo App");
         assert!(summary.is_monorepo);
         assert!(summary.has_docker_compose);
-        assert!(cfg.services.contains_key("postgres"));
-        assert!(cfg.services.contains_key("redis"));
+        assert!(!cfg.services.contains_key("postgres"));
+        assert!(!cfg.services.contains_key("redis"));
+        assert!(cfg.services.values().all(|s| s.depends_on.is_empty()));
         assert!(cfg.services.contains_key("web"));
         assert!(cfg.services.contains_key("api"));
         assert!(cfg.environments.contains_key("local"));
-        assert!(cfg.environments.contains_key("staging"));
+        assert!(!cfg.environments.contains_key("staging"));
 
         // Verify multi-format serialization, idempotent .gitignore, and AGENTS.md sync
         let (f_yaml, c_yaml) = scaffolder::serialize_starter_config(&cfg, scaffolder::ConfigFormat::Yaml);

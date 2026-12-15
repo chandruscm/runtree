@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runtree_protocol::{
-    DetectRuleConfig, EnvFileEntry, EnvironmentConfig, LinkTarget, LinkTargetObject,
-    PostCreateHook, ReadyCheckConfig, RestartPolicy, RoutingGlobalConfig, RuntreeConfig,
+    EnvFileEntry, EnvironmentConfig,
+    PostCreateHook, RestartPolicy, RoutingGlobalConfig, RuntreeConfig,
     ServiceConfig, ServiceRouteConfig, ServiceRouteObject, ServiceScope, SplitLayout, StopSignal,
     WorktreeHooksConfig,
 };
@@ -100,25 +100,6 @@ fn dir_has_js_lockfile(dir: &Path) -> bool {
         || dir.join("bun.lockb").exists()
         || dir.join("yarn.lock").exists()
         || dir.join("package-lock.json").exists()
-}
-
-fn detect_compose_infra(root: &Path) -> (bool, bool, bool) {
-    let compose_files = [
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "compose.yml",
-        "compose.yaml",
-    ];
-    for file in compose_files {
-        let p = root.join(file);
-        if let Ok(content) = fs::read_to_string(&p) {
-            let lower = content.to_ascii_lowercase();
-            let has_pg = lower.contains("postgres");
-            let has_redis = lower.contains("redis");
-            return (true, has_pg, has_redis);
-        }
-    }
-    (false, false, false)
 }
 
 pub(crate) const MANIFEST_FILENAMES: &[&str] = &[
@@ -217,141 +198,11 @@ pub fn discover_candidate_dirs(repo_root: &Path) -> Vec<(String, String, PathBuf
 pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeConfig, DetectedStackSummary) {
     let project = slugify(project_name);
     let pm = detect_package_manager(repo_root);
-    let (has_compose, has_pg, has_redis) = detect_compose_infra(repo_root);
 
     let mut services: BTreeMap<String, ServiceConfig> = BTreeMap::new();
     let mut is_monorepo = repo_root.join("pnpm-workspace.yaml").exists()
         || repo_root.join("nx.json").exists()
         || repo_root.join("turbo.json").exists();
-
-    // Infra services from docker-compose
-    let mut infra_ids: Vec<String> = Vec::new();
-    if has_pg {
-        infra_ids.push("postgres".into());
-        services.insert(
-            "postgres".into(),
-            ServiceConfig {
-                dir: ".".into(),
-                command: "docker compose up postgres".into(),
-                scope: ServiceScope::Shared,
-                layout: SplitLayout::Horizontal,
-                splits: None,
-                depends_on: vec![],
-                before_start: vec![],
-                after_ready: vec![],
-                route: None,
-                ports: None,
-                env: BTreeMap::new(),
-                env_json: BTreeMap::new(),
-                env_json_patch: BTreeMap::new(),
-                env_files: vec![],
-                env_command: None,
-                env_exclude: vec![],
-                env_passthrough: vec![],
-                inherit_env: false,
-                ready: Some(ReadyCheckConfig {
-                    tcp: Some("127.0.0.1:5432".into()),
-                    tcp_send: None,
-                    tcp_expect: None,
-                    http: None,
-                    headers: BTreeMap::new(),
-                    body_contains: None,
-                    body_not_contains: None,
-                    json: BTreeMap::new(),
-                    command: None,
-                    shell: None,
-                    dir: None,
-                    env_from: None,
-                    interpolate: true,
-                    status: 200,
-                    timeout: "30s".into(),
-                    interval: "500ms".into(),
-                }),
-                health: None,
-                detect: Some(DetectRuleConfig {
-                    port: Some(5432),
-                    process: None,
-                    match_cwd: Some(false),
-                }),
-                links: BTreeMap::from([(
-                    "db".into(),
-                    LinkTarget::Detailed(LinkTargetObject {
-                        url: "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into(),
-                        app: Some("TablePlus".into()),
-                        label: Some("PostgreSQL (TablePlus)".into()),
-                        query: BTreeMap::from([("statusColor".into(), "{{ env.color }}".into())]),
-                    }),
-                )]),
-                stop_signal: StopSignal::SIGINT,
-                stop_timeout: "10s".into(),
-                restart: RestartPolicy::Never,
-                max_restarts: 5,
-            },
-        );
-    }
-    if has_redis {
-        infra_ids.push("redis".into());
-        services.insert(
-            "redis".into(),
-            ServiceConfig {
-                dir: ".".into(),
-                command: "docker compose up redis".into(),
-                scope: ServiceScope::Shared,
-                layout: SplitLayout::Horizontal,
-                splits: None,
-                depends_on: vec![],
-                before_start: vec![],
-                after_ready: vec![],
-                route: None,
-                ports: None,
-                env: BTreeMap::new(),
-                env_json: BTreeMap::new(),
-                env_json_patch: BTreeMap::new(),
-                env_files: vec![],
-                env_command: None,
-                env_exclude: vec![],
-                env_passthrough: vec![],
-                inherit_env: false,
-                ready: Some(ReadyCheckConfig {
-                    tcp: Some("127.0.0.1:6379".into()),
-                    tcp_send: Some("PING\r\n".into()),
-                    tcp_expect: Some("+PONG".into()),
-                    http: None,
-                    headers: BTreeMap::new(),
-                    body_contains: None,
-                    body_not_contains: None,
-                    json: BTreeMap::new(),
-                    command: None,
-                    shell: None,
-                    dir: None,
-                    env_from: None,
-                    interpolate: true,
-                    status: 200,
-                    timeout: "15s".into(),
-                    interval: "250ms".into(),
-                }),
-                health: None,
-                detect: Some(DetectRuleConfig {
-                    port: Some(6379),
-                    process: None,
-                    match_cwd: Some(false),
-                }),
-                links: BTreeMap::from([(
-                    "redis-ui".into(),
-                    LinkTarget::Detailed(LinkTargetObject {
-                        url: "redis://127.0.0.1:6379".into(),
-                        app: Some("TablePlus".into()),
-                        label: Some("Redis (TablePlus)".into()),
-                        query: BTreeMap::from([("statusColor".into(), "{{ env.color }}".into())]),
-                    }),
-                )]),
-                stop_signal: StopSignal::SIGINT,
-                stop_timeout: "5s".into(),
-                restart: RestartPolicy::Never,
-                max_restarts: 5,
-            },
-        );
-    }
 
     // Scan monorepo subdirs (`apps/*`, `services/*`) AND first-level directories with manifests
     let mut frontend_assigned_root = false;
@@ -394,7 +245,6 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                         link: true,
                     }))
                 };
-                let deps = if is_fe { vec![] } else { infra_ids.clone() };
                 services.insert(
                     slug_id,
                     ServiceConfig {
@@ -403,7 +253,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                         scope: ServiceScope::Worktree,
                         layout: SplitLayout::Horizontal,
                         splits: None,
-                        depends_on: deps,
+                        depends_on: vec![],
                         before_start: vec![],
                         after_ready: vec![],
                         route,
@@ -445,7 +295,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                     scope: ServiceScope::Worktree,
                     layout: SplitLayout::Horizontal,
                     splits: None,
-                    depends_on: infra_ids.clone(),
+                    depends_on: vec![],
                     before_start: vec![],
                     after_ready: vec![],
                     route: Some(ServiceRouteConfig::Detailed(ServiceRouteObject {
@@ -498,7 +348,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
                 scope: ServiceScope::Worktree,
                 layout: SplitLayout::Horizontal,
                 splits: None,
-                depends_on: infra_ids.clone(),
+                depends_on: vec![],
                 before_start: vec![],
                 after_ready: vec![],
                 route: Some(ServiceRouteConfig::Enabled(true)),
@@ -524,11 +374,6 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
     }
 
     let all_service_ids: Vec<String> = services.keys().cloned().collect();
-    let app_service_ids: Vec<String> = services
-        .iter()
-        .filter(|(_, s)| s.scope == ServiceScope::Worktree)
-        .map(|(k, _)| k.clone())
-        .collect();
 
     let mut environments = BTreeMap::new();
     environments.insert(
@@ -553,27 +398,6 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
             confirm: false,
         },
     );
-
-    if !app_service_ids.is_empty() && !infra_ids.is_empty() {
-        environments.insert(
-            "staging".into(),
-            EnvironmentConfig {
-                default: None,
-                description: Some("Local app services against remote staging infra".into()),
-                color: Some("D97706".into()),
-                services: app_service_ids,
-                env_files: vec![EnvFileEntry::Path(".env.staging".into())],
-                env_command: None,
-                env: BTreeMap::new(),
-                env_json: BTreeMap::new(),
-                env_json_patch: BTreeMap::new(),
-                links: BTreeMap::new(),
-                service_overrides: BTreeMap::new(),
-                verify: BTreeMap::new(),
-                confirm: true,
-            },
-        );
-    }
 
     let mut copy_hooks = Vec::new();
     for env_file in [".env", ".env.local"] {
@@ -637,7 +461,7 @@ pub fn detect_starter_config(repo_root: &Path, project_name: &str) -> (RuntreeCo
         project,
         package_manager: pm.to_string(),
         services: all_service_ids,
-        has_docker_compose: has_compose,
+        has_docker_compose: !crate::prompt::scan_repo_hints(repo_root).compose_files.is_empty(),
         is_monorepo,
     };
 
