@@ -1425,6 +1425,9 @@ pub async fn stop_deployment(
     // Fail fast if a start is in flight, unless --force bypasses the deployment lock.
     let held_dep_lock = !opts.force;
     let (panes, routes) = if let Some(c) = client.as_mut() {
+        // Even a forced stop can mutate the local owner ledger without ever
+        // sending a stop RPC (when another worktree still owns a service).
+        c.ensure_compatible().await?;
         if held_dep_lock {
             let key = DeploymentKey::new(&ctx.repo_root, env_name, &worktree.path, ServiceScope::Worktree);
             c.acquire_op_lock(&key.lock_key(), "stop", 0).await?;
@@ -1714,7 +1717,10 @@ pub async fn stop_all_deployments(
     opts: &StopOptions,
 ) -> RuntreeResult<Vec<StopDeploymentResult>> {
     let (panes, routes) = match DaemonClient::try_connect().await? {
-        Some(mut client) => (client.list_panes().await?, client.list_routes().await?),
+        Some(mut client) => {
+            client.ensure_compatible().await?;
+            (client.list_panes().await?, client.list_routes().await?)
+        }
         None => (vec![], vec![]),
     };
     let workspace = build_workspace_snapshot(

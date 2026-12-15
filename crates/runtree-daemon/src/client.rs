@@ -158,19 +158,22 @@ impl DaemonClient {
         )))
     }
 
-    pub async fn call(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
-        // A v1 daemon silently ignores repoRoot on stop. Check before acquiring
-        // locks or launching anything, but keep status and shutdown usable.
-        if !self.protocol_checked && matches!(method,
-            RpcMethod::AcquireOpLock { .. } | RpcMethod::StartService(_) | RpcMethod::StopService(_))
-        {
+    pub async fn ensure_compatible(&mut self) -> RuntreeResult<()> {
+        if !self.protocol_checked {
             let pong = self.send(RpcMethod::Ping).await?;
             if !matches!(pong, RpcResultData::Pong(info) if info.protocol_version == runtree_protocol::PROTOCOL_VERSION) {
                 return Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH",
-                    "Running daemon does not support repository-scoped operations", ExitCode::Conflict)
+                    "Running daemon uses an incompatible lifecycle protocol", ExitCode::Conflict)
                     .with_hint("Run `runtree daemon stop` before switching versions, or use a separate --state-dir."));
             }
             self.protocol_checked = true;
+        }
+        Ok(())
+    }
+
+    pub async fn call(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
+        if method.requires_current_protocol() {
+            self.ensure_compatible().await?;
         }
         self.send(method).await
     }

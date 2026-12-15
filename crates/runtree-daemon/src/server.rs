@@ -811,8 +811,8 @@ async fn process_client_line(
 
     let req_id = req.id;
     let outcome: RuntreeResult<RpcResultData> = match req.method {
-        RpcMethod::StartService(_) | RpcMethod::StopService(_) | RpcMethod::AcquireOpLock { .. }
-            if req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
+        ref method if method.requires_current_protocol()
+            && req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
         {
             Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH", "This client cannot safely manage services on this daemon", ExitCode::Conflict)
                 .with_hint("Use the matching runtree binary or a separate --state-dir."))

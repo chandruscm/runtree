@@ -253,6 +253,13 @@ pub enum RpcMethod {
     Shutdown,
 }
 
+impl RpcMethod {
+    pub fn requires_current_protocol(&self) -> bool {
+        !matches!(self, Self::Ping | Self::ListPanes | Self::ListRoutes | Self::ReadLogs { .. }
+            | Self::SnapshotPane { .. } | Self::Subscribe { .. } | Self::Shutdown)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcRequest {

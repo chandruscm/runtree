@@ -125,6 +125,47 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn forced_stop_checks_protocol_before_touching_shared_state() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(repo.path().join("runtree.yaml"), r#"
+version: 1
+project: compatibility
+services: { cache: { command: "sleep 30", scope: shared } }
+environments: { local: { services: [cache] } }
+"#).unwrap();
+    let ledger = state.join("state.json");
+    let original = r#"{"sharedOwners":{}}"#;
+    fs::write(&ledger, original).unwrap();
+    let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "ping");
+            let pong = serde_json::json!({"kind":"response","ok":true,"id":req["id"],
+                "result":{"type":"pong","data":{"protocolVersion":1,"pid":1,"version":"old",
+                  "socketPath":"","startedAt":"","paneCount":0,"routeCount":0,
+                  "proxyListening":false,"proxyHttps":false}}});
+            writeln!(socket, "{pong}").unwrap();
+        }
+    });
+    for extra in [vec![], vec!["--include-shared"], vec!["--all"]] {
+        let mut args = vec!["stop", "--force"];
+        args.extend(extra);
+        let out = cli_json(repo.path(), &state, &args, 5);
+        assert_eq!(out["error"]["code"], "DAEMON_PROTOCOL_MISMATCH");
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), original);
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn identical_display_ids_do_not_share_processes_or_stops() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
