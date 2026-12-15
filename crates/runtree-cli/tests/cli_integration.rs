@@ -125,6 +125,47 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn targeted_restart_preserves_shared_endpoints_and_adds_the_invoking_owner() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    let yaml = r#"
+version: 1
+project: restart
+services:
+  server:
+    scope: shared
+    command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
+    route: { mode: direct }
+    ports: [extra]
+    ready: { http: "{{ internalUrl }}", timeout: 5s }
+environments: { local: { services: [server] } }
+"#;
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
+    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"][0].clone();
+    let before = run(&["start"]);
+    let after = run(&["restart", "server", "-w", "linked"]);
+    assert_ne!(before["pid"], after["pid"]);
+    assert!(before["allocatedPort"].is_number() && before["allocatedPorts"]["extra"].is_number());
+    assert_eq!(before["allocatedPort"], after["allocatedPort"]);
+    assert_eq!(before["allocatedPorts"], after["allocatedPorts"]);
+    assert_eq!(run(&["stop"])["action"], "kept-shared");
+    assert_eq!(run(&["start", "-w", "linked"])["pid"], after["pid"]);
+    fs::write(repo.join("runtree.yaml"), yaml.replace("ports: [extra]", "ports: [changed]")).unwrap();
+    let error = cli_json(&repo, &state, &["restart", "server"], 5);
+    assert_eq!(error["error"]["code"], "SERVICE_ENDPOINT_CHANGED");
+    assert_eq!(run(&["stop", "-w", "linked"])["action"], "stopped");
+}
+
+#[test]
 fn forced_stop_checks_protocol_before_touching_shared_state() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

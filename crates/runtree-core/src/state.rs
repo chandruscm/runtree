@@ -69,7 +69,9 @@ pub fn load_shared_state() -> RuntreeResult<SharedRefState> {
             ExitCode::GeneralError,
         )
     })?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
+    serde_json::from_str(&content).map_err(|e| RuntreeError::new(
+        "STATE_READ_ERROR", format!("Invalid state file {}: {e}", path.display()), ExitCode::GeneralError,
+    ).with_hint("Repair or restore the state file before changing shared services."))
 }
 
 pub fn save_shared_state(state: &SharedRefState) -> RuntreeResult<()> {
