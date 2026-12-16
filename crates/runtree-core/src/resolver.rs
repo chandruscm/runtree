@@ -1296,8 +1296,8 @@ pub fn resolve_deployment_with_preview(
         map.insert(k, v);
     };
 
-    // Inject universal RUNTREE_* variables into env_base AND track them separately in `runtree_env`
-    // so `--dry-run --compact` can report them once at top-level instead of repeating ~25 keys per service.
+    // Track injected RUNTREE_* keys separately so shared services can exclude
+    // run-specific endpoints and worktree metadata from their environment.
     let mut runtree_env: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_runtree_var = |map: &mut BTreeMap<String, String>, k: String, v: String| {
         runtree_env.insert(k.clone(), v.clone());

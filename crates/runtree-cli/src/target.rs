@@ -43,7 +43,21 @@ pub async fn pane_run(
     )
 }
 
-/// Resolve an active run once, before dispatch. Never infer a run for `start`:
+pub fn composition_request(
+    catalog: &runtree_core::composition::Catalog<'_>,
+    preset: Option<&str>,
+    mut services: Vec<String>,
+    flags: Vec<String>,
+) -> RuntreeResult<Request> {
+    services.extend(flags);
+    match preset {
+        Some(name) => Ok(Request::Preset(name.to_owned())),
+        None if services.is_empty() => Ok(catalog.default_request()),
+        None => Request::explicit(services.iter().map(String::as_str)),
+    }
+}
+
+/// Resolve an active run once, before dispatch. Never infer a run for `start` or `explain`:
 /// explicit selections are independent of what happens to be running.
 pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     let args = &cli.selectors;
@@ -65,7 +79,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             ));
         }
         if !args.select.is_empty()
-            || matches!(&cli.command, Some(Commands::Start { services, .. }) if !services.is_empty())
+            || matches!(&cli.command, Some(Commands::Start { services, .. } | Commands::Explain { services }) if !services.is_empty())
         {
             return Err(RuntreeError::new(
                 "SELECTION_CONFLICT",
@@ -88,7 +102,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     }
     if matches!(
         cli.command,
-        Some(Commands::Start { .. } | Commands::Stop { all: true, .. })
+        Some(Commands::Start { .. } | Commands::Explain { .. } | Commands::Stop { all: true, .. })
     ) {
         if explicit {
             return Err(RuntreeError::new(

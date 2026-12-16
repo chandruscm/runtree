@@ -1,5 +1,5 @@
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 
 use runtree_core::worktrees::WorktreeHydrateResult;
@@ -16,7 +16,11 @@ pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) 
         if !next_actions.is_empty() {
             map.insert("nextActions".to_string(), json!(next_actions));
         }
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        if payload["compact"] == true {
+            println!("{payload}");
+        } else {
+            println!("{payload:#}");
+        }
     } else {
         let mut obj = Map::new();
         obj.insert("ok".into(), Value::Bool(ok));
@@ -35,9 +39,154 @@ pub fn print_json_ok(payload: Value, next_actions: &[String]) {
     print_json_status(true, payload, next_actions);
 }
 
+#[derive(serde::Serialize)]
+pub struct DoctorIssue {
+    code: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+#[derive(Default)]
+pub struct DoctorSummary {
+    failures: Vec<DoctorIssue>,
+    warnings: Vec<DoctorIssue>,
+}
+
+impl DoctorSummary {
+    pub fn failure(&mut self, code: &str, message: &str, hint: Option<&str>) {
+        self.issue(true, code, message, hint);
+    }
+
+    pub fn issue(
+        &mut self,
+        blocking: bool,
+        code: &str,
+        message: &str,
+        hint: Option<&str>,
+    ) -> &mut DoctorIssue {
+        let issues = if blocking {
+            &mut self.failures
+        } else {
+            &mut self.warnings
+        };
+        issues.push(DoctorIssue {
+            code: code.into(),
+            message: message.into(),
+            hint: hint.map(str::to_string),
+            check: None,
+            selection: None,
+        });
+        issues.last_mut().unwrap()
+    }
+
+    pub fn print(&self, worktree: &str, target: &str, presets: usize, healthy: bool, json: bool) {
+        if json {
+            let mut actions = vec![];
+            for hint in self
+                .failures
+                .iter()
+                .chain(&self.warnings)
+                .filter_map(|issue| issue.hint.as_ref())
+            {
+                if !actions.contains(hint) {
+                    actions.push(hint.clone());
+                }
+            }
+            print_json_status(
+                healthy,
+                json!({
+                    "compact": true, "worktree": worktree, "target": target,
+                    "healthy": healthy, "validPresets": presets,
+                    "failures": self.failures, "warnings": self.warnings,
+                }),
+                &actions,
+            );
+        } else {
+            let status = if healthy {
+                "✓ checks passed"
+            } else {
+                "✖ checks failed"
+            };
+            let target = if target.is_empty() { "default" } else { target };
+            println!("{worktree} · {target} · {presets} valid preset(s) · {status}");
+            for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
+                for issue in issues {
+                    println!("  {icon} {}", issue.message);
+                    if let Some(hint) = &issue.hint {
+                        println!("    → {hint}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composition::Composition) {
+    fn names(ids: &BTreeSet<String>) -> String {
+        if ids.is_empty() {
+            "—".into()
+        } else {
+            ids.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+    println!(
+        "{worktree} · {} · {id}\n",
+        plan.preset.as_deref().unwrap_or("Custom")
+    );
+    let mut rows = vec![
+        [
+            "Service",
+            "Environment",
+            "Provider",
+            "Waits for",
+            "Reads from",
+        ]
+        .map(String::from),
+    ];
+    for service in &plan.startup_order {
+        let s = &plan.services[service];
+        rows.push([
+            service.clone(),
+            plan.selections[service].clone(),
+            s.ownership.into(),
+            names(&s.waits_for),
+            names(&s.reads_from),
+        ]);
+    }
+    let widths = std::array::from_fn::<_, 5, _>(|i| {
+        rows.iter().map(|row| row[i].chars().count()).max().unwrap()
+    });
+    for row in rows {
+        for (field, width) in row.iter().zip(widths).take(4) {
+            print!("{field:<width$}  ");
+        }
+        println!("{}", row[4]);
+    }
+    println!("\nStartup order: {}", plan.startup_order.join(" → "));
+    if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
+        println!("Value order:   {}", plan.value_order.join(" → "));
+    }
+    for (service, s) in &plan.services {
+        if !s.task_requires.is_empty() {
+            println!("{service} tasks require: {}", names(&s.task_requires));
+        }
+    }
+    if !plan.protected.is_empty() {
+        println!("Confirmation required: {}", plan.protected.join(", "));
+    }
+}
+
 pub fn compact_service_fields(
     port: Option<u16>,
-    ports: &BTreeMap<String, u16>,
+    ports: &BTreeMap<String, impl serde::Serialize>,
     url: Option<&str>,
     origin_url: Option<&str>,
     pid: Option<u32>,
@@ -96,6 +245,27 @@ pub fn stop_json(result: &StopDeploymentResult) -> Value {
     deployment_json(json!(result))
 }
 
+pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {
+    let mut summary = json!({"status": setup.status});
+    if setup.status == "dry-run" {
+        let files = setup.would_copy.len()
+            + setup.would_clone.len()
+            + setup.would_symlink.len()
+            + setup.would_init_from_example.len();
+        summary["pendingFiles"] = json!(files);
+        summary["pendingHooks"] = json!(setup.would_run_post_create.len());
+    } else {
+        summary["durationMs"] = json!(setup.duration_ms);
+    }
+    if !setup.warnings.is_empty() {
+        summary["warnings"] = json!(setup.warnings);
+    }
+    if !setup.missing_sources.is_empty() {
+        summary["missingSources"] = json!(setup.missing_sources);
+    }
+    summary
+}
+
 /// Project successful starts and restarts without serializing large task output
 /// in compact mode. Errors always use the full diagnostic envelope below.
 pub fn lifecycle_json(
@@ -135,7 +305,6 @@ pub fn lifecycle_json(
             svc.pid,
         );
         entry.insert("action".into(), json!(svc.action));
-        entry.insert("origin".into(), json!(svc.origin));
         entry.insert(
             "environment".into(),
             json!(plan.selections[&svc.service_id]),
@@ -170,19 +339,12 @@ pub fn lifecycle_json(
         "id": result.deployment_id,
         "selections": plan.selections,
         "worktree": result.worktree_slug,
-        "env": result.env_name,
         "services": services,
         "tasks": tasks,
         "verify": verify,
     });
     if let Some(setup) = setup {
-        payload["setup"] = json!({ "status": setup.status, "durationMs": setup.duration_ms });
-        if !setup.warnings.is_empty() {
-            payload["setup"]["warnings"] = json!(setup.warnings);
-        }
-        if !setup.missing_sources.is_empty() {
-            payload["setup"]["missingSources"] = json!(setup.missing_sources);
-        }
+        payload["setup"] = compact_setup(setup);
     }
     payload
 }

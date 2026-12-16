@@ -337,6 +337,7 @@ tasks:
     .unwrap();
     for args in [
         &["start", "app=dev", "other=dev"][..],
+        &["explain", "app=dev", "other=dev"],
         &[
             "start",
             "--dry-run",
@@ -361,6 +362,33 @@ tasks:
             assert_eq!(missing[id]["requiredBy"][0], "app=dev");
         }
     }
+    let plan = cli_json(
+        root,
+        &state,
+        &[
+            "--select",
+            "settings=local",
+            "explain",
+            "app=dev",
+            "probe=local",
+            "cache=local",
+            "task=local",
+            "api=remote",
+            "--select",
+            "verify=local",
+        ],
+        0,
+    );
+    let app = &plan["services"]["app"];
+    assert_eq!(app["waitsFor"], serde_json::json!(["cache"]));
+    assert_eq!(
+        app["readsFrom"],
+        serde_json::json!(["api", "probe", "settings", "task", "verify"])
+    );
+    assert_eq!(app["exportInputs"], serde_json::json!(["settings"]));
+    assert_eq!(plan["services"]["settings"]["ownership"], "configuration");
+    assert_eq!(plan["services"]["api"]["ownership"], "remote");
+    assert!(!plan.to_string().contains("example.test"));
     for marker in ["started", "fetched", "setup"] {
         assert!(!root.join(marker).exists());
     }
@@ -470,6 +498,7 @@ defaultPreset: ui
     );
     for args in [
         &["start", "-p", "ui", "api=prod"][..],
+        &["explain", "-p", "ui", "api=prod"],
         &["start", "-p", "ui", "--select", "api=stage", "-i"],
         &["doctor", "-p", "ui", "--select", "api=stage"],
         &["start", "app=local", "--select", "app=local"],
@@ -509,6 +538,10 @@ defaultPreset: ui
     };
     assert_eq!(prod(&[], 4)["error"]["details"]["protected"][0], "api=prod");
     let first = run(&["start", "--compact"], 0);
+    let plan = run(&["explain"], 0);
+    assert_eq!(plan["id"], first["id"]);
+    assert_eq!(plan["services"]["cache"]["ownership"], "shared");
+    assert_eq!(run(&["explain", "-p", "ui"], 0), plan);
     let second = prod(&["-y", "--compact"], 0);
     let a = first["id"].as_str().unwrap();
     let b = second["id"].as_str().unwrap();
@@ -1036,7 +1069,16 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "fixture"]);
     run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
     let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"]["server"].clone();
+    assert_eq!(
+        run(&["start", "--dry-run", "--compact"])["ports"],
+        serde_json::json!({"extra": null})
+    );
     let before = run(&["start"]);
+    assert_eq!(run(&["start", "--dry-run"])["ports"], before["ports"]);
+    assert_eq!(
+        run(&["start", "--dry-run", "--compact", "-w", "linked"])["ports"],
+        before["ports"]
+    );
     let after = run(&["restart", "server", "-w", "linked"]);
     assert_ne!(before["pid"], after["pid"]);
     assert!(before["port"].is_number() && before["ports"]["extra"].is_number());
@@ -1997,7 +2039,7 @@ defaultPreset: local
     assert_eq!(again["verify"]["status"], "skipped");
     assert!(again["tasks"].as_object().unwrap().is_empty());
     let status = run(&["status", "-w", "current", "--compact"], 0);
-    for key in ["origin", "port", "url", "pid"] {
+    for key in ["ownership", "port", "url", "pid"] {
         let value = &start["services"]["app"][key];
         assert!(!value.is_null(), "{key}: {start}");
         assert_eq!(value, &status["deployments"][0]["services"]["app"][key]);
@@ -3329,6 +3371,68 @@ defaultPreset: local
 }
 
 #[test]
+fn compact_doctor_distinguishes_configuration_inputs_and_scoped_prerequisites() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let doctor = |exit| cli_json(repo, &state, &["doctor", "--services", "--compact"], exit);
+    let path = repo.join("runtree.yaml");
+    fs::write(&path, "services: [").unwrap();
+    assert_eq!(doctor(1)["failures"][0]["code"], "CONFIG_PARSE_ERROR");
+    fs::write(
+        &path,
+        r#"
+version: 1
+project: checks
+services:
+  datastore:
+    environments:
+      test:
+        exports: {region: local}
+        envFiles: [{path: .env.test, required: true}]
+        prerequisites:
+          session:
+            description: Sign in required
+            command: "test -e authenticated"
+            hint: "example login"
+          tooling:
+            file: optional-tool
+            required: false
+      remote:
+        url: https://example.test
+        prerequisites:
+          unrelated: {command: "touch unexpected"}
+presets: {dev: {datastore: test}, other: {datastore: remote}}
+defaultPreset: dev
+"#,
+    )
+    .unwrap();
+    let missing = doctor(1);
+    assert_eq!(missing["failures"][0]["code"], "REQUIRED_ENV_FILE_MISSING");
+    assert!(
+        missing["failures"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(".env.test")
+    );
+    fs::write(repo.join(".env.test"), "TOKEN=never-return-this").unwrap();
+    let failed = doctor(1);
+    assert_eq!(failed["validPresets"], 2);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["failures"][0]["selection"], "datastore=test");
+    assert_eq!(failed["failures"][0]["check"], "datastore.session");
+    assert_eq!(failed["nextActions"][0], "example login");
+    assert!(!failed.to_string().contains("never-return-this"));
+    fs::write(repo.join("authenticated"), "").unwrap();
+    let healthy = doctor(0);
+    assert_eq!(healthy["ok"], true);
+    assert_eq!(healthy["failures"], serde_json::json!([]));
+    assert_eq!(healthy["warnings"][0]["check"], "datastore.tooling");
+    assert!(healthy.get("checks").is_none());
+    assert!(!repo.join("unexpected").exists());
+}
+
+#[test]
 fn doctor_services_preflight_detects_missing_and_broken_runtime_shims() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3979,31 +4083,24 @@ defaultPreset: local
     );
     let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
     assert_eq!(dry_v["compact"], true);
-    assert!(
-        dry_v["runtreeEnv"]["RUNTREE_PROJECT"].is_string(),
-        "compact dry-run should lift shared RUNTREE_* vars once at top-level: {dry_v}"
-    );
+    assert_eq!(dry_out.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_eq!(dry_v["verify"]["count"], 0);
+    assert!(dry_v.get("runtreeEnv").is_none());
     assert!(!dry_v.to_string().contains("private-marker"));
     let web_svc = &dry_v["services"]["web"];
-    assert_eq!(web_svc["envCompact"], true);
-    assert!(web_svc["env"]["APP_URL"].is_string());
-    assert!(
-        web_svc["env"]["RUNTREE_PROJECT"].is_null(),
-        "compact dry-run should not repeat RUNTREE_* boilerplate inside each service: {web_svc}"
-    );
-    assert!(
-        web_svc["env"]["UNUSED_DOTENV_A"].is_null(),
-        "compact dry-run should omit untouched .env vars: {web_svc}"
-    );
-    assert!(
-        web_svc["envTotalCount"].as_u64().unwrap() > web_svc["env"].as_object().unwrap().len() as u64
-    );
+    assert!(web_svc["url"].is_string());
+    for field in ["env", "command", "route"] {
+        assert!(web_svc.get(field).is_none());
+    }
+    let full = cli_json(&repo, &state_dir, &["start", "--dry-run"], 0);
+    assert_eq!(full["id"], dry_v["id"]);
+    assert_eq!(full["services"]["web"]["env"]["APP_URL"], web_svc["url"]);
+    assert!(full["services"]["web"]["command"].is_string());
+    assert!(full["services"]["web"]["route"].is_object());
 
     let infra_svc = &dry_v["services"]["infra"];
-    assert_eq!(
-        infra_svc["wouldReuse"]["origin"], "external",
-        "dry-run should flag externally listening service as wouldReuse: {infra_svc}"
-    );
+    assert_eq!(infra_svc["wouldReuse"], true);
+    assert_eq!(infra_svc["ownership"], "external");
 
     // 4. `runtree run inline-py --set SCRATCH_DB=throwaway_db --json` runs inline python3 with ZERO extra files!
     let run_out = Command::new(runtree_bin())
@@ -4618,7 +4715,6 @@ defaultPreset: local
             "-p",
             "filter-dry",
             "--dry-run",
-            "--compact",
             "--json",
         ])
         .current_dir(&repo)
@@ -4995,7 +5091,7 @@ defaultPreset: local
         dry_stg_v["missingRequiredEnvVars"],
         serde_json::json!(["STAGING_DB_URL"])
     );
-    assert_eq!(dry_stg_v["envWarnings"], serde_json::json!([]));
+    assert!(dry_stg_v.get("envWarnings").is_none());
     assert!(
         dry_stg_v["nextActions"][0]
             .as_str()
@@ -5003,7 +5099,14 @@ defaultPreset: local
             .contains("--yes"),
         "confirm:true dry-run nextActions should include --yes: {dry_stg_v}"
     );
-    let web_svc = &dry_stg_v["services"]["web"];
+    let full = cli_json(
+        &repo,
+        &state_dir,
+        &["start", "-p", "staging", "--dry-run", "--allow-missing-env"],
+        0,
+    );
+    let web_svc = &full["services"]["web"];
+    assert!(web_svc["env"].is_object());
     assert!(
         web_svc["env"].get("DATABASE_URL").is_none(),
         "envExclude must strip DATABASE_URL from web: {web_svc}"

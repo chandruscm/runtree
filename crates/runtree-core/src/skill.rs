@@ -457,14 +457,15 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     let mut cmd_lines = vec![
         "Select a worktree with `-w <worktree>`. Use `--id <id>` to target a run or `--select service=environment` to specify choices.".to_string(),
         String::new(),
-        "- **Compact live status & URLs:** `runtree status -w current --compact --json` (or `--active --compact --json`)"
+        format!("- **Inspect dependencies offline:** `runtree explain {start_target} --json` shows declared providers, reads and startup ordering."),
+        "- **Compact live status & URLs:** `runtree status -w current --compact --json` (or `--active --compact --json`). Read `deployments[]`, then `services` by ID."
             .to_string(),
         "- **Print a live service/link URL:** `runtree url <service>` (or `runtree url --json`)"
             .to_string(),
         "- **Inspect a service environment:** `runtree env <service> --json` (redacted; compare `--configured` for values before live port/host injection)"
             .to_string(),
         format!(
-            "- **Preview resolved commands, ports & env:** `runtree start {start_target} --dry-run --compact --json`. Symbols like `<api-port>` and `<api-metrics-port>` identify unallocated ports; get live URLs after startup."
+            "- **Preview endpoints and missing inputs:** `runtree start {start_target} --dry-run --compact --json`. Omit `--compact` for commands and redacted env. Symbols like `<api-port>` and `<api-metrics-port>` identify unallocated ports; get live URLs after startup."
         ),
         format!(
             "- **Start a complete selection in this worktree:** `runtree start {start_target} --compact --json` (add `--yes` for `confirm: true` environments; omit `--compact` for successful task logs)"
@@ -498,7 +499,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         "- **Clean up orphaned state after external worktree deletion:** `runtree wt gc --json`"
             .to_string(),
     );
-    cmd_lines.push("- **Diagnostics & preflight:** `runtree doctor --services --json`".to_string());
+    cmd_lines.push("- **Diagnostics & preflight:** `runtree doctor --services --compact --json` for failures and hints. Omit `--compact` for all checks.".to_string());
     sections.push(format!(
         "## Standard Agent Commands (Always Pass `--json`)\n\n{}",
         cmd_lines.join("\n")

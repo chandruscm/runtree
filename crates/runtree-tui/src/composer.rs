@@ -11,9 +11,7 @@ use runtree_core::{
     composition::{Composition, Request, catalog},
     config::save_personal_preset,
 };
-use runtree_protocol::{
-    ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections, ServiceScope,
-};
+use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
 use std::{
     io::{self, IsTerminal},
     path::Path,
@@ -25,6 +23,7 @@ pub struct Composer {
     request: Request,
     cursor: usize,
     rows: Vec<String>,
+    relationships: Vec<String>,
     preview: String,
     message: String,
     save_name: Option<String>,
@@ -55,6 +54,7 @@ impl Composer {
             request,
             cursor: 0,
             rows: vec![],
+            relationships: vec![],
             preview: String::new(),
             message: String::new(),
             save_name: None,
@@ -84,11 +84,16 @@ impl Composer {
             Err(err) => err.message.clone(),
         };
         self.rows = vec![format!("Preset: {label}")];
+        self.relationships = vec![result.as_ref().map_or_else(
+            |_| String::new(),
+            |plan| format!("Startup order: {}", plan.startup_order.join(" → ")),
+        )];
         let missing = result
             .as_ref()
             .err()
             .and_then(|e| e.details.as_ref()?.get("missing")?.as_object());
         for (id, service) in &config.services {
+            let mut relationships = vec![];
             let label = match choices
                 .and_then(|map| map.get(id))
                 .and_then(|name| service.environments.get(name).map(|env| (name, env)))
@@ -105,20 +110,34 @@ impl Composer {
                     None => "—".into(),
                 },
                 Some((name, env)) => {
-                    let provider = if let Some(url) = &env.url {
-                        url.as_str()
-                    } else if env.command.is_empty() {
-                        "configuration"
-                    } else if env.scope == ServiceScope::Shared {
-                        "shared"
-                    } else {
-                        "managed"
+                    let partial;
+                    let service = match &result {
+                        Ok(plan) => &plan.services[id],
+                        Err(_) => {
+                            partial = catalog(config).service_plan(env);
+                            &partial
+                        }
                     };
+                    for (label, ids) in [
+                        ("Waits for", &service.waits_for),
+                        ("Reads from", &service.reads_from),
+                        ("Tasks require", &service.task_requires),
+                    ] {
+                        if !ids.is_empty() {
+                            let names = ids
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            relationships.push(format!("{label}: {names}"));
+                        }
+                    }
                     let protected = if env.confirm { " · protected" } else { "" };
-                    format!("{name} · {provider}{protected}")
+                    format!("{name} · {}{protected}", service.ownership)
                 }
             };
             self.rows.push(format!("{id}: {label}"));
+            self.relationships.push(relationships.join(" · "));
         }
     }
 
@@ -205,8 +224,14 @@ impl Composer {
             .title(format!(" Start · {} ", self.worktree));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let [list, preview, help] = Layout::vertical([
+        let detail = &self.relationships[self.cursor];
+        let [list, relationships, preview, help] = Layout::vertical([
             Constraint::Min(2),
+            Constraint::Length(if detail.is_empty() || inner.height < 9 {
+                0
+            } else {
+                2
+            }),
             Constraint::Length(3),
             Constraint::Length(2),
         ])
@@ -218,6 +243,12 @@ impl Composer {
             items,
             list,
             &mut ListState::default().with_selected(Some(self.cursor)),
+        );
+        frame.render_widget(
+            Paragraph::new(detail.as_str())
+                .style(Style::default().fg(Color::Cyan))
+                .wrap(Wrap { trim: true }),
+            relationships,
         );
         frame.render_widget(
             Paragraph::new(self.preview.as_str()).wrap(Wrap { trim: true }),
@@ -309,6 +340,8 @@ mod tests {
         config.services.insert("db".into(), app.clone());
         let mut env = app.environments.remove("local").unwrap();
         env.depends_on.push("db".into());
+        env.env
+            .insert("TARGET".into(), "{{ services.db.environment }}".into());
         env.confirm = true;
         config
             .services
@@ -325,11 +358,15 @@ mod tests {
         press(&mut editor, KeyCode::Right);
         assert!(editor.rows[0].contains("Custom"));
         assert!(editor.rows[2].contains("Required by app=test"));
+        assert_eq!(editor.relationships[1], "Waits for: db · Reads from: db");
+        assert!(editor.relationships[0].is_empty());
         assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
         press(&mut editor, KeyCode::Char('s'));
         assert!(editor.save_name.is_none());
         press(&mut editor, KeyCode::Down);
         press(&mut editor, KeyCode::Right);
+        assert_eq!(editor.relationships[0], "Startup order: db → app");
+        assert_eq!(editor.relationships[1], "Waits for: db · Reads from: db");
         let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
             panic!("complete selection did not launch");
         };

@@ -5,7 +5,7 @@ const HEADER_SECTION: &str = r#"# runtree — Built-in Reference
 > **Quick Schema, Section & Preflight Tips:**
 > - Read a single doc section without truncation: `runtree docs --section list` or `runtree docs --section <name>` (`composition`, `routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`, `exit-codes`).
 > - Inspect JSON Schema definitions with minimal tokens: `runtree docs --schema list`, `runtree docs --schema <Def> --fields-only` (names, types, required flags and defaults; `--json` for structured output or `--compact` for minified JSON), `runtree docs --schema <Def> --props --compact` (with descriptions), or `runtree docs --schema <Def> --field <name> --compact` (single field; e.g. `ServiceConfig`, `ReadyCheckConfig`, `VerifyCheckConfig`, `TaskConfig`, `WorktreeHooksConfig` — aliases like `WorktreeConfig` and fuzzy suggestions are supported).
-> - Preflight service binaries & preview compact config before starting: `runtree doctor --services --json` · `runtree start --dry-run --compact --json`.
+> - Inspect dependencies, preflight the selected services and preview endpoints: `runtree explain` · `runtree doctor --services --compact --json` · `runtree start --dry-run --compact --json`.
 
 `runtree` is a zero-dependency, single-binary local stack orchestrator for parallel git worktrees and multi-environment development (`local`, `staging`, `production`).
 
@@ -14,6 +14,8 @@ Runtree provides deterministic infrastructure primitives: processes, ports, rout
 It runs a persistent background PTY daemon (`~/.runtree/daemon.sock`) with a **built-in HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy** and a **full-screen 60fps interactive split-pane TUI** — requiring **zero external runtime dependencies** (single self-contained native binary)."#;
 
 const COMPOSITION_SECTION: &str = r#"## Services, environments and presets (`composition`)
+
+Inspect the default with `runtree explain`, a preset with `runtree explain -p ui`, or a complete explicit selection with `runtree explain web=local api=staging --json`. This reads configuration only: no hydration, secret lookup, port allocation, process detection or daemon. `ownership` is the declared provider before external reuse. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, and `exportInputs` orders value resolution. Hook task requirements appear under `taskRequires`. Only `waitsFor` imposes readiness barriers; independent services may appear in any valid topological order. Use `start --dry-run` to resolve runtime inputs.
 
 A **service** is a capability. Each **environment** completely defines how to provide it. A **preset** names a complete set of service=environment choices.
 
@@ -45,7 +47,7 @@ For repeated YAML fields, anchor an existing environment (`local: &app`) and mer
 
 - `runtree start` uses `defaultPreset`. Choose a named preset (`runtree start -p ui`) **or** list every selection (`runtree start web=local api=staging`). These two commands are equivalent here. A preset cannot be combined with individual selections.
 - Select each service exactly once, even if it has just one environment. Include all required providers in each preset and explicit run. `runtree start web=local` reports that `api` is missing; choose `api=local` or `api=staging`. Nothing is added automatically.
-- `runtree start -i` and Start in the TUI use the same editor: ↑↓ select a row, ←→ change it, Enter accepts, Esc cancels. `runtree start -i -p ui` opens `ui`; editing a row creates a custom copy. Complete all required rows before starting or saving with `s`. The CLI equivalent is `runtree start web=local api=staging --save-preset mine`. Personal presets live under `~/.runtree/projects/<hash>/presets/`. A selection with `confirm: true` requires confirmation before launch; inspect it first with `--dry-run --json`.
+- `runtree start -i` and Start in the TUI use the same editor: ↑↓ select a row, ←→ change it, Enter accepts, Esc cancels. Focus the preset row for startup order or a selected service for waits and reads. `runtree start -i -p ui` opens `ui`; editing a row creates a custom copy. Complete all required rows before starting or saving with `s`. The CLI equivalent is `runtree start web=local api=staging --save-preset mine`. Personal presets live under `~/.runtree/projects/<hash>/presets/`. A selection with `confirm: true` requires confirmation before launch; inspect it first with `--dry-run --json`.
 - **Managed:** `command` starts a process. **Remote:** `url` supplies an existing HTTP(S) endpoint. **Configuration:** `exports` supplies named values without starting a process. Managed and remote environments may also export values. Only managed environments own PTYs. `configured` does not mean a remote service passed a probe.
 - `{{ services.api.origin }}` reads the selected API's origin. Endpoint references may be mutual. `{{ services.settings.exports.region }}` reads only a declared export, resolved before startup. Export cycles are errors. Use `dependsOn: [api]` to wait for readiness. Startup cycles are checked separately.
 - Environments are self-contained. Put `command`, `envFiles`, `env`, `route`, `ready`, and other runtime fields under `services.<id>.environments.<name>`. There is no common service or project environment layer. Environment-specific `verify` and `prerequisites` checks run only for selected providers; reserve project-wide checks for common requirements.
@@ -140,9 +142,14 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
   - **`body:`** accepts a raw string (supports `{{ ... }}` templates unless `interpolate: false`) or a structured YAML/JSON object (automatically serialized with `Content-Type: application/json`) for `POST`/`PUT`/`PATCH` checks.
   - **`json:`** supports exact equality OR matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`) for dynamic fields like random workspace IDs.
 - **Failure Behavior:** If any check fails, `runtree start` exits `6` (`VERIFY_FAILED`) with structured per-check diagnostics while **leaving services running** so you can immediately run `runtree logs <service> --plain --grep error`, fix the issue, and re-run `runtree verify`.
-- **Vite / SPA Tip:** Because Vite's `GET /` serves static `index.html` with HTTP 200 before transforming modules, add a second check for the entry module (e.g. `http: "{{ services.client.origin }}/src/main.tsx"`, `status: 200`) to catch broken imports or missing `node_modules` packages immediately.
+- **Check what the application consumes.** A successful HTTP status proves reachability, not which providers the application uses. Choose probes from observed behavior:
+  - **Browser client:** Check the entry module as well as `GET /` to catch transform errors. Compare a non-secret setting or an actual request with `{{ services.api.origin }}`. Some Vite versions inject settings through `/@vite/env`; if confirmed in this app, try `http: "{{ services.web.origin }}/@vite/env"` with `bodyContains: "{{ services.api.origin }}"`. Other builds inline values or load a runtime config file.
+  - **API:** Use a read-only request with the expected status and a distinctive response field. An HTML fallback page can also return 200.
+  - **WebSocket:** Use an existing client in a `command` check to connect to the application's actual path on `{{ services.api.wsOrigin }}`, await the expected handshake or event, then close. Set a timeout.
+  - **Database:** A listening tunnel or a health handler that never queries the database cannot prove connectivity. Use `envFrom: api` and the application's own configuration loader and driver. Assert the intended target before running a read-only probe such as `SELECT 1`; avoid printing credentials or connection strings.
 - **Declarative Machine Prerequisites (`prerequisites:`):** Define named prerequisite checks verified by `runtree doctor --services --json`:
   - `file:` (checks worktree/repo-relative or `~/` file/dir exists), `host:` (+ optional `expectLoopback: true` for `/etc/hosts` custom dev domains), and/or `command:` (+ optional `shell:` & `timeout:`).
+  - Put a credential check on the specific service environment that needs it. `doctor --services --compact --json` reports failed checks with their selection, configured `hint` and `nextActions`. A required failure exits 1; optional failures appear as warnings. A successful preflight does not certify live connectivity.
   - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips check when an external service is already running), `required: true|false`, and actionable `hint:` (e.g. `aws sso login --profile production`). Command output is scrubbed and only surfaced on failure."#;
 
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
@@ -230,12 +237,15 @@ const COMMANDS_SECTION: &str = r#"## Essential Commands (`commands`)
 
 Global flags accepted by every command: `-w, --worktree <wt>`, `-p, --preset <name>`, `--select <service=environment>`, `--id <id>`, `--state-dir <dir>`, `--json`, `-q, --quiet`, `--config <path>`.
 
-Run records use `id`, `worktree` and a `services` object keyed by service ID. Read `services.api.port` or `services.api.ports.metrics`; use `startupOrder` in a preview for ordering. `status --compact --json` always returns `deployments: [...]`, even for zero or one result. Full status groups deployments under `worktrees[]`.
+Run records use `id`, `worktree` and a `services` object keyed by service ID. Read `services.api.port` or `services.api.ports.metrics`. A preview shows `null` for an unallocated named port and the actual number when reusing one. `status --compact --json` always returns `deployments: [...]`, even for zero or one result. Full status groups deployments under `worktrees[]`.
 
-`start --compact --json` and `restart --compact --json` summarize successful runs: `services` by ID (action, origin, live ports, URLs and PID), `tasks` by ID (exit code and duration), `setup` when applicable, and `verify.status` (`passed`, `skipped`, or `not-configured`). Omit `--compact` for successful task logs. Failures always retain the full error details.
+`start --dry-run --compact --json` shows selected environments, ownership, endpoints, reuse, `verify.count`, confirmation and any warnings or missing inputs. Omit `--compact` for redacted environment values, commands, `startupOrder`, checks, routes and the setup plan.
+
+`start --compact --json` and `restart --compact --json` summarize successful runs: `services` by ID (action, ownership, live ports, URLs and PID), `tasks` by ID (exit code and duration), `setup` when applicable, and `verify.status` (`passed`, `skipped`, or `not-configured`). Omit `--compact` for successful task logs. Failures always retain the full error details.
 
 | Command | Purpose |
 |---|---|
+| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, ordering and confirmation requirements offline |
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
 | `runtree prompt setup --copy` | Copy setup instructions for a coding agent. Use `runtree prompt onboard` for an existing configuration. |
 | `runtree init --dry-run --json` | Preview planned files. The starter is an editable example; replace its command before use. |
@@ -255,7 +265,7 @@ Run records use `id`, `worktree` and a `services` object keyed by service ID. Re
 | `runtree env [service] [--configured] [--reveal] [--refresh-env]` | Print resolved env vars with live route overrides by default (secrets redacted; `--refresh-env` bypasses daemon `envCommand` RAM cache) |
 | `runtree wt list [--disk] \| setup \| new \| rm \| gc [--stale AGE]` *(alias: `worktree`)* | List worktrees (with optional CoW disk usage `--disk`), hydrate (`setup [--from-example] [--only clone]`), create (`new`), remove (`rm` + `preRemove`), or garbage-collect orphaned & stale clean worktrees (`gc --stale 7d`) |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect/stop background daemon, inspect all proxy routes, or manage local HTTPS CA (`daemon tls trust`) |
-| `runtree doctor [-p <preset>] [--services] [--json]` | Verify git, daemon, proxy port, wildcard DNS, portability warnings, `.env.example` templates, `SKILL.md` sync, and (`--services`) service binaries, Docker daemon & declarative `prerequisites:` checks |
+| `runtree doctor [-p <preset>] [--services] [--compact] [--json]` | Check config, proxy, DNS, portability, env templates and guide sync. Add `--services` for binaries and configured prerequisites. `--compact` reports the selected target's `failures`, `warnings` and available `nextActions`; omit it to inspect all preset inputs and successful checks. |
 | `runtree prompt [setup\|onboard\|operate\|debug] [-c]` | Output or copy ready-to-paste AI agent instructions (`setup` strict zero-source-change config authoring, `onboard` new machine, `operate` zero-file operating guide, `debug` live stack) |
 | `runtree docs [--section NAME\|list] [--schema [DEF\|list]] [--props] [--field NAME] [--compact]` | Offline reference (full or single section) & JSON Schema (full, single `$defs`, shallow `--props`, single `--field`, or minified) |
 | `runtree completion <bash\|zsh\|fish>` | Generate shell completion scripts |"#;

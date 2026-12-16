@@ -16,7 +16,7 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
 
 1. Inspect the repository's development instructions, actual commands and configuration. Identify independently usable services, their supported local or remote environments, and required providers. Use `runtree docs --section composition` first and consult other sections or `runtree docs --schema <Definition> --fields-only` only as needed.
 2. Create or update only `runtree.yaml` (version 1). Preserve existing choices. Leave application sources and .env files untouched; keep secrets out of configuration and output. Define complete `services.<id>.environments.<name>` entries. Declare commands, port arguments, inputs, readiness and dependencies explicitly. Pass resolved values through process environments. Prefer existing commands and inline checks.
-3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree start PAIRS --dry-run --compact --json`. Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
+3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree explain PAIRS --json`, then `runtree start PAIRS --dry-run --compact --json`. Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
 4. Check the diff. Report available choices, working example commands, what you verified live, blockers and any runs left active. Show `runtree start -i` and how to save a personal preset. Ask which workflows the user wants before adding presets. Omit `presets` and `defaultPreset` unless explicitly requested."#, repo_root.display())
 }
 
@@ -264,7 +264,7 @@ pub fn build_onboard_prompt_with_runtime(
 {preflight_block}
 {notes_block}
 ### Phase 1 — Verify Prerequisites (`runtree doctor --services --json`)
-1. Run `runtree doctor --services --json` (run unsandboxed if `sandboxRestricted: true`).
+1. Review `runtree explain {start_target} --json`, then `runtree doctor --services --compact --json` for failures and hints. Omit `--compact` for successful checks and sandbox details.
 2. Resolve any failing prerequisite before booting services:
 {prereq_bullets}
 {env_phase}{bootstrap_phase}
