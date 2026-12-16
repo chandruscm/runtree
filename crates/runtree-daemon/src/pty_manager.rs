@@ -6,17 +6,18 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-use runtree_core::cloud::default_interactive_shell;
-use runtree_core::framework::{LaunchCommand, build_launch_command, build_launch_command_with_host};
+use runtree_core::runtime::default_interactive_shell;
+use runtree_core::command::{LaunchCommand, build_launch_command};
 use runtree_core::process_probe::SystemProcessSnapshot;
+use runtree_core::resolver::apply_route_environment;
 use runtree_protocol::{
     CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy,
     RouteInfo, RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, ServiceHealthState,
-    StartServiceRequest, StartServiceResponse, StopServiceRequest, StopSignal, scrub_text,
+    StartServiceRequest, StartServiceResponse, StopServiceRequest, StopSignal,
 };
 
 use crate::proxy::ProxyManager;
@@ -27,6 +28,9 @@ const READ_BUF_BYTES: usize = 16 * 1024;
 const SCROLLBACK_LINES: usize = 5_000;
 
 struct ManagedPane {
+    sensitive: runtree_protocol::SensitiveValues,
+    // Private to the daemon; never serialize a digest of credentials into status or state.
+    launch: Option<u64>,
     info: PaneInfo,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
@@ -40,6 +44,32 @@ struct ManagedPane {
     health_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn launch_fingerprint(req: &StartServiceRequest) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    // Ignore caller presentation (checkout label, terminal dimensions). All effective
+    // commands, dependency bindings, port assignments and process policies must agree.
+    let data = (
+        &req.cwd,
+        &req.command,
+        &req.splits,
+        &req.route,
+        &req.allocated_ports,
+        &req.env,
+        &req.caller_env,
+        &req.caller_path,
+        req.stop_signal,
+        req.stop_timeout_ms,
+        req.restart,
+        req.max_restarts,
+        &req.health,
+    );
+    serde_json::to_vec(&data)
+        .expect("launch request is serializable")
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
 type SpawnedPtyTuple = (
     Box<dyn MasterPty + Send>,
     Box<dyn Write + Send>,
@@ -47,18 +77,6 @@ type SpawnedPtyTuple = (
     Box<dyn portable_pty::Child + Send + Sync>,
     Option<u32>,
 );
-
-fn is_fatal_boot_failure(exit_code: Option<i32>, recent_tail: &str) -> bool {
-    if matches!(exit_code, Some(126) | Some(127)) {
-        return true;
-    }
-    let lower = recent_tail.to_ascii_lowercase();
-    lower.contains("module_not_found")
-        || lower.contains("cannot find module")
-        || lower.contains("command not found")
-        || lower.contains("enoent")
-        || lower.contains("no such file or directory")
-}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_child_pty(
@@ -104,6 +122,8 @@ fn spawn_child_pty(
         }
     };
 
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -152,7 +172,8 @@ fn spawn_reader_thread(
     reader_pane: Arc<Mutex<ManagedPane>>,
     reader_tx: broadcast::Sender<RpcPushEvent>,
     reader_pane_id: String,
-) {
+) -> mpsc::Receiver<()> {
+    let (done, drained) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; READ_BUF_BYTES];
         loop {
@@ -178,7 +199,9 @@ fn spawn_reader_thread(
                 Err(_) => break,
             }
         }
+        let _ = done.send(());
     });
+    drained
 }
 
 impl ManagedPane {
@@ -280,7 +303,81 @@ impl ManagedPane {
     }
 }
 
+/// PTY reads can split even a single UTF-8 character, let alone a secret.
+/// Keep unfinished lines in the daemon, including the tail of the snapshot.
+pub(crate) struct LogStream {
+    sensitive: runtree_protocol::SensitiveValues,
+    pending: Vec<u8>,
+    discarding: bool,
+    seq: u64,
+}
+
+impl LogStream {
+    fn lines(&mut self, bytes: &[u8], finish: bool) -> String {
+        let mut output = String::new();
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + chunk.len() > MAX_REPLAY_BYTES {
+                self.discarding = true;
+                self.pending.clear();
+            }
+            if !self.discarding {
+                self.pending.extend_from_slice(chunk);
+            }
+            if chunk.ends_with(b"\n") {
+                self.flush(&mut output);
+            }
+        }
+        if finish && (self.discarding || !self.pending.is_empty()) {
+            self.flush(&mut output);
+        }
+        output
+    }
+
+    fn flush(&mut self, output: &mut String) {
+        if self.discarding {
+            output.push_str("[runtree] incomplete log line omitted\n");
+            self.discarding = false;
+        } else {
+            let line = String::from_utf8_lossy(&self.pending);
+            output.push_str(&self.sensitive.scrub(line.trim_end_matches(['\r', '\n'])));
+            output.push('\n');
+            self.pending.clear();
+        }
+    }
+
+    pub(crate) fn output(&mut self, event: &RpcPushEvent) -> Option<RpcPushEvent> {
+        let (pane_id, content) = match event {
+            RpcPushEvent::PaneOutput {
+                pane_id,
+                seq,
+                data_b64,
+            } if *seq > self.seq => {
+                if *seq != self.seq + 1 {
+                    // A lagged subscriber may have lost the start of this line.
+                    self.pending.clear();
+                    self.discarding = true;
+                }
+                self.seq = *seq;
+                (pane_id, self.lines(&B64.decode(data_b64).ok()?, false))
+            }
+            RpcPushEvent::PaneStatus {
+                pane_id,
+                running: false,
+                ..
+            }
+            | RpcPushEvent::PaneRemoved { pane_id } => (pane_id, self.lines(&[], true)),
+            _ => return None,
+        };
+        (!content.is_empty()).then(|| RpcPushEvent::PaneOutput {
+            pane_id: pane_id.clone(),
+            seq: self.seq,
+            data_b64: B64.encode(content),
+        })
+    }
+}
+
 pub struct PtyManager {
+    proxy_start: tokio::sync::Mutex<()>,
     panes: Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
     events_tx: broadcast::Sender<RpcPushEvent>,
     proxy: Arc<ProxyManager>,
@@ -290,6 +387,7 @@ pub struct PtyManager {
 impl PtyManager {
     pub fn new(proxy: Arc<ProxyManager>, events_tx: broadcast::Sender<RpcPushEvent>) -> Self {
         Self {
+            proxy_start: tokio::sync::Mutex::new(()),
             panes: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             proxy,
@@ -355,10 +453,9 @@ impl PtyManager {
             .with_detail("conflictWorktree", serde_json::json!(other.worktree_slug))
             .with_detail("conflictService", serde_json::json!(other.service_id))
             .with_detail("conflictEnv", serde_json::json!(other.env_name))
-            .with_hint(format!(
-                "Stop the conflicting stack (`runtree stop -w {} -e {}`) or omit `route.appPort` to auto-allocate distinct ports per worktree.",
-                other.worktree_slug, other.env_name
-            )));
+            .with_hint(
+                "Find the owning runs with `runtree status --active --json` and stop them with `runtree stop --id <id>`, or omit `route.appPort` to allocate distinct ports.",
+            ));
         }
 
         if let Err(err) = std::net::TcpListener::bind(("127.0.0.1", fixed_port)) {
@@ -366,14 +463,7 @@ impl PtyManager {
                 let snap = SystemProcessSnapshot::capture();
                 let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
                 let (owner_desc, ext_pid) = match ext {
-                    Some(l) => {
-                        let cmd = snap
-                            .processes
-                            .get(&l.pid)
-                            .map(|p| p.command.as_str())
-                            .unwrap_or(l.process_name.as_str());
-                        (format!("PID {} ({cmd})", l.pid), Some(l.pid))
-                    }
+                    Some(l) => (format!("PID {}", l.pid), Some(l.pid)),
                     None => ("another local process".to_string(), None),
                 };
                 let mut rerr = RuntreeError::new(
@@ -397,16 +487,63 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Serialize standalone preflight requests with launch through registration.
+    pub async fn ensure_proxy(
+        &self, req: &runtree_protocol::EnsureProxyRequest,
+    ) -> RuntreeResult<(bool, bool, u16)> {
+        let _admission = self.proxy_start.lock().await;
+        self.proxy.ensure_listening(req).await
+    }
+
+    pub fn check_launch(&self, req: &StartServiceRequest) -> RuntreeResult<()> {
+        let key = runtree_protocol::DeploymentKey::new(
+            &req.repo_root,
+            &req.env_name,
+            &req.worktree_path,
+            req.scope,
+        );
+        let expected = launch_fingerprint(req);
+        for pane in self.panes.lock().unwrap().values() {
+            let pane = pane.lock().unwrap();
+            if pane.info.kind == PaneKind::Runner
+                && pane.info.running
+                && pane.info.deployment_key() == key
+                && pane.info.service_id == req.service_id
+                && pane.launch != Some(expected)
+            {
+                return Err(RuntreeError::new("SERVICE_CONFIG_CHANGED",
+                    format!("Running service `{}` has different launch settings", req.service_id),
+                    ExitCode::Conflict)
+                    .with_detail("service", req.service_id.clone().into())
+                    .with_hint("Inspect `runtree status --json` and restart the service or select a different environment."));
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
     /// and registers its built-in reverse-proxy route (for `mode: proxy`) or direct port tracking (for `mode: direct`).
     pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
-        // Stop any existing panes for this (deployment_id, service_id) first so restarts are clean
+        let deployment = runtree_protocol::DeploymentKey::new(
+            &req.repo_root, &req.env_name, &req.worktree_path, req.scope,
+        );
+        // Hold the admission lock through registration, including all path mounts.
+        // A second checkout must never silently take over an existing hostname.
+        let _admission = if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
+            let guard = self.proxy_start.lock().await;
+            crate::proxy::check_route_admission(&self.proxy.list_routes(), &self.list_panes(),
+                &deployment, &req.service_id, &spec.hostname, &spec.paths)?;
+            Some(guard)
+        } else {
+            None
+        };
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.deployment_id == req.deployment_id && g.info.service_id == req.service_id {
+                    if g.info.deployment_key() == deployment
+                        && g.info.service_id == req.service_id {
                         Some(g.info.pane_id.clone())
                     } else {
                         None
@@ -422,7 +559,9 @@ impl PtyManager {
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
-        let mut effective_bind_host: Option<String> = Some("127.0.0.1".to_string());
+        for port in req.allocated_ports.values() {
+            self.check_fixed_port_available(&req.service_id, *port)?;
+        }
 
         if let Some(ref route_spec) = req.route {
             if let Some(fixed_port) = route_spec.app_port {
@@ -448,30 +587,15 @@ impl PtyManager {
             };
             allocated_port = Some(target_port);
 
-            let port_var = route_spec.port_var.as_deref().unwrap_or("PORT");
-            svc_env.insert(port_var.to_string(), target_port.to_string());
-
-            match route_spec.mode {
-                RouteMode::Proxy => {
-                    let bh = route_spec
-                        .bind_host
-                        .clone()
-                        .unwrap_or_else(|| "127.0.0.1".to_string());
-                    let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
-                    svc_env.insert(host_var.to_string(), bh.clone());
-                    effective_bind_host = Some(bh);
-                }
-                RouteMode::Direct => {
-                    // In direct mode, preserve existing app/Vite `server.host` unless `bindHost` or `hostVar` is explicitly configured.
-                    effective_bind_host = route_spec.bind_host.clone();
-                    if let Some(ref bh) = route_spec.bind_host {
-                        let host_var = route_spec.host_var.as_deref().unwrap_or("HOST");
-                        svc_env.insert(host_var.to_string(), bh.clone());
-                    } else if let Some(ref hv) = route_spec.host_var {
-                        svc_env.insert(hv.clone(), route_spec.hostname.clone());
-                    }
-                }
-            }
+            apply_route_environment(
+                &mut svc_env,
+                target_port,
+                route_spec.mode,
+                &route_spec.hostname,
+                route_spec.bind_host.as_deref(),
+                route_spec.port_var.as_deref(),
+                route_spec.host_var.as_deref(),
+            );
         }
 
         let splits = if req.splits.is_empty() {
@@ -506,29 +630,16 @@ impl PtyManager {
             let is_runner = split.kind == PaneKind::Runner;
             let launch = if is_runner {
                 let raw_cmd = split.command.as_deref().unwrap_or(&req.command);
-                let inject = req.route.as_ref().map(|r| r.inject_flags).unwrap_or(false);
-                build_launch_command_with_host(
-                    raw_cmd,
-                    Some(std::path::Path::new(&split.cwd)),
-                    allocated_port,
-                    effective_bind_host.as_deref(),
-                    inject,
-                )
+                build_launch_command(raw_cmd)
             } else if let Some(ref custom_cmd) = split.command {
-                build_launch_command(
-                    custom_cmd,
-                    Some(std::path::Path::new(&split.cwd)),
-                    None,
-                    "127.0.0.1",
-                    false,
-                )
+                build_launch_command(custom_cmd)
             } else {
                 LaunchCommand::Direct(vec![default_interactive_shell()])
             };
 
             let display_cmd = match &launch {
-                LaunchCommand::Direct(argv) => argv.join(" "),
-                LaunchCommand::Shell(s) => s.clone(),
+                LaunchCommand::Direct(argv) => req.sensitive.argv(argv).join(" "),
+                LaunchCommand::Shell(s) => req.sensitive.scrub(s),
             };
 
             let pane_info = self.spawn_pty_pane(
@@ -547,6 +658,7 @@ impl PtyManager {
                 req.caller_path.as_deref(),
                 &req.caller_env,
                 &svc_env,
+                req.sensitive.clone(),
                 req.stop_signal,
                 req.stop_timeout_ms,
                 if is_runner { req.restart } else { RestartPolicy::Never },
@@ -558,6 +670,10 @@ impl PtyManager {
                 split.size_pct,
             )?;
 
+            if let Some(pane) = self.panes.lock().unwrap().get(&pane_info.pane_id) {
+                let mut pane = pane.lock().unwrap();
+                pane.launch = Some(launch_fingerprint(&req));
+            }
             if is_runner || runner_pane_id.is_empty() {
                 runner_pane_id = pane_info.pane_id.clone();
                 runner_pid = pane_info.pid;
@@ -625,7 +741,7 @@ impl PtyManager {
         }
 
         // Launch continuous post-start health monitor task for runner pane if configured
-        if let (Some(health_chk), false) = (req.health.clone(), runner_pane_id.is_empty()) {
+        if let (Some(mut health_chk), false) = (req.health.clone(), runner_pane_id.is_empty()) {
             let pane_arc_opt = {
                 let map = self.panes.lock().expect("panes map lock");
                 map.get(&runner_pane_id).cloned()
@@ -637,6 +753,13 @@ impl PtyManager {
                 let mut health_env = req.caller_env.clone();
                 if let Some(ref p) = req.caller_path {
                     health_env.entry("PATH".into()).or_insert_with(|| p.clone());
+                }
+                if let Some(source) = health_chk.command_env.as_mut() {
+                    for key in ["PATH", "HOME", "USER", "SHELL", "LANG", "TMPDIR"] {
+                        if let Some(value) = health_env.get(key) {
+                            source.entry(key.into()).or_insert_with(|| value.clone());
+                        }
+                    }
                 }
                 health_env.extend(svc_env.clone());
                 let route_hostname = req.route.as_ref().map(|r| r.hostname.clone());
@@ -751,7 +874,6 @@ impl PtyManager {
                                 if !seen_healthy && phase_started.elapsed() < startup_grace {
                                     continue;
                                 }
-                                let short_err = scrub_text(&err_msg);
                                 let threshold = health_chk.failures.max(1);
                                 let failure_action = {
                                     let Ok(mut g) = mon_pane_arc.lock() else { break };
@@ -775,6 +897,7 @@ impl PtyManager {
                                         } else {
                                             ServiceHealthState::Degraded
                                         };
+                                        let short_err = g.sensitive.scrub(&err_msg);
                                         g.info.health = Some(state);
                                         g.info.last_health_error = Some(short_err.clone());
                                         let can_restart = reached
@@ -800,11 +923,19 @@ impl PtyManager {
                                             g.info.restart_count,
                                             g.info.pid,
                                             can_restart,
+                                            short_err,
                                         ))
                                     }
                                 };
-                                let Some((new_state, fails, last_ok, rc, target_pid, trigger_restart)) =
-                                    failure_action
+                                let Some((
+                                    new_state,
+                                    fails,
+                                    last_ok,
+                                    rc,
+                                    target_pid,
+                                    trigger_restart,
+                                    short_err,
+                                )) = failure_action
                                 else {
                                     continue;
                                 };
@@ -874,23 +1005,35 @@ impl PtyManager {
 
     /// Spawns an additional dynamic split pane (typically an interactive `$SHELL`) inside an active service.
     pub fn create_split(&self, req: CreateSplitRequest) -> RuntreeResult<PaneInfo> {
+        let key = runtree_protocol::DeploymentKey::new(
+            &req.repo_root,
+            &req.env_name,
+            &req.worktree_path,
+            req.scope,
+        );
+        if !self.list_panes().iter().any(|pane| {
+            pane.running
+                && pane.kind == PaneKind::Runner
+                && pane.service_id == req.service_id
+                && pane.deployment_key() == key
+        }) {
+            return Err(RuntreeError::new(
+                "SERVICE_NOT_RUNNING",
+                format!("No managed runner for `{}`", req.service_id),
+                ExitCode::NotFound,
+            ));
+        }
         let (launch, kind) = if let Some(ref cmd) = req.command {
             (
-                build_launch_command(
-                    cmd,
-                    Some(std::path::Path::new(&req.cwd)),
-                    None,
-                    "127.0.0.1",
-                    false,
-                ),
+                build_launch_command(cmd),
                 PaneKind::Custom,
             )
         } else {
             (LaunchCommand::Direct(vec![default_interactive_shell()]), PaneKind::Shell)
         };
         let display_cmd = match &launch {
-            LaunchCommand::Direct(argv) => argv.join(" "),
-            LaunchCommand::Shell(s) => s.clone(),
+            LaunchCommand::Direct(argv) => req.sensitive.argv(argv).join(" "),
+            LaunchCommand::Shell(s) => req.sensitive.scrub(s),
         };
         self.spawn_pty_pane(
             &req.deployment_id,
@@ -908,6 +1051,7 @@ impl PtyManager {
             req.caller_path.as_deref(),
             &req.caller_env,
             &req.env,
+            req.sensitive,
             StopSignal::SIGTERM,
             3_000,
             RestartPolicy::Never,
@@ -938,6 +1082,7 @@ impl PtyManager {
         caller_path: Option<&str>,
         caller_env: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
+        sensitive: runtree_protocol::SensitiveValues,
         stop_signal: StopSignal,
         stop_timeout_ms: u64,
         restart_policy: RestartPolicy,
@@ -998,6 +1143,8 @@ impl PtyManager {
             MAX_REPLAY_BYTES
         };
         let managed = Arc::new(Mutex::new(ManagedPane {
+            sensitive,
+            launch: None,
             info: info.clone(),
             master: Some(master),
             writer: Some(writer),
@@ -1018,7 +1165,7 @@ impl PtyManager {
 
         let _ = self.events_tx.send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
 
-        spawn_reader_thread(
+        let mut reader_drained = spawn_reader_thread(
             reader,
             Arc::clone(&managed),
             self.events_tx.clone(),
@@ -1047,6 +1194,10 @@ impl PtyManager {
                 let started_at = Instant::now();
                 let status = current_child.wait();
                 let uptime = started_at.elapsed();
+                // Exit flushes partial lines in log subscribers. Let the reader
+                // publish the last bytes first, including any split secrets.
+                // Descendants can hold the slave PTY open after the child exits.
+                let _ = reader_drained.recv_timeout(Duration::from_millis(250));
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
@@ -1066,42 +1217,27 @@ impl PtyManager {
                             RestartPolicy::Always => true,
                         });
 
-                // Fail-fast guard: never burn backoff retries on deterministic startup failures
-                // (exit 126/127, fatal module/command errors, or crashes within 2s of initial launch).
-                if should_restart && !health_triggered {
-                    let check_fatal = !has_stabilized || matches!(exit_code, Some(126) | Some(127));
-                    if check_fatal {
-                        // Brief pause so the PTY reader thread flushes final error lines
-                        std::thread::sleep(Duration::from_millis(40));
-                        let tail = waiter_pane
-                            .lock()
-                            .map(|g| g.read_logs(25, true))
-                            .unwrap_or_default();
-                        let fatal_reason = if is_fatal_boot_failure(exit_code, &tail) {
-                            Some(format!(
-                                "\r\n\x1b[31m[runtree] fatal startup error detected (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
-                                exit_code.unwrap_or(1)
-                            ))
-                        } else if !has_stabilized {
-                            Some(format!(
-                                "\r\n\x1b[31m[runtree] process exited within 2s of initial launch (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
-                                exit_code.unwrap_or(1)
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some(notice) = fatal_reason {
-                            if let Ok(mut g) = waiter_pane.lock() {
-                                let seq = g.push_output(notice.as_bytes());
-                                let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
-                                    pane_id: waiter_pane_id.clone(),
-                                    seq,
-                                    data_b64: B64.encode(notice.as_bytes()),
-                                });
-                            }
-                            should_restart = false;
-                        }
+                // Only process status and uptime determine boot failure, never application output.
+                let launch_error = matches!(exit_code, Some(126 | 127));
+                if should_restart && !health_triggered && (launch_error || !has_stabilized) {
+                    let reason = if launch_error {
+                        "process returned a command execution error"
+                    } else {
+                        "process exited within 2s of initial launch"
+                    };
+                    let notice = format!(
+                        "\r\n\x1b[31m[runtree] {reason} (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
+                        exit_code.unwrap_or(1)
+                    );
+                    if let Ok(mut g) = waiter_pane.lock() {
+                        let seq = g.push_output(notice.as_bytes());
+                        let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                            pane_id: waiter_pane_id.clone(),
+                            seq,
+                            data_b64: B64.encode(notice.as_bytes()),
+                        });
                     }
+                    should_restart = false;
                 }
 
                 if should_restart {
@@ -1180,7 +1316,7 @@ impl PtyManager {
                                         g.info.consecutive_failures = 0;
                                         g.info.last_health_error = None;
                                     }
-                                    spawn_reader_thread(
+                                    reader_drained = spawn_reader_thread(
                                         new_reader,
                                         Arc::clone(&waiter_pane),
                                         waiter_tx.clone(),
@@ -1247,7 +1383,7 @@ impl PtyManager {
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.deployment_id == req.deployment_id
+                    if g.info.deployment_key() == req.deployment
                         && g.info.service_id == req.service_id
                     {
                         Some(g.info.pane_id.clone())
@@ -1379,7 +1515,49 @@ impl PtyManager {
         })?;
 
         let guard = pane_arc.lock().expect("pane lock");
-        Ok(guard.read_logs(lines, strip_ansi))
+        Ok(guard.sensitive.hide(&guard.read_logs(lines, strip_ansi)))
+    }
+
+    pub(crate) fn follow_logs(
+        &self,
+        pane_id: &str,
+        lines: usize,
+    ) -> RuntreeResult<(PaneSnapshot, LogStream)> {
+        let pane = self
+            .panes
+            .lock()
+            .expect("panes map lock")
+            .get(pane_id)
+            .cloned()
+            .ok_or_else(|| {
+                RuntreeError::new(
+                    "PANE_NOT_FOUND",
+                    format!("Pane \"{pane_id}\" not found"),
+                    ExitCode::NotFound,
+                )
+            })?;
+        let guard = pane.lock().expect("pane lock");
+        let mut stream = LogStream {
+            sensitive: guard.sensitive.clone(),
+            pending: Vec::new(),
+            discarding: guard.replay_ring.len() == guard.max_replay_bytes,
+            seq: guard.seq,
+        };
+        let pane = guard.info.clone();
+        let bytes = guard.replay_bytes();
+        drop(guard);
+        let rendered = stream.lines(&bytes, !pane.running);
+        let start = rendered
+            .match_indices('\n')
+            .rev()
+            .nth(lines)
+            .map_or(0, |(i, _)| i + 1);
+        let snapshot = PaneSnapshot {
+            pane,
+            replay_b64: B64.encode(&rendered[start..]),
+            seq: stream.seq,
+        };
+        Ok((snapshot, stream))
     }
 
     pub fn snapshot_pane(&self, pane_id: &str) -> RuntreeResult<PaneSnapshot> {

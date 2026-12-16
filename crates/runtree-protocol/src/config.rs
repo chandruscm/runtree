@@ -244,7 +244,7 @@ pub enum PortSpec {
     Auto(String),
 }
 
-/// Named TCP ports allocated for non-HTTP / stateful services (e.g. per-worktree Postgres, Redis, gRPC, Docker Compose).
+/// Named TCP ports allocated for services with additional listeners (e.g. `rpc` and `metrics`).
 /// Accepts either a list of dynamic port names (`["db", "metrics"]`) or a map (`{ db: "auto", admin: 9090 }`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -275,16 +275,16 @@ impl ServicePortsConfig {
 pub enum LinkTarget {
     /// URL template opened in the default browser (supports `{{ url }}`, `{{ services.<id>.url }}`, `{{ env.<VAR> }}`, `{{ worktree.slug }}`).
     Url(String),
-    /// Structured link target with optional native macOS `app` (e.g. `"TablePlus"`) and display `label`.
+    /// Structured link target with optional native `app` and display `label`.
     Detailed(LinkTargetObject),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkTargetObject {
-    /// URL or deep link template (e.g. `https://...`, `mongodb://...`, `postgresql://...`, `redis://...`).
+    /// URL or deep link template (e.g. `{{ origin }}/dashboard`).
     pub url: String,
-    /// Optional native macOS application name passed to `open -a` (e.g. `"TablePlus"`).
+    /// Optional native macOS application name passed to `open -a`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// Human-readable display label shown in the TUI and `runtree open --list`.
@@ -351,28 +351,25 @@ pub struct ServiceRouteObject {
     /// Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<RouteProtocol>,
-    /// Public hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `routing.host` or `"localhost"`).
+    /// Public hostname for `mode: direct` services (e.g. `"dev.example.test"`; defaults to `routing.host` or `"localhost"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `"/app"`). Distinct from proxy-mode `paths:`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Optional explicit bind host injected into `$HOST` / CLI `--host` flag (defaults to `"127.0.0.1"` in `proxy` mode; omitted in `direct` mode so existing framework host configs like `vite.config.*` `server.host` are preserved).
+    /// Host for `$HOST` (loopback by default in proxy mode, unset by default in direct mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_host: Option<String>,
-    /// Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `"api"` -> `api.<project>.localhost`).
+    /// Optional label before `<project>` in `proxy` mode (e.g. `"api"` gives `<run-id>.api.<project>.localhost` on the main checkout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subdomain: Option<String>,
     /// Explicit base route name overriding `<subdomain>.<project>` in `proxy` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional URL path prefixes routed directly to this service on the same host in `proxy` mode (e.g. `["/api", "/socket.io", "/collab"]`).
-    /// Longest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.
+    /// Optional URL path prefixes routed to this service on the same host in `proxy` mode (e.g. `["/api", "/ws"]`).
+    /// The longest segment-aligned prefix wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// When true (default), allocates an isolated port, injects `$PORT` (and `$HOST` in proxy mode), and injects CLI port flags for known dev frameworks.
-    #[serde(default = "default_true")]
-    pub inject_flags: bool,
     /// Custom env var name for the allocated port (default `PORT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_var: Option<String>,
@@ -440,9 +437,9 @@ pub enum EnvCommandFormat {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvCommandObject {
-    /// Shell command or inline script that prints environment variables to stdout (e.g. `"doppler secrets download --no-file --format json"` or `"aws secretsmanager get-secret-value ..."`).
+    /// Command or inline script that prints environment variables to stdout in the selected format.
     pub command: String,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Output parser format (`auto` default | `json` | `dotenv`).
@@ -457,7 +454,7 @@ pub struct EnvCommandObject {
     /// When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).
     #[serde(default = "default_true")]
     pub required: bool,
-    /// Optional actionable hint shown if the command fails (e.g. `"Run `doppler login` or `aws sso login`"`).
+    /// Optional recovery instructions shown if the command fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
@@ -545,10 +542,10 @@ pub struct ReadyCheckConfig {
     /// TCP `host:port` readiness target (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:6379"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<String>,
-    /// Optional payload sent after connecting to `tcp` (e.g. `"PING\r\n"` for Redis or `"version\r\n"` for Memcached; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.
+    /// Optional payload sent after connecting to `tcp` (e.g. `"PING\r\n"`; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_send: Option<String>,
-    /// Optional substring expected in the TCP response or greeting banner (e.g. `"+PONG"` for Redis, `"VERSION "` for Memcached, `"220 "` for SMTP, `"INFO "` for NATS). Works with or without `tcpSend`. Requires `tcp`.
+    /// Optional substring expected in the TCP response or greeting banner (e.g. `"PONG"`). Works with or without `tcpSend`. Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_expect: Option<String>,
     /// HTTP/HTTPS readiness URL template (e.g. `"{{ internalUrl }}/api/health"`).
@@ -566,10 +563,10 @@ pub struct ReadyCheckConfig {
     /// Optional JSON dot-path assertions on the HTTP response body: exact equality (e.g. `{ "status": "ok", "info.database.status": "up" }`) or matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub json: BTreeMap<String, Value>,
-    /// Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment (or `envFrom` service env; e.g. `"pg_isready -h 127.0.0.1 -p 5432"` or `"redis-cli ping"`). Must exit 0 when ready.
+    /// Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment or `envFrom` service env. Must exit 0 when ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`). Runs `command` directly as an inline script with zero shell quoting.
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Optional working directory relative to worktree/repo root for `command` probes (defaults to the service's `dir`; lets DB probes run inside e.g. `apps/server` so project packages resolve cleanly).
@@ -578,7 +575,7 @@ pub struct ReadyCheckConfig {
     /// Optional service ID whose resolved environment variables `command` probes inherit (merged on top of this service's env).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_from: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).
+    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Expected HTTP status code for `http` readiness checks (default 200).
@@ -635,7 +632,7 @@ pub struct ServiceHealthObject {
     /// Optional shell/interpreter command health probe (must exit 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Optional working directory relative to worktree/repo root for `command` health probes.
@@ -712,7 +709,7 @@ pub struct VerifyCheckConfig {
     /// Optional command check (executed in `dir` with resolved env; must exit 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Working directory relative to worktree root for `command` checks (default `"."`).
@@ -736,24 +733,50 @@ pub struct DetectRuleConfig {
     /// Fixed TCP listening port used to detect an externally started process. When set, `process` strictly filters listeners on this port (never matches unrelated non-listening processes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Case-insensitive substring or `/regex/` matched against the OS process command line. When `port` is set, filters only the listener on `port`; container port-forwarders (`com.docker.backend`, OrbStack, Colima, etc.) on `port` are accepted automatically, so do not put `docker` here.
+    /// Case-insensitive substring or `/regex/` matched against the OS command line. With `port`, the listener itself must match, including any port-forwarding process. Readiness never enables external detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
-    /// When true for worktree services, requires external process CWD to be inside the service directory.
-    #[serde(default = "default_true")]
-    pub match_cwd: bool,
+    /// Require the external process CWD to be inside the service directory. Defaults to true except for shared services with a fixed detection port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_cwd: Option<bool>,
 }
 
-/// Service definition managed inside its own built-in PTY workspace.
+/// A service has no runtime defaults shared between environments.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceConfig {
+    /// Complete, independent definitions. Select an environment explicitly, even when there is only one.
+    pub environments: BTreeMap<String, EnvironmentConfig>,
+}
+
+pub type Selections = BTreeMap<String, String>;
+
+/// One complete environment: a managed command, endpoint or configuration provider.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentConfig {
+    /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<String, String>,
+    /// Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verify: BTreeMap<String, VerifyCheckConfig>,
+    /// Machine checks included by `doctor --services` when this environment is selected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prerequisites: BTreeMap<String, PrerequisiteCheckConfig>,
+    /// Include this selection in the run's protected-environment confirmation.
+    #[serde(default)]
+    pub confirm: bool,
     /// Working directory relative to the worktree root (or repo root for `scope: shared`).
     #[serde(default = "default_dot")]
     pub dir: String,
     /// Command executed in this service's runner PTY pane.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    /// `worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per environment (e.g. DB, Redis) and auto-reuses external instances.
+    /// `worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment.
     #[serde(default)]
     pub scope: ServiceScope,
     /// Split direction between the runner PTY pane and secondary debug shell pane(s).
@@ -762,7 +785,7 @@ pub struct ServiceConfig {
     /// Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub splits: Option<Vec<SplitConfig>>,
-    /// Service IDs that must start (and pass `ready`) first. Disabled dependencies in an environment are pruned automatically.
+    /// Selected services that must start (and pass `ready`) first. This never adds services to a run.
     #[serde(default)]
     pub depends_on: Vec<String>,
     /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
@@ -787,13 +810,13 @@ pub struct ServiceConfig {
     /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Optional `.env` files loaded for this service (plain path string or `{ path, required: true }`).
+    /// Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
-    /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
+    /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command: Option<EnvCommandConfig>,
-    /// Optional env var names or trailing-wildcard prefixes (e.g. `DATABASE_URL`, `POSTGRES_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).
+    /// Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_exclude: Vec<String>,
     /// Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).
@@ -808,8 +831,12 @@ pub struct ServiceConfig {
     /// Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<ServiceHealthConfig>,
-    /// Optional external process detection hints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Opt in to using a matching, externally owned process instead of running command.
+    #[serde(
+        default,
+        rename = "reuseExternal",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub detect: Option<DetectRuleConfig>,
     /// Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.
     #[serde(default)]
@@ -828,44 +855,7 @@ pub struct ServiceConfig {
     pub max_restarts: u32,
 }
 
-/// Per-environment overrides applied on top of a base service definition.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceOverrideConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_json: Option<BTreeMap<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_json_patch: Option<BTreeMap<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_files: Option<Vec<EnvFileEntry>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<ServiceRouteConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready: Option<ReadyCheckConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health: Option<ServiceHealthConfig>,
-    /// Override or clear service links for this environment: `{}` clears all inherited base links; `{ db: null }` removes a single inherited link; `{ db: "https://..." }` overrides or adds a link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub links: Option<BTreeMap<String, Option<LinkTarget>>>,
-    /// Override `beforeStart` tasks for this environment (set `[]` to clear base tasks, e.g. skip local migrations in staging).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_start: Option<Vec<String>>,
-    /// Override `afterReady` tasks for this environment (set `[]` to clear base post-ready tasks, e.g. skip local seeding in staging).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_ready: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart: Option<RestartPolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_restarts: Option<u32>,
-}
-
-/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.beforeStart`.
+/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
@@ -875,13 +865,13 @@ pub struct TaskConfig {
     /// One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`). Passes `command` directly as argv with zero shell quoting so scripts stay inside `runtree.yaml`.
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
-    /// Optional path to a script file relative to `dir` / worktree root (prefer inline `shell:` + `command: |` to keep setup in a single `runtree.yaml` file). Specify either `file` or `command`.
+    /// Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).
+    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Short description shown in `runtree run` help and dry-run previews.
@@ -913,61 +903,17 @@ pub struct TaskConfig {
     pub confirm: Option<bool>,
 }
 
-/// Deployment topology (e.g. `local`, `staging`, `production`).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentConfig {
-    /// Marks this environment as default when `--env` is omitted (also omits env prefix from routed URLs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<bool>,
-    /// Short description shown in interactive pickers and agent skill docs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// 6-hex-digit color exposed via `{{ env.color }}` (e.g. for TablePlus `statusColor`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    /// Ordered subset of service IDs enabled in this environment.
-    pub services: Vec<String>,
-    /// Environment-wide `.env` files loaded in order (later files override earlier ones; use `{ path: ".env.staging", required: true }` to fail fast if absent).
-    #[serde(default)]
-    pub env_files: Vec<EnvFileEntry>,
-    /// Optional dynamic environment command evaluated for this environment after `envFiles` (cached strictly in daemon RAM).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    /// Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Environment-wide structured JSON variables (interpolated and serialized as compact JSON).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json: BTreeMap<String, Value>,
-    /// Environment-wide RFC 7396 JSON merge patches applied onto existing JSON-encoded variables.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json_patch: BTreeMap<String, Value>,
-    /// Environment-level links opened via `runtree open <id>`.
-    #[serde(default)]
-    pub links: BTreeMap<String, LinkTarget>,
-    /// Per-service command/env/route/ready/link overrides for this environment.
-    #[serde(default)]
-    pub service_overrides: BTreeMap<String, ServiceOverrideConfig>,
-    /// Optional environment-specific post-start `verify:` smoke checks (merged on top of root `verify:`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub verify: BTreeMap<String, VerifyCheckConfig>,
-    /// When true (recommended for staging/production), requires confirmation or `--yes` (exit code 4 otherwise).
-    #[serde(default)]
-    pub confirm: bool,
-}
-
-/// Optional HTTP/HTTPS intercepting proxy configuration (e.g. Proxyman, Charles, mitmproxy).
+/// Optional outbound HTTP/HTTPS proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
     /// Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).
     #[serde(default)]
     pub enabled: bool,
-    /// Local intercepting proxy URL (e.g. Proxyman default `http://127.0.0.1:9090`).
+    /// Local intercepting proxy URL.
     #[serde(default = "default_proxy_url")]
     pub url: String,
-    /// Path to proxy root CA PEM certificate (supports `~/` expansion; mirrored to `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`).
+    /// Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<String>,
     /// Value for `NO_PROXY` when proxy injection is active.
@@ -979,12 +925,22 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenPreferencesConfig {
-    /// Override the native application launched for a URI scheme (e.g. `{ postgresql: "DBeaver", redis: "none" }`). Set `"none"` to print/copy the URL instead of launching an external app.
+    /// Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_schemes: Vec<String>,
+    /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub schemes: BTreeMap<String, String>,
-    /// Remap a native application name referenced by a repo's `links.<id>.app` (e.g. `{ TablePlus: "DBeaver" }` or `{ TablePlus: "none" }`).
+    /// Remap a native application name referenced by a repo's `links.<id>.app`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, String>,
+}
+
+pub fn is_trustable_uri_scheme(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        && !matches!(name.to_ascii_lowercase().as_str(),
+            "file" | "javascript" | "vbscript" | "data" | "blob" | "about" | "shell")
 }
 
 /// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
@@ -997,25 +953,25 @@ pub struct PrerequisiteCheckConfig {
     /// Shell command or inline script that must exit 0 (runs with caller `PATH`/env; output is scrubbed and only shown on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// Hostname that must resolve via OS DNS (e.g. `"local.condens.io"`).
+    /// Hostname that must resolve via OS DNS (e.g. `"dev.example.test"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).
     #[serde(default)]
     pub expect_loopback: bool,
-    /// Optional list of environment names where this check applies (empty = all environments).
+    /// Run if any selected service uses one of these environment names (empty = always).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
-    /// Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).
+    /// Skip this check when the specified service is reused externally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_reused: Option<String>,
-    /// Actionable remediation hint shown when this check fails (e.g. `"aws sso login --profile production"`).
+    /// Recovery instructions shown when this check fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// Maximum runtime for `command` checks (default `"10s"`).
@@ -1036,34 +992,34 @@ pub struct RoutingGlobalConfig {
     /// Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy).
     #[serde(default, skip_serializing_if = "is_default_route_mode")]
     pub mode: RouteMode,
-    /// Default hostname for `mode: direct` services (e.g. `"local.condens.io"`; defaults to `"localhost"`).
+    /// Default hostname for `mode: direct` services (e.g. `"dev.example.test"`; defaults to `"localhost"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).
     #[serde(default)]
     pub https: bool,
-    /// Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).
+    /// Local domain suffix in `proxy` mode (default `localhost`).
     #[serde(default = "default_tld")]
     pub tld: String,
     /// Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Bind IP address for the built-in proxy (`"127.0.0.1"` locally; auto-switches to `"0.0.0.0"` in cloud sandboxes/containers; override via `RUNTREE_BIND`).
+    /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// Optional external public origin (e.g. `"https://1356-abc.e2b.app"`). Auto-detected in Codespaces/E2B/Gitpod/Daytona/Fly or via `RUNTREE_PUBLIC_URL`.
+    /// External public origin. `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
-    /// Optional worktree slug served when requests arrive via an external cloud/tunnel/IP `Host` header (defaults to the main/active worktree).
+    /// Worktree slug eligible for external fallback routing (default: main worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_worktree: Option<String>,
-    /// Optional custom TLS certificate path (e.g. mkcert); must be paired with `key`.
+    /// Optional custom TLS certificate path; must be paired with `key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
     /// Optional custom TLS private key path; must be paired with `cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// When `true` in `proxy` mode, rewrites upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies) so browser login sessions carry across parallel worktrees of this project without re-authenticating. Defaults to `false` (opt-in; also supported in personal `~/.runtree/config.yaml`).
+    /// When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_cookies: bool,
 }
@@ -1102,34 +1058,41 @@ impl RoutingGlobalConfig {
 }
 
 /// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
-/// Structured `worktree.postCreate` hook with optional input files for automatic lockfile-drift re-runs.
+/// Structured `worktree.postCreate` hook with optional inputs for automatic re-execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PostCreateHookObject {
+    /// Repo-relative output directories. Only a successful clone of every declared output can satisfy the initial hook; omitted or empty outputs disable clone-based skipping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     /// Shell command executed inside the worktree root.
     pub command: String,
-    /// Optional repo-relative file paths (e.g. `["frontend/pnpm-lock.yaml", "frontend/.npmrc"]`) hashed to detect lockfile/config drift across `git pull` or branch switches. When omitted, `runtree` infers lockfiles and config files automatically across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`, `bundle`, `go`, and `composer`.
+    /// Only changes to these declared repo-relative inputs trigger automatic re-execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
-    /// Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub inject_flags: bool,
-    /// When `true` (default), skip running this hook on initial linked-worktree hydration if a matching `worktree.clone:` directory was CoW-cloned from `main` and all watched `inputs` match `main`'s file hashes. Set `false` to always execute this hook.
+    /// Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub skip_on_clone: bool,
 }
 
-/// Accepts either a plain shell command string (`"pnpm install --frozen-lockfile"`) or `{ command, inputs, injectFlags }`.
+/// Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PostCreateHook {
-    /// Plain shell command executed in the worktree (lockfile inputs are inferred automatically for known package managers).
+    /// Plain shell command executed in the worktree.
     Command(String),
-    /// Structured `postCreate` hook with optional explicit `inputs` and `injectFlags` toggle.
+    /// Structured `postCreate` hook with optional explicit `inputs`.
     Object(PostCreateHookObject),
 }
 
 impl PostCreateHook {
+    pub fn outputs(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Object(o) => &o.outputs,
+        }
+    }
+
     pub fn command(&self) -> &str {
         match self {
             Self::Command(s) => s.as_str(),
@@ -1141,13 +1104,6 @@ impl PostCreateHook {
         match self {
             Self::Command(_) => None,
             Self::Object(o) => o.inputs.as_deref(),
-        }
-    }
-
-    pub fn inject_flags(&self) -> bool {
-        match self {
-            Self::Command(_) => true,
-            Self::Object(o) => o.inject_flags,
         }
     }
 
@@ -1167,7 +1123,7 @@ pub struct WorktreeHooksConfig {
     /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_dir: Option<String>,
-    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose lockfile/config inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
+    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
     /// Per-command timeout for `postCreate` hooks (default `"5m"`).
@@ -1176,19 +1132,19 @@ pub struct WorktreeHooksConfig {
         skip_serializing_if = "is_default_worktree_setup_timeout"
     )]
     pub setup_timeout: String,
-    /// Repo-relative gitignored files or dirs copied (using OS Copy-on-Write when available, falling back to regular copy) from the main worktree into linked worktrees (e.g. `[".env", "backend/.env"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.
+    /// Repository-relative files or directories to copy to linked worktrees. Existing targets are skipped unless forced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy: Vec<String>,
-    /// Repo-relative heavy dependency or build-cache directories (e.g. `["node_modules", "backend/node_modules", ".next/cache"]`) seeded strictly via OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with zero initial disk duplication. Skipped cleanly (never byte-copied) on non-CoW filesystems like `ext4` or cross-volume mounts, falling back to `postCreate`. Avoid Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).
+    /// Seed relocatable directories using native copy-on-write cloning when supported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clone: Vec<String>,
-    /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).
+    /// Repository-relative symlinks for read-only assets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands (or `{ command, inputs, injectFlags }` objects) executed sequentially after copy/symlink and re-run selectively when watched lockfile/config `inputs` change (e.g. `pnpm install --frozen-lockfile`, `uv sync --frozen`). Supports `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, and `{{ worktree.mainPath }}`.
+    /// Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create: Vec<PostCreateHook>,
-    /// Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).
+    /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
     /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).
@@ -1216,14 +1172,14 @@ impl Default for WorktreeHooksConfig {
 ///
 /// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
-/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,
+/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,
 /// `{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
 /// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,
 /// `{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,
 /// `{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,
 /// `${VAR:-fallback}`, and `${VAR:?message}`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntreeConfig {
     /// Schema version (must be `1`).
     pub version: u32,
@@ -1247,24 +1203,6 @@ pub struct RuntreeConfig {
     /// Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prerequisites: BTreeMap<String, PrerequisiteCheckConfig>,
-    /// Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_files: Vec<EnvFileEntry>,
-    /// Optional global dynamic environment command (e.g. Doppler, 1Password, AWS Secrets Manager) evaluated after `envFiles` and cached strictly in daemon RAM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    /// Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    /// Global structured JSON environment variables (interpolated and serialized as compact JSON).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json: BTreeMap<String, Value>,
-    /// Global RFC 7396 JSON merge patches applied onto existing JSON-encoded variables from global `envFiles`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json_patch: BTreeMap<String, Value>,
-    /// Env var names forwarded from the invoking client's shell to all services (in addition to `PATH`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_passthrough: Vec<String>,
     /// Map of service ID -> service configuration.
     pub services: BTreeMap<String, ServiceConfig>,
     /// Optional map of one-shot task ID -> task configuration (e.g. `migrate`, `seed`).
@@ -1273,13 +1211,26 @@ pub struct RuntreeConfig {
     /// Optional post-start smoke checks run after all services become ready (and via `runtree verify`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verify: BTreeMap<String, VerifyCheckConfig>,
-    /// Map of environment name (e.g. `local`, `staging`, `production`) -> environment topology.
-    pub environments: BTreeMap<String, EnvironmentConfig>,
+    /// Complete service-to-environment selections. Include every required provider.
+    #[serde(default)]
+    pub presets: BTreeMap<String, Selections>,
+    /// Preset used by `runtree start` with no selections or named preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
 }
 
 impl RuntreeConfig {
+    pub fn environments(&self) -> impl Iterator<Item = &EnvironmentConfig> {
+        self.services.values().flat_map(|s| s.environments.values())
+    }
+
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
+        if self.open.as_ref().is_some_and(|p| p.trusted_schemes.iter().any(|s| !is_trustable_uri_scheme(s))) {
+            return Err(RuntreeError::new("CONFIG_INVALID",
+                "open.trustedSchemes contains an invalid or prohibited URI scheme", ExitCode::InvalidArgs)
+                .with_hint("Use bare native scheme names such as `my-editor` in your personal preferences."));
+        }
         if self.version != 1 {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
@@ -1362,19 +1313,33 @@ impl RuntreeConfig {
                 ExitCode::InvalidArgs,
             ));
         }
-        if self.environments.is_empty() {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                "Configuration must define at least one environment",
-                ExitCode::InvalidArgs,
-            ));
+        let invalid = |msg: String| {
+            RuntreeError::new("CONFIG_INVALID", msg, ExitCode::InvalidArgs).with_hint(
+                "Run `runtree docs --section composition` for the service environment format.",
+            )
+        };
+        if let Some(name) = &self.default_preset
+            && !self.presets.contains_key(name)
+        {
+            return Err(invalid(format!(
+                "defaultPreset refers to unknown preset `{name}`"
+            )));
         }
-        validate_env_keys(&self.env, "env")?;
-        validate_json_env_keys(&self.env_json, "envJson")?;
-        validate_json_env_keys(&self.env_json_patch, "envJsonPatch")?;
-        validate_env_files(&self.env_files, "envFiles")?;
-        if let Some(ref ec) = self.env_command {
-            validate_env_command(ec, "envCommand")?;
+        for (name, preset) in &self.presets {
+            if !is_valid_identifier(name) || preset.is_empty() {
+                return Err(invalid(format!("Invalid or empty preset `{name}`")));
+            }
+            for (id, env) in preset {
+                if !self
+                    .services
+                    .get(id)
+                    .is_some_and(|s| s.environments.contains_key(env))
+                {
+                    return Err(invalid(format!(
+                        "presets.{name} selects unknown `{id}={env}`"
+                    )));
+                }
+            }
         }
         parse_duration_ms(&self.worktree.setup_timeout)?;
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
@@ -1399,6 +1364,15 @@ impl RuntreeConfig {
             }
         }
         for (idx, hook) in self.worktree.post_create.iter().enumerate() {
+            for output in hook.outputs() {
+                let path = std::path::Path::new(output.trim());
+                if path.is_absolute() || path.file_name().is_none()
+                    || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    return Err(RuntreeError::new("CONFIG_INVALID",
+                        format!("worktree.postCreate[{idx}].outputs must be relative directories inside the repository"),
+                        ExitCode::InvalidArgs));
+                }
+            }
             if hook.command().trim().is_empty() {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -1426,17 +1400,7 @@ impl RuntreeConfig {
                 }
             }
         }
-        for key in &self.env_passthrough {
-            if !is_valid_env_key(key) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid env key \"{key}\" in envPassthrough"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-        }
-
-        for (svc_id, svc) in &self.services {
+        for (svc_id, definition) in &self.services {
             if !is_valid_identifier(svc_id) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -1444,145 +1408,209 @@ impl RuntreeConfig {
                     ExitCode::InvalidArgs,
                 ));
             }
-            if svc.command.trim().is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Service \"{svc_id}\" command cannot be empty"),
-                    ExitCode::InvalidArgs,
-                ));
+            if definition.environments.is_empty() {
+                return Err(invalid(format!(
+                    "services.{svc_id} needs at least one environment"
+                )));
             }
-            validate_env_keys(&svc.env, &format!("services.{svc_id}.env"))?;
-            validate_json_env_keys(&svc.env_json, &format!("services.{svc_id}.envJson"))?;
-            validate_json_env_keys(
-                &svc.env_json_patch,
-                &format!("services.{svc_id}.envJsonPatch"),
-            )?;
-            validate_env_files(&svc.env_files, &format!("services.{svc_id}.envFiles"))?;
-            if let Some(ref ec) = svc.env_command {
-                validate_env_command(ec, &format!("services.{svc_id}.envCommand"))?;
-            }
-            for key in &svc.env_passthrough {
-                if !is_valid_env_key(key) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Invalid env key \"{key}\" in services.{svc_id}.envPassthrough"),
-                        ExitCode::InvalidArgs,
-                    ));
+            for (name, svc) in &definition.environments {
+                let path = format!("services.{svc_id}.environments.{name}");
+                let managed = !svc.command.trim().is_empty();
+                if !is_valid_identifier(name)
+                    || managed && svc.url.is_some()
+                    || !managed && svc.url.is_none() && svc.exports.is_empty()
+                {
+                    return Err(invalid(format!(
+                        "{path}: specify one command, an endpoint url, or configuration exports"
+                    )));
                 }
-            }
-            parse_duration_ms(&svc.stop_timeout)?;
-            if let Some(ready) = &svc.ready {
-                validate_ready_check(ready, &self.services, &format!("services.{svc_id}.ready"))?;
-            }
-            if let Some(health) = &svc.health {
-                validate_health_check(
-                    health,
-                    svc.ready.is_some(),
-                    &self.services,
-                    &format!("services.{svc_id}.health"),
-                )?;
-            }
-            if let Some(route) = &svc.route {
-                validate_route_config(
-                    route,
-                    self.routing.mode,
-                    &format!("services.{svc_id}.route"),
-                )?;
-            }
-            if let Some(ports_cfg) = &svc.ports {
-                match ports_cfg {
-                    ServicePortsConfig::List(names) => {
-                        for name in names {
-                            if !is_valid_identifier(name) {
+                if !managed
+                    && (svc.route.is_some()
+                        || svc.splits.is_some()
+                        || svc.detect.is_some()
+                        || svc.health.is_some()
+                        || svc.restart != RestartPolicy::Never
+                        || svc.ports.is_some()
+                        || svc.scope == ServiceScope::Shared
+                        || !svc.before_start.is_empty()
+                        || !svc.after_ready.is_empty())
+                {
+                    return Err(invalid(format!(
+                        "{path}: process settings require a command"
+                    )));
+                }
+                if let Some(url) = &svc.url
+                    && !url::Url::parse(url).is_ok_and(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.host().is_some()
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                    })
+                {
+                    return Err(invalid(format!(
+                        "{path}.url must be an HTTP(S) endpoint without embedded credentials"
+                    )));
+                }
+                if let Some(rule) = &svc.detect
+                    && (rule.port == Some(0)
+                        || rule.port.is_none()
+                            && rule.process.as_ref().is_none_or(|p| p.trim().is_empty()))
+                {
+                    return Err(invalid(format!(
+                        "{path}.reuseExternal needs a valid port or process"
+                    )));
+                }
+                if svc.exports.keys().any(|key| !is_valid_identifier(key)) {
+                    return Err(invalid(format!("{path}.exports contains an invalid name")));
+                }
+                for (id, check) in &svc.verify {
+                    validate_verify_check(
+                        id,
+                        check,
+                        &self.services,
+                        &format!("{path}.verify.{id}"),
+                    )?;
+                }
+                for (id, check) in &svc.prerequisites {
+                    validate_prerequisite_check(
+                        id,
+                        check,
+                        &self.services,
+                        &format!("{path}.prerequisites.{id}"),
+                    )?;
+                }
+                validate_env_keys(&svc.env, &format!("{path}.env"))?;
+                validate_json_env_keys(&svc.env_json, &format!("{path}.envJson"))?;
+                validate_json_env_keys(&svc.env_json_patch, &format!("{path}.envJsonPatch"))?;
+                validate_env_files(&svc.env_files, &format!("{path}.envFiles"))?;
+                if let Some(ref ec) = svc.env_command {
+                    validate_env_command(ec, &format!("{path}.envCommand"))?;
+                }
+                for key in &svc.env_passthrough {
+                    if !is_valid_env_key(key) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("Invalid env key \"{key}\" in {path}.envPassthrough"),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
+                }
+                parse_duration_ms(&svc.stop_timeout)?;
+                if let Some(ready) = &svc.ready {
+                    validate_ready_check(ready, &self.services, &format!("{path}.ready"))?;
+                }
+                if let Some(health) = &svc.health {
+                    validate_health_check(
+                        health,
+                        svc.ready.is_some(),
+                        &self.services,
+                        &format!("{path}.health"),
+                    )?;
+                }
+                if let Some(route) = &svc.route {
+                    validate_route_config(route, self.routing.mode, &format!("{path}.route"))?;
+                }
+                if let Some(ports_cfg) = &svc.ports {
+                    match ports_cfg {
+                        ServicePortsConfig::List(names) => {
+                            for name in names {
+                                if !is_valid_identifier(name) {
+                                    return Err(RuntreeError::new(
+                                        "CONFIG_INVALID",
+                                        format!("Invalid port name \"{name}\" in {path}.ports"),
+                                        ExitCode::InvalidArgs,
+                                    ));
+                                }
+                            }
+                        }
+                        ServicePortsConfig::Map(map) => {
+                            for (name, spec) in map {
+                                if !is_valid_identifier(name) {
+                                    return Err(RuntreeError::new(
+                                        "CONFIG_INVALID",
+                                        format!("Invalid port name \"{name}\" in {path}.ports"),
+                                        ExitCode::InvalidArgs,
+                                    ));
+                                }
+                                match spec {
+                                    PortSpec::Fixed(0) => {
+                                        return Err(RuntreeError::new(
+                                            "CONFIG_INVALID",
+                                            format!(
+                                                "Port \"{name}\" in {path}.ports must be >= 1 or \"auto\""
+                                            ),
+                                            ExitCode::InvalidArgs,
+                                        ));
+                                    }
+                                    PortSpec::Fixed(_) => {}
+                                    PortSpec::Auto(s) if s.trim().eq_ignore_ascii_case("auto") => {}
+                                    PortSpec::Auto(other) => {
+                                        return Err(RuntreeError::new(
+                                            "CONFIG_INVALID",
+                                            format!(
+                                                "Invalid port spec \"{other}\" for {path}.ports.{name}: expected \"auto\" or a port number"
+                                            ),
+                                            ExitCode::InvalidArgs,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(splits) = &svc.splits {
+                    if splits.is_empty() {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.splits cannot be empty when specified"),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
+                    for split in splits {
+                        if let Some(sz) = split.size {
+                            if !(10..=90).contains(&sz) {
                                 return Err(RuntreeError::new(
                                     "CONFIG_INVALID",
-                                    format!("Invalid port name \"{name}\" in services.{svc_id}.ports"),
+                                    format!(
+                                        "{path}.splits.\"{}\" size must be between 10 and 90",
+                                        split.name
+                                    ),
                                     ExitCode::InvalidArgs,
                                 ));
                             }
                         }
                     }
-                    ServicePortsConfig::Map(map) => {
-                        for (name, spec) in map {
-                            if !is_valid_identifier(name) {
-                                return Err(RuntreeError::new(
-                                    "CONFIG_INVALID",
-                                    format!("Invalid port name \"{name}\" in services.{svc_id}.ports"),
-                                    ExitCode::InvalidArgs,
-                                ));
-                            }
-                            match spec {
-                                PortSpec::Fixed(0) => {
-                                    return Err(RuntreeError::new(
-                                        "CONFIG_INVALID",
-                                        format!("Port \"{name}\" in services.{svc_id}.ports must be >= 1 or \"auto\""),
-                                        ExitCode::InvalidArgs,
-                                    ));
-                                }
-                                PortSpec::Fixed(_) => {}
-                                PortSpec::Auto(s) if s.trim().eq_ignore_ascii_case("auto") => {}
-                                PortSpec::Auto(other) => {
-                                    return Err(RuntreeError::new(
-                                        "CONFIG_INVALID",
-                                        format!(
-                                            "Invalid port spec \"{other}\" for services.{svc_id}.ports.{name}: expected \"auto\" or a port number"
-                                        ),
-                                        ExitCode::InvalidArgs,
-                                    ));
-                                }
-                            }
-                        }
+                }
+                for dep in &svc.depends_on {
+                    if !self.services.contains_key(dep) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
+                            ExitCode::InvalidArgs,
+                        ));
                     }
                 }
-            }
-            if let Some(splits) = &svc.splits {
-                if splits.is_empty() {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("services.{svc_id}.splits cannot be empty when specified"),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-                for split in splits {
-                    if let Some(sz) = split.size {
-                        if !(10..=90).contains(&sz) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "services.{svc_id}.splits.\"{}\" size must be between 10 and 90",
-                                    split.name
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
+                for task_id in &svc.before_start {
+                    if !self.tasks.contains_key(task_id) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
+                            ),
+                            ExitCode::InvalidArgs,
+                        ));
                     }
                 }
-            }
-            for dep in &svc.depends_on {
-                if !self.services.contains_key(dep) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for task_id in &svc.before_start {
-                if !self.tasks.contains_key(task_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for task_id in &svc.after_ready {
-                if !self.tasks.contains_key(task_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
+                for task_id in &svc.after_ready {
+                    if !self.tasks.contains_key(task_id) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""
+                            ),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
                 }
             }
         }
@@ -1666,148 +1694,8 @@ impl RuntreeConfig {
                 prereq_id,
                 prereq,
                 &self.services,
-                &self.environments,
                 &format!("prerequisites.{prereq_id}"),
             )?;
-        }
-
-        for (env_name, env_cfg) in &self.environments {
-            if !is_valid_identifier(env_name) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid environment name \"{env_name}\""),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            if env_cfg.services.is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Environment \"{env_name}\" must list at least one service"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            validate_env_keys(&env_cfg.env, &format!("environments.{env_name}.env"))?;
-            validate_json_env_keys(&env_cfg.env_json, &format!("environments.{env_name}.envJson"))?;
-            validate_json_env_keys(
-                &env_cfg.env_json_patch,
-                &format!("environments.{env_name}.envJsonPatch"),
-            )?;
-            validate_env_files(&env_cfg.env_files, &format!("environments.{env_name}.envFiles"))?;
-            if let Some(ref ec) = env_cfg.env_command {
-                validate_env_command(ec, &format!("environments.{env_name}.envCommand"))?;
-            }
-            for svc_id in &env_cfg.services {
-                if !self.services.contains_key(svc_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Environment \"{env_name}\" references unknown service \"{svc_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for (svc_id, ov) in &env_cfg.service_overrides {
-                if !self.services.contains_key(svc_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!(
-                            "Environment \"{env_name}\" serviceOverrides references unknown service \"{svc_id}\""
-                        ),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-                if let Some(env_map) = &ov.env {
-                    validate_env_keys(
-                        env_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.env"),
-                    )?;
-                }
-                if let Some(env_json_map) = &ov.env_json {
-                    validate_json_env_keys(
-                        env_json_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJson"),
-                    )?;
-                }
-                if let Some(env_json_patch_map) = &ov.env_json_patch {
-                    validate_json_env_keys(
-                        env_json_patch_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJsonPatch"),
-                    )?;
-                }
-                if let Some(ov_files) = &ov.env_files {
-                    validate_env_files(
-                        ov_files,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envFiles"),
-                    )?;
-                }
-                if let Some(ref ec) = ov.env_command {
-                    validate_env_command(
-                        ec,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envCommand"),
-                    )?;
-                }
-                if let Some(ready) = &ov.ready {
-                    validate_ready_check(
-                        ready,
-                        &self.services,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.ready"),
-                    )?;
-                }
-                if let Some(health) = &ov.health {
-                    let has_ready = ov.ready.is_some()
-                        || self
-                            .services
-                            .get(svc_id)
-                            .map(|s| s.ready.is_some())
-                            .unwrap_or(false);
-                    validate_health_check(
-                        health,
-                        has_ready,
-                        &self.services,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.health"),
-                    )?;
-                }
-                if let Some(route) = &ov.route {
-                    validate_route_config(
-                        route,
-                        self.routing.mode,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.route"),
-                    )?;
-                }
-                if let Some(before) = &ov.before_start {
-                    for task_id in before {
-                        if !self.tasks.contains_key(task_id) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "Environment \"{env_name}\" override for \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
-                    }
-                }
-                if let Some(after) = &ov.after_ready {
-                    for task_id in after {
-                        if !self.tasks.contains_key(task_id) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "Environment \"{env_name}\" override for \"{svc_id}\" afterReady references unknown task \"{task_id}\""
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
-                    }
-                }
-            }
-            for (check_id, check) in &env_cfg.verify {
-                validate_verify_check(
-                    check_id,
-                    check,
-                    &self.services,
-                    &format!("environments.{env_name}.verify.{check_id}"),
-                )?;
-            }
         }
 
         Ok(())
@@ -1848,7 +1736,6 @@ fn validate_prerequisite_check(
     prereq_id: &str,
     prereq: &PrerequisiteCheckConfig,
     services: &BTreeMap<String, ServiceConfig>,
-    environments: &BTreeMap<String, EnvironmentConfig>,
     path: &str,
 ) -> RuntreeResult<()> {
     if !is_valid_identifier(prereq_id) {
@@ -1908,7 +1795,10 @@ fn validate_prerequisite_check(
         }
     }
     for env_name in &prereq.environments {
-        if !environments.contains_key(env_name) {
+        if !services
+            .values()
+            .any(|s| s.environments.contains_key(env_name))
+        {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
                 format!("{path}.environments references unknown environment \"{env_name}\""),

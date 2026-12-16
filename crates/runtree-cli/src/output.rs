@@ -1,7 +1,10 @@
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 
-use runtree_protocol::{ExitCode, RuntreeError};
+use runtree_core::worktrees::WorktreeHydrateResult;
+use runtree_daemon::orchestrator::{StartDeploymentResult, StopDeploymentResult};
+use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError};
 
 pub fn should_emit_json(json_flag: bool) -> bool {
     json_flag || !std::io::stdout().is_terminal()
@@ -13,7 +16,11 @@ pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) 
         if !next_actions.is_empty() {
             map.insert("nextActions".to_string(), json!(next_actions));
         }
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        if payload["compact"] == true {
+            println!("{payload}");
+        } else {
+            println!("{payload:#}");
+        }
     } else {
         let mut obj = Map::new();
         obj.insert("ok".into(), Value::Bool(ok));
@@ -30,6 +37,316 @@ pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) 
 
 pub fn print_json_ok(payload: Value, next_actions: &[String]) {
     print_json_status(true, payload, next_actions);
+}
+
+#[derive(serde::Serialize)]
+pub struct DoctorIssue {
+    code: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+#[derive(Default)]
+pub struct DoctorSummary {
+    failures: Vec<DoctorIssue>,
+    warnings: Vec<DoctorIssue>,
+}
+
+impl DoctorSummary {
+    pub fn failure(&mut self, code: &str, message: &str, hint: Option<&str>) {
+        self.issue(true, code, message, hint);
+    }
+
+    pub fn issue(
+        &mut self,
+        blocking: bool,
+        code: &str,
+        message: &str,
+        hint: Option<&str>,
+    ) -> &mut DoctorIssue {
+        let issues = if blocking {
+            &mut self.failures
+        } else {
+            &mut self.warnings
+        };
+        issues.push(DoctorIssue {
+            code: code.into(),
+            message: message.into(),
+            hint: hint.map(str::to_string),
+            check: None,
+            selection: None,
+        });
+        issues.last_mut().unwrap()
+    }
+
+    pub fn print(&self, worktree: &str, target: &str, presets: usize, healthy: bool, json: bool) {
+        if json {
+            let mut actions = vec![];
+            for hint in self
+                .failures
+                .iter()
+                .chain(&self.warnings)
+                .filter_map(|issue| issue.hint.as_ref())
+            {
+                if !actions.contains(hint) {
+                    actions.push(hint.clone());
+                }
+            }
+            print_json_status(
+                healthy,
+                json!({
+                    "compact": true, "worktree": worktree, "target": target,
+                    "healthy": healthy, "validPresets": presets,
+                    "failures": self.failures, "warnings": self.warnings,
+                }),
+                &actions,
+            );
+        } else {
+            let status = if healthy {
+                "✓ checks passed"
+            } else {
+                "✖ checks failed"
+            };
+            let target = if target.is_empty() { "repository" } else { target };
+            println!("{worktree} · {target} · {presets} valid preset(s) · {status}");
+            for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
+                for issue in issues {
+                    println!("  {icon} {}", issue.message);
+                    if let Some(hint) = &issue.hint {
+                        println!("    → {hint}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composition::Composition) {
+    fn names(ids: &BTreeSet<String>) -> String {
+        if ids.is_empty() {
+            "—".into()
+        } else {
+            ids.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+    println!(
+        "{worktree} · {} · {id}\n",
+        plan.preset.as_deref().unwrap_or("Custom")
+    );
+    let mut rows = vec![
+        [
+            "Service",
+            "Environment",
+            "Provider",
+            "Waits for",
+            "Reads from",
+        ]
+        .map(String::from),
+    ];
+    for service in &plan.startup_order {
+        let s = &plan.services[service];
+        rows.push([
+            service.clone(),
+            plan.selections[service].clone(),
+            s.ownership.into(),
+            names(&s.waits_for),
+            names(&s.reads_from),
+        ]);
+    }
+    let widths = std::array::from_fn::<_, 5, _>(|i| {
+        rows.iter().map(|row| row[i].chars().count()).max().unwrap()
+    });
+    for row in rows {
+        for (field, width) in row.iter().zip(widths).take(4) {
+            print!("{field:<width$}  ");
+        }
+        println!("{}", row[4]);
+    }
+    println!("\nStartup order: {}", plan.startup_order.join(" → "));
+    if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
+        println!("Value order:   {}", plan.value_order.join(" → "));
+    }
+    for (service, s) in &plan.services {
+        if !s.task_requires.is_empty() {
+            println!("{service} tasks require: {}", names(&s.task_requires));
+        }
+    }
+    if !plan.protected.is_empty() {
+        println!("Confirmation required: {}", plan.protected.join(", "));
+    }
+}
+
+pub fn compact_service_fields(
+    port: Option<u16>,
+    ports: &BTreeMap<String, impl serde::Serialize>,
+    url: Option<&str>,
+    origin_url: Option<&str>,
+    pid: Option<u32>,
+) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if let Some(port) = port {
+        fields.insert("port".into(), json!(port));
+    }
+    if !ports.is_empty() {
+        fields.insert("ports".into(), json!(ports));
+    }
+    if let Some(url) = url {
+        fields.insert("url".into(), json!(url));
+    }
+    if origin_url.is_some() && origin_url != url {
+        fields.insert("originUrl".into(), json!(origin_url));
+    }
+    if let Some(pid) = pid {
+        fields.insert("pid".into(), json!(pid));
+    }
+    fields
+}
+
+// Project full runtime records at the CLI boundary. Keep ordered vectors and
+// internal field names in the daemon, but let clients address services by ID.
+pub fn deployment_json(mut deployment: Value) -> Value {
+    let fields = deployment.as_object_mut().unwrap();
+    for (from, to) in [
+        ("deploymentId", "id"),
+        ("worktreeSlug", "worktree"),
+        ("envName", "env"),
+    ] {
+        if let Some(value) = fields.remove(from) {
+            fields.insert(to.into(), value);
+        }
+    }
+    let mut services = Map::new();
+    for mut row in std::mem::take(fields["services"].as_array_mut().unwrap()) {
+        let svc = row.as_object_mut().unwrap();
+        let id = svc
+            .remove("serviceId")
+            .or_else(|| svc.remove("id"))
+            .unwrap();
+        for (from, to) in [("allocatedPort", "port"), ("allocatedPorts", "ports")] {
+            if let Some(value) = svc.remove(from) {
+                svc.insert(to.into(), value);
+            }
+        }
+        services.insert(id.as_str().unwrap().into(), row);
+    }
+    fields.insert("services".into(), services.into());
+    deployment
+}
+
+pub fn stop_json(result: &StopDeploymentResult) -> Value {
+    deployment_json(json!(result))
+}
+
+pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {
+    let mut summary = json!({"status": setup.status});
+    if setup.status == "dry-run" {
+        let files = setup.would_copy.len()
+            + setup.would_clone.len()
+            + setup.would_symlink.len()
+            + setup.would_init_from_example.len();
+        summary["pendingFiles"] = json!(files);
+        summary["pendingHooks"] = json!(setup.would_run_post_create.len());
+    } else {
+        summary["durationMs"] = json!(setup.duration_ms);
+    }
+    if !setup.warnings.is_empty() {
+        summary["warnings"] = json!(setup.warnings);
+    }
+    if !setup.missing_sources.is_empty() {
+        summary["missingSources"] = json!(setup.missing_sources);
+    }
+    summary
+}
+
+/// Project successful starts and restarts without serializing large task output
+/// in compact mode. Errors always use the full diagnostic envelope below.
+pub fn lifecycle_json(
+    result: &StartDeploymentResult,
+    setup: Option<&WorktreeHydrateResult>,
+    config: &RuntreeConfig,
+    compact: bool,
+) -> Value {
+    let plan = runtree_core::composition::catalog(config)
+        .resolve(&result.env_name)
+        .expect("successful start has a validated composition");
+    if !compact {
+        let mut payload = json!(result);
+        payload["selections"] = json!(plan.selections);
+        for (row, svc) in payload["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&result.services)
+        {
+            row["environment"] = json!(plan.selections[&svc.service_id]);
+            row["ownership"] = json!(svc.origin.map(|o| o.ownership(svc.scope)));
+        }
+        if let Some(setup) = setup {
+            payload["worktreeSetup"] = json!(setup);
+        }
+        return deployment_json(payload);
+    }
+
+    let mut services = Map::new();
+    for svc in &result.services {
+        let mut entry = compact_service_fields(
+            svc.allocated_port,
+            &svc.allocated_ports,
+            svc.url.as_deref(),
+            svc.origin_url.as_deref(),
+            svc.pid,
+        );
+        entry.insert("action".into(), json!(svc.action));
+        entry.insert(
+            "environment".into(),
+            json!(plan.selections[&svc.service_id]),
+        );
+        entry.insert(
+            "ownership".into(),
+            json!(svc.origin.map(|o| o.ownership(svc.scope))),
+        );
+        services.insert(svc.service_id.clone(), Value::Object(entry));
+    }
+    let mut tasks = Map::new();
+    for task in &result.tasks_ran {
+        tasks.insert(
+            task.task_id.clone(),
+            json!({ "exitCode": task.exit_code, "durationMs": task.duration_ms }),
+        );
+    }
+    let verify = if !result.verify_results.is_empty() {
+        json!({ "status": "passed", "passed": result.verify_results.len(), "failed": 0 })
+    } else if !config.verify.is_empty()
+        || plan
+            .selections
+            .keys()
+            .any(|id| !plan.environment(&config.services, id).verify.is_empty())
+    {
+        json!({ "status": "skipped" })
+    } else {
+        json!({ "status": "not-configured" })
+    };
+    let mut payload = json!({
+        "compact": true,
+        "id": result.deployment_id,
+        "selections": plan.selections,
+        "worktree": result.worktree_slug,
+        "services": services,
+        "tasks": tasks,
+        "verify": verify,
+    });
+    if let Some(setup) = setup {
+        payload["setup"] = compact_setup(setup);
+    }
+    payload
 }
 
 pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {

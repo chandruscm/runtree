@@ -3,140 +3,185 @@ use std::sync::LazyLock;
 const HEADER_SECTION: &str = r#"# runtree — Built-in Reference
 
 > **Quick Schema, Section & Preflight Tips:**
-> - Read a single doc section without truncation: `runtree docs --section list` or `runtree docs --section <name>` (`routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`, `exit-codes`).
-> - Inspect exact JSON Schema definitions with minimal tokens: `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact` (shallow fields without recursive `$defs`), or `runtree docs --schema <Def> --field <name> --compact` (single field; e.g. `ServiceConfig`, `ReadyCheckConfig`, `VerifyCheckConfig`, `TaskConfig`, `WorktreeHooksConfig` — aliases like `WorktreeConfig` and fuzzy suggestions are supported).
-> - Preflight service binaries & preview compact config before starting: `runtree doctor --services --json` · `runtree start --dry-run --compact --json`.
+> - Read a single doc section without truncation: `runtree docs --section list` or `runtree docs --section <name>` (`composition`, `routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`, `exit-codes`).
+> - Inspect JSON Schema definitions with minimal tokens: `runtree docs --schema list`, `runtree docs --schema <Def> --fields-only` (names, types, required flags and defaults; `--json` for structured output or `--compact` for minified JSON), `runtree docs --schema <Def> --props --compact` (with descriptions), or `runtree docs --schema <Def> --field <name> --compact` (single field; e.g. `ServiceConfig`, `ReadyCheckConfig`, `VerifyCheckConfig`, `TaskConfig`, `WorktreeHooksConfig` — aliases like `WorktreeConfig` and fuzzy suggestions are supported).
+> - Start with `runtree docs --section composition`. Inspect explicit pairs with `runtree explain web=local api=staging --json`.
 
 `runtree` is a zero-dependency, single-binary local stack orchestrator for parallel git worktrees and multi-environment development (`local`, `staging`, `production`).
 
+Runtree provides deterministic infrastructure. Coding agents discover application commands and dependencies. Users choose workflows. For initial setup, write only `runtree.yaml` and verify explicit selections. Omit `presets` and `defaultPreset` unless the user requests them.
+
 It runs a persistent background PTY daemon (`~/.runtree/daemon.sock`) with a **built-in HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy** and a **full-screen 60fps interactive split-pane TUI** — requiring **zero external runtime dependencies** (single self-contained native binary)."#;
+
+const COMPOSITION_SECTION: &str = r#"## Services, environments and presets (`composition`)
+
+Start with independently selectable services. The example uses arbitrary executables; replace them with actual repository commands. Specify any required flags yourself. Runtree does not inspect manifests or adapt commands.
+
+A **service** is a capability. Each **environment** completely defines how to provide it. A **preset** names a complete set of service=environment choices.
+
+```yaml
+version: 1
+project: sample
+services:
+  web:
+    environments:
+      local:
+        command: ./serve-web --port {{ port }}
+        route: true
+        env: { API_URL: "{{ services.api.origin }}" }
+  api:
+    environments:
+      local:
+        command: ./serve-api --port {{ port }}
+        route: { subdomain: api }
+        ready: { http: "{{ internalUrl }}/health" }
+      staging:
+        url: https://api.staging.example.test/v1
+```
+
+For repeated YAML fields, anchor an existing environment (`local: &app`) and merge it into another (`test: { <<: *app, env: { MODE: test } }`). Explicit keys win regardless of position; in `<<: [*first, *second]` the first mapping wins ties. Merges are shallow: `env` replaces the whole map unless you also merge within it. Anchors are local to one YAML document and expand before validation. Each resulting environment stands alone; JSON/JSONC have no merge syntax.
+
+- Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, and `taskRequires` describes hook requirements.
+- Run `runtree doctor --services --select web=local,api=staging --compact --json`, then `runtree start web=local api=staging --dry-run --compact --json`. Launch with `runtree start web=local api=staging --compact --json`. Check the returned URLs and verification results. Validate one representative selection for basic setup; exhaustive combination testing is separate.
+- Only if requested, add a shared preset such as `presets: { ui: { web: local, api: staging } }`. Then `runtree start -p ui` is equivalent to the explicit selection. Never combine the two. Bare `runtree start` and `runtree explain` require a user-chosen `defaultPreset`.
+- Select each service exactly once, even if it has just one environment. Include all required providers in each preset and explicit run. `runtree start web=local` reports that `api` is missing; choose `api=local` or `api=staging`. Nothing is added automatically.
+- `runtree start -i` and Start in the TUI use the same editor: ↑↓ select a row, ←→ change it, Enter accepts, Esc cancels. Focus the preset row for startup order or a selected service for waits and reads. `runtree start -i -p ui` opens `ui`; editing a row creates a custom copy. Complete all required rows before starting or saving with `s`. The CLI equivalent is `runtree start web=local api=staging --save-preset mine`. Personal presets live under `~/.runtree/projects/<hash>/presets/`. A selection with `confirm: true` requires confirmation before launch; inspect it first with `--dry-run --json`.
+- **Managed:** `command` starts a process. **Remote:** `url` supplies an existing HTTP(S) endpoint. **Configuration:** `exports` supplies named values without starting a process. Managed and remote environments may also export values. Only managed environments own PTYs. `configured` does not mean a remote service passed a probe.
+- `{{ services.api.origin }}` reads the selected API's origin. Endpoint references may be mutual. `{{ services.settings.exports.region }}` reads only a declared export, resolved before startup. Export cycles are errors. Use `dependsOn: [api]` to wait for readiness. Startup cycles are checked separately.
+- Environments are self-contained. Put `command`, `envFiles`, `env`, `route`, `ready`, and other runtime fields under `services.<id>.environments.<name>`. There is no common service or project environment layer. Environment-specific `verify` and `prerequisites` checks run only for selected providers; reserve project-wide checks for common requirements.
+- Run `runtree start web=local api=local` alongside the staging API selection. List IDs with `runtree status --active --compact --json`. Use `runtree logs web --id <id>`, `runtree env web --id <id>`, `runtree restart web --id <id>` or `runtree stop --id <id>`. A unique matching run can be inferred.
+- The repository, exact checkout path and sorted resolved choices determine `{{ run.id }}`. Reordering arguments or renaming a preset reuses compatible managed processes. A different selection gets its own ports and PTYs. Use the run ID for application resources that must be isolated within a checkout."#;
 
 const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`concepts`)
 
-- **Built-in PTY Split Panes:** Every service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
+- **Built-in PTY Split Panes:** Every managed service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
 - **Shared vs Worktree Scope & External Detection:**
-  - `scope: worktree` (default) starts an isolated instance per worktree.
-  - `scope: shared` (databases, Redis) starts one ref-counted instance per environment and automatically reuses externally running instances without ever killing them (`start` explicitly notes when an external PID is reused and the configured command was not executed; pass `--no-reuse` to force starting your configured command).
-  - **External `detect:` rules:** When `detect.port` (or shared `ready.tcp`) is set, `detect.process` strictly filters the listener on that exact port — it never falls back to non-listening processes. Container port-forwarders (`com.docker.backend`, OrbStack, Colima, Podman) listening on `detect.port` are accepted automatically, so **do not put `docker` in `detect.process`** (e.g. `detect: { port: 5432, matchCwd: false }` is sufficient).
-- **Crash Auto-Restart (`restart: never | on-failure | always`) & Foreground Mode (`runtree start --foreground`):**
-  - Services with `restart: on-failure` or `always` automatically respawn inside the same PTY pane with exponential backoff (`500ms -> 8s`, up to `maxRestarts`, resetting after 30s healthy uptime). Deterministic startup crashes (exit code `126`/`127`, `MODULE_NOT_FOUND`, or crashing within 2s of initial boot) **fail fast immediately** without burning retries.
-  - `runtree start -f` / `--foreground` streams ANSI-colored `[service]` prefixed logs to stdout and shuts down cleanly on `SIGINT`/`SIGTERM` (ideal for Docker `CMD`, CI, and ephemeral sandboxes)."#;
+  - `scope: worktree` (default) starts an isolated instance per run.
+  - `scope: shared` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
+  - `reuseExternal: { port: 8080, matchCwd: false }` opts into using an existing listener. `reuseExternal.process` strictly filters listeners when a port is given. Set `ready` separately. External processes are never stopped by Runtree, even with `--force`. Disable external reuse with `--no-external-reuse` or `runtime: { allowExternalReuse: false }` in personal config. Declared `url` endpoints do not depend on detection.
+  - A detected listener can supply a direct route or one dynamic named port. External proxy routes and ambiguous mappings fail with `EXTERNAL_ENDPOINT_CONFLICT`; use `route.mode: direct`, fixed ports or `--no-external-reuse`. A shared managed proxy service uses one repository-wide hostname per environment.
+  - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: shared` and `reuseExternal.port` are configured.
+  - Reused services must pass declared readiness again unless `--no-wait` is set. Reuse skips `beforeStart` and `afterReady` tasks; external processes stay externally owned.
+- **Crash Auto-Restart (`restart: never | on-failure | always`) & Foreground Mode (`runtree start web=local api=staging --foreground`):**
+  - Services with `restart: on-failure` or `always` respawn inside the same PTY pane with exponential backoff (`500ms -> 8s`, up to `maxRestarts`, resetting after 30s uptime). Exit codes `126`/`127` and exits within 2s of initial launch skip retries. Application output does not affect the restart policy.
+  - Add `-f` / `--foreground` to stream `[service]` prefixed logs to stdout and shut down cleanly on `SIGINT`/`SIGTERM`."#;
 
 const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS Routing (`routing`)
 
+- **Port previews:** `runtree start api=local --dry-run` shows `<api-port>` for an unallocated route and `<api-metrics-port>` for a named `metrics` port on `api`. The same symbols appear in templates, task commands, links and explicit arguments. Fixed and reused live ports are numeric. Use `runtree url` after starting to obtain a usable URL.
 - **Two First-Class Routing Modes (`proxy` vs `direct`):**
   - **`mode: proxy` (default):** Routes through `runtree`'s built-in collision-free HTTP/1.1 + HTTP/2 + WebSocket + local-HTTPS reverse proxy (`*.localhost:1356` / `:1443`):
-    - Main worktree + default env: `http://[<subdomain>.]<project>.localhost:1356`
-    - Non-main worktree: `http://<worktree-slug>.[<subdomain>.]<project>.localhost:1356`
-    - Non-default env: `http://<env>.[<worktree-slug>.][<subdomain>.]<project>.localhost:1356`
-  - **`mode: direct` (Direct App-Served HTTP/HTTPS):** For apps that already own their custom development domain (e.g. `local.example.io`), locally trusted HTTPS certificates, cookie domain rules, or Vite HMR host. Set globally (`routing: { mode: direct, https: true, host: local.example.io }`) or per service (`route: { mode: direct, protocol: https, host: local.example.io, path: /app }`) — works even when `routing.enabled: false`!
+    - Worktree services: `http://<run-id>.[<worktree-slug>.][<subdomain>.]<project>.localhost:1356`. Presets never change hostnames.
+    - Public fallback targets the primary host (no `name` or `subdomain`) in the configured default worktree or a shared route. If several qualify, use an explicit routed hostname.
+    - Shared services: `http://<environment>.[<subdomain>.]<project>.localhost:1356` across all consumers.
+  - **`mode: direct`:** The application serves its own HTTP or HTTPS traffic. Configure `routing: { mode: direct, https: true, host: local.example.io }` or `route: { mode: direct, protocol: https, host: local.example.io, path: /app }`, even with `routing.enabled: false`.
     - Allocates a free dynamic port per worktree (or enforces fixed `route.appPort`, failing fast with `PORT_IN_USE` if held by another worktree/process).
-    - Injects `$PORT` (or `route.portVar`) and framework `--port` flags (`--strictPort` for Vite) **without** overriding `$HOST` / `--host 127.0.0.1` unless `route.bindHost` or `route.hostVar` is explicitly set — preserving `vite.config.*` `server.host` and TLS settings with zero source edits.
+    - Exports `PORT` (or `route.portVar`). Direct mode leaves `HOST` alone unless you set `route.bindHost` or `route.hostVar`.
     - Exposes `{{ origin }}` (`https://local.example.io:4342`), `{{ wsOrigin }}` (`wss://local.example.io:4342`), `{{ url }}` (`origin` + optional singular `route.path`, e.g. `https://local.example.io:4342/app`), and auto-registers the live link in `runtree open` / `runtree url`.
-- **Automatic Port Allocation & Flag Injection:** Allocates isolated local ports, injects `PORT`/`HOST` (or custom `portVar`/`hostVar`, or fixed `appPort`), auto-injects `--port`/`--host`/`--ip`/`-b` flags for Vite, Next, Astro, Nuxt, Remix, Angular, Expo, Wrangler, FastAPI, Flask, Django, Gunicorn, Uvicorn, Rails, Storybook, Webpack, Parcel, Docusaurus, Laravel Artisan, Hugo, and Eleventy (including `package.json` scripts, monorepo workspace filters like `pnpm --filter ./apps/client run dev` / `npm -w` / `yarn --cwd` / `bun --cwd`, and `cross-env`/`dotenv`/`bundle exec`/`uv run`/`poetry run` wrappers), injects `RUNTREE_ORIGIN_<SERVICE>`, `RUNTREE_WS_ORIGIN_<SERVICE>`, `RUNTREE_URL_<SERVICE>`, `RUNTREE_PORT_<SERVICE>`, and `RUNTREE_INTERNAL_URL_<SERVICE>` into every service, proxies HTTP + WebSockets + SSE, and detects proxy loops (`508 Loop Detected`).
-- **Zero-Change Path Routing (`route.paths` — `proxy` mode only):** Mount backend/WebSocket paths directly on the main worktree hostname (e.g. `route: { paths: ["/api", "/socket.io", "/collab"], link: false }`) so longest-prefix matches route directly to your backend — bypassing hardcoded frontend dev proxies (`changeOrigin: false` or hardcoded `localhost:3000`) and eliminating CORS with zero source-file edits!
-  - **How resolution works:** Both services share `isDefaultFallback: true` on the same hostname (`<project>.localhost:1356`). Incoming requests match the longest segment-aligned `pathPrefix` first (`/api/v2` > `/api` > catch-all `/`), so `/api-docs` still falls through to the frontend.
+- **Port allocation:** Runtree sets route environment variables and resolves templates. Supply any required flags in `command`, e.g. `serve --port {{ port }}`. Preview and launch never append arguments.
+- **Path routing (`route.paths`, proxy mode only):** Mount a service on the same hostname as another using `route: { paths: ["/api", "/ws"], link: false }`. The longest segment-aligned prefix wins; `/api` does not match `/api-docs`.
   - **Readiness probe tip:** For path-mounted backends, prefer `ready: { http: "{{ internalUrl }}/api/health" }` (hits `127.0.0.1:<port>` directly, completely unambiguous) or include a mounted prefix (`{{ url }}/api/health`), never bare `{{ url }}/`.
   - **Auto-links:** Path-mounted services auto-link to their first prefix (`http://<host>/api`), or set `route.link: false` to hide internal API mounts from `runtree open`.
-- **Dev Reverse-Proxy Gotcha (`changeOrigin: true`):** If you do keep a frontend dev proxy forwarding to `$RUNTREE_URL_API`, it MUST set `changeOrigin: true` (or target `{{ services.<api>.internalUrl }}`), otherwise the preserved `Host` header triggers `508 Loop Detected`.
-- **Built-In Reverse Proxy Cookie Sharing (`routing.shareCookies: true`, opt-in):** In `proxy` mode, worktrees get separate subdomains (`feat-a.myapp.localhost` vs `feat-b.myapp.localhost`), so host-only session cookies normally isolate per worktree. Set `routing.shareCookies: true` (in `runtree.yaml` or personal `~/.runtree/config.yaml`) to rewrite upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (automatically skipping `__Host-` prefixed cookies and unrelated external domains) so dev login sessions carry across parallel worktrees of the same project without re-authenticating. (In `mode: direct`, cookies already carry across ports on the shared host automatically per RFC 6265; `doctor` and `prompt operate` surface this advisory.)
-- **Cloud Sandboxes, Containers, Dual-Stack Loopback & Remote Linux:** Locally binds dual-stack loopback (`127.0.0.1` + best-effort `[::1]`) and tries `[::1]` upstream fallback so `*.localhost` works smoothly across macOS, Linux (`systemd-resolved`), and WSL2 without IPv6 refusal or Happy Eyeballs stalls. Automatically binds `0.0.0.0` inside cloud sandboxes/containers (`routing.bind` / `RUNTREE_BIND`), auto-detects preview URLs for GitHub Codespaces, E2B, Daytona, Gitpod/Ona, and Fly.io (`routing.publicUrl` / `RUNTREE_PUBLIC_URL`), rewrites upstream `Host` to `localhost:<port>` for external cloud `Host` headers (preventing Vite/Webpack/Next `allowedHosts` rejections), scans Linux sockets natively via `/proc/net/tcp` (no `lsof` needed), supports non-git directories, and uses native OS/WSL2/OSC 52 clipboard & graceful link fallbacks."#;
+- When forwarding through the proxy, send the target Host header to avoid loops. Alternatively use `{{ services.api.internalUrl }}` for a direct connection.
+- **Cookie scope (`routing.shareCookies: true`, opt-in):** The proxy rewrites eligible `Set-Cookie` headers to `Domain=<project>.<tld>`, skipping `__Host-` cookies and unrelated external domains. In direct mode, ports alone do not isolate cookies on the same host. Session reuse depends on browser policy, cookie attributes and the application's session validation.
+- **Networking:** Default bind is loopback. Configure `routing.bind` and `routing.publicUrl` explicitly for remote access. `RUNTREE_BIND` and `RUNTREE_PUBLIC_URL` override these values."#;
 
-const ENV_SECTION: &str = r#"## Environment Variables, Precedence & Overrides (`env`)
+const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
-- **Top-Level & Layered Env Precedence (lowest → highest):**
-  1. Root `envFiles:` → Root `envCommand:` → `environments.<env>.envFiles:` → `environments.<env>.envCommand:` → `services.<id>.envFiles:` → `services.<id>.envCommand:` → `serviceOverrides.<id>.envFiles:` → `serviceOverrides.<id>.envCommand:`
-  2. Root `env:`/`envJson:`/`envJsonPatch:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`
-  3. Runtime injected `RUNTREE_*`, `PORT`, and `HOST` (always win unless fixed `appPort` is configured).
+  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths support templates such as `backend/.env.{{ services.db.environment }}`.
+  2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
+  3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
+- **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
 - **Dynamic Secret & Config Fetch (`envCommand:`, RAM-Only Cache):**
-  - Available at root, `environments.<env>`, `services.<id>`, and `serviceOverrides.<id>` as a command string or `{ command, shell, format: auto|json|dotenv, ttl: 15m, timeout: 15s, required: true, hint }`.
-  - Vendor-agnostic: works with Doppler (`doppler secrets download --no-file --format json`), 1Password (`op inject` / `op run`), AWS Secrets Manager, Vault, Infisical, or any custom CLI/script.
-  - Fetched variables are cached **strictly in daemon RAM** (never written to disk, purged on `runtree daemon stop`), shared across sibling worktrees for the same repo/env, automatically redacted in logs/`env`, and patchable via `envJsonPatch:`. Pass `--refresh-env` to `start`, `restart`, `env`, or `run` to bypass the RAM cache.
-  - **Key rule:** Explicit `env:` maps ALWAYS override `.env` files (`envFiles:`), and `services.<id>.env:` overrides `environments.<env>.env:` (`serviceOverrides.<id>.env:` wins last). Put shared defaults (like `envFiles: [.env]` and `APP_URL: "{{ services.client.url }}"`) at top-level `env:` / `envFiles:`. If you define per-env DB/Redis URLs under `environments.local.env` and `environments.staging.env`, use **`services.<frontend>.envExclude: [DATABASE_URL, REDIS_URL, POSTGRES_*]`** so frontend-only services do not inherit backend credentials; if you instead set `DATABASE_URL` on `services.server.env`, override it per-env under `environments.staging.serviceOverrides.server.env` (`doctor` & `--dry-run` warn if `environments.<env>.env` is shadowed by `services.<id>.env`).
+  - Use a command string or `{ command, shell, format: auto|json|dotenv, ttl: 15m, timeout: 15s, required: true, hint }` on a service environment.
+  - The configured command must produce a key-value object in the configured format. Keep provider commands and authentication checks explicit.
+  - Fetched variables are cached **strictly in daemon RAM** per repository, execution directory, environment, scope, command, interpreter, format, TTL and caller environment. Relative file reads stay local to each worktree. Pass `--refresh-env` to `start`, `restart`, `env`, `exec` or `run` to refresh after files change; `runtree daemon stop` clears the cache.
 - **Structured JSON Environment Variables (`envJson` & `envJsonPatch`):**
-  - Available at root, `environments.<env>`, `services.<id>`, `serviceOverrides.<id>`, and `tasks.<id>` levels (evaluated right after `env:` at each layer).
+  - Available in service environments and tasks.
   - **`envJson:`** recursively interpolates `{{ ... }}` / `${...}` templates inside YAML maps/arrays and serializes compact JSON (e.g. `envJson: { BACKEND_URLS: { eu: "{{ services.backend.origin }}", us: "https://us.example.com" } }`).
   - **`envJsonPatch:`** parses the existing JSON string from `envFiles` / inherited `env` and applies an RFC 7396 recursive merge patch (`null` removes keys; other keys are preserved), failing fast with `ENV_JSON_PATCH_ERROR` if the existing value is not valid JSON.
 - **Fail-Fast Staging Safety (`required: true`, `${VAR:?message}` & `--allow-missing-env`):**
+  - `start` and its dry run validate the selected worktree and environment, including service dependencies. Unhydrated siblings never block a launch. A full restart checks required inputs before stopping the old stack.
+  - `status` and the TUI can inspect deployments without loading dynamic secrets. `missingRequiredEnvFiles` and `missingRequiredEnvVars` describe unavailable inputs during observation. Logs, attach and stop remain available if required files or variables disappear.
+  - Resolution errors include the worktree, environment, service (where applicable), config scope and phase in `error.details`. For missing required files, `resolvedPath` is the primary location and `searchedPaths` lists all candidates in order.
   - `${VAR:-fallback}` and `${VAR:?message}` consult **loaded `envFiles` (`.env`, `.env.staging`, etc.) first**, then previously resolved `env:` vars, and finally the host shell environment.
   - Mark remote env files as required (`envFiles: [{ path: ".env.staging", required: true }]`) and/or require variables via `${STAGING_DATABASE_URL:?Set STAGING_DATABASE_URL in .env.staging}` so a missing `.env.staging` fails fast instead of silently inheriting local `.env` values!
-  - To preview a remote environment's structure (pruned `dependsOn`, `beforeStart: []`, routes, links) without creating a temporary `.env.staging`, run `runtree start -e staging --dry-run --allow-missing-env --compact --json` (note: `--dry-run` never requires `--yes`, even when `confirm: true`).
-- **Clearing & Overriding Per Environment (`serviceOverrides`):**
-  - Lists (`beforeStart: []`, `afterReady: []`) **replace** the base list (`[]` clears local DB init/migrations/seeds in `staging`).
-  - Maps (`env:`) **merge** onto base keys (override keys win).
-  - Links (`links:`): **`links: {}` clears all inherited base links**, **`links: { db: null }` removes a single inherited link**, and `{ db: "..." }` adds/overrides a link.
-  - Note: templates like `{{ worktree.dbSlug }}` / `{{ worktree.slug }}` inside a `scope: shared` service's `links:` resolve to the **invoking worktree** (so `runtree open db -w feat-a` opens `feat_a`'s DB on shared Postgres).
+  - Preview a selection with `runtree start web=local api=staging --dry-run --allow-missing-env --compact --json`. Missing inputs are listed; this does not certify the selection is ready to launch.
 - **Personal Machine Preferences (`~/.runtree/config.yaml`) & Out-of-Tree Per-Repo Overrides (`~/.runtree/projects/<hash>/config.yaml`):**
-  - Config merges in 4 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, and `open`) → optional out-of-tree per-repo `~/.runtree/projects/<repo-hash>/config.yaml` (full overrides with zero `.gitignore` modifications!) → optional repo-local `runtree.local.yaml`.
+  - Config merges in 4 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, `runtime`, and `open`) → optional out-of-tree per-repo `~/.runtree/projects/<repo-hash>/config.yaml` (full overrides with zero `.gitignore` modifications!) → optional repo-local `runtree.local.yaml`.
   - Keep committed `runtree.yaml` 100% team-portable across macOS, Linux, and WSL2 (`doctor` and `--dry-run` emit `portabilityWarnings` if committed config contains `/Users/...`, `/home/...`, `/opt/homebrew/...`, `proxy:`, `open:`, or non-default `routing.tld` in proxy mode).
-  - Use `open.schemes` / `open.apps` in `~/.runtree/config.yaml` to set your personal DB client across all repos (e.g. `open: { schemes: { postgresql: DBeaver, redis: none }, apps: { TablePlus: DBeaver } }`; `"none"` prints/copies the URI instead of launching). Missing macOS apps or Linux URI handlers fall back gracefully to printing/copying the clickable URI.
-  - Paths in `proxy.caCert`, `routing.cert`, and `routing.key` automatically expand leading `~/`.
+  - HTTP and HTTPS work by default. For native links, authorize the URI scheme and choose your preferred client with personal `open.schemes` or `open.apps`. Use `"none"` to print the URI instead of launching.
+  - To authorize a custom native scheme in the CLI and TUI, put `open: { trustedSchemes: [my-editor] }` in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. The project list replaces the global list. App mappings, committed config and `runtree.local.*` cannot grant permission. File and script schemes remain blocked.
+  - `proxy.caCert`, `routing.cert`, and `routing.key` expand leading `~/`. Bind certificate paths explicitly in service `env`, e.g. `CUSTOM_CA: "{{ env.RUNTREE_PROXY_CA_CERT }}"` for an enabled outbound proxy, or `{{ env.RUNTREE_ROUTING_CA_CERT }}` for local HTTPS proxy routes.
 - **Invoking Shell Environment & State Directory:**
   - Runner panes execute directly (not through login shell rc files) and automatically receive the **invoking client's `PATH`** (even across a long-lived background daemon) unless overridden in `.env` or `env: { PATH: "/custom/bin:${PATH}" }`.
-  - Forward additional host env vars with top-level/service `envPassthrough: [AWS_PROFILE, VOLTA_HOME]`, CLI `--env-passthrough VAR`, or `inheritEnv: true` on a service.
+  - Managed processes get the invoking client's PATH, basic OS user, locale and temporary-directory settings, and resolved service variables. Forward additional host env vars with environment-level `envPassthrough: [PROFILE, TOOL_HOME]`, CLI `--env-passthrough VAR`, or `inheritEnv: true` on a service. `envExclude` also filters inherited caller variables. The shell that launched the daemon supplies no implicit service secrets.
   - Override `~/.runtree` in sandboxes or CI with `--state-dir /tmp/runtree` or `RUNTREE_HOME=/tmp/runtree`."#;
 
 const READY_SECTION: &str = r#"## Readiness Probes (`ready`)
 
-- **Per-Service `ready:` (optional):** Supports `tcp` (`"127.0.0.1:5432"`), optional generic TCP protocol probes (`tcpSend` + `tcpExpect`), `http` (`"{{ internalUrl }}/health"`), and `command` (`"pg_isready -h 127.0.0.1 -p 5432"` / `"redis-cli ping"`). When multiple fields are set, all must pass.
-- **Generic TCP Banner / Request-Response (`tcpSend` + `tcpExpect`):** Verify real service readiness without installing host DB CLIs or writing inline socket scripts:
-  - Redis / Valkey: `tcp: "127.0.0.1:6379"`, `tcpSend: "PING\r\n"`, `tcpExpect: "+PONG"`
-  - Memcached: `tcp: "127.0.0.1:11211"`, `tcpSend: "version\r\n"`, `tcpExpect: "VERSION "`
-  - Banner-only (SMTP / NATS / SSH): `tcp: "127.0.0.1:1025"`, `tcpExpect: "220 "` (omit `tcpSend`)
-- **Resolved Env, `ready.dir`, `ready.envFrom` & Inline `shell:`:** `ready.command` executes in `ready.dir` (defaulting to the service's `dir`) with the service's resolved environment (or `ready.envFrom: <service>`). Setting `dir: apps/server` + `envFrom: server` on a DB service's `ready:` lets inline `shell: node --input-type=module` / `python3` probes import project DB drivers cleanly without path hacks.
-- **Deep HTTP Assertions (optional):** Pair `http:` with `status` (default `200`), `headers`, `bodyContains`, `bodyNotContains`, and/or `json` dot-path assertions — supporting both exact equality (`{ status: "ok", "info.database.status": "up" }`) and matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`) — so readiness verifies real dependency health instead of just HTTP 200. Timeout errors (`exit 6`) report `details.lastFailure` and `details.listeningPorts`.
-- **Continuous Post-Start Health Monitoring (`services.<id>.health:`):**
-  - Set `health: true` to reuse the service's `ready:` probe continuously (default `interval: 30s`, `timeout: 5s`, `failures: 3`, `action: warn`), or configure `{ http/tcp/command, interval, timeout, failures, action: warn|restart }` (disable in an env override via `health: false`).
+- **Per-service `ready` (optional):** Use `tcp: "127.0.0.1:{{ ports.rpc }}"`, `http: "{{ internalUrl }}/health"` or `command: ./check-ready`. When multiple fields are set, all must pass.
+  - To check a TCP banner, set `tcpExpect`. To send a request before reading the response, also set `tcpSend`.
+- `ready.command` runs in `ready.dir` (defaults to the service directory) with the service environment or `ready.envFrom: <service>`. Supply the complete interpreter including arguments in `shell`.
+- **Deep HTTP Assertions (optional):** Pair `http:` with `status` (default `200`), `headers`, `bodyContains`, `bodyNotContains`, and/or `json` dot-path assertions supporting exact equality or matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`). Timeout errors (`exit 6`) report `details.lastFailure`, OS-observed `details.listeningPorts` when available, and separately `details.portsMentionedInLogs` for unverified URLs.
+- **Continuous Post-Start Health Monitoring (`services.<id>.environments.<name>.health:`):**
+  - Set `health: true` to reuse the service's `ready:` probe continuously (default `interval: 30s`, `timeout: 5s`, `failures: 3`, `action: warn`), or configure `{ http/tcp/command, interval, timeout, failures, action: warn|restart }`.
   - Runs inside the daemon for runtree-managed runner panes only (never touches externally reused services). Transitions `healthy` → `degraded` (amber `▲` in TUI & `status`) → `unhealthy` (red `✖`), surfacing `health`, `consecutiveFailures`, `lastHealthyAt`, `lastHealthError`, and `restartCount` in `status --compact --json`. With `action: restart`, recycles the process group cleanly (up to `maxRestarts`) even when `restart: never`."#;
 
 const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites (`verify`)
 
-- **Optional `verify:` Map (top-level + per-environment override):** Define named end-to-end smoke checks (`http` with `method`/`headers`/`body`/`status`/`bodyContains`/`bodyNotContains`/`json` and/or `command` with optional `shell:` + `envFrom:`) that run automatically after all services in a deployment become ready during `runtree start` (skip with `--no-verify`) and on demand via `runtree verify --json`.
+- Checks on a selected environment inherit its service by default. A project check runs when all its referenced services (including `envFrom`) are selected. It never adds services to a run. Skipped project checks are listed in configuration warnings.
+- **Optional `verify:` Map (project-wide and per service environment):** Define named end-to-end smoke checks (`http` with `method`/`headers`/`body`/`status`/`bodyContains`/`bodyNotContains`/`json` and/or `command` with optional `shell:` + `envFrom:`) that run automatically after all services in a deployment become ready during `runtree start` (skip with `--no-verify`) and on demand via `runtree verify --json`.
   - **`body:`** accepts a raw string (supports `{{ ... }}` templates unless `interpolate: false`) or a structured YAML/JSON object (automatically serialized with `Content-Type: application/json`) for `POST`/`PUT`/`PATCH` checks.
   - **`json:`** supports exact equality OR matcher objects (`{ "$exists": true }`, `{ "$nonEmpty": true }`, `{ "$ne": null }`, `{ "$contains": "sub" }`) for dynamic fields like random workspace IDs.
 - **Failure Behavior:** If any check fails, `runtree start` exits `6` (`VERIFY_FAILED`) with structured per-check diagnostics while **leaving services running** so you can immediately run `runtree logs <service> --plain --grep error`, fix the issue, and re-run `runtree verify`.
-- **Vite / SPA Tip:** Because Vite's `GET /` serves static `index.html` with HTTP 200 before transforming modules, add a second check for the entry module (e.g. `http: "{{ services.client.origin }}/src/main.tsx"`, `status: 200`) to catch broken imports or missing `node_modules` packages immediately.
-- **Declarative Machine Prerequisites (`prerequisites:`):** Define named prerequisite checks verified by `runtree doctor --services --json`:
+- **Check what the application consumes.** A successful HTTP status proves reachability, not which providers the application uses. Choose probes from observed behavior:
+  - **Browser client:** Check an entry module as well as `GET /` to catch transform errors. Compare an actual request or non-secret setting with `{{ services.api.origin }}`.
+  - **API:** Use a read-only request with the expected status and a distinctive response field. An HTML fallback page can also return 200.
+  - **WebSocket:** Use an existing client in a `command` check to connect to the application's actual path on `{{ services.api.wsOrigin }}`, await the expected handshake or event, then close. Set a timeout.
+  - **Database:** A listening tunnel or a health handler that never queries the database cannot prove connectivity. Use `envFrom: api` and the application's own configuration loader and driver. Assert the intended target before running a read-only probe such as `SELECT 1`; avoid printing credentials or connection strings.
+- **Declarative Machine Prerequisites (`prerequisites:`):** Check a selection with `runtree doctor --services --select web=local,api=staging --compact --json`:
   - `file:` (checks worktree/repo-relative or `~/` file/dir exists), `host:` (+ optional `expectLoopback: true` for `/etc/hosts` custom dev domains), and/or `command:` (+ optional `shell:` & `timeout:`).
-  - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips check when an external service is already running), `required: true|false`, and actionable `hint:` (e.g. `aws sso login --profile production`). Command output is scrubbed and only surfaced on failure."#;
+  - Put a credential check on the specific service environment that needs it. Compact output reports failed checks with their selection, configured `hint` and `nextActions`. A required failure exits 1; optional failures appear as warnings. A successful preflight does not certify live connectivity.
+  - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips the check for external reuse), `required: true|false`, and `hint:` with recovery instructions. Command output is scrubbed and only surfaced on failure."#;
 
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
-  - Attach DB init & migrations to `services.<id>.beforeStart` (runs after `dependsOn` are ready and right before launching the service — NEVER attach to a `scope: shared` DB service, which skips hooks when reused!).
-  - Attach post-boot tasks that need the service itself running (like `seed` calling `/api/auth/setup` or webhook warmup) to **`services.<id>.afterReady`** (runs right after the service passes `ready:`, before dependent services start and before `verify:` runs; clear in staging via `serviceOverrides.<svc>.afterReady: []`).
-  - **Interaction with `runtree restart`:** Running `runtree restart` (full deployment) stops and starts the stack, **re-running** `beforeStart`, `afterReady`, and `verify:` — making `runtree run drop-db && runtree restart` a clean one-line fresh-DB verification! Running `runtree restart <service>` (specific service(s)) performs a fast hot-restart of only those PTYs and **skips** `beforeStart`/`afterReady`/`verify:`.
+  - Use `beforeStart` to run a task after dependencies are ready, immediately before launch. `afterReady` runs after this service becomes ready, before dependents start. Reused processes skip both.
+  - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips lifecycle tasks and verification.
   - Run any task manually with `runtree run <task> [--set 'KEY=VAL']`, or inspect its resolved command & redacted env without running via `runtree run <task> --dry-run --json`.
-- **Single-File Principle (`shell:` + `command: |`):** Prefer keeping scripts right inside `runtree.yaml` instead of creating extra repo helper files! Set `shell:` (`node`, `node --input-type=module`, `python3`, `bash`, `ruby`, `bun`, `php`) with a YAML multiline block (`command: |`) and `interpolate: false` — `runtree` passes the script directly as argv (`node --input-type=module -e <script>`, `python3 -c <script>`, etc.) with **zero shell quoting** and full access to resolved env vars (`process.env.*` / `os.environ`). Call `runtree run <task>` from `worktree.preRemove` to reuse inline tasks without duplicating code!
+- Inline commands default to `/bin/sh -c`. Set `shell` to the exact interpreter and arguments; the script is appended as one argument. Use `interpolate: false` to pass literal source. Task files run directly as executables or as an argument to the specified interpreter (`shell: sh` for a shell script).
 - **Escaping Rules (IMPORTANT — do NOT combine `$${` with `interpolate: false`!):**
-  - When `interpolate: true` (default): escape literal `${VAR}` (e.g. JS template literals or bash parameter expansions) as **`$${VAR}`** so `runtree` does not treat it as `${VAR:-fallback}`.
+  - When `interpolate: true` (default): escape literal `${VAR}` (e.g. application or shell syntax) as **`$${VAR}`** so `runtree` does not treat it as `${VAR:-fallback}`.
   - When **`interpolate: false`** (on `tasks.<id>`, `ready:`, or `verify.<id>`): `{{ ... }}` and `${...}` expansion is completely disabled — write `${VAR}` directly and **never** write `$${VAR}` (which would leave a literal `$$` in your script; `doctor` & `--dry-run` warn on this).
   - External script files (`tasks.<id>.file`) remain supported when truly needed.
 - **Scratch Testing (`--set 'KEY=VAL'`) & Ad-Hoc Commands (`runtree exec`):**
-  - Pass repeatable `--set 'KEY=VAL'` (always single-quote in `zsh` when URLs contain `?`!) to `runtree run <task>` (e.g. `runtree run ensure-db --set 'DATABASE_URL=postgresql://.../scratch_db?schema=public' --json`) to test idempotent DB tasks against a throwaway target.
+  - Pass repeatable `--set 'KEY=VAL'` to `runtree run <task>` to test with temporary overrides.
   - Run any one-off command inside a service's or worktree's exact resolved directory, live ports, `envCommand`, and env without defining a task via **`runtree exec [-s <service>] [--cwd <dir>] [--shell <interp>] [--set KEY=VAL] [--timeout <dur>] -- <cmd...>`** (alias `x`). Streams stdio directly and preserves exact child exit codes by default; pass explicit `--json` for structured, secret-redacted `stdout`/`stderr` capture."#;
 
 const WORKTREES_SECTION: &str = r#"## Per-Worktree Hydration, Isolation & External Cleanup (`worktrees`)
 
+- **Repository workspace:** Run `runtree` from any checkout, even an unconfigured main checkout. The TUI prefers the current configured checkout, then an active run, then another configured checkout. Use `-w` to focus a specific worktree, `e` to cycle its runs. `runtree status --active --compact --json` lists active runs; full `status --json` reports `configPath`, `project`, `defaultPreset`, `availablePresets` or `configError` per worktree. `stop --all` uses recorded ownership, even if a checkout's configuration changes.
+- **Target selection:** `-w <branch|slug|path>` selects the checkout before loading configuration. For example, `runtree start -w feature` and `runtree exec -w feature -s api -- pwd` work from an unconfigured main checkout. `--config` takes priority, followed by the target's config and then the main checkout's. The same target-first lookup applies to `runtree.local.*`. Untargeted launches never borrow a sibling's config.
 - **Day-0 Fresh-Clone Bootstrap (`main`) & Universal Worktree Hydration (`runtree wt setup` + Lazy Auto-Hydration on `runtree start`):**
+  - **Preview validation:** `runtree start web=local api=staging --dry-run --json` previews pending `copy`/`symlink` env files from their confined main-checkout sources (`validation.status: deferred`). It never runs setup hooks. Required files with no known source remain errors; pending hooks or optional CoW clones make their outputs `unverified`, not guaranteed. Inspect `error.details.validation` or preview with `--allow-missing-env`, then run `runtree wt setup --json` and retry.
+  - **Explain setup:** `runtree wt setup --dry-run --json` shows each `postCreatePlan` command, run/skip decision, reason, watched inputs and changes. `untracked-existing-directory` means the target already has a configured clone directory but lacks a matching successful setup stamp; the install still runs. `seeded-by-clone` depends on a successful CoW clone.
   - **Fresh clone (`main`):** Teammates cloning an already-configured repo can run `runtree init` (detects existing `runtree.yaml` and offers the AI onboarding prompt or one-step CLI bootstrap), `runtree prompt onboard --copy`, or `runtree wt setup --from-example` (initializes missing `.env` files from sibling `.env.example`/`.env.sample`/`.env.template` without overwriting existing files, and runs `worktree.postCreate`).
-  - **Linked worktrees:** Coding agents (Antigravity, Claude Code, Cursor, Codex, Conductor) and `git worktree add` create clean checkouts without gitignored `.env` files or installed dependencies. On the first `runtree start` in any unhydrated linked worktree, `runtree` automatically hydrates it **before loading `.env` files** (opt out via `worktree.autoHydrate: false` or `--no-setup`). Run `runtree wt setup [--force] [--from-example] [--only copy|symlink|postCreate] [--dry-run]` to hydrate standalone.
-  - Completion is stamped out-of-tree under `~/.runtree/worktrees/<hash>.json` (zero repo clutter, serialized by an OS `flock`), storing both the `worktree:` config hash and per-hook FNV-1a hashes of watched lockfile/config `inputs`. Subsequent runs hit the stamp in `<2ms` and selectively re-run **only** the `postCreate` hook(s) whose inputs changed after `git pull` / `git merge` — on **`main` as well as linked worktrees** (`copy`/`symlink` never run on `main`).
+  - **Linked worktrees:** The first `runtree start` applies explicit setup steps unless `worktree.autoHydrate: false` or `--no-setup` is used.
+  - Out-of-tree stamps track hook configuration and hashes of declared inputs. Hooks run on main and linked worktrees. `copy`, `clone` and `symlink` apply only in linked worktrees.
 - **Copy vs. CoW `clone` vs. `postCreate` vs. Symlink:**
-  - `worktree.copy`: list small gitignored config/secret files (`[".env", "backend/.env"]`). Uses OS Copy-on-Write when available (falling back to regular copy). Existing files in the worktree are skipped unless `--force` is passed. If `worktree.copy` is omitted and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.
-  - `worktree.clone`: list heavy dependency or build-cache directories (`["node_modules", "backend/node_modules", ".next/cache"]`) seeded strictly via native OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with **zero initial disk duplication** (skipped cleanly — never byte-copied — on `ext4` or cross-volume mounts, falling back to `postCreate`). When a cloned directory's watched lockfile inputs match `main`'s hashes, `runtree` automatically skips redundant `postCreate` installs (`reason: "seeded-by-clone"`, opt out per hook with `skipOnClone: false`) while stamping hashes so future `git pull` drift still triggers incremental reinstall. Avoid cloning Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).
-  - `worktree.postCreate`: accepts plain command strings or structured objects `{ command: "...", inputs: [...], injectFlags: true, skipOnClone: true }`. Run fast, cache-backed package installs (`pnpm install --frozen-lockfile`, `uv sync --frozen`, `bun install --frozen-lockfile`) and codegen — modern package managers reuse global hardlink/CoW stores while keeping each worktree isolated.
-    - **Auto-inferred lockfile & config drift:** When `inputs` is omitted, `runtree` automatically watches recognized ecosystem files (`pnpm-lock.yaml`, `.npmrc`, `pnpm-workspace.yaml`, `package-lock.json`, `yarn.lock`, `.yarnrc.yml`, `bun.lock`, `bun.lockb`, `uv.lock`, `pyproject.toml`, `poetry.lock`, `requirements.txt`, `Cargo.lock`, `Gemfile.lock`, `go.sum`, `composer.lock`, including monorepo `--dir`/`--directory`/`--prefix`/`cd` subpaths). Pass explicit `inputs: ["prisma/schema.prisma"]` for custom codegen hooks.
-    - **Non-interactive safety (without global `CI=true`):** Injects `COREPACK_ENABLE_AUTO_PIN=0`, `COREPACK_ENABLE_DOWNLOAD_PROMPT=0`, `npm_config_yes=true`, and `PIP_NO_INPUT=1` when unset, automatically adds `--config.confirmModulesPurge=false` to `pnpm ... install` / `pnpm ... i` hooks (preventing silent exit-0 non-TTY purge aborts when `.npmrc` hoist settings change; opt out with `injectFlags: false`), and fails fast with `POST_CREATE_INTERACTIVE_ABORT` (`exit 7`) if any hook aborts on an interactive `(Y/n)` prompt. Per-command timeout defaults to `worktree.setupTimeout: "5m"`.
-  - `worktree.symlink`: advanced escape hatch for large read-only assets/models only — **never symlink `node_modules` or `.venv`**.
+  - `worktree.copy`: explicitly list small gitignored files to copy from the main checkout. Existing files are skipped unless forced.
+  - `worktree.clone`: seed large relocatable directories via native Copy-on-Write. Missing sources and unsupported or cross-volume clones are skipped. Pair with a `postCreate` fallback declaring `outputs`. Existing directories alone cannot establish that outputs are current. Use `skipOnClone: false` to run a hook even after successful cloning.
+    - `runtree wt setup --dry-run --json` previews candidates. Inspect `cloned`, `cloneSkippedUnsupported`, `missingSources` and `postCreateSkippedByClone` on the actual `runtree wt setup --json` run.
+  - `worktree.postCreate`: plain commands run on initial setup, when changed or when forced. A structured hook may declare `inputs` (repo-relative files to watch), `outputs` and `skipOnClone`. No files are inferred. Run non-interactively; use a nonzero exit status to signal failure. Per-command timeout defaults to `worktree.setupTimeout: "5m"`.
+  - `worktree.symlink`: reserve for read-only assets.
 - **Worktree Disk Visibility, Stale Cleanup & Layer-1/2 Interop (`wt list --disk`, `wt gc --stale`):**
   - Inspect apparent vs. actual CoW-allocated disk usage and last hydration time per worktree with `runtree wt list --disk [--json]` (default `wt list` stays instant with zero directory walks).
   - When a coding agent UI deletes a worktree directory outside `runtree wt rm`, the background daemon reconciler automatically stops its orphaned PTY panes, removes its proxy routes, and releases shared-service ref-counts.
   - Run `runtree wt gc [--dry-run] [--prune-git] [--stale 7d] [--force]` to clean up stale slots/stamps, run `postRemove` hooks for externally deleted worktrees, and (with `--stale <AGE>`, e.g. `24h`, `7d`, `2w`) safely prune inactive, git-clean, fully-pushed linked worktrees (running `preRemove` hooks; protecting active, dirty, unpushed, current, and mounted-volume worktrees unless `--force`).
-  - **Interop with Worktree Creators (`claude -w`, Antigravity, Cursor, Codex, `worktrunk`, `clove`):** `runtree` acts as the Layer-3 runtime orchestrator on top of any worktree creator, classifies `worktrunk` (`[wt]`) and `clove` (`[cv]`) worktrees automatically, and guards mounted volumes (e.g. `clove` APFS disk images) in `wt rm` / `wt gc` with `MOUNTED_WORKTREE_VOLUME` (`exit 5`) so you never accidentally corrupt an externally mounted volume.
-- **SQL DBs & Shared Redis Isolation:**
-  - SQL DBs: isolate per worktree via `{{ project }}_{{ worktree.dbSlug }}` (underscore-only SQL/Docker-safe slug like `feat_auth`) on shared Postgres, or spin up isolated containers via named TCP ports (`ports: [db]` → `{{ services.postgres.ports.db }}`, `RUNTREE_PORT_POSTGRES_DB`).
-  - Shared Redis (`{{ worktree.slot % 16 }}`): isolate Redis DB index safely across any number of worktrees using `redis://127.0.0.1:6379/{{ worktree.slot % 16 }}` (wraps cleanly within `0..15`) or `REDIS_PREFIX={{ worktree.dbSlug }}:`. Note: **Redis pub/sub channels (e.g. Socket.IO Redis adapter) are global across DB indexes**, so configure a key/channel prefix (`{{ worktree.dbSlug }}:`) when strict pub/sub isolation is needed."#;
+  - Mounted worktree volumes are protected during removal and garbage collection.
+- For isolated application resources, use `{{ run.id }}` for each selection or `{{ worktree.dbSlug }}` for each worktree. A numeric `{{ worktree.slot % 16 }}` wraps and can collide."#;
 
 const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 
@@ -144,31 +189,33 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 |---|---|---|
 | `{{ project }}` | `myapp` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.slug }}` | `feat-auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
-| `{{ worktree.dbSlug }}` | `feat_auth` (SQL/Docker-safe) | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
+| `{{ worktree.dbSlug }}` | `feat_auth` (underscore-separated) | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.slot }}` | `0` (main), `1`, `2`... | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.slot % 16 }}` | `0..15` (modulo any `N >= 1`) | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.branch }}` | `feat/auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.path }}` | `/repo-worktrees/feat-auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`postCreate`, `preRemove`, `postRemove`) |
-| `{{ env.name }}` | `local` / `staging` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ env.color }}` | `2E8B57` / `D97706` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ env.<VAR> }}` | `postgresql://...` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ environment }}` | `local` | selected service environment |
+| `{{ services.<id>.environment }}` | `staging` | including `envFiles` paths |
+| `{{ services.<id>.exports.<name> }}` | a declared value | including `env`, JSON, tasks, checks |
+| `{{ run.id }}` | `f78f408f9b37` | templates in a resolved run |
+| `{{ env.<VAR> }}` | `example` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ origin }}` | `https://local.example.io:4342` (scheme + host + port, no path) | routed service `env`, `envJson`, `command`, `ready`, `links` |
 | `{{ wsOrigin }}` | `wss://local.example.io:4342` | routed service `env`, `envJson`, `command`, `ready`, `links` |
 | `{{ url }}` | `https://local.example.io:4342/app` (`origin` + optional `route.path`) | routed service `env`, `envJson`, `command`, `ready`, `links` |
-| `{{ localUrl }}` | `http://api.myapp.localhost:1356` (always local URL) | routed service `env`, `command`, `ready`, `links` |
-| `{{ publicUrl }}` | `https://1356-id.e2b.app` (cloud preview URL, or local URL) | routed service `env`, `command`, `ready`, `links` |
-| `{{ hostname }}` | `api.myapp.localhost` or `local.example.io` | routed service `env`, `command`, `ready`, `links` |
-| `{{ port }}` | `4100` (allocated or `appPort`/`detect.port`) | service `env`, `command`, `ready`, `links` |
+| `{{ localUrl }}` | `http://f78f408f9b37.api.myapp.localhost:1356` (always local URL) | routed service `env`, `command`, `ready`, `links` |
+| `{{ publicUrl }}` | `https://preview.example.com` (cloud preview URL, or local URL) | routed service `env`, `command`, `ready`, `links` |
+| `{{ hostname }}` | `f78f408f9b37.api.myapp.localhost` or `local.example.io` | routed service `env`, `command`, `ready`, `links` |
+| `{{ port }}` | `4100` (allocated or `appPort`/`reuseExternal.port`) | service `env`, `command`, `ready`, `links` |
 | `{{ internalUrl }}` | `http://127.0.0.1:4100` (or `https://127.0.0.1:4100` in direct HTTPS mode) | service `env`, `command`, `ready`, `links` |
 | `{{ ports.<name> }}` | `4105` (allocated named TCP port) | service `env`, `command`, `ready`, `links` |
 | `{{ services.<id>.origin }}` | `https://local.example.io:4342` | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.wsOrigin }}` | `wss://local.example.io:4342` | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.url }}` | `https://local.example.io:4342/app` (or proxy/cloud URL) | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.localUrl }}` | `http://api.myapp.localhost:1356` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.publicUrl }}` | `https://1356-id.e2b.app` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.hostname }}` | `api.myapp.localhost` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.port }}` | `4100` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.localUrl }}` | `http://f78f408f9b37.api.myapp.localhost:1356` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.publicUrl }}` | `https://preview.example.com` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.hostname }}` | `f78f408f9b37.api.myapp.localhost` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.port }}` | Route port or sole TCP port. With multiple TCP ports, specify the name below. | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.ports.<name> }}` | `4105` (cross-service TCP port) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.internalUrl }}` | `http://127.0.0.1:4100` (HTTP-routed services only; direct loopback avoids proxy loops) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `${VAR:-fallback}` | checks loaded `envFiles` first, then `env:`, then OS env (escape literal `${VAR}` as `$${VAR}`) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
@@ -176,139 +223,77 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 
 const COMMANDS_SECTION: &str = r#"## Essential Commands (`commands`)
 
-Global flags accepted by every command: `-w, --worktree <wt>`, `-e, --env <env>`, `--state-dir <dir>`, `--json`, `-q, --quiet`, `--config <path>`.
+Global flags accepted by every command: `-w, --worktree <wt>`, `-p, --preset <name>`, `--select <service=environment>`, `--id <id>`, `--state-dir <dir>`, `--json`, `-q, --quiet`, `--config <path>`.
+
+Run records use `id`, `worktree` and a `services` object keyed by service ID. Read `services.api.port` or `services.api.ports.metrics`. A preview shows `null` for an unallocated named port and the actual number when reusing one. `status --compact --json` always returns `deployments: [...]`, even for zero or one result. Full status groups deployments under `worktrees[]`.
+
+`runtree start web=local api=staging --dry-run --compact --json` shows selected environments, ownership, endpoints, reuse, `verify.count`, confirmation and any warnings or missing inputs. Omit `--compact` for redacted environment values, commands, `startupOrder`, checks, routes and the setup plan.
+
+Add `--compact --json` to `start` or `restart` to summarize successful runs: `services` by ID (action, ownership, live ports, URLs and PID), `tasks` by ID (exit code and duration), `setup` when applicable, and `verify.status` (`passed`, `skipped`, or `not-configured`). Omit `--compact` for successful task logs. Failures always retain the full error details.
 
 | Command | Purpose |
 |---|---|
+| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, ordering and confirmation requirements offline |
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
-| `runtree init [--format yaml\|jsonc\|json] [--agents] [--gitignore]` | Context-aware wizard: creates ONLY `runtree.yaml` by default (opt-in `--agents` for `SKILL.md`/`AGENTS.md`, `--gitignore` for `runtree.local.*`) |
-| `runtree start [services...]` *(alias: `up`)* | Start stack or specific service(s) + deps (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--refresh-env`, `--dry-run [--compact] [--allow-missing-env]`, `--no-setup`, `--no-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
+| `runtree prompt setup --copy` | Copy setup instructions for a coding agent. Use `runtree prompt onboard` for an existing configuration. |
+| `runtree init --dry-run --json` | Preview planned files. The starter is an editable example; replace its command before use. |
+| `runtree init [--format yaml\|jsonc\|json] [--agents] [--gitignore]` | Create an editable starter without repository discovery. Opt in to `--agents` for `SKILL.md`/`AGENTS.md` or `--gitignore` for `runtree.local.*`. |
+| `runtree start [-i] [-p preset \| service=environment...] [--compact]` *(alias: `up`)* | Start a complete preset or explicit selection (auto-hydrates unhydrated linked worktrees before loading `.env`; `-f/--foreground`, `--env-passthrough VAR`, `--refresh-env`, `--dry-run [--allow-missing-env]`, `--no-setup`, `--no-external-reuse`, `--yes`, `--no-wait`, `--no-tasks`, `--no-verify`, `--proxy`; `--dry-run` never requires `--yes`) |
 | `runtree verify` | Run configured post-start `verify:` smoke checks against the active deployment |
 | `runtree stop [services...]` *(alias: `down`)* | Stop stack, specific service(s), or `--all` (also cleans up crashed/exited panes) |
-| `runtree restart [services...]` *(alias: `rs`)* | Restart entire deployment (re-runs `beforeStart`/`afterReady`/`verify:`; `--refresh-env`) or hot-restart specific service(s) |
+| `runtree restart [services...] [--compact]` *(alias: `rs`)* | Restart entire deployment (re-runs `beforeStart`/`afterReady`/`verify:`; `--refresh-env`) or hot-restart specific service(s) |
 | `runtree status [--routes] [--compact] [--active]` *(aliases: `ps`, `ls`)* | Live 4-signal status, live ports, health state (`degraded`/`unhealthy`), URLs & routes (`--compact` omits pane metadata for agents; `--active` shows active stacks only) |
 | `runtree url [target]` | Print a live resolved service/link URL (plain text for scripts like `curl "$(runtree url api)/health"`, or `--json` for structured output; lists all live URLs when target omitted) |
 | `runtree logs [service] [-n\|--tail 80] [-f]` | Read or follow logs (`--plain` raw ANSI-stripped text even when piped, `--grep <pattern>`, `--pane <name>`) |
 | `runtree run [task] [--set 'KEY=VAL'] [--dry-run] [--refresh-env]` | Execute a one-shot task under `tasks:` (or inspect resolved command & redacted env via `--dry-run --json`; quote URLs containing `?` in zsh) |
-| `runtree exec [-s svc] [--cwd dir] [--shell interp] [--set 'K=V'] -- <cmd...>` *(alias: `x`)* | Run any ad-hoc command inside a service's or worktree's resolved CWD, live ports & env (passthrough stdio + exact child exit code by default; `--json` for captured redacted output) |
+| `runtree exec [-s svc [--configured]] [--cwd dir] [--shell interp] [--set 'K=V'] -- <cmd...>` *(alias: `x`)* | Run any ad-hoc command inside a service's or worktree's resolved CWD, live ports & env (passthrough stdio + exact child exit code by default; `--json` for captured redacted output) |
 | `runtree attach [service] [--raw]` | Focus service in TUI or raw direct PTY attach (`Ctrl+\` detaches) |
-| `runtree shell [service]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
+| `runtree shell [service] [--configured]` *(alias: `sh`)* | Open interactive `$SHELL` in service CWD with resolved env pre-loaded |
 | `runtree open [link]` | Open browser URL or native app link with live resolved ports (fails with `SERVICE_NOT_RUNNING` if dynamic port not allocated yet; `--list`) |
-| `runtree env [service] [--reveal] [--refresh-env]` | Print resolved env vars (secrets redacted by default; `--refresh-env` bypasses daemon `envCommand` RAM cache) |
+| `runtree env [service] [--configured] [--reveal] [--refresh-env]` | Print resolved env vars with live route overrides by default (secrets redacted; `--refresh-env` bypasses daemon `envCommand` RAM cache) |
 | `runtree wt list [--disk] \| setup \| new \| rm \| gc [--stale AGE]` *(alias: `worktree`)* | List worktrees (with optional CoW disk usage `--disk`), hydrate (`setup [--from-example] [--only clone]`), create (`new`), remove (`rm` + `preRemove`), or garbage-collect orphaned & stale clean worktrees (`gc --stale 7d`) |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect/stop background daemon, inspect all proxy routes, or manage local HTTPS CA (`daemon tls trust`) |
-| `runtree doctor [-e <env>] [--services] [--json]` | Verify git, daemon, proxy port, wildcard DNS, portability warnings, `.env.example` templates, `SKILL.md` sync, and (`--services`) service binaries, Docker daemon & declarative `prerequisites:` checks |
+| `runtree doctor [-p <preset> | --select svc=env] [--services] [--compact] [--json]` | Check config, proxy, DNS, portability, env templates and guide sync. Use `--services` with explicit selections or a preset to check executables and configured prerequisites. `--compact` reports the selected target's `failures`, `warnings` and available `nextActions`; omit it to inspect all preset inputs and successful checks. |
 | `runtree prompt [setup\|onboard\|operate\|debug] [-c]` | Output or copy ready-to-paste AI agent instructions (`setup` strict zero-source-change config authoring, `onboard` new machine, `operate` zero-file operating guide, `debug` live stack) |
 | `runtree docs [--section NAME\|list] [--schema [DEF\|list]] [--props] [--field NAME] [--compact]` | Offline reference (full or single section) & JSON Schema (full, single `$defs`, shallow `--props`, single `--field`, or minified) |
 | `runtree completion <bash\|zsh\|fish>` | Generate shell completion scripts |"#;
 
-const RECIPES_SECTION: &str = r#"## Common Recipes (`recipes`)
+const RECIPES_SECTION: &str = r#"## Optional technology recipes (`recipes`)
 
-### 1. Single-File Full-Stack Setup (`route.paths` + Top-Level `env:` + Inline `shell:` DB Tasks)
+Use only recipes that match the actual application. These are configuration examples, never built-in execution rules.
 
-> **Frameworks that don't auto-migrate in dev & `docker run` vs `docker compose`:** Many backends (NestJS/TypeORM, Prisma, Rails, Django, Alembic) disable automatic migrations when `NODE_ENV=development`. Attach idempotent `beforeStart: [ensure-db, migrate]` and optional `afterReady: [seed]` to your **backend** (NOT `postgres`, because shared/external DBs skip hooks when reused!), clear them in `staging` via `serviceOverrides.<svc>.beforeStart: []` / `afterReady: []`, and add a `verify:` smoke check. If the repo's `docker-compose.yml` is production-only (no dev DB service), run foreground `docker run --rm --name {{ project }}-postgres -p 5432:5432 -v {{ project }}_pgdata:/var/lib/postgresql/data ...` — named volumes persist data and `runtree stop` cleans up `--rm` containers automatically on `SIGINT`/`SIGTERM`.
+- A Vite development script invoked via npm may need `command: npm run dev -- --port {{ port }} --strictPort` with `route: true`. Check the script's argument forwarding. When proxying HTTP or WebSockets, `changeOrigin: true` may be needed. Check an actual module request and the injected public settings, not just the HTML.
+- An ASGI service can use `command: uvicorn app:main --port {{ port }}`. Use `shell: python3 -c` for inline Python or `shell: node --input-type=module -e` for inline JavaScript modules. Supply the entire interpreter argv.
+- For npm, `worktree.clone: [node_modules]` can seed a relocatable tree. Pair it with `worktree.postCreate: [{ command: npm ci, inputs: [package.json, package-lock.json], outputs: [node_modules] }]`. Recreate Python virtual environments locally if they contain absolute paths.
+- Use a prerequisite with `command: docker info` and `hint: Start your container runtime.` if the environment requires Docker. For Redis, try `tcpSend: "PING\r\n"` with `tcpExpect: "+PONG"`; for a database tunnel, run a read-only query via the actual client.
+- With a local HTTPS proxy, set `NODE_EXTRA_CA_CERTS: "{{ env.RUNTREE_ROUTING_CA_CERT }}"` in the relevant environment if required. With a hosted workspace, pass the externally provided origin via `RUNTREE_PUBLIC_URL` and explicitly choose `RUNTREE_BIND`.
+- A secret provider can populate `envCommand`, e.g. `doppler secrets download --no-file --format json`. Never embed credentials in a command.
+
+### Choosing a configuration provider
+
+For a service that reads a single variable, map a selected provider's export into the process environment. Keep the actual credentials in the team's existing secret source.
 
 ```yaml
 version: 1
-project: myapp
-envFiles: [.env]
-env:
-  APP_URL: "{{ services.client.url }}"
+project: example
 services:
-  postgres:
-    command: docker run --rm --name {{ project }}-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -v {{ project }}_pgdata:/var/lib/postgresql/data postgres:17
-    scope: shared
-    ready:
-      tcp: "127.0.0.1:5432"
-      dir: apps/server
-      envFrom: server
-      command: "pg_isready -h 127.0.0.1 -p 5432"
-      timeout: 30s
-    detect: { port: 5432, matchCwd: false }
-  redis:
-    command: docker run --rm --name {{ project }}-redis -p 6379:6379 -v {{ project }}_redis:/data redis:8
-    scope: shared
-    ready: { tcp: "127.0.0.1:6379", tcpSend: "PING\r\n", tcpExpect: "+PONG", timeout: 20s }
-    detect: { port: 6379, matchCwd: false }
-  server:
-    dir: apps/server
-    command: pnpm dev
-    dependsOn: [postgres, redis]
-    beforeStart: [ensure-db, migrate]
-    afterReady: [seed]
-    route: { paths: ["/api", "/socket.io", "/collab"], link: false }
-    ready:
-      http: "{{ internalUrl }}/api/health"
-      json: { status: "ok", "info.database.status": "up" }
-      timeout: 30s
-  client:
-    dir: apps/client
-    command: pnpm dev
-    dependsOn: [server]
-    route: true
-    ready: { http: "{{ url }}/", timeout: 30s }
-tasks:
-  ensure-db:
-    dir: apps/server
-    envFrom: server
-    shell: node --input-type=module
-    interpolate: false
-    command: |
-      import { createRequire } from 'node:module';
-      const postgres = createRequire(import.meta.url)('postgres');
-      const u = new URL(process.env.DATABASE_URL);
-      const db = u.pathname.slice(1); u.pathname = '/postgres'; u.search = '';
-      const sql = postgres(u.toString(), { max: 1 });
-      const rows = await sql`SELECT 1 FROM pg_database WHERE datname = ${db}`;
-      if (!rows.length) await sql.unsafe(`CREATE DATABASE "${db}"`);
-      await sql.end();
-  drop-db:
-    dir: apps/server
-    envFrom: server
-    shell: node --input-type=module
-    interpolate: false
-    command: |
-      import { createRequire } from 'node:module';
-      const postgres = createRequire(import.meta.url)('postgres');
-      const u = new URL(process.env.DATABASE_URL);
-      const db = u.pathname.slice(1); u.pathname = '/postgres'; u.search = '';
-      const sql = postgres(u.toString(), { max: 1 });
-      await sql.unsafe(`DROP DATABASE IF EXISTS "${db}" WITH (FORCE)`);
-      await sql.end();
-  migrate:
-    dir: apps/server
-    envFrom: server
-    command: pnpm prisma migrate deploy
-  seed:
-    dir: apps/server
-    envFrom: server
-    command: pnpm db:seed
-worktree:
-  copy: [".env"]
-  postCreate: ["pnpm install --frozen-lockfile"]
-  preRemove: ["runtree run drop-db"]
-  postRemove: ["runtree run drop-db --set 'DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}'"]
-verify:
-  app-home:
-    http: "{{ services.client.url }}/"
-    status: 200
-    bodyNotContains: "Something went wrong"
-environments:
-  local:
-    default: true
-    env:
-      DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
-      REDIS_URL: "redis://127.0.0.1:6379/{{ worktree.slot % 16 }}"
-    services: [postgres, redis, server, client]
-  staging:
-    confirm: true
-    envFiles: [{ path: ".env.staging", required: true }]
-    env:
-      DATABASE_URL: "${STAGING_DATABASE_URL:?Set STAGING_DATABASE_URL in .env.staging}"
-    serviceOverrides:
-      server: { beforeStart: [], afterReady: [] }
-    services: [server, client]
-```"#;
+  settings:
+    environments:
+      local:
+        exports: { region: "local" }
+      testing:
+        envFiles: [{ path: .env.testing, required: true }]
+        exports: { region: "${REGION:?Set REGION in .env.testing}" }
+  worker:
+    environments:
+      local:
+        command: npm run worker
+        env:
+          REGION: "{{ services.settings.exports.region }}"
+          INSTANCE: "{{ run.id }}"
+```
+
+Compare `runtree start worker=local settings=local --dry-run --json` and `runtree start worker=local settings=testing --dry-run --json`. Neither command modifies the file. The worker receives `REGION` but no other settings from `.env.testing`. For a managed dependency, use a named port or route and put any required readiness ordering in `dependsOn`."#;
 
 const EXIT_CODES_SECTION: &str = r#"## Semantic Exit Codes (`exit-codes`)
 
@@ -317,6 +302,7 @@ const EXIT_CODES_SECTION: &str = r#"## Semantic Exit Codes (`exit-codes`)
 - `5` Conflict · `6` Readiness timeout / `verify` failure · `7` Service exited early (with scrubbed `recentLogs`) / task failed"#;
 
 const DOC_SECTIONS: &[(&str, &str)] = &[
+    ("composition", COMPOSITION_SECTION),
     ("concepts", CONCEPTS_SECTION),
     ("routing", ROUTING_SECTION),
     ("env", ENV_SECTION),
@@ -344,6 +330,25 @@ static FULL_DOCS: LazyLock<String> = LazyLock::new(|| {
 /// Returns the ordered list of section names supported by `runtree docs --section <NAME>`.
 pub fn list_doc_sections() -> Vec<&'static str> {
     DOC_SECTIONS.iter().map(|(name, _)| *name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_examples_resolve_explicitly_without_presets() {
+        for (section, selection) in [
+            (COMPOSITION_SECTION, "web=local,api=staging"),
+            (COMPOSITION_SECTION, "web=local,api=local"),
+            (RECIPES_SECTION, "worker=local,settings=testing"),
+        ] {
+            let yaml = section.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
+            let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
+            crate::composition::catalog(&cfg).resolve(selection).unwrap();
+        }
+    }
 }
 
 /// Renders a single documentation section by case-insensitive name (for token-efficient agent lookup).

@@ -2069,6 +2069,7 @@ name = "runtree-core"
 version = "0.1.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "chrono",
  "dirs",
  "json5",
@@ -2078,6 +2079,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "sysinfo",
  "tempfile",
  "url",
@@ -2119,6 +2121,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]

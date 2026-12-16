@@ -1,0 +1,648 @@
+//! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
+use regex::Regex;
+use runtree_protocol::{
+    EnvironmentConfig, ExitCode, RuntreeError, RuntreeResult, Selections, ServiceConfig,
+    ServiceOrigin, TaskConfig,
+};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+pub struct Catalog<'a> {
+    pub services: &'a BTreeMap<String, ServiceConfig>,
+    pub presets: &'a BTreeMap<String, Selections>,
+    pub default_preset: Option<&'a str>,
+    pub tasks: &'a BTreeMap<String, TaskConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Preset(String),
+    Explicit(Selections),
+}
+
+impl Request {
+    pub fn explicit<'a>(args: impl IntoIterator<Item = &'a str>) -> RuntreeResult<Self> {
+        let mut selections = Selections::new();
+        for arg in args {
+            let Some((id, name)) = arg.split_once('=').filter(|(id, name)| {
+                runtree_protocol::is_valid_identifier(id)
+                    && runtree_protocol::is_valid_identifier(name)
+            }) else {
+                return Err(invalid("INVALID_SELECTION", format!("Expected service=environment, got `{arg}`"))
+                    .with_hint("Specify each choice as service=environment, even for a service with one environment."));
+            };
+            if selections.insert(id.into(), name.into()).is_some() {
+                return Err(invalid(
+                    "SELECTION_CONFLICT",
+                    format!("Service `{id}` was selected more than once"),
+                )
+                .with_hint("Select exactly one environment per service."));
+            }
+        }
+        Ok(Self::Explicit(selections))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Composition {
+    pub preset: Option<String>,
+    pub selections: Selections,
+    pub protected: Vec<String>,
+    #[serde(skip)]
+    pub services: BTreeMap<String, ServicePlan>,
+    #[serde(skip)]
+    pub startup_order: Vec<String>,
+    #[serde(skip)]
+    pub value_order: Vec<String>,
+}
+
+/// Static relationships only. A declared managed process may be reused at
+/// launch; determining that requires runtime inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicePlan {
+    pub ownership: &'static str,
+    pub waits_for: BTreeSet<String>,
+    pub reads_from: BTreeSet<String>,
+    /// Subset of reads that must be resolved before computing this service's values.
+    pub export_inputs: BTreeSet<String>,
+    pub task_requires: BTreeSet<String>,
+}
+
+impl ServicePlan {
+    fn required(&self) -> impl Iterator<Item = &String> {
+        self.waits_for
+            .iter()
+            .chain(&self.reads_from)
+            .chain(&self.task_requires)
+    }
+}
+
+/// Identifiers exclude both delimiters. This key is reversible and never slugified.
+pub fn selection_key(map: &Selections) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn run_id(repo: &str, path: &str, key: &str) -> String {
+    let bytes = serde_json::to_vec(&(repo, path, key)).expect("strings serialize");
+    format!("{:x}", Sha256::digest(bytes))[..12].to_string()
+}
+
+impl Composition {
+    pub fn key(&self) -> String {
+        selection_key(&self.selections)
+    }
+
+    pub fn environment<'a>(
+        &self,
+        services: &'a BTreeMap<String, ServiceConfig>,
+        id: &str,
+    ) -> &'a EnvironmentConfig {
+        &services[id].environments[&self.selections[id]]
+    }
+}
+
+fn invalid(code: &str, message: String) -> RuntreeError {
+    RuntreeError::new(code, message, ExitCode::InvalidArgs)
+        .with_hint("Run `runtree start -i` to inspect services and environments.")
+}
+
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.[a-zA-Z0-9._-]+|[a-zA-Z0-9_-]+)\s*\}\}",
+    )
+    .unwrap()
+});
+
+/// Visit only template-bearing config values, never application source or the contents of .env files.
+fn references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) => {
+            for caps in REFERENCE.captures_iter(s) {
+                out.insert(caps[1].into());
+                if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
+                    exports.insert(caps[1].into());
+                }
+            }
+        }
+        Value::Array(values) => values.iter().for_each(|v| references(v, out, exports)),
+        Value::Object(obj) => obj.values().for_each(|v| references(v, out, exports)),
+        _ => {}
+    }
+}
+
+// Inspect only interpolated fields of a task or probe. Descriptions, working
+// directories and literal script payloads do not declare providers.
+fn template_fields(fields: &mut Value) {
+    if let Some(fields) = fields.as_object_mut() {
+        let interpolate = fields.get("interpolate") != Some(&Value::Bool(false));
+        fields.retain(|name, _| match name.as_str() {
+            "command" | "body" | "tcpSend" | "tcpExpect" => interpolate,
+            "env" | "envJson" | "envJsonPatch" | "envFiles" | "tcp" | "http" | "headers"
+            | "bodyContains" | "bodyNotContains" | "json" => true,
+            _ => false,
+        });
+    }
+}
+
+pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    ids.extend(check.env_from.clone());
+    let mut fields = serde_json::to_value(check).unwrap();
+    template_fields(&mut fields);
+    references(&fields, &mut ids, &mut BTreeSet::new());
+    ids
+}
+
+fn ordered(
+    services: &BTreeMap<String, ServicePlan>,
+    kind: &str,
+    edges: fn(&ServicePlan) -> &BTreeSet<String>,
+) -> RuntreeResult<Vec<String>> {
+    fn visit<'a>(
+        services: &'a BTreeMap<String, ServicePlan>,
+        edges: fn(&ServicePlan) -> &BTreeSet<String>,
+        id: &'a str,
+        kind: &str,
+        stack: &mut Vec<&'a str>,
+        done: &mut BTreeSet<&'a str>,
+        order: &mut Vec<String>,
+    ) -> RuntreeResult<()> {
+        if done.contains(id) {
+            return Ok(());
+        }
+        if stack.contains(&id) {
+            stack.push(id);
+            return Err(invalid(
+                "CYCLIC_DEPENDENCY",
+                format!("Circular {kind} dependency: {}", stack.join(" → ")),
+            ));
+        }
+        stack.push(id);
+        for dep in edges(&services[id]) {
+            visit(services, edges, dep, kind, stack, done, order)?;
+        }
+        stack.pop();
+        done.insert(id);
+        order.push(id.to_owned());
+        Ok(())
+    }
+    let mut order = vec![];
+    let mut done = BTreeSet::new();
+    for id in services.keys() {
+        visit(
+            services,
+            edges,
+            id,
+            kind,
+            &mut vec![],
+            &mut done,
+            &mut order,
+        )?;
+    }
+    Ok(order)
+}
+
+pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
+    Catalog {
+        services: &config.services,
+        presets: &config.presets,
+        default_preset: config.default_preset.as_deref(),
+        tasks: &config.tasks,
+    }
+}
+
+impl Catalog<'_> {
+    /// Also available to the editor while the selection is incomplete.
+    pub fn service_plan(&self, env: &EnvironmentConfig) -> ServicePlan {
+        let origin = if env.url.is_some() {
+            ServiceOrigin::Remote
+        } else if env.command.is_empty() {
+            ServiceOrigin::Configuration
+        } else {
+            ServiceOrigin::Runtree
+        };
+        let mut reads = BTreeSet::new();
+        // Only schema fields can choose an envFrom provider. An application
+        // JSON payload may contain an unrelated property with the same name.
+        reads.extend(env.ready.iter().filter_map(|r| r.env_from.clone()));
+        if let Some(runtree_protocol::ServiceHealthConfig::Detailed(health)) = &env.health {
+            reads.extend(health.env_from.clone());
+        }
+        reads.extend(env.verify.values().flat_map(check_services));
+        let mut export_refs = BTreeSet::new();
+        let mut fields = serde_json::to_value(env).unwrap();
+        for (name, field) in fields.as_object_mut().unwrap() {
+            match name.as_str() {
+                "ready" | "health" => template_fields(field),
+                "splits" => {
+                    for split in field.as_array_mut().into_iter().flatten() {
+                        template_fields(split);
+                    }
+                }
+                "command" | "env" | "envFiles" | "envJson" | "envJsonPatch" | "exports"
+                | "links" => {}
+                _ => continue,
+            }
+            references(field, &mut reads, &mut export_refs);
+        }
+        // Checks and tasks run after resolution, so cannot form a cycle in
+        // computed exports.
+        let mut task_requires = BTreeSet::new();
+        for task in env
+            .before_start
+            .iter()
+            .chain(&env.after_ready)
+            .filter_map(|t| self.tasks.get(t))
+        {
+            task_requires.extend(task.depends_on.iter().cloned());
+            reads.extend(task.env_from.clone());
+            let mut fields = serde_json::to_value(task).unwrap();
+            template_fields(&mut fields);
+            references(&fields, &mut reads, &mut BTreeSet::new());
+        }
+        ServicePlan {
+            ownership: origin.ownership(env.scope),
+            waits_for: env.depends_on.iter().cloned().collect(),
+            reads_from: reads,
+            export_inputs: export_refs,
+            task_requires,
+        }
+    }
+
+    pub fn default_request(&self) -> Request {
+        match self.default_preset {
+            Some(preset) => Request::Preset(preset.into()),
+            None => Request::Explicit(Selections::new()),
+        }
+    }
+
+    fn environment(&self, id: &str, name: &str) -> RuntreeResult<&EnvironmentConfig> {
+        let service = self.services.get(id).ok_or_else(|| {
+            RuntreeError::new(
+                "SERVICE_NOT_FOUND",
+                format!("Unknown service `{id}`"),
+                ExitCode::NotFound,
+            )
+            .with_detail(
+                "available",
+                serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+            )
+        })?;
+        service.environments.get(name).ok_or_else(|| {
+            let available: Vec<_> = service.environments.keys().cloned().collect();
+            invalid("ENV_NOT_FOUND", format!("Unknown selection `{id}={name}`"))
+                .with_detail("available", serde_json::json!(available))
+                .with_hint(format!(
+                    "Available environments for {id}: {}",
+                    available.join(", ")
+                ))
+        })
+    }
+
+    /// Accept a preset name at config boundaries or an exact selection key from the daemon.
+    pub fn resolve(&self, selector: &str) -> RuntreeResult<Composition> {
+        let req = if selector.is_empty() {
+            self.default_request()
+        } else if selector.contains('=') {
+            Request::explicit(selector.split(','))?
+        } else {
+            Request::Preset(selector.into())
+        };
+        self.compose(&req)
+    }
+
+    pub fn compose(&self, request: &Request) -> RuntreeResult<Composition> {
+        let (preset, selections) = match request {
+            Request::Explicit(map) => (None, map),
+            Request::Preset(p) => (
+                Some(p.clone()),
+                self.presets.get(p).ok_or_else(|| {
+                    RuntreeError::new(
+                        "PRESET_NOT_FOUND",
+                        format!("Unknown preset `{p}`"),
+                        ExitCode::NotFound,
+                    )
+                    .with_detail(
+                        "available",
+                        serde_json::json!(self.presets.keys().collect::<Vec<_>>()),
+                    )
+                    .with_hint("Run `runtree start -i` to choose a preset.")
+                })?,
+            ),
+        };
+        if selections.is_empty() {
+            return Err(invalid("SELECTION_REQUIRED", "No services selected".into())
+                .with_hint("List service=environment pairs, use -p <preset>, or choose services with `runtree start -i`."));
+        }
+
+        let mut services = BTreeMap::new();
+        let mut protected = vec![];
+        let mut missing = BTreeMap::<String, BTreeSet<String>>::new();
+        for (id, name) in selections {
+            let env = self.environment(id, name)?;
+            if env.confirm {
+                protected.push(format!("{id}={name}"));
+            }
+            let service = self.service_plan(env);
+            for dep in service.required() {
+                if !self.services.contains_key(dep) {
+                    return Err(invalid(
+                        "SERVICE_NOT_FOUND",
+                        format!("{id}={name} references unknown service `{dep}`"),
+                    ));
+                }
+                if !selections.contains_key(dep) {
+                    missing
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(format!("{id}={name}"));
+                }
+            }
+            services.insert(id.clone(), service);
+        }
+        if !missing.is_empty() {
+            return Err(self.incomplete(selections, &missing));
+        }
+        Ok(Composition {
+            preset,
+            selections: selections.clone(),
+            protected,
+            startup_order: ordered(&services, "startup", |s| &s.waits_for)?,
+            value_order: ordered(&services, "export", |s| &s.export_inputs)?,
+            services,
+        })
+    }
+
+    fn incomplete(
+        &self,
+        selections: &Selections,
+        missing: &BTreeMap<String, BTreeSet<String>>,
+    ) -> RuntreeError {
+        let mut details = BTreeMap::new();
+        let mut message = String::from("Missing required services:");
+        for (id, required_by) in missing {
+            let available: Vec<_> = self.services[id].environments.keys().collect();
+            let choices = available
+                .iter()
+                .map(|name| format!("{id}={name}"))
+                .collect::<Vec<_>>();
+            message.push_str(&format!(
+                "\n  {} (required by {})",
+                choices.join(" or "),
+                required_by.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+            details.insert(
+                id,
+                serde_json::json!({"requiredBy": required_by, "available": available}),
+            );
+        }
+        invalid("INCOMPLETE_SELECTION", message)
+            .with_detail("missing", serde_json::json!(details))
+            .with_hint(format!(
+                "Add the missing selections or run `runtree start -i {}`.",
+                selection_key(selections).replace(',', " ")
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_payloads_do_not_require_providers() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: literal
+services:
+  app:
+    environments:
+      dev:
+        command: sleep 10
+        beforeStart: [setup]
+        ready:
+          tcp: "localhost:9000"
+          interpolate: false
+          tcpSend: "{{ services.example.url }}"
+        health:
+          command: "echo {{ services.example.url }}"
+          interpolate: false
+        verify:
+          check:
+            description: "Test {{ services.example.url }}"
+            command: "echo {{ services.example.url }}"
+            interpolate: false
+tasks:
+  setup:
+    description: "Configure {{ services.example.url }}"
+    command: "echo {{ services.example.url }}"
+    interpolate: false
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            catalog(&config).resolve("app=dev").unwrap().key(),
+            "app=dev"
+        );
+    }
+
+    #[test]
+    fn resolves_only_selected_providers_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join(".env.test"), "SOURCE=testing").unwrap();
+        let config = serde_yaml_ng::from_str::<runtree_protocol::RuntreeConfig>(
+            r#"
+version: 1
+project: sample
+services:
+  app:
+    environments:
+      dev:
+        command: echo
+        exports: {label: "{{ env.BUCKET }}"}
+        envFiles: [{path: ".env.{{ services.api.environment }}", required: true}]
+        env:
+          BACKEND: "{{ services.api.origin }}"
+          WS: "{{ services.api.wsOrigin }}"
+          BUCKET: "{{ services.storage.exports.region.bucket }}"
+        envJson:
+          STRUCTURED: {envFrom: application-defined}
+  api:
+    environments:
+      staging: {command: unused, envFiles: [{path: absent, required: true}]}
+      test: {url: "https://example.test:9443/entry"}
+  storage:
+    environments:
+      local:
+        exports: {region.bucket: "dev-{{ run.id }}"}
+        verify:
+          echo: {command: "echo {{ services.app.exports.label }}"}
+presets:
+  ui: {app: dev, api: test, storage: local}
+tasks:
+  inspect:
+    envFrom: api
+    envFiles: [{path: ".env.{{ environment }}", required: true}]
+    command: "echo {{ origin }} {{ env.SOURCE }}"
+verify:
+  app: {command: "echo {{ services.app.environment }}"}
+  settings: {envFrom: storage, command: "echo {{ environment }}"}
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let plan = catalog(&config).resolve("ui").unwrap();
+        let ctx = crate::worktrees::discover_repo_context(path).unwrap();
+        let dep = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            &plan.key(),
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        let app = dep.services.iter().find(|s| s.id == "app").unwrap();
+        assert_eq!(app.env["SOURCE"], "testing");
+        assert_eq!(app.env["BACKEND"], "https://example.test:9443");
+        assert_eq!(app.env["WS"], "wss://example.test:9443");
+        assert_eq!(app.env["BUCKET"], format!("dev-{}", dep.deployment_id));
+        assert_eq!(
+            dep.verify[2].command.as_deref(),
+            Some(format!("echo dev-{}", dep.deployment_id).as_str())
+        );
+        let task = crate::resolver::resolve_task(&config, &dep, "inspect").unwrap();
+        assert_eq!(task.command, "echo https://example.test:9443 testing");
+        let settings = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            "storage=local,api=test,app=dev",
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(settings.deployment_id, dep.deployment_id);
+        let api = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            "api=test",
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(api.verify.is_empty());
+        assert_eq!(
+            dep.services.iter().filter(|s| !s.splits.is_empty()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn export_order_is_independent_of_startup_and_each_rejects_cycles() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: ordering
+services:
+  app:
+    environments:
+      dev:
+        command: app
+        dependsOn: [cache]
+        exports: {region: local}
+      cyclic:
+        command: app
+        exports: {region: "{{ services.cache.exports.region }}"}
+  cache:
+    environments:
+      dev:
+        command: cache
+        exports: {region: "{{ services.app.exports.region }}"}
+      cyclic:
+        command: cache
+        dependsOn: [app]
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let catalog = catalog(&config);
+        let plan = catalog.resolve("app=dev,cache=dev").unwrap();
+        assert_eq!(plan.startup_order, ["cache", "app"]);
+        assert_eq!(plan.value_order, ["app", "cache"]);
+        assert!(plan.services["app"].reads_from.is_empty());
+        assert!(plan.services["cache"].export_inputs.contains("app"));
+        assert!(plan.services["cache"].waits_for.is_empty());
+        for (selection, kind) in [
+            ("app=cyclic,cache=dev", "export"),
+            ("app=dev,cache=cyclic", "startup"),
+        ] {
+            let err = catalog.resolve(selection).unwrap_err();
+            assert_eq!(err.code, "CYCLIC_DEPENDENCY");
+            assert!(err.message.contains(kind));
+        }
+    }
+
+    #[test]
+    fn validate_providers_without_expanding_and_keep_url_cycles_separate_from_waits() {
+        let services = serde_yaml_ng::from_str(
+            r#"
+web:
+  environments:
+    dev: {command: web, env: {API: "{{ services.api.origin }}"}}
+api:
+  environments:
+    dev: {command: api, dependsOn: [db], env: {UI: "{{ services.web.origin }}"}}
+    stage: {url: "https://example.org", confirm: true}
+db:
+  environments:
+    test: {command: db}
+"#,
+        )
+        .unwrap();
+        let presets = serde_yaml_ng::from_str("ui: {web: dev, api: dev, db: test}").unwrap();
+        let catalog = Catalog {
+            services: &services,
+            presets: &presets,
+            default_preset: Some("ui"),
+            tasks: &BTreeMap::new(),
+        };
+        let default = catalog.resolve("").unwrap();
+        assert_eq!(default.key(), "api=dev,db=test,web=dev");
+        let partial = catalog.resolve("api=dev").unwrap_err();
+        assert_eq!(partial.code, "INCOMPLETE_SELECTION");
+        let missing = &partial.details.unwrap()["missing"];
+        assert_eq!(missing["web"]["available"][0], "dev");
+        assert_eq!(missing["db"]["requiredBy"][0], "api=dev");
+        assert_eq!(default.startup_order, ["db", "api", "web"]);
+        assert_eq!(
+            default.services["api"].waits_for,
+            BTreeSet::from(["db".into()])
+        );
+        assert_eq!(
+            default.services["api"].reads_from,
+            BTreeSet::from(["web".into()])
+        );
+        assert!(default.services["web"].reads_from.contains("api"));
+        assert!(default.services["web"].export_inputs.is_empty());
+        let stage = catalog.resolve("web=dev,api=stage").unwrap();
+        assert_eq!(stage.key(), "api=stage,web=dev");
+        assert_eq!(stage.protected, ["api=stage"]);
+        assert_eq!(stage.services["api"].ownership, "remote");
+        for args in [["api=stage", "api=dev"], ["api=dev", "api=dev"]] {
+            assert_eq!(
+                Request::explicit(args).unwrap_err().code,
+                "SELECTION_CONFLICT"
+            );
+        }
+    }
+}

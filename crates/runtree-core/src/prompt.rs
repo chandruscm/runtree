@@ -1,297 +1,23 @@
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use runtree_protocol::{RouteMode, RuntreeConfig, ServiceScope, WorktreeInfo};
 
-use crate::config::find_config_file;
-use crate::detector::detect_external_service;
-use crate::framework::check_service_binary_preflight_with_external;
+use crate::detector::RuntimeSnapshot;
+use crate::command::check_service_binary_preflight_with_external;
 use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
-use crate::process_probe::SystemProcessSnapshot;
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
-use crate::scaffolder::{detect_starter_config, discover_candidate_dirs};
-use crate::skill::render_operating_instructions;
+use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
 
-#[derive(Debug, Default)]
-struct RepoSetupHints {
-    env_files: BTreeSet<String>,
-    lockfiles: BTreeSet<String>,
-    migration_tools: BTreeSet<String>,
-    dev_proxy_configs: BTreeSet<String>,
-    has_procfile: bool,
-    has_worktreeinclude: bool,
-}
-
-fn collect_candidate_dirs(repo_root: &Path) -> Vec<(String, PathBuf)> {
-    let mut dirs = vec![(String::new(), repo_root.to_path_buf())];
-    for (_, rel_dir, path) in discover_candidate_dirs(repo_root) {
-        dirs.push((format!("{rel_dir}/"), path));
-    }
-    // Also inspect `packages/*` for env/lockfile/migration hints
-    let packages_dir = repo_root.join("packages");
-    if let Ok(entries) = fs::read_dir(&packages_dir) {
-        let mut subdirs: Vec<_> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
-            .collect();
-        subdirs.sort_by_key(|e| e.file_name());
-        for entry in subdirs {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
-                dirs.push((format!("packages/{name}/"), entry.path()));
-            }
-        }
-    }
-    dirs
-}
-
-fn scan_repo_hints(repo_root: &Path) -> RepoSetupHints {
-    let mut hints = RepoSetupHints::default();
-
-    if repo_root.join("Procfile").is_file() || repo_root.join("Procfile.dev").is_file() {
-        hints.has_procfile = true;
-    }
-    if repo_root.join(".worktreeinclude").is_file() {
-        hints.has_worktreeinclude = true;
-    }
-
-    let env_file_names = [
-        ".env",
-        ".env.example",
-        ".env.local",
-        ".env.development",
-        ".env.sample",
-    ];
-    let lockfile_names = [
-        "uv.lock",
-        "pnpm-lock.yaml",
-        "bun.lock",
-        "bun.lockb",
-        "yarn.lock",
-        "package-lock.json",
-    ];
-    let proxy_config_names = [
-        "vite.config.ts",
-        "vite.config.js",
-        "vite.config.mts",
-        "vite.config.mjs",
-        "next.config.ts",
-        "next.config.js",
-        "next.config.mjs",
-        "next.config.cjs",
-        "nuxt.config.ts",
-        "nuxt.config.js",
-        "webpack.config.ts",
-        "webpack.config.js",
-        "astro.config.mjs",
-        "astro.config.ts",
-        "astro.config.js",
-    ];
-
-    for (prefix, dir) in collect_candidate_dirs(repo_root) {
-        for env_name in env_file_names {
-            if dir.join(env_name).is_file() {
-                hints.env_files.insert(format!("{prefix}{env_name}"));
-            }
-        }
-        for lf in lockfile_names {
-            if dir.join(lf).is_file() {
-                hints.lockfiles.insert(format!("{prefix}{lf}"));
-            }
-        }
-        for cfg_name in proxy_config_names {
-            if dir.join(cfg_name).is_file() {
-                hints.dev_proxy_configs.insert(format!("{prefix}{cfg_name}"));
-            }
-        }
-
-        if dir.join("prisma/schema.prisma").is_file() {
-            hints.migration_tools.insert("prisma".into());
-        }
-        if dir.join("alembic.ini").is_file() {
-            hints.migration_tools.insert("alembic".into());
-        }
-        if dir.join("manage.py").is_file() {
-            hints.migration_tools.insert("django".into());
-        }
-        if dir.join("db/schema.rb").is_file() || dir.join("db/migrate").is_dir() {
-            hints.migration_tools.insert("rails".into());
-        }
-        if dir.join("drizzle.config.ts").is_file() || dir.join("drizzle.config.js").is_file() {
-            hints.migration_tools.insert("drizzle".into());
-        }
-
-        if let Ok(pkg_raw) = fs::read_to_string(dir.join("package.json")) {
-            let lower = pkg_raw.to_ascii_lowercase();
-            for (needle, label) in [
-                ("\"prisma\"", "prisma"),
-                ("\"@prisma/client\"", "prisma"),
-                ("\"typeorm\"", "typeorm"),
-                ("\"drizzle-orm\"", "drizzle"),
-                ("\"drizzle-kit\"", "drizzle"),
-                ("\"knex\"", "knex"),
-                ("\"@mikro-orm/", "mikro-orm"),
-                ("\"sequelize\"", "sequelize"),
-                ("\"kysely\"", "kysely"),
-            ] {
-                if lower.contains(needle) {
-                    hints.migration_tools.insert(label.into());
-                }
-            }
-        }
-
-        if let Ok(py_raw) = fs::read_to_string(dir.join("pyproject.toml")) {
-            let lower = py_raw.to_ascii_lowercase();
-            if lower.contains("alembic") {
-                hints.migration_tools.insert("alembic".into());
-            }
-            if lower.contains("django") {
-                hints.migration_tools.insert("django".into());
-            }
-        }
-
-        if let Ok(cargo_raw) = fs::read_to_string(dir.join("Cargo.toml")) {
-            if cargo_raw.contains("sqlx") {
-                hints.migration_tools.insert("sqlx".into());
-            }
-        }
-    }
-
-    hints
-}
-
-/// Generates a rich, ready-to-paste prompt instructing an AI coding agent to configure
-/// and verify `runtree.yaml` for the current repository.
+/// Agents discover the application. Setup must not assume a user's workflows.
 pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
-    let existing_cfg = find_config_file(repo_root);
-    let (_, summary) = detect_starter_config(repo_root, repo_name);
-    let hints = scan_repo_hints(repo_root);
+    format!(r#"Set up Runtree for `{repo_name}` in `{}`. Use the supplied Runtree binary for all commands.
 
-    let cfg_status = match existing_cfg {
-        Some(p) => format!(
-            "Existing config found at `{}` (update/refine it — if you are onboarding a new developer machine rather than editing committed `runtree.yaml`, use `runtree prompt onboard` instead).",
-            p.display()
-        ),
-        None => "No `runtree.yaml` exists yet (create one at the repository root).".to_string(),
-    };
-
-    let mut extra_snapshot = String::new();
-    if !hints.env_files.is_empty() {
-        let joined: Vec<&str> = hints.env_files.iter().map(String::as_str).collect();
-        extra_snapshot.push_str(&format!("\n- Detected env files: `{}`", joined.join(", ")));
-    }
-    if !hints.lockfiles.is_empty() {
-        let joined: Vec<&str> = hints.lockfiles.iter().map(String::as_str).collect();
-        extra_snapshot.push_str(&format!(
-            "\n- Detected lockfiles: `{}` (wire fast cache-backed installs into `worktree.postCreate`!)",
-            joined.join(", ")
-        ));
-    }
-    if hints.has_worktreeinclude {
-        extra_snapshot.push_str(
-            "\n- Detected `.worktreeinclude` (used as read-only copy fallback if `worktree.copy` is omitted)",
-        );
-    }
-    if !hints.migration_tools.is_empty() {
-        let joined: Vec<&str> = hints.migration_tools.iter().map(String::as_str).collect();
-        extra_snapshot.push_str(&format!(
-            "\n- Detected ORM / migration tools: `{}` (check dev-mode auto-migration & seed scripts!)",
-            joined.join(", ")
-        ));
-    }
-    if !hints.dev_proxy_configs.is_empty() {
-        let joined: Vec<&str> = hints.dev_proxy_configs.iter().map(String::as_str).collect();
-        extra_snapshot.push_str(&format!(
-            "\n- Detected frontend/proxy configs: `{}` (prefer `route.paths` over editing app configs!)",
-            joined.join(", ")
-        ));
-    }
-    if hints.has_procfile {
-        extra_snapshot.push_str("\n- Detected `Procfile` (check for background worker/queue processes)");
-    }
-
-    format!(
-        r#"You are setting up **`runtree`** in this repository (`{repo_name}`).
-
-### ZERO-SOURCE-CHANGE CONTRACT (STRICT)
-The **only** repository file you may create or modify is **`runtree.yaml`** (at the repository root).
-
-**Do NOT modify:**
-- Application source code
-- Framework or bundler configuration (`vite.config.*`, `next.config.*`, `webpack.config.*`, etc.)
-- Package manifests or lockfiles (`package.json`, `pyproject.toml`, etc.)
-- Existing development scripts
-- Existing `.env*` files
-- `AGENTS.md`, `.agents/skills/...`, or `.gitignore` (unless the user explicitly asked for agent docs)
-
-Normal gitignored build artifacts, dependency installs, and explicitly configured `worktree:` hydration are permitted.
-
-**If an application behavior cannot be configured via `runtree.yaml`** (for example, a hardcoded dev origin/port literal inside source code with no env var override):
-1. Leave the application source file byte-for-byte untouched.
-2. Complete all supported configuration in `runtree.yaml`.
-3. Report the exact `file:line`, hardcoded value, feature impact, and suggested optional human-approved fix (or fixed `route.appPort` trade-off) in your final summary.
-Never silently modify application code to make verification pass.
-
-### What `runtree` Is
-`runtree` is a zero-dependency single-binary CLI that orchestrates multi-service development stacks across parallel git worktrees and environments using built-in OS PTY split panes, dynamic port allocation, and either a built-in HTTP/WS/TLS reverse proxy (`mode: proxy`) or direct app-served HTTP/HTTPS ports (`mode: direct`).
-
-### Current Repo Snapshot
-- {cfg_status}
-- Package manager: `{pm}` · Monorepo: `{mono}` · Docker Compose: `{compose}`
-- Candidate services: `{services}`{extra_snapshot}
-
-### Phase 1 — Learn Schema & Inspect This Repository
-1. Query `runtree`'s offline docs on demand instead of guessing schema keys:
-   - `runtree docs --section list` and `runtree docs --section <name>` (`routing`, `env`, `ready`, `verify`, `tasks`, `worktrees`, `templates`, `commands`, `recipes`).
-   - `runtree docs --schema list`, `runtree docs --schema <Def> --props --compact`, or `runtree docs --schema <Def> --field <name> --compact`.
-   - Do NOT invent an unpublished `$schema` URL in `runtree.yaml`.
-2. Inspect the repository's actual stack, scripts, manifests, environment loading, domains/TLS, and external dependencies without forcing assumptions:
-   - Identify every runnable service, background worker, shared/external dependency (local DBs, SSH tunnels, remote staging services, Docker containers), and existing setup/sync scripts.
-   - Check how services bind ports and hosts (`PORT`, custom env vars, CLI flags, custom local domains, existing HTTPS certificates).
-   - Search config & env files for hardcoded self-URLs, CORS/auth/redirect URLs, JSON-encoded service URL maps, and hardcoded source literals.
-   - Check machine prerequisites (required tool versions, auth sessions, cert files, `/etc/hosts` entries) and what a fresh git worktree needs (`worktree.copy` / `worktree.postCreate`).
-
-### Phase 2 — Author `runtree.yaml` (Single-File Principle)
-Choose only the `runtree.yaml` primitives that fit **this** repository:
-- **Routing (`proxy` vs `direct`):**
-  - **Built-in reverse proxy (`routing.mode: proxy`, default):** Best for `*.localhost` stacks; supports `route.paths` (same-origin `/api`, `/ws` prefix mounts bypassing dev proxies & CORS) and `{{{{ services.<id>.internalUrl }}}}` to avoid `508` loops.
-  - **Direct HTTP/HTTPS (`routing: {{ mode: direct, https: true, host: local.example.io }}` or per-service `route: {{ mode: direct, protocol: https, host: ..., path: /app }}`):** Best when the app already owns its domain, trusted TLS certs, cookies, or HMR host. Allocates dynamic ports, injects `$PORT` + framework `--port` flags without clobbering `vite.config.*` `server.host`, and exposes `{{{{ origin }}}}`, `{{{{ wsOrigin }}}}`, and `{{{{ url }}}}` (`origin + path`).
-  - Use `route.portVar` for non-standard port env vars, `route.appPort` only when an app strictly requires a fixed port (conflicts fail fast with `PORT_IN_USE`), and `ports:` for non-HTTP TCP services.
-- **Environment & JSON Overrides:**
-  - Precedence (lowest → highest): `.env` files (`envFiles:`, use `{{ path: "...", required: true }}` to fail fast) → root `env:` → `environments.<env>.env:` → `services.<id>.env:` → `serviceOverrides.<id>.env:`. Use `envExclude:` to keep backend secrets out of frontend services.
-  - For JSON-encoded env vars (e.g. regional URL maps), use `envJson:` (define full JSON) or `envJsonPatch:` (RFC 7396 merge patch preserving existing keys from `envFiles`).
-  - Never hardcode real secrets or personal host paths (`/Users/...`, `/home/...`, `proxy:`, `open:`) in committed `runtree.yaml`.
-- **Shared/External Infra, Prerequisites, Tasks, Readiness & Verify:**
-  - Use `scope: shared` + `detect: {{ port: ..., matchCwd: false }}` for shared/external services (reused automatically and never killed on `runtree stop`; omit `docker` from `detect.process`).
-  - Declare repo-specific machine requirements under `prerequisites:` (`file`, `host`, `command`, `skipIfReused`, `hint`) so `runtree doctor --services` gives actionable onboarding errors.
-  - Keep any needed helper scripts inline inside `tasks:` / `ready:` / `verify:` using `shell:` (e.g. `node --input-type=module`, `python3`, `bash`) + `command: |` + `interpolate: false` (never create extra helper script files in the repo; do NOT double-escape `$${{` inside `interpolate: false`).
-  - Make `beforeStart` / `afterReady` tasks idempotent and attach them to app services (never to `scope: shared` services, which skip hooks when reused).
-  - Configure `worktree:` (`copy:` for small gitignored config/cert/env files, `postCreate:` for cache-backed dependency installs — never copy/symlink `node_modules` or `.venv`) and `verify:` smoke checks where valuable.
-
-### Phase 3 — Validate & Verify Live
-1. Run `runtree doctor --services --json` and `runtree start --dry-run --compact --json` (pass `--allow-missing-env` to preview remote envs without local secrets).
-2. Run `runtree start --json` and confirm `exit 0` (every service ready and `verify:` checks passing).
-3. Inspect `runtree status -w current --compact --json` and `runtree url --json` (and `runtree verify --json` if configured). On failure, inspect `runtree logs <service> --plain --grep error`.
-4. Verify idempotency by re-running `runtree start --json` (or `runtree restart --json`).
-
-### Phase 4 — Repository Integrity Check
-Run `git status --short` and verify that **only `runtree.yaml`** was added or modified relative to your starting working tree (zero source edits, zero `.gitignore` edits, zero extra files unless explicitly requested by the user).
-
-### Done Criteria
-- [ ] `git status --short` confirms ONLY `runtree.yaml` was added/modified (strict zero-source-change).
-- [ ] `runtree doctor --services --json` is healthy (`ok: true`, no config/portability/prerequisite failures).
-- [ ] `runtree start --json` exits `0` with live ports/URLs resolved (`runtree status -w current --compact --json` & `runtree url --json`).
-- [ ] Re-running `runtree start --json` is idempotent, and `worktree:` hydration is configured for parallel worktrees where needed.
-- [ ] Any hardcoded source-code limitations that cannot be expressed in `runtree.yaml` are clearly reported (file:line + impact) without modifying source files.
-"#,
-        pm = summary.package_manager,
-        mono = summary.is_monorepo,
-        compose = summary.has_docker_compose,
-        services = summary.services.join(", ")
-    )
+1. Inspect the repository's development instructions, actual commands and configuration. Identify independently usable services, their supported local or remote environments, and required providers. Use `runtree docs --section composition` first and consult other sections or `runtree docs --schema <Definition> --fields-only` only as needed.
+2. Create or update only `runtree.yaml` (version 1). Preserve existing choices. Leave application sources and .env files untouched; keep secrets out of configuration and output. Define complete `services.<id>.environments.<name>` entries. Declare commands, port arguments, inputs, readiness and dependencies explicitly. Pass resolved values through process environments. Prefer existing commands and inline checks.
+3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree explain PAIRS --json`, then `runtree start PAIRS --dry-run --compact --json`. Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
+4. Check the diff. Report available choices, working example commands, what you verified live, blockers and any runs left active. Show `runtree start -i` and how to save a personal preset. Ask which workflows the user wants before adding presets. Omit `presets` and `defaultPreset` unless explicitly requested."#, repo_root.display())
 }
 
 fn describe_host_platform() -> String {
@@ -316,18 +42,35 @@ pub fn build_onboard_prompt(
     config: &RuntreeConfig,
     config_path: &Path,
 ) -> String {
+    build_onboard_prompt_with_runtime(repo_root, wt_path, worktree, config, config_path, None)
+}
+
+pub fn build_onboard_prompt_with_runtime(
+    repo_root: &Path,
+    wt_path: &Path,
+    worktree: &WorktreeInfo,
+    config: &RuntreeConfig,
+    config_path: &Path,
+    runtime: Option<&RuntimeSnapshot>,
+) -> String {
     let default_env = get_default_env_name(config);
+    let start_target = crate::skill::start_target(config);
+    let doctor = crate::skill::doctor_command(config);
+    let available = crate::skill::choices(config);
     let platform = describe_host_platform();
 
     let mut shared_svcs = Vec::new();
     let mut app_svcs = Vec::new();
-    if let Some(env_cfg) = config.environments.get(&default_env) {
-        for id in &env_cfg.services {
-            if let Some(svc) = config.services.get(id) {
-                match svc.scope {
-                    ServiceScope::Shared => shared_svcs.push(id.as_str()),
-                    ServiceScope::Worktree => app_svcs.push(id.as_str()),
-                }
+    let defaults = crate::composition::catalog(config).resolve("");
+    if let Ok(ref selection) = defaults {
+        for id in selection.selections.keys() {
+            let svc = selection.environment(&config.services, id);
+            if svc.command.is_empty() {
+                continue;
+            }
+            match svc.scope {
+                ServiceScope::Shared => shared_svcs.push(id.as_str()),
+                ServiceScope::Worktree => app_svcs.push(id.as_str()),
             }
         }
     }
@@ -360,9 +103,10 @@ pub fn build_onboard_prompt(
         format!("`{joined}` (bootstrapped={wt_stamp_exists})")
     };
 
-    // Fast read-only preflight snapshot for the default environment
+    // Fast read-only preflight snapshot for the default preset
     let mut preflight_lines = Vec::new();
-    if let Ok(resolved) = resolve_deployment(
+    let mut uses_proxy = false;
+    if !default_env.is_empty() && let Ok(resolved) = resolve_deployment(
         config,
         worktree,
         &default_env,
@@ -372,34 +116,30 @@ pub fn build_onboard_prompt(
             ..Default::default()
         },
     ) {
-        let snap = SystemProcessSnapshot::capture();
-        let empty_managed = std::collections::BTreeSet::new();
+        uses_proxy = resolved.routing_enabled
+            && resolved
+                .services
+                .iter()
+                .any(|s| s.route.as_ref().is_some_and(|r| r.mode == RouteMode::Proxy));
+        let reused = runtime
+            .map(|s| s.external_services(&resolved))
+            .unwrap_or_default();
         let caller_path = std::env::var("PATH").ok();
-        let mut seen_bins: HashSet<String> = HashSet::new();
         for svc in &resolved.services {
-            let ext_desc = if svc.scope == ServiceScope::Shared {
-                detect_external_service(svc, &snap, &empty_managed).map(|(_, port, cmd)| {
-                    match (port, cmd) {
-                        (Some(p), Some(c)) => format!("external {c} on :{p}"),
-                        (Some(p), None) => format!("external listener on :{p}"),
-                        _ => "external process".to_string(),
-                    }
-                })
-            } else {
-                None
-            };
+            if svc.command.is_empty() {
+                continue;
+            }
             let check = check_service_binary_preflight_with_external(
                 &svc.id,
-                &svc.command,
+                crate::command::runner_command(svc),
                 Path::new(&svc.cwd),
                 &svc.env,
                 caller_path.as_deref(),
-                ext_desc.as_deref(),
+                reused.get(&svc.id).map(String::as_str),
             );
-            let _ = seen_bins.insert(check.binary.clone());
             if check.ok {
                 let ver = check
-                    .version
+                    .reuse
                     .as_deref()
                     .map(|v| format!(" ({v})"))
                     .unwrap_or_default();
@@ -416,7 +156,7 @@ pub fn build_onboard_prompt(
     }
 
     let preflight_block = if preflight_lines.is_empty() {
-        "  - (run `runtree doctor --services --json` to inspect runtimes)".to_string()
+        format!("  - Choose the required pairs, then run `{doctor} --json` (repeat `--select` per pair).")
     } else {
         preflight_lines.join("\n")
     };
@@ -449,15 +189,7 @@ pub fn build_onboard_prompt(
         app_svcs.join(", ")
     };
 
-    let uses_docker = config.services.values().any(|s| {
-        let lower = s.command.to_ascii_lowercase();
-        lower.contains("docker") || lower.contains("podman")
-    });
-    let uses_proxy = config.routing.enabled && config.routing.mode == RouteMode::Proxy;
-    let has_env_files = !config.env_files.is_empty()
-        || config.environments.values().any(|e| !e.env_files.is_empty())
-        || config.services.values().any(|s| !s.env_files.is_empty());
-
+    let has_env_files = config.environments().any(|s| !s.env_files.is_empty());
     let notes_block = if config.notes.is_empty() {
         String::new()
     } else {
@@ -469,15 +201,11 @@ pub fn build_onboard_prompt(
         "   - Missing or broken runtime binaries: tell the user what is missing and ask before installing system-wide tools."
             .to_string(),
     ];
-    if !config.prerequisites.is_empty() {
+    if !config.prerequisites.is_empty()
+        || config.environments().any(|e| !e.prerequisites.is_empty())
+    {
         prereq_bullets.push(
             "   - Failing `prerequisites` checks: follow each check's `hint` (e.g. auth login, cert setup, or `/etc/hosts` entry)."
-                .to_string(),
-        );
-    }
-    if uses_docker {
-        prereq_bullets.push(
-            "   - `daemon_stopped` on Docker/Podman services: ask the user to start their container runtime (or note that native processes on the same port are reused automatically)."
                 .to_string(),
         );
     }
@@ -496,44 +224,59 @@ pub fn build_onboard_prompt(
         ""
     };
 
-    let bootstrap_phase = if !config.worktree.post_create.is_empty() {
+    let clone_note = clone_guidance(config)
+        .map(|note| format!("\n- {note}"))
+        .unwrap_or_default();
+    let bootstrap_phase = if !config.worktree.post_create.is_empty()
+        || (!worktree.is_main && !config.worktree.clone.is_empty())
+    {
         "\n### Phase 3 — Bootstrap Checkout (`runtree wt setup --json`)\n\
-         1. Run `runtree wt setup --json` so `worktree.postCreate` installs dependencies and prepares this checkout.\n\
+         1. Run `runtree wt setup --json` and check the hydration status, warnings and missing sources.\n\
          2. If any step fails (e.g. toolchain version mismatch), resolve the local environment issue and re-run `runtree wt setup --json`.\n"
     } else {
         ""
     };
 
+    let default_env = config
+        .default_preset
+        .as_deref()
+        .unwrap_or("none — choose services with runtree start -i");
+    let default_summary = if config.default_preset.is_some() {
+        format!("Default managed services: worktree [{app_summary}], shared [{shared_summary}]")
+    } else {
+        "Ask which services to run. Include every required provider explicitly; do not invent presets or a default.".into()
+    };
     format!(
         r#"You are onboarding this developer's machine to run **`{project}`** locally using its existing **`runtree`** configuration.
 
 > **GOLDEN RULE — DO NOT EDIT COMMITTED CONFIG OR APP SOURCE:**
-> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, bundler configs (`vite.config.*`, `next.config.*`), or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences strictly in **`~/.runtree/config.yaml`** (machine-wide) or **`~/.runtree/projects/<hash>/config.yaml`** (per-repo, no `.gitignore` changes needed).
+> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, application configs, or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences strictly in **`~/.runtree/config.yaml`** (machine-wide) or **`~/.runtree/projects/<hash>/config.yaml`** (per-repo, no `.gitignore` changes needed).
 
 ### Current Machine & Repo Snapshot
 - Platform: `{platform}` · Worktree: `{wt_slug}` (`isMain={is_main}`)
-- Committed config: `{cfg_display}` · Default env: `{default_env}`
-- Services (`{default_env}`): app `[{app_summary}]` · shared infra `[{shared_summary}]`
-- Bootstrap (`worktree.postCreate`): {post_create_line}
+- Committed config: `{cfg_display}` · Default preset: `{default_env}`
+- Available choices: {available}
+- {default_summary}
+- Bootstrap (`worktree.postCreate`): {post_create_line}{clone_note}
 - Local env files: {env_template_line}
 - Personal user config: {personal_cfg_status}
 - Live service preflight:
 {preflight_block}
 {notes_block}
-### Phase 1 — Verify Prerequisites (`runtree doctor --services --json`)
-1. Run `runtree doctor --services --json` (run unsandboxed if `sandboxRestricted: true`).
+### Phase 1 — Verify Prerequisites (`{doctor} --json`)
+1. Review `runtree explain {start_target} --json`, then `{doctor} --compact --json` for failures and hints. Omit `--compact` for successful checks and sandbox details.
 2. Resolve any failing prerequisite before booting services:
 {prereq_bullets}
 {env_phase}{bootstrap_phase}
 ### Final Phase — Start, Verify & Hand Off
-1. Run `runtree start -e {default_env} --json` and confirm `exit 0`.
+1. Run `runtree start {start_target} --compact --json` and confirm `exit 0`.
 2. On failure, inspect `runtree logs <service> --plain --grep error` and fix the local machine issue (without altering committed `runtree.yaml` or app source).
 3. Run `runtree status -w current --compact --json` and `runtree url --json`, then hand off to the user:
    - The live service URLs and quick commands: `runtree` (TUI), `runtree open`, `runtree url <service>`, `runtree stop`, and `runtree wt new <branch>`.
 
 ### Done Criteria
-- [ ] `runtree doctor --services --json` is healthy (`ok: true`) on this machine.
-- [ ] `runtree start -e {default_env} --json` exits `0`.
+- [ ] `{doctor} --json` is healthy (`ok: true`) on this machine.
+- [ ] `runtree start {start_target} --compact --json` exits `0`.
 - [ ] `git status` is clean — committed `runtree.yaml` and repo files were not modified.
 "#,
         project = config.project,
@@ -564,14 +307,23 @@ pub fn build_debug_prompt(
     status_json: &str,
     recent_logs: Option<&str>,
 ) -> String {
+    let selector = if env_name.contains('=') {
+        format!("--select {env_name}")
+    } else if env_name.is_empty() {
+        String::new()
+    } else {
+        format!("-p {env_name}")
+    };
     let target = service_filter.unwrap_or("the active stack");
     let logs_section = match recent_logs {
-        Some(logs) if !logs.trim().is_empty() => format!("\n### Recent Redacted Logs ({target})\n```\n{logs}\n```\n"),
+        Some(logs) if !logs.trim().is_empty() => {
+            format!("\n### Recent Redacted Logs ({target})\n```\n{logs}\n```\n")
+        }
         _ => String::new(),
     };
 
     format!(
-        r#"Debug `{target}` in **`{repo_name}`** (worktree `{worktree_slug}`, env `{env_name}`) managed by `runtree`.
+        r#"Debug `{target}` in **`{repo_name}`** (worktree `{worktree_slug}`, selection `{env_name}`) managed by `runtree`.
 
 ### Live `runtree status --json` Snapshot
 ```json
@@ -579,15 +331,15 @@ pub fn build_debug_prompt(
 ```
 {logs_section}
 ### Investigation Checklist
-1. Run `runtree doctor --services --json` and `runtree status --routes --json` to check daemon/proxy health, config warnings, sandbox restrictions (`--state-dir /tmp/runtree` if blocked), and service binary resolution.
-2. Search service logs cleanly with `runtree logs <service> -w {worktree_slug} -n 200 --plain --grep error` (or `--json`) and inspect resolved env vars with `runtree env <service> -w {worktree_slug} -e {env_name} --json`.
-3. Run `runtree verify -w {worktree_slug} -e {env_name} --json` to see which post-start health/smoke checks are failing.
+1. Run `runtree doctor --services {selector} --json` and `runtree status --routes --json` to check daemon/proxy health, configuration, sandbox restrictions (`--state-dir /tmp/runtree` if blocked), and executable availability.
+2. Search service logs cleanly with `runtree logs <service> -w {worktree_slug} {selector} -n 200 --plain --grep error` (or `--json`) and inspect resolved env vars with `runtree env <service> -w {worktree_slug} {selector} --json`. Compare with `--configured` to identify live route port/host overrides.
+3. Run `runtree verify -w {worktree_slug} {selector} --json` to see which post-start health/smoke checks are failing.
 4. Check the most common root causes:
-   - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), broken shims (`doctor --services`), missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).
-   - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` (failing JSON/body/command assertion) and `details.listeningPorts` (app ignoring `$PORT`/`--port`).
-   - **`508 Loop Detected`:** frontend dev proxy forwarding to `$RUNTREE_URL_<SVC>` without `changeOrigin: true` (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
-   - **Cross-worktree glitches:** hardcoded `localhost:<port>` in `APP_URL`/`CORS_ORIGIN`/`NEXTAUTH_URL` or shared Redis missing `/{{{{ worktree.slot % 16 }}}}` / key prefix.
-5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} --json`, re-run `runtree verify -w {worktree_slug} --json`, and confirm `runtree status --json` reports all services `running`.
+   - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), missing executables, missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).
+   - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` and OS-observed `details.listeningPorts`. Treat `details.portsMentionedInLogs` as clues only; a logged URL can point to another process.
+   - **`508 Loop Detected`:** check forwarding rules and the upstream Host header (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
+   - **Cross-worktree glitches:** compare live ports, origins, shared resources and per-worktree state. Trace how the application consumes those values before proposing overrides.
+5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} {selector} --compact --json`, re-run `runtree verify -w {worktree_slug} {selector} --json`, and confirm `runtree status -w {worktree_slug} {selector} --compact --json` reports the expected services running.
 "#
     )
 }

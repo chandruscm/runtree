@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use runtree_protocol::{
     AgentOrigin, DeploymentStatus, PaneInfo, RepoStatusSnapshot, ResolvedLink, ServiceHealthState,
-    ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout,
+    ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout, WorktreeStatusGroup,
 };
 
 use crate::palette::{PaletteItem, PaletteSection, build_palette_items};
@@ -45,14 +45,32 @@ pub enum FocusArea {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
-    CommandPalette { query: String, selected: usize },
-    EnvPicker { selected: usize },
-    ConfirmEnv { env_name: String },
-    TaskPicker { selected: usize },
-    ConfirmTask { task_id: String },
-    LinkPicker { selected: usize },
-    NewWorktree { input: String },
-    Filter { input: String },
+    CommandPalette {
+        query: String,
+        selected: usize,
+    },
+    Compose(crate::composer::Composer),
+    ConfirmEnv {
+        plan: runtree_core::composition::Composition,
+        restart: Option<Option<String>>,
+        worktree: String,
+    },
+    TaskPicker {
+        selected: usize,
+    },
+    ConfirmTask {
+        task_id: String,
+        protected: Vec<String>,
+    },
+    LinkPicker {
+        selected: usize,
+    },
+    NewWorktree {
+        input: String,
+    },
+    Filter {
+        input: String,
+    },
     Help,
 }
 
@@ -196,11 +214,36 @@ fn service_dot(svc: &ServiceRuntimeStatus) -> (&'static str, Color) {
             ("▲", Color::Yellow)
         }
         ServiceState::Running => ("●", Color::Green),
+        ServiceState::Configured => ("↗", Color::Cyan),
         ServiceState::Starting => ("◐", Color::Yellow),
         ServiceState::External => ("◆", Color::Yellow),
         ServiceState::Unhealthy => ("✖", Color::Red),
         ServiceState::Stopped => ("○", Color::DarkGray),
     }
+}
+
+fn deployment_label(dep: &DeploymentStatus) -> &str {
+    dep.preset.as_deref().unwrap_or(dep.env_name.as_str())
+}
+
+fn current_worktree<'a>(view: &'a UiStateView<'a>) -> Option<&'a WorktreeStatusGroup> {
+    view.filtered_wt_indices
+        .get(view.selected_wt_pos)
+        .and_then(|&idx| view.snapshot.worktrees.get(idx))
+}
+
+fn current_deployment<'a>(view: &'a UiStateView<'a>) -> Option<&'a DeploymentStatus> {
+    current_worktree(view).and_then(|wg| wg.deployments.get(view.selected_dep_idx))
+}
+
+fn active_run_label<'a>(view: &'a UiStateView<'a>) -> &'a str {
+    let cur_wg = current_worktree(view);
+    cur_wg
+        .and_then(|wg| wg.deployments.get(view.selected_dep_idx))
+        .map(deployment_label)
+        .or_else(|| cur_wg.and_then(|wg| wg.default_preset.as_deref()))
+        .or(view.snapshot.default_preset.as_deref())
+        .unwrap_or("custom")
 }
 
 fn link_target_hint(link: &ResolvedLink) -> String {
@@ -315,13 +358,6 @@ struct StageJunctions {
     vert_xs: Vec<u16>,
 }
 
-fn current_deployment<'a>(view: &'a UiStateView<'a>) -> Option<&'a DeploymentStatus> {
-    view.filtered_wt_indices
-        .get(view.selected_wt_pos)
-        .and_then(|&idx| view.snapshot.worktrees.get(idx))
-        .and_then(|wg| wg.deployments.get(view.selected_dep_idx))
-}
-
 fn render_top_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -331,7 +367,8 @@ fn render_top_bar(
     view: &UiStateView<'_>,
     hits: &mut HitRegions,
 ) {
-    let cur_dep = current_deployment(view);
+    let cur_wg = current_worktree(view);
+    let cur_dep = cur_wg.and_then(|wg| wg.deployments.get(view.selected_dep_idx));
     let hl = style_hairline();
     let dim = style_dim();
     let primary = style_primary();
@@ -343,7 +380,9 @@ fn render_top_bar(
     // 1. Compute brand width and first divider column `brand_sep_x`
     let brand_prefix = " runtree ";
     let brand_slash = "/ ";
-    let proj_raw = view.snapshot.project.as_str();
+    let proj_raw = cur_wg
+        .and_then(|g| g.project.as_deref())
+        .unwrap_or(view.snapshot.project.as_str());
     let brand_w: u16 = if rail_visible {
         rail_w
     } else {
@@ -605,7 +644,10 @@ fn render_rail(
     let left_hdr = if view.filter_text.is_empty() {
         " Worktrees".to_string()
     } else {
-        format!(" Worktrees /{}", truncate_chars(view.filter_text, w.saturating_sub(18)))
+        format!(
+            " Worktrees /{}",
+            truncate_chars(view.filter_text, w.saturating_sub(18))
+        )
     };
     let right_hdr = "n new ";
     let hdr_gap = w.saturating_sub(left_hdr.chars().count() + right_hdr.chars().count());
@@ -646,20 +688,35 @@ fn render_rail(
         hits.worktree_rows.push((row_rect, row_i));
 
         let is_selected = row_i == view.selected_wt_pos;
-        let dep = wg.deployments.first();
+        let run_index = if is_selected {
+            view.selected_dep_idx
+        } else {
+            0
+        };
+        let dep = wg.deployments.get(run_index);
         let (dot, dot_color, count_str, is_idle) = match dep {
-            Some(d) if d.active => (
-                "●",
-                Color::Green,
-                format!("{}/{} ", d.running_count, d.total_count),
-                false,
-            ),
+            Some(d) if d.active => {
+                let summary = if wg.deployments.len() > 1 {
+                    format!("[{}/{}] ", run_index + 1, wg.deployments.len())
+                } else {
+                    format!("{}/{} ", d.running_count, d.total_count)
+                };
+                ("●", Color::Green, summary, false)
+            }
             Some(d) if d.running_count > 0 => (
                 "◆",
                 Color::Yellow,
                 format!("{}/{} ", d.running_count, d.total_count),
                 false,
             ),
+            None if wg
+                .config_error
+                .as_ref()
+                .is_some_and(|e| e.code == "CONFIG_NOT_FOUND") =>
+            {
+                ("○", Color::DarkGray, "no cfg ".to_string(), true)
+            }
+            None if wg.config_error.is_some() => ("!", Color::Yellow, "err ".to_string(), false),
             _ => ("○", Color::DarkGray, "idle ".to_string(), true),
         };
 
@@ -667,7 +724,8 @@ fn render_rail(
         let fixed_w = 3 + badge.chars().count() + count_str.chars().count() + 1;
         let max_slug = w.saturating_sub(fixed_w);
         let slug_disp = truncate_chars(&wg.worktree.slug, max_slug);
-        let used = 3 + slug_disp.chars().count() + badge.chars().count() + count_str.chars().count();
+        let used =
+            3 + slug_disp.chars().count() + badge.chars().count() + count_str.chars().count();
         let pad = w.saturating_sub(used);
 
         let line = if is_selected {
@@ -770,12 +828,23 @@ fn render_stage(
         return junctions;
     }
 
-    let Some(dep) = current_deployment(view) else {
-        render_empty_stage(frame, area, "No worktree selected");
+    let cur_wg = current_worktree(view);
+    let Some(dep) = cur_wg.and_then(|wg| wg.deployments.get(view.selected_dep_idx)) else {
+        let message = match cur_wg.and_then(|wg| wg.config_error.as_ref()) {
+            Some(err) if err.code == "CONFIG_NOT_FOUND" => {
+                "Not configured. Run `runtree init` in this checkout to set it up."
+            }
+            Some(err) => &err.message,
+            None if cur_wg.is_some() => {
+                "No run selected. Press s to choose services and environments."
+            }
+            None => "No worktree selected",
+        };
+        render_empty_stage(frame, area, message);
         return junctions;
     };
     let Some(svc) = dep.services.get(view.selected_svc_idx) else {
-        render_empty_stage(frame, area, "No service configured in this environment");
+        render_empty_stage(frame, area, "No service configured in this run");
         return junctions;
     };
 
@@ -816,15 +885,23 @@ fn render_stage(
     }
 
     if svc.panes.is_empty() {
-        let info = if svc.state == ServiceState::External {
+        let info = if svc.state == ServiceState::Configured {
+            let detail = svc
+                .url
+                .as_deref()
+                .unwrap_or("Provides configuration values");
             format!(
-                "Service `{}` is running externally (PID {}, port {}).\n\
-                 runtree reuses external processes without capturing their terminal.\n\n\
-                 Press + to open a pre-loaded debug shell pane for `{}`.",
+                "{}={} · {}\n{detail}\n\nPress s to compose services or e to switch runs.",
+                svc.id, svc.environment, svc.ownership
+            )
+        } else if svc.state == ServiceState::External {
+            format!(
+                "Service `{}={}` is running externally (PID {}, port {}).\n\
+                 runtree reuses external processes without capturing their terminal.",
                 svc.id,
+                svc.environment,
                 svc.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
                 svc.port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-                svc.id
             )
         } else {
             let url_line = svc
@@ -833,9 +910,9 @@ fn render_stage(
                 .map(|u| format!("\n{u}"))
                 .unwrap_or_default();
             format!(
-                "Service `{}` is stopped.{url_line}\n\n\
-                 Press s to start `{}` ({}) and launch live PTY runner + debug shell splits.",
-                svc.id, dep.worktree_slug, dep.env_name
+                "Service `{}={}` is stopped.{url_line}\n\n\
+                 Press s to choose services and environments in `{}`.",
+                svc.id, svc.environment, dep.worktree_slug
             )
         };
         render_empty_stage(frame, area, &info);
@@ -958,16 +1035,23 @@ fn render_single_or_placeholder(
 ) {
     if let Some(p) = pane {
         render_pane_into_rect(frame, rect, p, Some(svc), view, hits);
+    } else if svc.state == ServiceState::Configured {
+        let detail = svc
+            .url
+            .as_deref()
+            .unwrap_or("Provides configuration values");
+        let msg = format!("{}={} · {}\n{detail}", svc.id, svc.environment, svc.ownership);
+        render_empty_stage(frame, rect, &msg);
     } else {
         let msg = format!(
-            "Service `{}` stopped{}\n\nPress s to start {} ({})",
+            "Service `{}={}` stopped{}\n\nPress s to start in {}",
             svc.id,
+            svc.environment,
             svc.url
                 .as_deref()
                 .map(|u| format!("\n{u}"))
                 .unwrap_or_default(),
-            dep.worktree_slug,
-            dep.env_name
+            dep.worktree_slug
         );
         render_empty_stage(frame, rect, &msg);
     }
@@ -1021,21 +1105,25 @@ fn render_footer(
         }
     }
 
-    let cur_wg = view
-        .filtered_wt_indices
-        .get(view.selected_wt_pos)
-        .and_then(|&idx| view.snapshot.worktrees.get(idx));
+    let cur_wg = current_worktree(view);
     let cur_dep = cur_wg.and_then(|wg| wg.deployments.get(view.selected_dep_idx));
 
-    let env_name = cur_dep
-        .map(|d| d.env_name.as_str())
-        .unwrap_or(view.snapshot.default_env.as_str());
+    let env_name_full = active_run_label(view);
+    let env_name = truncate_chars(env_name_full, 24);
     let wt_slug = cur_wg
         .map(|wg| wg.worktree.slug.as_str())
         .unwrap_or("none");
-    let (running_cnt, total_cnt, is_active) = cur_dep
-        .map(|d| (d.running_count, d.total_count, d.active))
-        .unwrap_or((0, 0, false));
+    let run_count = cur_wg.map(|wg| wg.deployments.len()).unwrap_or(0);
+    let (running_cnt, total_cnt, is_active, env_incomplete) = cur_dep
+        .map(|d| {
+            (
+                d.running_count,
+                d.total_count,
+                d.active,
+                !d.missing_required_env_files.is_empty() || !d.missing_required_env_vars.is_empty(),
+            )
+        })
+        .unwrap_or((0, 0, false, false));
     let svc_count = cur_dep.map(|d| d.services.len()).unwrap_or(0);
 
     // Build right-hand key hints (gracefully trimmed on narrow terminals)
@@ -1051,6 +1139,9 @@ fn render_footer(
     }
     if view.compare_mode {
         hint_items.push(("]".into(), " cmp", None));
+    }
+    if run_count > 1 {
+        hint_items.push(("e".into(), " run", Some(ToolbarAction::SwitchEnv)));
     }
     hint_items.push((svc_key, " svc", None));
     hint_items.push(("↑↓".into(), " wt", None));
@@ -1112,10 +1203,17 @@ fn render_footer(
         left_spans.push(Span::styled(env_chip.clone(), style_footer_bold()));
         left_w += 3 + env_chip.chars().count();
 
-        let state_summary = if total_cnt > 0 && running_cnt > 0 {
-            format!("  ·  {wt_slug} · {running_cnt}/{total_cnt} running")
+        let run_tag = if run_count > 1 {
+            format!(" ({}/{run_count})", view.selected_dep_idx + 1)
         } else {
-            format!("  ·  {wt_slug} · idle")
+            String::new()
+        };
+        let state_summary = if total_cnt > 0 && running_cnt > 0 {
+            format!("  ·  {wt_slug}{run_tag} · {running_cnt}/{total_cnt} running")
+        } else if env_incomplete {
+            format!("  ·  {wt_slug}{run_tag} · env incomplete")
+        } else {
+            format!("  ·  {wt_slug}{run_tag} · idle")
         };
         left_w += state_summary.chars().count();
         left_spans.push(Span::styled(state_summary, style_footer_bg()));
@@ -1345,25 +1443,39 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
         ActiveModal::CommandPalette { query, selected } => {
             render_command_palette(frame, area, view, query, *selected);
         }
-        ActiveModal::EnvPicker { selected } => {
-            render_env_picker(frame, area, view, *selected);
+        ActiveModal::Compose(editor) => {
+            let max_h = area.height.saturating_sub(4).max(14);
+            let desired_h = (editor.row_count() as u16 + 12).clamp(14, max_h);
+            let layout = render_overlay_frame(frame, area, 84, desired_h, Color::Cyan);
+            render_overlay_header(
+                frame,
+                layout.header_row,
+                Span::styled("Compose & Start", style_primary()),
+                &editor.worktree,
+            );
+            editor.draw_in_body(frame, layout.body_rect, layout.footer_row);
         }
-        ActiveModal::ConfirmEnv { env_name } => {
-            let layout = render_overlay_frame(frame, area, 62, 11, Color::Yellow);
+        ActiveModal::ConfirmEnv { plan, restart, .. } => {
+            let layout = render_overlay_frame(frame, area, 76, 11, Color::Yellow);
             render_overlay_header(
                 frame,
                 layout.header_row,
                 Span::styled(
-                    "Confirm Protected Environment",
+                    "Confirm Protected Environments",
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
                 "confirm: true",
             );
+            let verb = if restart.is_some() {
+                "restart"
+            } else {
+                "start"
+            };
             let msg = format!(
-                "\nEnvironment `{env_name}` is marked `confirm: true`.\n\
-                 Start this deployment?"
+                "\nProtected: {}\n\nPress [y] to {verb} or [Esc] to cancel.",
+                plan.protected.join(", "),
             );
             frame.render_widget(
                 Paragraph::new(msg)
@@ -1375,12 +1487,12 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             render_overlay_footer(
                 frame,
                 layout.footer_row,
-                &[("Enter / y", "confirm"), ("Esc / n", "cancel")],
+                &[("y", verb), ("Esc / n", "cancel")],
                 "",
             );
         }
-        ActiveModal::ConfirmTask { task_id } => {
-            let layout = render_overlay_frame(frame, area, 62, 11, Color::Yellow);
+        ActiveModal::ConfirmTask { task_id, protected } => {
+            let layout = render_overlay_frame(frame, area, 74, 11, Color::Yellow);
             render_overlay_header(
                 frame,
                 layout.header_row,
@@ -1392,8 +1504,13 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 ),
                 "confirm: true",
             );
+            let targets = if protected.is_empty() {
+                String::new()
+            } else {
+                format!("\nProtected: {}", protected.join(", "))
+            };
             let msg = format!(
-                "\nTask `{task_id}` is marked `confirm: true`.\n\
+                "\nTask `{task_id}` requires confirmation.{targets}\n\n\
                  Run this task now?"
             );
             frame.render_widget(
@@ -1464,17 +1581,11 @@ fn render_command_palette(
     let layout = render_overlay_frame(frame, area, 78, 23, Color::Cyan);
 
     // Top search row (same 0.5 : 1 : 0.5 framed height as the workspace top bar)
-    let cur_wg = view
-        .filtered_wt_indices
-        .get(view.selected_wt_pos)
-        .and_then(|&idx| view.snapshot.worktrees.get(idx));
-    let cur_dep = cur_wg.and_then(|wg| wg.deployments.get(view.selected_dep_idx));
+    let cur_wg = current_worktree(view);
     let ctx_hint = format!(
         "{} · {}",
         cur_wg.map(|w| w.worktree.slug.as_str()).unwrap_or("main"),
-        cur_dep
-            .map(|d| d.env_name.as_str())
-            .unwrap_or(view.snapshot.default_env.as_str())
+        truncate_chars(active_run_label(view), 22)
     );
 
     {
@@ -1483,7 +1594,10 @@ fn render_command_palette(
         let max_q = w.saturating_sub(8 + ctx_w);
         let mut spans: Vec<Span<'static>> = vec![
             Span::raw("  "),
-            Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "> ",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
         ];
         let mut used = 4;
 
@@ -1492,14 +1606,20 @@ fn render_command_palette(
                 "Type a command, worktree, service, or link...",
                 max_q.saturating_sub(2),
             );
-            spans.push(Span::styled(" ", Style::default().add_modifier(Modifier::REVERSED)));
+            spans.push(Span::styled(
+                " ",
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
             spans.push(Span::raw(" "));
             spans.push(Span::styled(ph.clone(), style_dim()));
             used += 2 + ph.chars().count();
         } else {
             let q_disp = truncate_chars(query, max_q.saturating_sub(1));
             spans.push(Span::styled(q_disp.clone(), style_primary()));
-            spans.push(Span::styled(" ", Style::default().add_modifier(Modifier::REVERSED)));
+            spans.push(Span::styled(
+                " ",
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
             used += q_disp.chars().count() + 1;
         }
 
@@ -1714,67 +1834,6 @@ fn render_picker_rows(
     }
 }
 
-fn render_env_picker(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>, selected: usize) {
-    let cur_wg = view
-        .filtered_wt_indices
-        .get(view.selected_wt_pos)
-        .and_then(|&idx| view.snapshot.worktrees.get(idx));
-    let cur_dep = cur_wg.and_then(|w| w.deployments.get(view.selected_dep_idx));
-    let active_env = cur_dep.map(|d| d.env_name.as_str()).unwrap_or("");
-
-    let rows: Vec<(String, String, String)> = view
-        .snapshot
-        .available_envs
-        .iter()
-        .map(|env_name| {
-            let is_running = cur_wg
-                .map(|wg| {
-                    wg.deployments
-                        .iter()
-                        .any(|d| d.env_name == *env_name && d.active)
-                })
-                .unwrap_or(false);
-            let detail = if is_running && env_name == active_env {
-                "active deployment".to_string()
-            } else if is_running {
-                "running (switch)".to_string()
-            } else if env_name == &view.snapshot.default_env {
-                "default environment".to_string()
-            } else {
-                "start deployment".to_string()
-            };
-            let tag = if is_running {
-                "● active".to_string()
-            } else {
-                String::new()
-            };
-            (env_name.clone(), detail, tag)
-        })
-        .collect();
-
-    let h = (rows.len() as u16 + 8).clamp(10, 18);
-    let layout = render_overlay_frame(frame, area, 62, h, Color::Cyan);
-    render_overlay_header(
-        frame,
-        layout.header_row,
-        Span::styled("Switch Environment", style_primary()),
-        cur_wg.map(|w| w.worktree.slug.as_str()).unwrap_or(""),
-    );
-    render_picker_rows(
-        frame,
-        layout.body_rect,
-        &rows,
-        selected,
-        "No environments configured",
-    );
-    render_overlay_footer(
-        frame,
-        layout.footer_row,
-        &[("↑↓", "select"), ("Enter", "switch / start"), ("Esc", "close")],
-        "",
-    );
-}
-
 fn render_task_picker(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>, selected: usize) {
     let rows: Vec<(String, String, String)> = view
         .task_ids
@@ -1872,15 +1931,24 @@ fn render_input_modal(
     let row = Rect::new(layout.body_rect.x, y, layout.body_rect.width, 1);
     let mut spans: Vec<Span<'static>> = vec![
         Span::raw("  "),
-        Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "> ",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
     ];
     if input.is_empty() {
-        spans.push(Span::styled(" ", Style::default().add_modifier(Modifier::REVERSED)));
+        spans.push(Span::styled(
+            " ",
+            Style::default().add_modifier(Modifier::REVERSED),
+        ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(placeholder.to_string(), style_dim()));
     } else {
         spans.push(Span::styled(input.to_string(), style_primary()));
-        spans.push(Span::styled(" ", Style::default().add_modifier(Modifier::REVERSED)));
+        spans.push(Span::styled(
+            " ",
+            Style::default().add_modifier(Modifier::REVERSED),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), row);
 
@@ -1903,11 +1971,11 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
         ("Enter / i", "Enter Terminal Input Mode on focused PTY (or click pane)"),
         ("Ctrl+\\", "Exit Terminal Input Mode back to Navigation Mode"),
         ("Ctrl+P", "Open Command Palette (fuzzy search cmds, wt, svc, links)"),
-        ("s / x / r", "Start / Stop / Restart deployment or service"),
-        ("e / t / o", "Switch environment / Run task / Open route or link"),
+        ("s / x / r", "Compose & start / Stop run / Restart service"),
+        ("e / t / o", "Switch run or compose / Run task / Open route or link"),
         ("+ / w", "Add debug shell split / Close extra split pane"),
         ("b / z / v", "Toggle sidebar rail / Zoom pane / Compare 2 services (])"),
-        ("n / / / X", "New git worktree / Filter worktrees / Stop ALL deployments"),
+        ("n / / / X", "New git worktree / Filter worktrees / Stop ALL runs"),
         ("m", "Toggle mouse capture (OFF for native terminal text copy)"),
         ("q / Ctrl+C", "Detach & quit TUI (services keep running in daemon)"),
     ];
@@ -1929,7 +1997,10 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
         let line = Line::from(vec![
             Span::raw("  "),
             Span::styled(pad_right_chars(k, key_w), style_primary()),
-            Span::styled(truncate_chars(desc, avail_w.saturating_sub(key_w)), style_dim()),
+            Span::styled(
+                truncate_chars(desc, avail_w.saturating_sub(key_w)),
+                style_dim(),
+            ),
         ]);
         frame.render_widget(
             Paragraph::new(line),

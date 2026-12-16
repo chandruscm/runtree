@@ -213,7 +213,7 @@ fn evaluate_http_assertions(
 
 pub struct ReadyProbeContext<'a> {
     pub service_id: &'a str,
-    pub runner_pane_id: &'a str,
+    pub runner_pane_id: Option<&'a str>,
     pub runner_pid: Option<u32>,
     pub allocated_port: Option<u16>,
     pub proxy_port: Option<u16>,
@@ -377,21 +377,23 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
     let mut sub = DaemonClient::connect_or_spawn().await?;
     // Subscribe in status-only mode so high-volume boot logs (`PaneOutput`) never flood the socket
     // or prematurely wake the readiness probe loop.
-    sub.subscribe_status_only(vec![ctx.runner_pane_id.to_string()])
-        .await?;
+    if let Some(id) = ctx.runner_pane_id {
+        sub.subscribe_status_only(vec![id.to_string()]).await?;
+    }
 
     // Check immediately in case the process already crashed before subscribe completed
     let mut query = DaemonClient::connect_or_spawn().await?;
     let mut known_pid = ctx.runner_pid;
-    if let Ok(panes) = query.list_panes().await {
-        if let Some(p) = panes.iter().find(|p| p.pane_id == ctx.runner_pane_id) {
+    if let Some(id) = ctx.runner_pane_id {
+        let panes = query.list_panes().await?;
+        if let Some(p) = panes.iter().find(|p| p.pane_id == id) {
             if known_pid.is_none() {
                 known_pid = p.pid;
             }
             if !p.running {
                 return Err(build_early_exit_error(
                     ctx.service_id,
-                    ctx.runner_pane_id,
+                    id,
                     p.exit_code,
                     &mut query,
                 )
@@ -404,7 +406,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ctx.ready.timeout_ms);
     let interval = Duration::from_millis(ctx.ready.interval_ms.max(100));
-    let mut sub_alive = true;
+    let mut sub_alive = ctx.runner_pane_id.is_some();
 
     loop {
         let last_failure = match check_probe_once(
@@ -413,6 +415,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             ctx.env,
             prepared_http.as_ref(),
             Duration::from_secs(5),
+            false,
         )
         .await
         {
@@ -422,16 +425,13 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let recent = query
-                .read_logs(ctx.runner_pane_id, 25, true)
-                .await
-                .map(|s| scrub_text(&s))
-                .unwrap_or_default();
-
-            let mut hint = format!(
-                "Last readiness probe failed: {last_failure}. Inspect logs with `runtree logs {} --plain`.",
-                ctx.service_id
-            );
+            let (recent, mut hint) = if let Some(id) = ctx.runner_pane_id {
+                let logs = query.read_logs(id, 25, true).await
+                    .map(|s| scrub_text(&s)).unwrap_or_default();
+                (logs, format!("Last readiness probe failed: {last_failure}. Inspect logs with `runtree logs {} --plain`.", ctx.service_id))
+            } else {
+                (String::new(), format!("External service failed readiness: {last_failure}. Check the external process and detect rule."))
+            };
             let mut err = RuntreeError::new(
                 "SERVICE_READY_TIMEOUT",
                 format!(
@@ -444,15 +444,15 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             .with_detail("recentLogs", serde_json::json!(recent))
             .with_detail("lastFailure", serde_json::json!(last_failure));
 
-            // Wrong-port diagnostic: check whether the runner's process tree is listening on another port
-            // (and fall back to scanning `recentLogs` for `http(s)://<host>:<port>` if process probing missed it).
+            // Logs can describe clients, dependencies or examples, not just this server.
+            let mentioned = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
+            if !mentioned.is_empty() {
+                err = err.with_detail("portsMentionedInLogs", serde_json::json!(mentioned));
+            }
             if let Some(expected_port) = ctx.allocated_port {
-                let mut listening_ports = known_pid
+                let listening_ports = known_pid
                     .map(|pid| SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid))
                     .unwrap_or_default();
-                if listening_ports.is_empty() {
-                    listening_ports = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
-                }
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
                     err = err.with_detail("listeningPorts", serde_json::json!(listening_ports));
@@ -487,11 +487,11 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                 ev = sub.next_event(), if sub_alive => {
                     match ev {
                         Ok(Some(RpcPushEvent::PaneStatus { pane_id, running: false, exit_code, .. }))
-                            if pane_id == ctx.runner_pane_id =>
+                            if Some(pane_id.as_str()) == ctx.runner_pane_id =>
                         {
                             return Err(build_early_exit_error(
                                 ctx.service_id,
-                                ctx.runner_pane_id,
+                                &pane_id,
                                 exit_code,
                                 &mut query,
                             )
@@ -527,14 +527,9 @@ async fn build_early_exit_error(
     let code_label = exit_code
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".into());
-    let lower_recent = recent.to_ascii_lowercase();
-    let looks_like_missing_bin = exit_code == Some(127)
-        || lower_recent.contains("module_not_found")
-        || lower_recent.contains("cannot find module")
-        || lower_recent.contains("command not found");
-    let hint = if looks_like_missing_bin {
+    let hint = if matches!(exit_code, Some(126 | 127)) {
         format!(
-            "Looks like a missing binary or broken runtime shim in PATH. Run `runtree doctor --services --json` to verify resolved executables, or inspect `runtree logs {service_id}`."
+            "Check executable permissions and PATH. Run `runtree doctor --services --select service=environment --json` with the same selections, or inspect `runtree logs {service_id}`."
         )
     } else {
         format!(
@@ -645,7 +640,7 @@ pub(crate) async fn run_health_probe_once(
     });
     match tokio::time::timeout(
         timeout + Duration::from_millis(500),
-        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout),
+        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout, true),
     )
     .await
     {
@@ -661,6 +656,7 @@ async fn check_probe_once(
     env: &BTreeMap<String, String>,
     prepared_http: Option<&PreparedHttpProbe>,
     command_timeout: Duration,
+    in_daemon: bool,
 ) -> Result<(), String> {
     let mut ran_any = false;
 
@@ -725,6 +721,7 @@ async fn check_probe_once(
             effective_cwd,
             effective_env,
             command_timeout,
+            in_daemon,
         )
         .await?;
     }
@@ -736,61 +733,18 @@ async fn check_probe_once(
     }
 }
 
-/// Builds a direct interpreter invocation for inline `tasks:`, `ready.command`, or `verify.command`
-/// scripts without wrapping in `/bin/sh -c` when a language `shell:` is specified.
-pub fn build_interpreter_command(shell: Option<&str>, script: &str) -> Command {
-    let raw = shell.map(str::trim).filter(|s| !s.is_empty());
-    let Some(spec) = raw else {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
-        return cmd;
-    };
-
-    if spec.eq_ignore_ascii_case("node-esm") {
-        let mut cmd = Command::new("node");
-        cmd.args(["--input-type=module", "-e", script]);
-        return cmd;
-    }
-
-    let tokens: Vec<&str> = spec.split_whitespace().collect();
-    if tokens.is_empty() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
-        return cmd;
-    }
-
-    let bin = tokens[0];
-    let mut args: Vec<&str> = tokens[1..].to_vec();
-    let last_is_eval_flag = args
-        .last()
-        .map(|a| matches!(*a, "-c" | "-e" | "-r" | "--eval" | "-E" | "eval"))
-        .unwrap_or(false);
-
-    if !last_is_eval_flag {
-        let effective_tool = tokens
-            .iter()
-            .rev()
-            .find(|t| !t.starts_with('-'))
-            .copied()
-            .unwrap_or(bin);
-        let base = std::path::Path::new(effective_tool)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(effective_tool)
-            .to_ascii_lowercase();
-        let flag = match base.as_str() {
-            "node" | "nodejs" | "bun" | "ruby" | "perl" => "-e",
-            "php" => "-r",
-            "deno" => "eval",
-            _ => "-c",
-        };
-        args.push(flag);
-    }
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args);
-    cmd.arg(script);
-    cmd
+/// Append exactly one argument (inline source or file path) to the specified argv.
+pub fn build_interpreter_command(shell: Option<&str>, script: &str) -> RuntreeResult<Command> {
+    let tokens = runtree_core::command::tokenize_simple_command(shell.unwrap_or("/bin/sh -c"))
+        .filter(|argv| argv.first().is_some_and(|bin| !bin.is_empty()))
+        .ok_or_else(|| RuntreeError::new(
+            "INVALID_INTERPRETER",
+            "Expected an executable and arguments with balanced quotes.",
+            ExitCode::InvalidArgs,
+        ).with_hint("For inline shell scripts use `shell: sh -c`. For script files use `shell: sh`."))?;
+    let mut cmd = Command::new(&tokens[0]);
+    cmd.args(&tokens[1..]).arg(script);
+    Ok(cmd)
 }
 
 pub(crate) struct BoundedCommandOutput {
@@ -834,14 +788,14 @@ pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
 /// Builds a `tokio::process::Command` for an ad-hoc `runtree exec` invocation:
 /// - Uses direct argv execution when `exec.shell` is `None`, or `build_interpreter_command` when set.
 /// - Sets `cwd`, strips host-shell vars matching `exec.env_exclude`, and applies `exec.env` on top.
-pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Command {
+pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> RuntreeResult<Command> {
     let mut cmd = if let Some(ref interp) = exec.shell {
         let script = if exec.command.len() == 1 {
             exec.command[0].clone()
         } else {
             exec.command.join(" ")
         };
-        build_interpreter_command(Some(interp.as_str()), &script)
+        build_interpreter_command(Some(interp.as_str()), &script)?
     } else {
         let mut c = Command::new(&exec.command[0]);
         if exec.command.len() > 1 {
@@ -858,7 +812,7 @@ pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Comma
         }
     }
     cmd.envs(&exec.env);
-    cmd
+    Ok(cmd)
 }
 
 /// Spawns `cmd` in its own Unix process group with `kill_on_drop(true)` and bounded output capture.
@@ -961,8 +915,12 @@ async fn run_probe_command(
     cwd: &str,
     env: &BTreeMap<String, String>,
     timeout: Duration,
+    in_daemon: bool,
 ) -> Result<(), String> {
-    let mut cmd = build_interpreter_command(shell, cmd_str);
+    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| e.message)?;
+    if in_daemon {
+        cmd.env_clear();
+    }
     cmd.current_dir(cwd).envs(env);
     match run_command_with_timeout(cmd, timeout).await {
         Ok(out) if out.status.success() => Ok(()),
@@ -1001,8 +959,8 @@ pub async fn eval_env_command_direct(
     caller_env: &BTreeMap<String, String>,
     hint: Option<&str>,
 ) -> RuntreeResult<BTreeMap<String, String>> {
-    let mut cmd = build_interpreter_command(shell, command);
-    cmd.current_dir(cwd);
+    let mut cmd = build_interpreter_command(shell, command)?;
+    cmd.env_clear().current_dir(cwd);
     for (k, v) in caller_env {
         cmd.env(k, v);
     }
@@ -1024,18 +982,12 @@ pub async fn eval_env_command_direct(
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_FAILED",
                 if stderr_clean.is_empty() {
-                    format!(
-                        "envCommand `{}` exited with status {code}",
-                        scrub_text(command)
-                    )
+                    format!("envCommand exited with status {code}")
                 } else {
-                    format!(
-                        "envCommand `{}` exited with status {code}: {stderr_clean}",
-                        scrub_text(command)
-                    )
+                    format!("envCommand exited with status {code}: {stderr_clean}")
                 },
                 ExitCode::InvalidArgs,
-            );
+            ).with_detail("processExitCode", serde_json::json!(code));
             if let Some(h) = hint {
                 err = err.with_hint(h.to_string());
             } else {
@@ -1048,11 +1000,7 @@ pub async fn eval_env_command_direct(
         Err(CommandTimeoutError::TimedOut) => {
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_TIMEOUT",
-                format!(
-                    "envCommand `{}` timed out after {}ms",
-                    scrub_text(command),
-                    timeout_ms
-                ),
+                format!("envCommand timed out after {timeout_ms}ms"),
                 ExitCode::GeneralError,
             );
             if let Some(h) = hint {
@@ -1081,7 +1029,7 @@ pub async fn run_prerequisite_command(
     cwd: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut cmd = build_interpreter_command(shell, cmd_str);
+    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| e.message)?;
     cmd.current_dir(cwd);
     match run_command_with_timeout(cmd, timeout).await {
         Ok(out) if out.status.success() => Ok(()),
@@ -1118,7 +1066,9 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
 
     let mut results = Vec::with_capacity(resolved.verify.len());
     for chk in &resolved.verify {
-        results.push(run_single_verify_check(chk, resolved, default_hostname).await);
+        let mut result = run_single_verify_check(chk, resolved, default_hostname).await;
+        result.error = result.error.map(|s| resolved.sensitive.hide(&s));
+        results.push(result);
     }
     results
 }
@@ -1208,7 +1158,7 @@ async fn run_single_verify_check(
 
     if let Some(ref cmd_str) = chk.command {
         if let Err(err_msg) =
-            run_probe_command(cmd_str, chk.shell.as_deref(), &chk.cwd, &chk.env, timeout).await
+            run_probe_command(cmd_str, chk.shell.as_deref(), &chk.cwd, &chk.env, timeout, false).await
         {
             return VerifyCheckResult {
                 id: chk.id.clone(),

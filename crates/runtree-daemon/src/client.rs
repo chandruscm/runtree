@@ -20,6 +20,7 @@ use crate::server::DaemonMetaFile;
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct DaemonClient {
+    protocol_checked: bool,
     reader: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
 }
@@ -46,6 +47,7 @@ impl DaemonClient {
             Ok(stream) => {
                 let (r, w) = stream.into_split();
                 Ok(DaemonConnectProbe::Connected(Self {
+                    protocol_checked: false,
                     reader: BufReader::new(r).lines(),
                     writer: w,
                 }))
@@ -156,9 +158,29 @@ impl DaemonClient {
         )))
     }
 
+    pub async fn ensure_compatible(&mut self) -> RuntreeResult<()> {
+        if !self.protocol_checked {
+            let pong = self.send(RpcMethod::Ping).await?;
+            if !matches!(pong, RpcResultData::Pong(info) if info.protocol_version == runtree_protocol::PROTOCOL_VERSION) {
+                return Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH",
+                    "Running daemon uses an incompatible lifecycle protocol", ExitCode::Conflict)
+                    .with_hint("Run `runtree daemon stop` before switching versions, or use a separate --state-dir."));
+            }
+            self.protocol_checked = true;
+        }
+        Ok(())
+    }
+
     pub async fn call(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
+        if method.requires_current_protocol() {
+            self.ensure_compatible().await?;
+        }
+        self.send(method).await
+    }
+
+    async fn send(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
         let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        let req = RpcRequest { id, method };
+        let req = RpcRequest { id, method, protocol_version: runtree_protocol::PROTOCOL_VERSION };
         let mut line = serde_json::to_string(&req).map_err(|e| {
             RuntreeError::new("RPC_ENCODE_ERROR", e.to_string(), ExitCode::GeneralError)
         })?;
@@ -347,6 +369,21 @@ impl DaemonClient {
         }
     }
 
+    pub async fn follow_logs(
+        &mut self,
+        pane_ids: Vec<String>,
+        lines: usize,
+    ) -> RuntreeResult<Vec<PaneSnapshot>> {
+        match self.call(RpcMethod::FollowLogs { pane_ids, lines }).await? {
+            RpcResultData::LogSnapshots(snapshots) => Ok(snapshots),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected followLogs reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
     pub async fn snapshot_pane(&mut self, pane_id: &str) -> RuntreeResult<PaneSnapshot> {
         match self
             .call(RpcMethod::SnapshotPane {
@@ -482,6 +519,13 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
     })?;
 
     let mut cmd = Command::new(exe);
+    cmd.env_clear();
+    for key in ["HOME", "PATH", "SHELL", "TMPDIR", "LANG", "RUNTREE_HOME",
+        "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "RUNTREE_DAEMON_WATCHDOG_MS", "RUNTREE_DAEMON_RECONCILE_MS"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd.arg("__daemon")
         .env("RUNTREE_DAEMON_SOCKET", sock_path)
         .stdin(Stdio::null())

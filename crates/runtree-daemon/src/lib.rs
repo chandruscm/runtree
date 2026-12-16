@@ -1,10 +1,12 @@
 pub mod client;
+pub mod live;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod probes;
 pub mod proxy;
 pub mod pty_manager;
 pub mod server;
+mod stop;
 pub mod tls;
 
 #[cfg(test)]
@@ -148,7 +150,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_loop.status(), StatusCode::LOOP_DETECTED);
         let loop_text = r_loop.text().await.unwrap();
-        assert!(loop_text.contains("changeOrigin: true"));
+        assert!(loop_text.contains("destination Host header"));
 
         // Unknown host (404 listing active routes)
         let r_404 = client
@@ -188,6 +190,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-test-main-local".into(),
                 repo_root: "/tmp".into(),
                 worktree_slug: "main".into(),
@@ -271,6 +274,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-restart-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -332,6 +336,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-failfast-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -389,7 +394,7 @@ mod tests {
         );
         let logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
         assert!(
-            logs.contains("skipping auto-restart to fail fast"),
+            logs.contains("process exited within 2s of initial launch (code 1); skipping auto-restart to fail fast"),
             "expected fail-fast notice in logs: {logs}"
         );
         assert!(
@@ -427,6 +432,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-path-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -718,7 +724,8 @@ mod tests {
             url: format!("https://{proxy_port}-sbx1.e2b.app/api"),
             target_port: api_port,
             repo_root: "/tmp/r".into(),
-            worktree_slug: "main".into(),
+            // A linked worktree started this second path on the shared host.
+            worktree_slug: "linked".into(),
             env_name: "local".into(),
             service_id: "backend".into(),
             pane_id: None,
@@ -785,6 +792,19 @@ mod tests {
         let en = ws_stream.read(&mut echo_buf).await.unwrap();
         assert_eq!(&echo_buf[..en], b"CLOUD_WS_OK");
 
+        let mut other = proxy.list_routes().into_iter().find(|r| r.path_prefix.is_none()).unwrap();
+        other.repo_root = "/tmp/other".into();
+        other.hostname = "other.localhost".into();
+        proxy.register_route(other);
+        for path in ["/", "/api/health"] {
+            let url = format!("http://127.0.0.1:{proxy_port}{path}");
+            for host in ["localhost", "external.example.test"] {
+                let resp = client.get(&url).header("host", host).send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+            }
+            let exact = client.get(&url).header("host", "cloudapp.localhost").send().await.unwrap();
+            assert_eq!(exact.status(), StatusCode::OK);
+        }
         proxy.shutdown().await;
     }
 
@@ -811,6 +831,7 @@ mod tests {
         .await;
 
         let dep = runtree_protocol::ResolvedDeployment {
+            sensitive: Default::default(),
             project: "verifytest".into(),
             repo_root: "/tmp".into(),
             worktree: runtree_protocol::WorktreeInfo {
@@ -825,9 +846,7 @@ mod tests {
                 origin: runtree_protocol::AgentOrigin::Main,
             },
             env_name: "local".into(),
-            is_default_env: true,
-            env_description: None,
-            env_color: "2E8B57".into(),
+            preset: None,
             confirm: false,
             deployment_id: "rt-verifytest-main-local".into(),
             shared_deployment_id: "rt-verifytest-shared-local".into(),
@@ -911,7 +930,6 @@ mod tests {
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
-            detected_cloud_provider: None,
             routing_cert: None,
             routing_key: None,
         };
@@ -948,7 +966,11 @@ import os
 msg = f"PY_INLINE_OK val={os.environ.get('TEST_VAL')} quotes='single' \"double\""
 print(msg)
 "#;
-        let out = probes::build_interpreter_command(Some("python3"), py_script)
+        for name in ["node", "unfamiliar"] {
+            let cmd = probes::build_interpreter_command(Some(&format!("{name} 'one argument'")), "source").unwrap();
+            assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["one argument", "source"]);
+        }
+        let out = probes::build_interpreter_command(Some("python3 -c"), py_script).unwrap()
             .env("TEST_VAL", "42")
             .output()
             .await
@@ -1078,7 +1100,8 @@ print(msg)
 
         // Use the host's real interactive shell (e.g. /bin/zsh or /bin/bash) which ignores SIGTERM!
         let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        mgr.start_service(StartServiceRequest {
+        let mut request = StartServiceRequest {
+            sensitive: Default::default(),
             deployment_id: "rt-faststop-main-local".into(),
             repo_root: "/tmp".into(),
             worktree_slug: "main".into(),
@@ -1116,21 +1139,24 @@ print(msg)
             health: None,
             cols: 80,
             rows: 24,
-        })
-        .await
-        .unwrap();
-
+        };
+        mgr.start_service(request.clone()).await.unwrap();
+        request.repo_root = "/tmp/other-checkout".into();
+        let other = mgr.start_service(request).await.unwrap();
+        assert_eq!(mgr.pane_count(), 4);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t0 = std::time::Instant::now();
         mgr.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment_id: "rt-faststop-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new("/tmp", "local", "/tmp", ServiceScope::Worktree),
             service_id: "web".into(),
             force: false,
         })
         .await
         .unwrap();
         let elapsed = t0.elapsed();
-        assert_eq!(mgr.pane_count(), 0);
+        assert_eq!(mgr.pane_count(), 2);
+        assert!(mgr.list_panes().iter().any(|p| p.pane_id == other.runner_pane_id && p.running));
+        mgr.stop_all_panes().await;
         assert!(
             elapsed < Duration::from_millis(1_500),
             "expected fast SIGHUP + concurrent pane stop (<1.5s), took {elapsed:?}"
@@ -1193,6 +1219,7 @@ print(msg)
         };
 
         let dep = runtree_protocol::ResolvedDeployment {
+            sensitive: Default::default(),
             project: "v8verify".into(),
             repo_root: "/tmp".into(),
             worktree: runtree_protocol::WorktreeInfo {
@@ -1207,9 +1234,7 @@ print(msg)
                 origin: runtree_protocol::AgentOrigin::Main,
             },
             env_name: "local".into(),
-            is_default_env: true,
-            env_description: None,
-            env_color: "2E8B57".into(),
+            preset: None,
             confirm: false,
             deployment_id: "rt-v8verify-main-local".into(),
             shared_deployment_id: "rt-v8verify-shared-local".into(),
@@ -1253,7 +1278,6 @@ print(msg)
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
-            detected_cloud_provider: None,
             routing_cert: None,
             routing_key: None,
         };
@@ -1298,6 +1322,7 @@ print(msg)
         );
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-tree-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().into(),
                 worktree_slug: "main".into(),
@@ -1370,6 +1395,7 @@ print(msg)
         let tmp = tempfile::TempDir::new().unwrap();
         let pid_file = tmp.path().join("task_gc.pid");
         let task = runtree_protocol::ResolvedTask {
+            sensitive: Default::default(),
             id: "hang".into(),
             dir: ".".into(),
             description: None,
@@ -1515,6 +1541,7 @@ print(msg)
         let cmd = format!("sh -c '{script}'");
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-restart-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().into(),
                 worktree_slug: "main".into(),
@@ -1600,6 +1627,7 @@ print(msg)
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-reconcile-wt-vanished-local".into(),
                 repo_root: main_dir.to_string_lossy().into(),
                 worktree_slug: "wt-vanished".into(),
@@ -1630,7 +1658,6 @@ print(msg)
                     proxy_tld: None,
                     bind_host: None,
                     is_default_fallback: false,
-                    inject_flags: false,
                     port_var: None,
                     host_var: None,
                     app_port: None,
@@ -1656,12 +1683,17 @@ print(msg)
         assert!(started.route.is_some());
 
         // While the directory exists, reconciler must not touch it
-        assert_eq!(server::reconcile_deleted_worktrees(&mgr).await, 0);
+        let locks = server::OpLockManager::new();
+        assert_eq!(server::reconcile_deleted_worktrees(&mgr, &locks).await, 0);
         assert_eq!(mgr.pane_count(), 1);
 
         // Simulate external harness deleting the worktree folder directly
         std::fs::remove_dir_all(&vanished_wt).unwrap();
-        let cleaned = server::reconcile_deleted_worktrees(&mgr).await;
+        let key = started.panes[0].deployment_key().lock_key();
+        locks.acquire(1, &key, "start", 0).await.unwrap();
+        assert_eq!(server::reconcile_deleted_worktrees(&mgr, &locks).await, 0);
+        locks.release(1, &key);
+        let cleaned = server::reconcile_deleted_worktrees(&mgr, &locks).await;
         assert_eq!(cleaned, 1, "reconciler should stop the vanished worktree pane");
         assert_eq!(mgr.pane_count(), 0);
         assert!(
@@ -1835,10 +1867,11 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let res = pty
                 .start_service(StartServiceRequest {
+                    sensitive: Default::default(),
                     deployment_id: format!("rt-direct-{slug}-local"),
                     repo_root: cwd.clone(),
                     worktree_slug: slug.into(),
-                    worktree_path: cwd.clone(),
+                    worktree_path: format!("{cwd}/{slug}"),
                     env_name: "local".into(),
                     service_id: "webapp".into(),
                     scope: ServiceScope::Worktree,
@@ -1865,7 +1898,6 @@ print(msg)
                         proxy_tld: None,
                         bind_host: None,
                         is_default_fallback: false,
-                        inject_flags: false,
                         port_var: Some("PORT".into()),
                         host_var: None,
                         app_port: None,
@@ -1897,7 +1929,7 @@ print(msg)
         }
 
         assert_ne!(live_ports[0], live_ports[1], "worktrees must receive distinct ports");
-        let (listening, _, _, _) = proxy.status().await;
+        let listening = proxy.settings().await.is_some();
         assert!(!listening, "direct-only launch must not start reverse proxy listener");
         assert!(proxy.list_routes().is_empty(), "direct mode must not register proxy routes");
         assert!(proxy.reserved_ports().contains(&live_ports[0]));
@@ -1908,6 +1940,7 @@ print(msg)
         let fixed_port = blocker.local_addr().unwrap().port();
         let clash = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-direct-wt-c-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "wt-c".into(),
@@ -1938,7 +1971,6 @@ print(msg)
                     proxy_tld: None,
                     bind_host: None,
                     is_default_fallback: false,
-                    inject_flags: false,
                     port_var: Some("PORT".into()),
                     host_var: None,
                     app_port: Some(fixed_port),
@@ -1974,7 +2006,7 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let _ = pty
                 .stop_service(&runtree_protocol::StopServiceRequest {
-                    deployment_id: format!("rt-direct-{slug}-local"),
+                    deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &format!("{cwd}/{slug}"), ServiceScope::Worktree),
                     service_id: "webapp".into(),
                     force: true,
                 })
@@ -2022,6 +2054,7 @@ print(msg)
         };
         let started_warn = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-health-main-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "main".into(),
@@ -2112,7 +2145,7 @@ print(msg)
         assert!(recovered, "expected warn-svc to recover back to Healthy");
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment_id: "rt-health-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
             service_id: "warn-svc".into(),
             force: true,
         })
@@ -2145,6 +2178,7 @@ print(msg)
         };
         let started_restart = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-health-main-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "main".into(),
@@ -2226,7 +2260,7 @@ print(msg)
         );
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment_id: "rt-health-main-local".into(),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
             service_id: "restart-svc".into(),
             force: true,
         })
@@ -2427,6 +2461,7 @@ print(msg)
 
         // 1. Passthrough preserves exact non-zero exit code (42)
         let exec_42 = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec!["python3".into(), "-c".into(), "import sys; sys.exit(42)".into()],
@@ -2442,12 +2477,13 @@ print(msg)
 
         // 2. Captured mode runs via `--shell`, separates stdout/stderr, and redacts secrets
         let exec_cap = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec![
                 "echo \"DATABASE_URL=postgres://admin:supersecretpass@127.0.0.1:5432/app\"; echo \"warn: ok\" >&2".into(),
             ],
-            shell: Some("sh".into()),
+            shell: Some("sh -c".into()),
             env: BTreeMap::from([("CUSTOM_GREETING".into(), "hello".into())]),
             env_exclude: vec![],
             confirm: false,
@@ -2465,10 +2501,11 @@ print(msg)
 
         // 3. Captured non-zero exit returns EXEC_FAILED (exit 7) with processExitCode + stderr
         let exec_fail = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec!["echo boom >&2; exit 3".into()],
-            shell: Some("sh".into()),
+            shell: Some("sh -c".into()),
             env: BTreeMap::new(),
             env_exclude: vec![],
             confirm: false,
@@ -2484,6 +2521,7 @@ print(msg)
 
         // 4. Timeout reaps child process group cleanly (both passthrough and captured)
         let exec_slow = ResolvedExec {
+            sensitive: Default::default(),
             service_id: None,
             cwd,
             command: vec!["sleep".into(), "20".into()],

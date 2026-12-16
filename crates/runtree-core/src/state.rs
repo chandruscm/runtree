@@ -45,9 +45,13 @@ fn acquire_state_lock() -> RuntreeResult<StateLockGuard> {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedRefState {
-    /// Map of `<repoRoot>::<envName>::<serviceId>` -> sorted list of owner keys (`<worktreeSlug>@<envName>`).
+    /// Map of `<repoRoot>::<environment>::<serviceId>` to immutable run IDs.
     #[serde(default)]
     pub shared_owners: BTreeMap<String, Vec<String>>,
+    /// The launching pane only records the first worktree. Track each owner's
+    /// path separately so a shared-only checkout can be reconciled too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_owner_paths: BTreeMap<String, BTreeMap<String, String>>,
     /// Map of `<repoRoot>` -> (`<worktreeSlug>` -> stable numeric worktree slot `1, 2, ...`). Main worktree is always `0`.
     #[serde(default)]
     pub worktree_slots: BTreeMap<String, BTreeMap<String, u32>>,
@@ -69,7 +73,9 @@ pub fn load_shared_state() -> RuntreeResult<SharedRefState> {
             ExitCode::GeneralError,
         )
     })?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
+    serde_json::from_str(&content).map_err(|e| RuntreeError::new(
+        "STATE_READ_ERROR", format!("Invalid state file {}: {e}", path.display()), ExitCode::GeneralError,
+    ).with_hint("Repair or restore the state file before changing shared services."))
 }
 
 pub fn save_shared_state(state: &SharedRefState) -> RuntreeResult<()> {
@@ -104,23 +110,27 @@ pub fn save_shared_state(state: &SharedRefState) -> RuntreeResult<()> {
     Ok(())
 }
 
+/// Returns true only for a new reference, so rollback never removes an earlier claim.
 pub fn register_shared_owner(
     repo_root: &str,
     env_name: &str,
     service_id: &str,
     owner: &str,
-) -> RuntreeResult<Vec<String>> {
+    worktree_path: &str,
+) -> RuntreeResult<bool> {
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
+    state.shared_owner_paths.entry(key.clone()).or_default()
+        .insert(owner.into(), worktree_path.into());
     let owners = state.shared_owners.entry(key).or_default();
-    if !owners.iter().any(|o| o == owner) {
+    let added = !owners.iter().any(|o| o == owner);
+    if added {
         owners.push(owner.to_string());
         owners.sort();
     }
-    let snapshot = owners.clone();
     save_shared_state(&state)?;
-    Ok(snapshot)
+    Ok(added)
 }
 
 /// Removes `owner` from the shared service ref-count and returns the remaining owners.
@@ -133,6 +143,10 @@ pub fn release_shared_owner(
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
+    if let Some(paths) = state.shared_owner_paths.get_mut(&key) {
+        paths.remove(owner);
+        if paths.is_empty() { state.shared_owner_paths.remove(&key); }
+    }
     let remaining = if let Some(owners) = state.shared_owners.get_mut(&key) {
         owners.retain(|o| o != owner);
         let rem = owners.clone();
@@ -147,15 +161,28 @@ pub fn release_shared_owner(
     Ok(remaining)
 }
 
-pub fn clear_shared_owners(
-    repo_root: &str,
-    env_name: &str,
-    service_id: &str,
-) -> RuntreeResult<()> {
+/// A new daemon has no surviving managed PTYs. Preserve persistent worktree
+/// slots, but never let references to a previous daemon keep a new PTY alive.
+pub fn reset_daemon_owners() -> RuntreeResult<()> {
+    if !state_file_path()?.exists() {
+        return Ok(());
+    }
+    let _lock = acquire_state_lock()?;
+    let mut state = load_shared_state()?;
+    if !state.shared_owners.is_empty() || !state.shared_owner_paths.is_empty() {
+        state.shared_owners.clear();
+        state.shared_owner_paths.clear();
+        save_shared_state(&state)?;
+    }
+    Ok(())
+}
+
+pub fn clear_shared_owners(repo_root: &str, env_name: &str, service_id: &str) -> RuntreeResult<()> {
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
     state.shared_owners.remove(&key);
+    state.shared_owner_paths.remove(&key);
     save_shared_state(&state)
 }
 
@@ -225,11 +252,11 @@ pub fn list_worktree_slots_for_repo(repo_root: &str) -> BTreeMap<String, u32> {
         .unwrap_or_default()
 }
 
-/// Removes `worktree_slug` from every shared service ref-count belonging to `repo_root`,
+/// Removes owners for this exact checkout from shared services belonging to `repo_root`,
 /// returning `(env_name, service_id, remaining_owners)` for each shared service affected.
 pub fn release_all_shared_owners_for_worktree(
     repo_root: &str,
-    worktree_slug: &str,
+    worktree_path: &str,
 ) -> RuntreeResult<Vec<(String, String, Vec<String>)>> {
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
@@ -241,12 +268,20 @@ pub fn release_all_shared_owners_for_worktree(
         let Some(rest) = key.strip_prefix(&prefix) else {
             continue;
         };
-        let Some((env_name, service_id)) = rest.split_once("::") else {
+        let Some((env_name, service_id)) = rest.split_once("::").filter(|(_, s)| !s.contains("::")) else {
             continue;
         };
-        let owner_tag = format!("{worktree_slug}@{env_name}");
+        let Some(paths) = state.shared_owner_paths.get_mut(key) else {
+            continue;
+        };
         let before = owners.len();
-        owners.retain(|o| o != &owner_tag);
+        owners.retain(|o| {
+            if paths.get(o).is_none_or(|path| path != worktree_path) {
+                return true;
+            }
+            paths.remove(o);
+            false
+        });
         if owners.len() != before {
             let remaining = owners.clone();
             if owners.is_empty() {
@@ -258,6 +293,7 @@ pub fn release_all_shared_owners_for_worktree(
 
     for key in keys_to_remove {
         state.shared_owners.remove(&key);
+        state.shared_owner_paths.remove(&key);
     }
     if !affected.is_empty() {
         save_shared_state(&state)?;

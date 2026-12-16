@@ -29,26 +29,6 @@ static HOOK_TEMPLATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid hook template regex"));
 
 const MAX_HOOK_OUTPUT_BYTES: usize = 32 * 1024;
-const WORKTREEINCLUDE_MAX_DEPTH: usize = 6;
-const WORKTREEINCLUDE_MAX_ENTRIES: usize = 10_000;
-const WORKTREEINCLUDE_SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    ".venv",
-    "venv",
-    "target",
-    "dist",
-    ".next",
-    ".nuxt",
-    "__pycache__",
-    ".turbo",
-    ".cache",
-    "vendor",
-    ".claude",
-    ".cursor",
-    ".codex",
-];
-
 /// Produces a clean, deterministic DNS-safe slug (max 32 chars) from a branch or folder name.
 pub fn slugify(input: &str) -> String {
     let mut out = String::new();
@@ -710,6 +690,9 @@ pub fn resolve_worktree(ctx: &RepoContext, selector: Option<&str>) -> RuntreeRes
     }
     let slug_sel = slugify(raw);
 
+    if let Some(wt) = ctx.worktrees.iter().find(|w| w.path == raw) {
+        return Ok(wt.clone());
+    }
     if let Some(wt) = ctx.worktrees.iter().find(|w| w.slug == raw) {
         return Ok(wt.clone());
     }
@@ -840,207 +823,6 @@ fn copy_recursive(src_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()
     Ok(())
 }
 
-/// Converts a `.gitignore`-style `.worktreeinclude` pattern into a regex matching repo-relative paths.
-fn compile_worktreeinclude_pattern(raw: &str) -> Option<(Regex, Option<String>)> {
-    let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.is_empty() {
-        return None;
-    }
-    let anchored = trimmed.starts_with('/') || trimmed.trim_end_matches('/').contains('/');
-    let dir_only = trimmed.ends_with('/');
-    let core = trimmed
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .trim_end_matches('/');
-    if core.is_empty() {
-        return None;
-    }
-
-    let is_literal = !core.contains('*') && !core.contains('?') && !core.contains('[');
-    let literal = if is_literal && !dir_only {
-        Some(core.to_string())
-    } else {
-        None
-    };
-
-    let mut re = String::from("^");
-    if !anchored {
-        re.push_str("(?:.*/)?");
-    }
-    let bytes = core.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'*' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                if i + 2 < bytes.len() && bytes[i + 2] == b'/' {
-                    re.push_str("(?:.*/)?");
-                    i += 3;
-                } else {
-                    re.push_str(".*");
-                    i += 2;
-                }
-            } else {
-                re.push_str("[^/]*");
-                i += 1;
-            }
-        } else if bytes[i] == b'?' {
-            re.push_str("[^/]");
-            i += 1;
-        } else {
-            let ch = core[i..].chars().next()?;
-            re.push_str(&regex::escape(&ch.to_string()));
-            i += ch.len_utf8();
-        }
-    }
-    if dir_only {
-        re.push_str("/.*$");
-    } else {
-        re.push_str("(?:/.*)?$");
-    }
-
-    Regex::new(&re).ok().map(|compiled| (compiled, literal))
-}
-
-fn collect_repo_files_bounded(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    visited: &mut usize,
-    out: &mut Vec<String>,
-) {
-    if depth > WORKTREEINCLUDE_MAX_DEPTH || *visited >= WORKTREEINCLUDE_MAX_ENTRIES {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *visited >= WORKTREEINCLUDE_MAX_ENTRIES {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            if WORKTREEINCLUDE_SKIP_DIRS.contains(&name_str.as_ref()) {
-                continue;
-            }
-            collect_repo_files_bounded(root, &path, depth + 1, visited, out);
-        } else if ft.is_file() {
-            *visited += 1;
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-}
-
-/// Filters `candidates` to ONLY those paths that git considers ignored (never copies tracked files).
-fn filter_gitignored_paths(main_repo_root: &Path, candidates: &[String]) -> Vec<String> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    let mut child = match Command::new("git")
-        .args(["check-ignore", "--stdin"])
-        .current_dir(main_repo_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in candidates {
-            let _ = writeln!(stdin, "{p}");
-        }
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return Vec::new();
-    };
-    // `git check-ignore` exits 0 when matches found, 1 when none matched, 128 on error
-    if !matches!(output.status.code(), Some(0) | Some(1)) {
-        return Vec::new();
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut matched: BTreeSet<String> = BTreeSet::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            matched.insert(trimmed.to_string());
-        }
-    }
-    matched.into_iter().collect()
-}
-
-/// Read-only `.worktreeinclude` interop: resolves gitignored files in `main_repo_root` matching
-/// `<main_repo_root>/.worktreeinclude` patterns (`.gitignore`-style syntax, `!` negation supported).
-/// Returns `(resolved_relative_paths, raw_file_content)`.
-pub fn resolve_worktreeinclude_entries(main_repo_root: &Path) -> (Vec<String>, Option<String>) {
-    let inc_path = main_repo_root.join(".worktreeinclude");
-    let Ok(content) = fs::read_to_string(&inc_path) else {
-        return (Vec::new(), None);
-    };
-
-    let mut rules: Vec<(bool, Regex)> = Vec::new();
-    let mut literal_candidates: BTreeSet<String> = BTreeSet::new();
-    for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let (negated, pat) = match trimmed.strip_prefix('!') {
-            Some(rest) => (true, rest.trim()),
-            None => (false, trimmed),
-        };
-        if let Some((re, lit)) = compile_worktreeinclude_pattern(pat) {
-            if !negated {
-                if let Some(l) = lit {
-                    literal_candidates.insert(l);
-                }
-            }
-            rules.push((negated, re));
-        }
-    }
-    if rules.is_empty() {
-        return (Vec::new(), Some(content));
-    }
-
-    let mut all_files = Vec::new();
-    let mut visited = 0usize;
-    collect_repo_files_bounded(main_repo_root, main_repo_root, 0, &mut visited, &mut all_files);
-    for lit in literal_candidates {
-        if let Ok(full) = resolve_confined_path(main_repo_root, &lit) {
-            if full.is_file() && !all_files.contains(&lit) {
-                all_files.push(lit);
-            }
-        }
-    }
-
-    let mut matched: Vec<String> = Vec::new();
-    for rel in all_files {
-        let mut included = false;
-        for (negated, re) in &rules {
-            if re.is_match(&rel) {
-                included = !negated;
-            }
-        }
-        if included && resolve_confined_path(main_repo_root, &rel).is_ok() {
-            matched.push(rel);
-        }
-    }
-    matched.sort();
-    matched.dedup();
-
-    let gitignored_only = filter_gitignored_paths(main_repo_root, &matched);
-    (gitignored_only, Some(content))
-}
-
 fn append_bounded(buf: &Arc<Mutex<Vec<u8>>>, chunk: &[u8]) {
     if let Ok(mut g) = buf.lock() {
         if chunk.len() >= MAX_HOOK_OUTPUT_BYTES {
@@ -1103,7 +885,7 @@ fn run_shell_hook_with_timeout(
     let mut child = cmd.spawn().map_err(|e| {
         RuntreeError::new(
             format!("{hook_kind}_ERROR"),
-            format!("Failed executing {hook_kind} hook \"{cmd_str}\": {e}"),
+            format!("Failed executing {hook_kind} hook \"{}\": {e}", scrub_text(cmd_str)),
             ExitCode::GeneralError,
         )
     })?;
@@ -1166,10 +948,10 @@ fn run_shell_hook_with_timeout(
         Some(code) => Ok((code, clean_out)),
         None => Err(RuntreeError::new(
             "WORKTREE_HOOK_TIMEOUT",
-            format!("{hook_kind} hook \"{cmd_str}\" timed out after {timeout_ms}ms"),
+            format!("{hook_kind} hook \"{}\" timed out after {timeout_ms}ms", scrub_text(cmd_str)),
             ExitCode::ReadyTimeout,
         )
-        .with_detail("command", serde_json::json!(cmd_str))
+        .with_detail("command", serde_json::json!(scrub_text(cmd_str)))
         .with_detail("timeoutMs", serde_json::json!(timeout_ms))
         .with_detail("output", serde_json::json!(clean_out))
         .with_hint("Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.")),
@@ -1217,15 +999,25 @@ pub struct HydrateOptions {
 #[serde(rename_all = "camelCase")]
 pub struct PostCreateHookRun {
     pub command: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effective_command: Option<String>,
     /// `"initial"` | `"inputs-changed"` | `"config-changed"` | `"forced"`
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_inputs: Vec<String>,
     pub duration_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostCreateDecision {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+    pub command: String,
+    pub action: &'static str,
+    pub reason: &'static str,
+    pub explanation: &'static str,
+    pub inputs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1235,7 +1027,7 @@ pub struct WorktreeHydrateResult {
     pub status: String,
     pub worktree_slug: String,
     pub worktree_path: String,
-    /// `"config"` | `"worktreeinclude"` | `"none"`
+    /// `"config"` | `"none"`
     pub copy_source: String,
     pub hydrated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1258,6 +1050,8 @@ pub struct WorktreeHydrateResult {
     pub post_create_skipped_by_clone: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create_details: Vec<PostCreateHookRun>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub post_create_plan: Vec<PostCreateDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1273,535 +1067,61 @@ pub struct WorktreeHydrateResult {
     pub duration_ms: u64,
 }
 
-fn is_shell_env_assignment(tok: &str) -> bool {
-    let Some((k, _)) = tok.split_once('=') else {
-        return false;
-    };
-    !k.is_empty()
-        && k.chars()
-            .enumerate()
-            .all(|(i, c)| c == '_' || (i > 0 && c.is_ascii_alphanumeric()) || c.is_ascii_alphabetic())
-}
-
-/// Splits a shell command line into `(segment, following_separator)` pairs on top-level `&&`, `||`, `;`, or `\n`
-/// while respecting single and double quotes.
-fn split_shell_segments_preserving_seps(cmd: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = cmd.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if !in_single => {
-                cur.push(ch);
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                cur.push(ch);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                cur.push(ch);
-            }
-            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
-                let _ = chars.next();
-                out.push((std::mem::take(&mut cur), "&&".to_string()));
-            }
-            '|' if !in_single && !in_double && chars.peek() == Some(&'|') => {
-                let _ = chars.next();
-                out.push((std::mem::take(&mut cur), "||".to_string()));
-            }
-            ';' | '\n' if !in_single && !in_double => {
-                out.push((std::mem::take(&mut cur), ch.to_string()));
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() || out.is_empty() {
-        out.push((cur, String::new()));
-    }
-    out
-}
-
-fn rewrite_pnpm_install_segment(seg: &str) -> String {
-    let tokens: Vec<&str> = seg.split_whitespace().collect();
-    if tokens.is_empty() {
-        return seg.to_string();
-    }
-    if tokens.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        lower.starts_with("--config.confirmmodulespurge")
-            || lower.starts_with("--config.confirm-modules-purge")
-    }) {
-        return seg.to_string();
-    }
-
-    let mut idx = 0;
-    while idx < tokens.len() && is_shell_env_assignment(tokens[idx]) {
-        idx += 1;
-    }
-    if idx < tokens.len() && (tokens[idx] == "corepack" || tokens[idx].ends_with("/corepack")) {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
-        return seg.to_string();
-    }
-    let pnpm_tok = tokens[idx];
-    if !(pnpm_tok == "pnpm" || pnpm_tok.ends_with("/pnpm")) {
-        return seg.to_string();
-    }
-
-    const PNPM_VALUE_FLAGS: &[&str] = &[
-        "--dir",
-        "-C",
-        "--filter",
-        "-F",
-        "--store-dir",
-        "--virtual-store-dir",
-        "--modules-dir",
-        "--reporter",
-        "--loglevel",
-        "--network-concurrency",
-        "--child-concurrency",
-        "--workspace-concurrency",
-    ];
-    let mut scan = idx + 1;
-    let mut subcmd: Option<&str> = None;
-    while scan < tokens.len() {
-        let t = tokens[scan];
-        if t == "--" {
-            break;
-        }
-        if PNPM_VALUE_FLAGS.contains(&t) {
-            scan += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            scan += 1;
-            continue;
-        }
-        subcmd = Some(t);
-        break;
-    }
-
-    if !matches!(subcmd, Some("install" | "i")) {
-        return seg.to_string();
-    }
-
-    let mut search_from = 0usize;
-    for &prior in &tokens[..idx] {
-        if let Some(rel_pos) = seg[search_from..].find(prior) {
-            search_from += rel_pos + prior.len();
-        }
-    }
-    if let Some(rel_pos) = seg[search_from..].find(pnpm_tok) {
-        let insert_at = search_from + rel_pos + pnpm_tok.len();
-        let mut rewritten = String::with_capacity(seg.len() + 36);
-        rewritten.push_str(&seg[..insert_at]);
-        rewritten.push_str(" --config.confirmModulesPurge=false");
-        rewritten.push_str(&seg[insert_at..]);
-        rewritten
-    } else {
-        seg.to_string()
-    }
-}
-
-/// Rewrites recognized non-interactive hazards in a `postCreate` command when `inject_flags` is enabled
-/// (e.g. injecting `--config.confirmModulesPurge=false` on `pnpm install` / `pnpm i` so `.npmrc` hoist
-/// updates never silently abort with exit code `0` on non-TTY `/dev/null` stdin).
-pub fn prepare_post_create_command(cmd: &str, inject_flags: bool) -> String {
-    if !inject_flags {
-        return cmd.to_string();
-    }
-    let segments = split_shell_segments_preserving_seps(cmd);
-    let mut out = String::with_capacity(cmd.len() + 40);
-    for (seg, sep) in segments {
-        out.push_str(&rewrite_pnpm_install_segment(&seg));
-        out.push_str(&sep);
-    }
-    out
-}
-
-fn sanitize_inferred_rel_dir(base_cd: Option<&str>, sub_dir: Option<&str>) -> Option<String> {
-    let mut combined = PathBuf::new();
-    if let Some(cd) = base_cd {
-        let trimmed = cd.trim().trim_matches('"').trim_matches('\'');
-        if !trimmed.is_empty() && trimmed != "." {
-            combined.push(trimmed);
-        }
-    }
-    if let Some(sd) = sub_dir {
-        let trimmed = sd.trim().trim_matches('"').trim_matches('\'');
-        if !trimmed.is_empty() && trimmed != "." {
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                return None;
-            }
-            combined.push(p);
-        }
-    }
-    let raw_str = combined.to_string_lossy();
-    if raw_str.contains("{{") || raw_str.contains('$') {
-        return None;
-    }
-    let mut norm = PathBuf::new();
-    for comp in combined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !norm.pop() {
-                    return None;
-                }
-            }
-            Component::Normal(s) => norm.push(s),
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    let s = norm.to_string_lossy().replace('\\', "/");
-    Some(if s.is_empty() { ".".to_string() } else { s })
-}
-
-fn push_inferred_files(out: &mut BTreeSet<String>, rel_dir: &str, files: &[&str]) {
-    for f in files {
-        out.insert((*f).to_string());
-        if rel_dir != "." && !rel_dir.is_empty() {
-            out.insert(format!("{rel_dir}/{f}"));
-        }
-    }
-}
-
-/// Automatically infers repo-relative lockfiles and package-manager config files watched by a
-/// `postCreate` command across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`,
-/// `bundle`, `go`, and `composer` (including monorepo `cd <dir> && ...`, `--dir`, `-C`, `--directory`,
-/// `--cwd`, `--prefix`, and `--manifest-path` targets).
-pub fn infer_post_create_inputs(cmd: &str) -> Vec<String> {
-    let mut inferred = BTreeSet::new();
-    let mut current_cd: Option<String> = None;
-
-    for (seg, _) in split_shell_segments_preserving_seps(cmd) {
-        let tokens: Vec<&str> = seg.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
-        if tokens[0] == "cd" && tokens.len() >= 2 {
-            current_cd = sanitize_inferred_rel_dir(current_cd.as_deref(), Some(tokens[1]));
-            continue;
-        }
-
-        let mut idx = 0;
-        while idx < tokens.len() && is_shell_env_assignment(tokens[idx]) {
-            idx += 1;
-        }
-        if idx < tokens.len() && (tokens[idx] == "corepack" || tokens[idx].ends_with("/corepack")) {
-            idx += 1;
-        }
-        if idx >= tokens.len() {
-            continue;
-        }
-
-        let bin = Path::new(tokens[idx])
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tokens[idx]);
-        let rest = &tokens[idx + 1..];
-
-        let mut flag_dir: Option<String> = None;
-        let mut subcmd: Option<&str> = None;
-        let mut i = 0;
-        while i < rest.len() {
-            let t = rest[i];
-            if t == "--" {
-                break;
-            }
-            if matches!(
-                t,
-                "--dir" | "-C" | "--directory" | "--project" | "--cwd" | "--prefix" | "--working-dir" | "-d"
-            ) {
-                if let Some(&val) = rest.get(i + 1) {
-                    flag_dir = Some(val.to_string());
-                }
-                i += 2;
-                continue;
-            }
-            if let Some(val) = t
-                .strip_prefix("--dir=")
-                .or_else(|| t.strip_prefix("--directory="))
-                .or_else(|| t.strip_prefix("--project="))
-                .or_else(|| t.strip_prefix("--cwd="))
-                .or_else(|| t.strip_prefix("--prefix="))
-                .or_else(|| t.strip_prefix("--working-dir="))
-            {
-                flag_dir = Some(val.to_string());
-                i += 1;
-                continue;
-            }
-            if t == "--manifest-path" {
-                if let Some(&val) = rest.get(i + 1) {
-                    let parent = Path::new(val)
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| ".".to_string());
-                    flag_dir = Some(parent);
-                }
-                i += 2;
-                continue;
-            }
-            if let Some(val) = t.strip_prefix("--manifest-path=") {
-                let parent = Path::new(val)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ".".to_string());
-                flag_dir = Some(parent);
-                i += 1;
-                continue;
-            }
-            if matches!(t, "--filter" | "-F" | "-w" | "--workspace" | "-r" | "-f") {
-                i += 2;
-                continue;
-            }
-            if t.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if subcmd.is_none() {
-                subcmd = Some(t);
-            }
-            i += 1;
-        }
-
-        let Some(rel_dir) = sanitize_inferred_rel_dir(current_cd.as_deref(), flag_dir.as_deref())
-        else {
-            continue;
-        };
-
-        match bin {
-            "pnpm" if matches!(subcmd, Some("install" | "i")) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["pnpm-lock.yaml", ".npmrc", "pnpm-workspace.yaml"],
-                );
-            }
-            "npm" if matches!(subcmd, Some("ci" | "install" | "i")) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["package-lock.json", "npm-shrinkwrap.json", ".npmrc"],
-                );
-            }
-            "yarn" if matches!(subcmd, Some("install") | None) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["yarn.lock", ".yarnrc.yml", ".npmrc"],
-                );
-            }
-            "bun" if matches!(subcmd, Some("install" | "i" | "ci")) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["bun.lock", "bun.lockb", "bunfig.toml"],
-                );
-            }
-            "uv" if matches!(subcmd, Some("sync" | "pip")) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["uv.lock", "pyproject.toml", "requirements.txt"],
-                );
-            }
-            "poetry" if matches!(subcmd, Some("install" | "sync")) => {
-                push_inferred_files(&mut inferred, &rel_dir, &["poetry.lock", "pyproject.toml"]);
-            }
-            "pip" | "pip3" if matches!(subcmd, Some("install")) => {
-                push_inferred_files(
-                    &mut inferred,
-                    &rel_dir,
-                    &["requirements.txt", "pyproject.toml"],
-                );
-            }
-            "cargo" if matches!(subcmd, Some("build" | "fetch" | "check" | "install")) => {
-                push_inferred_files(&mut inferred, &rel_dir, &["Cargo.lock"]);
-            }
-            "bundle" | "bundler" if matches!(subcmd, Some("install") | None) => {
-                push_inferred_files(&mut inferred, &rel_dir, &["Gemfile.lock"]);
-            }
-            "go" if matches!(subcmd, Some("mod")) => {
-                push_inferred_files(&mut inferred, &rel_dir, &["go.sum", "go.mod"]);
-            }
-            "composer" if matches!(subcmd, Some("install")) => {
-                push_inferred_files(&mut inferred, &rel_dir, &["composer.lock"]);
-            }
-            _ => {}
-        }
-    }
-
-    inferred.into_iter().collect()
-}
-
-fn apply_noninteractive_hook_env(hook_env: &mut BTreeMap<String, String>) {
-    for (key, val) in [
-        ("COREPACK_ENABLE_AUTO_PIN", "0"),
-        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
-        ("npm_config_yes", "true"),
-        ("PIP_NO_INPUT", "1"),
-    ] {
-        if std::env::var_os(key).is_none() && !hook_env.contains_key(key) {
-            hook_env.insert(key.to_string(), val.to_string());
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NonInteractivePromptCheck {
-    Clean,
-    Warning(String),
-    Aborted(String),
-}
-
-static INTERACTIVE_PROMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\(y/n\)|\[y/n\]|\byes/no\b|proceed\?\s*[\(\[]?y/n)").expect("valid prompt regex")
-});
-
-static INTERACTIVE_ABORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)(?:^|\s)(?:aborted|aborting|cancelled|canceled|operation aborted)\b")
-        .expect("valid abort regex")
-});
-
-/// Detects non-TTY interactive prompt aborts in captured `postCreate` output even when the tool
-/// exited with status `0` (such as `pnpm` aborting `node_modules` purge on `/dev/null` stdin).
-pub fn inspect_post_create_output_for_prompts(output: &str) -> NonInteractivePromptCheck {
-    if output.contains("ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY") {
-        return NonInteractivePromptCheck::Aborted(
-            "Non-interactive pnpm aborted modules purge (ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY)"
-                .to_string(),
-        );
-    }
-    if INTERACTIVE_PROMPT_RE.is_match(output) {
-        if INTERACTIVE_ABORT_RE.is_match(output) {
-            return NonInteractivePromptCheck::Aborted(
-                "Command prompted for interactive (Y/n) confirmation on non-TTY stdin and aborted without completing"
-                    .to_string(),
-            );
-        }
-        return NonInteractivePromptCheck::Warning(
-            "Command emitted an interactive (Y/n) prompt while running with non-TTY stdin (/dev/null)"
-                .to_string(),
-        );
-    }
-    NonInteractivePromptCheck::Clean
-}
-
-/// Scans configured `envFiles` (root, default environment, and enabled services) plus `worktree.copy`
-/// env entries for missing `.env*` files that have a sibling `.example` / `.sample` / `.template` file.
+/// Checkout setup is independent of the run selection. Only declared env files
+/// are candidates for the opt-in `--from-example` step.
 /// Returns a map of `missing_relative_path -> template_relative_path`.
 pub fn find_missing_env_template_pairs(
     config: &RuntreeConfig,
     wt_dir: &Path,
 ) -> BTreeMap<String, String> {
-    let mut candidates: BTreeSet<String> = BTreeSet::new();
-    for entry in &config.env_files {
-        let p = entry.path().trim();
-        if !p.is_empty() {
-            candidates.insert(p.to_string());
-        }
-    }
-    let default_env_name = config
-        .environments
-        .iter()
-        .find(|(_, e)| e.default == Some(true))
-        .map(|(k, _)| k.as_str())
-        .or_else(|| config.environments.contains_key("local").then_some("local"))
-        .or_else(|| config.environments.keys().next().map(String::as_str));
-
-    if let Some(env_k) = default_env_name {
-        if let Some(env_cfg) = config.environments.get(env_k) {
-            for entry in &env_cfg.env_files {
-                let p = entry.path().trim();
-                if !p.is_empty() {
-                    candidates.insert(p.to_string());
-                }
-            }
-            for svc_id in &env_cfg.services {
-                if let Some(svc) = config.services.get(svc_id) {
-                    let prefix = if svc.dir == "." {
-                        String::new()
-                    } else {
-                        format!("{}/", svc.dir.trim_end_matches('/'))
-                    };
-                    for entry in &svc.env_files {
-                        let p = entry.path().trim();
-                        if !p.is_empty() {
-                            candidates.insert(format!("{prefix}{p}"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for rel in &config.worktree.copy {
-        let trimmed = rel.trim();
-        let file_name = Path::new(trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if file_name.starts_with(".env") {
-            candidates.insert(trimmed.to_string());
-        }
-    }
-
     let mut pairs = BTreeMap::new();
-    for rel in candidates {
-        let Ok(target_path) = resolve_confined_path(wt_dir, &rel) else {
+    for svc in config.environments() {
+        let Ok(base) = resolve_confined_path(wt_dir, &svc.dir) else {
             continue;
         };
-        if target_path.exists() {
-            continue;
-        }
-        for suffix in [".example", ".sample", ".template"] {
-            let tpl_rel = format!("{rel}{suffix}");
-            if let Ok(tpl_path) = resolve_confined_path(wt_dir, &tpl_rel) {
-                if tpl_path.is_file() {
-                    pairs.insert(rel.clone(), tpl_rel);
-                    break;
-                }
+        for entry in &svc.env_files {
+            let rel = entry.path().trim();
+            let Ok(root_path) = resolve_confined_path(wt_dir, rel) else {
+                continue;
+            };
+            // Match normal resolution: a file in either location takes priority
+            // over creating a new file from a template in the other location.
+            if base.join(rel).exists() || root_path.exists() {
+                continue;
+            }
+            if let Some(tpl) = crate::resolver::find_env_file_template(&base, wt_dir, rel) {
+                let prefix = if svc.dir != "." && base.join(&tpl).is_file() {
+                    format!("{}/", svc.dir.trim_end_matches('/'))
+                } else {
+                    String::new()
+                };
+                pairs.insert(format!("{prefix}{rel}"), format!("{prefix}{tpl}"));
             }
         }
     }
     pairs
 }
 
-fn is_venv_clone_path(rel: &str) -> bool {
-    let trimmed = rel.trim().trim_end_matches('/');
-    let last = Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(last.as_str(), ".venv" | "venv" | ".virtualenv")
+// A clone can also succeed for files and symlinks. Only a directory reached
+// without traversing links can satisfy a declared output. Its contents may
+// include symlinks (e.g. package manager bins).
+fn isolated_directory(root: &Path, rel: &str) -> bool {
+    let mut path = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => path.push(name),
+            _ => return false,
+        }
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+    }
+    path != root
 }
 
-fn rel_parent_dir(rel: &str) -> &str {
-    let clean = rel.trim().trim_start_matches("./").trim_end_matches('/');
-    match clean.rsplit_once('/') {
-        Some((parent, _)) => parent,
-        None => "",
-    }
-}
-
-fn clone_matches_hook_inputs(cloned_paths: &BTreeSet<String>, tracked_inputs: &[String]) -> bool {
-    if cloned_paths.is_empty() || tracked_inputs.is_empty() {
-        return false;
-    }
-    let cloned_dirs: BTreeSet<&str> = cloned_paths.iter().map(|p| rel_parent_dir(p)).collect();
-    tracked_inputs
-        .iter()
-        .any(|inp| cloned_dirs.contains(rel_parent_dir(inp)))
+fn clone_covers_outputs(cloned_paths: &BTreeSet<String>, outputs: &[String]) -> bool {
+    !outputs.is_empty() && outputs.iter().all(|out| {
+        cloned_paths.iter().any(|p| Path::new(p.trim().trim_start_matches("./")) == Path::new(out))
+    })
 }
 
 fn check_copy_symlink_fresh(
@@ -1856,15 +1176,51 @@ fn check_copy_symlink_fresh(
 }
 
 struct PreparedPostCreateHook {
+    outputs: Vec<String>,
+    skip_on_clone: bool,
     key: String,
     rendered_cmd: String,
-    effective_cmd: String,
     hook_env: BTreeMap<String, String>,
     composite_hash: String,
     per_file_hashes: BTreeMap<String, String>,
     should_run: bool,
     reason: String,
     changed_inputs: Vec<String>,
+}
+
+fn hook_hash(command: &str, inputs: &str, outputs: &[String], skip_on_clone: bool) -> String {
+    let mut definition = format!("{command}\n--inputs--\n{inputs}");
+    if !outputs.is_empty() {
+        definition.push_str(&format!("\n--outputs--\n{outputs:?}:{skip_on_clone}"));
+    }
+    format!("fnv1a64:{}", fnv1a64_hex(&definition))
+}
+
+impl PreparedPostCreateHook {
+    fn preview(&self, existing_dirs: &BTreeSet<String>) -> PostCreateDecision {
+        let inputs = self.per_file_hashes.keys().cloned().collect::<Vec<_>>();
+        let (reason, explanation) = match self.reason.as_str() {
+            "forced" => ("forced", "Explicitly requested a fresh run."),
+            "up-to-date" => ("inputs-unchanged", "The command and watched inputs match the last successful setup."),
+            "inputs-changed" => ("inputs-changed", "Watched inputs changed since the last successful setup."),
+            "config-changed" => ("config-changed", "The hook definition or effective command changed."),
+            "seeded-by-clone" => ("seeded-by-clone", "Matching inputs allow a skip if the planned CoW clone succeeds."),
+            _ if clone_covers_outputs(existing_dirs, &self.outputs) => (
+                "untracked-existing-directory",
+                "A configured clone directory already exists, but no successful setup stamp verifies this hook.",
+            ),
+            _ => ("initial", "No successful setup stamp for this hook."),
+        };
+        PostCreateDecision {
+            outputs: self.outputs.clone(),
+            command: runtree_protocol::scrub_text(&self.rendered_cmd),
+            action: if self.should_run { "run" } else { "skip" },
+            reason,
+            explanation,
+            inputs,
+            changed_inputs: self.changed_inputs.clone(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1883,11 +1239,8 @@ fn build_post_create_plan(
     let mut plan = Vec::with_capacity(config.worktree.post_create.len());
     for (idx, hook) in config.worktree.post_create.iter().enumerate() {
         let raw_cmd = hook.command();
-        let (rendered_cmd, mut hook_env) =
+        let (rendered_cmd, hook_env) =
             render_worktree_hook_with_main(raw_cmd, &config.project, wt, slot, Some(repo_root));
-        apply_noninteractive_hook_env(&mut hook_env);
-        let effective_cmd = prepare_post_create_command(&rendered_cmd, hook.inject_flags());
-
         let tracked_inputs: Vec<String> = match hook.inputs() {
             Some(explicit) => {
                 let mut clean = Vec::with_capacity(explicit.len());
@@ -1897,14 +1250,18 @@ fn build_post_create_plan(
                 }
                 clean
             }
-            None => infer_post_create_inputs(&rendered_cmd),
+            None => Vec::new(),
         };
         let (inputs_agg, per_file_hashes) = hash_worktree_input_files(wt_dir, &tracked_inputs);
-        let key = format!("{idx}:{raw_cmd}");
-        let composite_hash = format!(
-            "fnv1a64:{}",
-            fnv1a64_hex(&format!("{effective_cmd}\n--inputs--\n{inputs_agg}"))
-        );
+        let outputs: Vec<_> = hook.outputs().iter()
+            .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/').to_owned())
+            .collect();
+        for out in &outputs {
+            resolve_confined_path(wt_dir, out)?;
+        }
+        // The composite hash tracks the exact command. Never persist its credentials in map keys.
+        let key = format!("{idx}:{}", scrub_text(raw_cmd));
+        let composite_hash = hook_hash(&rendered_cmd, &inputs_agg, &outputs, hook.skip_on_clone());
 
         let (mut should_run, mut reason, changed_inputs) = if force {
             (true, "forced".to_string(), Vec::new())
@@ -1952,7 +1309,7 @@ fn build_post_create_plan(
             && !wt.is_main
             && reason == "initial"
             && hook.skip_on_clone()
-            && clone_matches_hook_inputs(seeded_clones, &tracked_inputs)
+            && clone_covers_outputs(seeded_clones, &outputs)
         {
             let has_present_input = per_file_hashes
                 .values()
@@ -1983,9 +1340,10 @@ fn build_post_create_plan(
         }
 
         plan.push(PreparedPostCreateHook {
+            outputs,
+            skip_on_clone: hook.skip_on_clone(),
             key,
             rendered_cmd,
-            effective_cmd,
             hook_env,
             composite_hash,
             per_file_hashes,
@@ -2022,7 +1380,7 @@ pub fn register_worktree_metadata(
         slot,
         config_path: config_path.map(|p| p.to_string_lossy().to_string()),
         origin: Some(wt.origin),
-        worktree_config_hash: compute_worktree_config_hash(&config.worktree, None),
+        worktree_config_hash: compute_worktree_config_hash(&config.worktree),
         state: "registered".into(),
         completed_at: Some(WorktreeStateRecord::now_rfc3339()),
         duration_ms: 0,
@@ -2040,7 +1398,7 @@ pub fn register_worktree_metadata(
     let _ = save_worktree_state(&rec);
 }
 
-/// Idempotently hydrates a worktree by applying `worktree.copy` (or read-only `.worktreeinclude`
+/// Idempotently hydrates a worktree by applying explicit `worktree.copy`,
 /// fallback), `worktree.symlink` (linked worktrees only), and selective input-hashed `worktree.postCreate`
 /// hooks (on both `main` and linked worktrees), serialized under an OS `flock` and stamped out-of-tree
 /// under `~/.runtree/worktrees/<hash>.json`.
@@ -2055,17 +1413,8 @@ pub fn hydrate_worktree(
     let main_repo_root = Path::new(&ctx.repo_root);
     let wt_dir = Path::new(&wt.path);
 
-    let (copy_entries, copy_source, raw_worktreeinclude): (Vec<String>, &str, Option<String>) =
-        if !config.worktree.copy.is_empty() {
-            (config.worktree.copy.clone(), "config", None)
-        } else {
-            let (inc_entries, raw_inc) = resolve_worktreeinclude_entries(main_repo_root);
-            if !inc_entries.is_empty() {
-                (inc_entries, "worktreeinclude", raw_inc)
-            } else {
-                (Vec::new(), "none", raw_inc)
-            }
-        };
+    let copy_entries = config.worktree.copy.clone();
+    let copy_source = if copy_entries.is_empty() { "none" } else { "config" };
 
     // Never copy/clone/symlink `main` onto itself; on `main` we run optional `--from-example` + selective `postCreate`.
     let effective_copy_entries: Vec<String> = if wt.is_main {
@@ -2119,6 +1468,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2129,8 +1479,7 @@ pub fn hydrate_worktree(
         });
     }
 
-    let config_hash =
-        compute_worktree_config_hash(&config.worktree, raw_worktreeinclude.as_deref());
+    let config_hash = compute_worktree_config_hash(&config.worktree);
     let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
 
     let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
@@ -2167,8 +1516,8 @@ pub fn hydrate_worktree(
                 resolve_confined_path(main_repo_root, rel),
                 resolve_confined_path(wt_dir, rel),
             ) {
-                if src.exists()
-                    && (!dst.exists() || opts.force)
+                if isolated_directory(main_repo_root, rel)
+                    && (dst.symlink_metadata().is_err() || opts.force)
                     && is_same_filesystem(&src, wt_dir)
                 {
                     simulated_clones.insert(rel.clone());
@@ -2187,7 +1536,7 @@ pub fn hydrate_worktree(
         pre_lock_rec.as_ref(),
         main_state_rec.as_ref(),
         &simulated_clones,
-        opts.force,
+        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
     )?;
     let pre_post_fresh = pre_plan.iter().all(|h| !h.should_run);
     let pre_all_fresh = pre_copy_fresh && pre_post_fresh && missing_example_pairs.is_empty();
@@ -2201,16 +1550,6 @@ pub fn hydrate_worktree(
         let mut missing_sources = Vec::new();
         let mut would_run_post_create = Vec::new();
         let mut post_create_skipped_by_clone = Vec::new();
-        let mut dry_warnings = Vec::new();
-
-        for rel in &effective_clone_entries {
-            if is_venv_clone_path(rel) {
-                dry_warnings.push(format!(
-                    "worktree.clone entry \"{rel}\" looks like a Python virtualenv — cloned .venv shebangs still point to the main worktree path; prefer `uv sync --frozen` in `worktree.postCreate` instead."
-                ));
-            }
-        }
-
         if !(pre_all_fresh && !opts.force && opts.only.is_none()) {
             if run_copy && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Copy) || !missing_example_pairs.is_empty()) {
                 for (target_rel, tpl_rel) in &missing_example_pairs {
@@ -2254,17 +1593,23 @@ pub fn hydrate_worktree(
                     }
                 }
             }
-            if run_post {
-                for h in &pre_plan {
-                    if h.should_run || opts.only == Some(HydrateStepFilter::PostCreate) {
-                        would_run_post_create.push(h.effective_cmd.clone());
-                    } else if h.reason == "seeded-by-clone" {
-                        post_create_skipped_by_clone.push(h.rendered_cmd.clone());
-                    }
-                }
-            }
         }
 
+        let mut post_create_plan = Vec::new();
+        if run_post {
+            let existing_dirs = effective_clone_entries.iter()
+                .filter(|rel| isolated_directory(wt_dir, rel))
+                .cloned()
+                .collect();
+            for h in &pre_plan {
+                if h.should_run {
+                    would_run_post_create.push(runtree_protocol::scrub_text(&h.rendered_cmd));
+                } else if h.reason == "seeded-by-clone" {
+                    post_create_skipped_by_clone.push(runtree_protocol::scrub_text(&h.rendered_cmd));
+                }
+                post_create_plan.push(h.preview(&existing_dirs));
+            }
+        }
         return Ok(WorktreeHydrateResult {
             status: "dry-run".into(),
             worktree_slug: wt.slug.clone(),
@@ -2281,7 +1626,8 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone,
             post_create_details: vec![],
-            warnings: dry_warnings,
+            post_create_plan,
+            warnings: Vec::new(),
             would_copy,
             would_clone,
             would_init_from_example,
@@ -2309,6 +1655,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2374,6 +1721,7 @@ pub fn hydrate_worktree(
             post_create_ran: vec![],
             post_create_skipped_by_clone: vec![],
             post_create_details: vec![],
+            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
@@ -2466,11 +1814,6 @@ pub fn hydrate_worktree(
 
     if run_clone && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
         for rel in &effective_clone_entries {
-            if is_venv_clone_path(rel) {
-                warnings.push(format!(
-                    "worktree.clone entry \"{rel}\" looks like a Python virtualenv — cloned .venv shebangs still point to the main worktree path; prefer `uv sync --frozen` in `worktree.postCreate` instead."
-                ));
-            }
             let src = resolve_confined_path(main_repo_root, rel)?;
             let dst = resolve_confined_path(wt_dir, rel)?;
             match fs::symlink_metadata(&src) {
@@ -2492,7 +1835,9 @@ pub fn hydrate_worktree(
                     match cow_clone_tree_strict(&src, &dst) {
                         Ok(CowOutcome::Cloned) => {
                             cloned.push(rel.clone());
-                            seeded_clones.insert(rel.clone());
+                            if isolated_directory(main_repo_root, rel) && isolated_directory(wt_dir, rel) {
+                                seeded_clones.insert(rel.clone());
+                            }
                         }
                         Ok(CowOutcome::Unsupported) => {
                             clone_skipped_unsupported.push(rel.clone());
@@ -2627,11 +1972,12 @@ pub fn hydrate_worktree(
         next_input_hashes.retain(|k, _| active_keys.contains(k.as_str()));
 
         for h in &post_plan {
+            let display = scrub_text(&h.rendered_cmd);
             if !h.should_run {
                 next_post_hashes.insert(h.key.clone(), h.composite_hash.clone());
                 next_input_hashes.insert(h.key.clone(), h.per_file_hashes.clone());
                 if h.reason == "seeded-by-clone" {
-                    post_create_skipped_by_clone.push(h.rendered_cmd.clone());
+                    post_create_skipped_by_clone.push(display);
                 }
                 continue;
             }
@@ -2641,16 +1987,16 @@ pub fn hydrate_worktree(
                         "  running postCreate ({}: {}): `{}`...",
                         h.reason,
                         h.changed_inputs.join(", "),
-                        h.effective_cmd
+                        display
                     );
                 } else {
-                    eprintln!("  running postCreate: `{}`...", h.effective_cmd);
+                    eprintln!("  running postCreate: `{display}`...");
                 }
             }
             let hook_t0 = Instant::now();
             let (code, output) = match run_shell_hook_with_timeout(
                 "POST_CREATE",
-                &h.effective_cmd,
+                &h.rendered_cmd,
                 wt_dir,
                 &h.hook_env,
                 timeout_ms,
@@ -2690,7 +2036,7 @@ pub fn hydrate_worktree(
             if code != 0 {
                 let err_msg = format!(
                     "postCreate hook \"{}\" exited with code {code}",
-                    h.effective_cmd
+                    display
                 );
                 let failed_rec = WorktreeStateRecord {
                     worktree_path: wt.path.clone(),
@@ -2717,8 +2063,7 @@ pub fn hydrate_worktree(
                 };
                 let _ = save_worktree_state(&failed_rec);
                 let mut err = RuntreeError::new("POST_CREATE_FAILED", err_msg, ExitCode::ServiceExited)
-                    .with_detail("command", serde_json::json!(h.rendered_cmd))
-                    .with_detail("effectiveCommand", serde_json::json!(h.effective_cmd))
+                    .with_detail("command", serde_json::json!(display))
                     .with_detail("exitCode", serde_json::json!(code))
                     .with_detail("durationMs", serde_json::json!(hook_duration_ms));
                 if !output.is_empty() {
@@ -2729,77 +2074,19 @@ pub fn hydrate_worktree(
                 ));
             }
 
-            let prompt_warning = match inspect_post_create_output_for_prompts(&output) {
-                NonInteractivePromptCheck::Clean => None,
-                NonInteractivePromptCheck::Warning(w) => {
-                    let msg = format!("postCreate `{}`: {w}", h.rendered_cmd);
-                    warnings.push(msg);
-                    Some(w)
-                }
-                NonInteractivePromptCheck::Aborted(reason) => {
-                    let err_msg = format!(
-                        "postCreate hook \"{}\" aborted an interactive prompt on non-TTY stdin ({reason})",
-                        h.effective_cmd
-                    );
-                    let failed_rec = WorktreeStateRecord {
-                        worktree_path: wt.path.clone(),
-                        repo_root: ctx.repo_root.clone(),
-                        worktree_slug: wt.slug.clone(),
-                        db_slug: db_slug(&wt.slug),
-                        slot,
-                        config_path: config_path.map(|p| p.to_string_lossy().to_string()),
-                        origin: Some(wt.origin),
-                        worktree_config_hash: config_hash.clone(),
-                        state: "failed".into(),
-                        completed_at: Some(WorktreeStateRecord::now_rfc3339()),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        copied: copied.clone(),
-                        cloned: cloned.clone(),
-                        clone_skipped_unsupported: clone_skipped_unsupported.clone(),
-                        symlinked: symlinked.clone(),
-                        skipped_existing: skipped_existing.clone(),
-                        missing_sources: missing_sources.clone(),
-                        post_create_ran: post_create_ran.clone(),
-                        post_create_hashes: next_post_hashes,
-                        post_create_input_hashes: next_input_hashes,
-                        error: Some(err_msg.clone()),
-                    };
-                    let _ = save_worktree_state(&failed_rec);
-                    let mut err = RuntreeError::new(
-                        "POST_CREATE_INTERACTIVE_ABORT",
-                        err_msg,
-                        ExitCode::ServiceExited,
-                    )
-                    .with_detail("command", serde_json::json!(h.rendered_cmd))
-                    .with_detail("effectiveCommand", serde_json::json!(h.effective_cmd))
-                    .with_detail("durationMs", serde_json::json!(hook_duration_ms));
-                    if !output.is_empty() {
-                        err = err.with_detail("output", serde_json::json!(output));
-                    }
-                    return Err(err.with_hint(
-                        "Pass a non-interactive flag (e.g. `--yes`, `--config.confirmModulesPurge=false`, or `CI=true` for that command) in `worktree.postCreate`.",
-                    ));
-                }
-            };
 
             let tracked_after: Vec<String> = h.per_file_hashes.keys().cloned().collect();
             let (after_agg, after_files) = hash_worktree_input_files(wt_dir, &tracked_after);
-            let final_hash = format!(
-                "fnv1a64:{}",
-                fnv1a64_hex(&format!("{}\n--inputs--\n{after_agg}", h.effective_cmd))
-            );
+            let final_hash = hook_hash(&h.rendered_cmd, &after_agg, &h.outputs, h.skip_on_clone);
             next_post_hashes.insert(h.key.clone(), final_hash);
             next_input_hashes.insert(h.key.clone(), after_files);
 
-            post_create_ran.push(h.rendered_cmd.clone());
+            post_create_ran.push(display.clone());
             post_create_details.push(PostCreateHookRun {
-                command: h.rendered_cmd.clone(),
-                effective_command: (h.effective_cmd != h.rendered_cmd)
-                    .then(|| h.effective_cmd.clone()),
+                command: display,
                 reason: h.reason.clone(),
                 changed_inputs: h.changed_inputs.clone(),
                 duration_ms: hook_duration_ms,
-                warning: prompt_warning,
             });
         }
     }
@@ -2856,6 +2143,7 @@ pub fn hydrate_worktree(
         post_create_ran,
         post_create_skipped_by_clone,
         post_create_details,
+        post_create_plan: vec![],
         warnings,
         would_copy: vec![],
         would_clone: vec![],
@@ -2902,8 +2190,9 @@ pub fn run_post_remove_hooks(
             deleted_slot,
             Some(repo_root),
         );
+        let display = scrub_text(&cmd);
         if show_progress {
-            eprintln!("  running postRemove for `{deleted_slug}`: `{cmd}`...");
+            eprintln!("  running postRemove for `{deleted_slug}`: `{display}`...");
         }
         let (code, output) = run_shell_hook_with_timeout(
             "POST_REMOVE",
@@ -2916,17 +2205,17 @@ pub fn run_post_remove_hooks(
         if code != 0 {
             let mut err = RuntreeError::new(
                 "POST_REMOVE_FAILED",
-                format!("postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"),
+                format!("postRemove hook \"{display}\" for `{deleted_slug}` exited with code {code}"),
                 ExitCode::GeneralError,
             )
-            .with_detail("command", serde_json::json!(cmd))
+            .with_detail("command", serde_json::json!(display))
             .with_detail("exitCode", serde_json::json!(code));
             if !output.is_empty() {
                 err = err.with_detail("output", serde_json::json!(output));
             }
             return Err(err);
         }
-        ran.push(cmd);
+        ran.push(display);
     }
     Ok(ran)
 }

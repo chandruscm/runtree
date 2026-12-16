@@ -36,12 +36,41 @@ static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: RuntreeConfig,
+    personal_presets: Vec<String>,
     pub config_path: PathBuf,
     pub user_config_path: Option<PathBuf>,
     pub project_override_path: Option<PathBuf>,
     pub local_override_path: Option<PathBuf>,
     pub portability_warnings: Vec<String>,
     pub user_config_warnings: Vec<String>,
+}
+
+impl LoadedConfig {
+    /// Generated repository guides and drift checks must agree across machines.
+    pub fn agent_config(&self) -> std::borrow::Cow<'_, RuntreeConfig> {
+        let mut config = std::borrow::Cow::Borrowed(&self.config);
+        for name in &self.personal_presets {
+            config.to_mut().presets.remove(name);
+        }
+        config
+    }
+}
+
+fn restrict_external_reuse(layer: &mut Value) -> RuntreeResult<bool> {
+    let Some(runtime) = layer.as_object_mut().and_then(|m| m.remove("runtime")) else {
+        return Ok(false);
+    };
+    runtime
+        .get("allowExternalReuse")
+        .and_then(Value::as_bool)
+        .map(|allowed| !allowed)
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "CONFIG_INVALID",
+                "runtime.allowExternalReuse must be a boolean in personal preferences",
+                ExitCode::InvalidArgs,
+            )
+        })
 }
 
 pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
@@ -62,6 +91,36 @@ fn find_local_override(search_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
+    use serde_yaml_ng::Value as Yaml;
+
+    // apply_merge consumes the source mapping as-is. Expand children first so
+    // an anchor that itself uses a merge is complete before another map uses it.
+    fn expand(node: &mut Yaml) -> Result<(), serde_yaml_ng::Error> {
+        match node {
+            Yaml::Mapping(map) => {
+                for value in map.values_mut() {
+                    expand(value)?;
+                }
+                if map.contains_key("<<") {
+                    node.apply_merge()?;
+                }
+            }
+            Yaml::Sequence(items) => {
+                for item in items {
+                    expand(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut document = serde_yaml_ng::from_str(content)?;
+    expand(&mut document)?;
+    serde_yaml_ng::from_value(document)
 }
 
 fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
@@ -94,7 +153,7 @@ fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
                 ExitCode::InvalidArgs,
             )
         }),
-        _ => serde_yaml_ng::from_str::<Value>(&content).map_err(|e| {
+        _ => parse_yaml(&content).map_err(|e| {
             RuntreeError::new(
                 "CONFIG_PARSE_ERROR",
                 format!("Failed to parse YAML {}: {e}", path.display()),
@@ -263,6 +322,45 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
     warnings
 }
 
+// Serde structs also accept positional sequences. Require maps at both
+// boundaries, and keep grants separate from the ordinary config merge.
+fn config_layer(
+    path: &Path,
+    personal_roots: Option<[&Path; 2]>,
+    grants: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> RuntreeResult<Value> {
+    let mut raw = parse_config_value(path)?;
+    let invalid = |field: &str| RuntreeError::new(
+        "CONFIG_INVALID", format!("Invalid {field} in {}", path.display()), ExitCode::InvalidArgs,
+    ).with_hint("Use a configuration object and an open mapping with a trustedSchemes list.");
+    if raw.is_null() && personal_roots.is_some() {
+        return Ok(serde_json::json!({}));
+    }
+    let obj = raw.as_object_mut().ok_or_else(|| invalid("configuration object"))?;
+    if let Some(open) = obj.get_mut("open").filter(|o| !o.is_null()) {
+        let open = open.as_object_mut().ok_or_else(|| invalid("open mapping"))?;
+        if let Some(value) = open.remove("trustedSchemes") {
+            let personal = personal_roots.is_some_and(|roots| {
+                let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else { return false };
+                let Ok(parent) = parent.canonicalize() else { return false };
+                roots.iter().all(|r| r.canonicalize().is_ok_and(|root| {
+                    !file.starts_with(&root) && !parent.starts_with(&root)
+                }))
+            });
+            if personal {
+                *grants = serde_json::from_value(value).map_err(|_| invalid("open.trustedSchemes"))?;
+            } else {
+                warnings.push(format!(
+                    "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(raw)
+}
+
 /// Loads `runtree.yaml` / `.jsonc` / `.json` from `worktree_dir` (falling back to `repo_root`),
 /// lints committed config portability, merges optional global `~/.runtree/config.*` (restricted
 /// to `routing`/`proxy`/`open`) and optional repo-local `runtree.local.*`, and validates the result.
@@ -297,14 +395,19 @@ pub fn load_config(
         .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));
     };
 
-    let mut raw = parse_config_value(&config_path)?;
+    let mut grants = Vec::new();
+    let mut user_config_warnings = Vec::new();
+    let roots = Some([repo_root, worktree_dir]);
+    let mut raw = config_layer(&config_path, None, &mut grants, &mut user_config_warnings)?;
     let portability_warnings = lint_committed_config_portability(&raw);
 
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
+    let mut deny_external = false;
     let user_config_path = find_user_config_file();
-    let mut user_config_warnings = Vec::new();
     if let Some(ref user_path) = user_config_path {
-        let user_raw = parse_config_value(user_path)?;
+        let mut user_raw = config_layer(user_path, roots, &mut grants, &mut user_config_warnings)?;
+        // A personal prohibition is a ceiling, not a value a later project layer can override.
+        deny_external |= restrict_external_reuse(&mut user_raw)?;
         let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
         user_config_warnings.extend(warns);
         deep_merge(&mut raw, filtered_user);
@@ -314,7 +417,9 @@ pub fn load_config(
     // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
     let project_override_path = find_project_user_config_file(repo_root);
     if let Some(ref proj_ov_path) = project_override_path {
-        let proj_ov_val = parse_config_value(proj_ov_path)?;
+        let mut proj_ov_val =
+            config_layer(proj_ov_path, roots, &mut grants, &mut user_config_warnings)?;
+        deny_external |= restrict_external_reuse(&mut proj_ov_val)?;
         deep_merge(&mut raw, proj_ov_val);
     }
 
@@ -323,11 +428,11 @@ pub fn load_config(
         .or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
-        let ov_val = parse_config_value(ov_path)?;
+        let ov_val = config_layer(ov_path, None, &mut grants, &mut user_config_warnings)?;
         deep_merge(&mut raw, ov_val);
     }
 
-    let config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
+    let mut config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
         RuntreeError::new(
             "CONFIG_INVALID",
             format!("Invalid runtree config in {}: {e}", config_path.display()),
@@ -336,16 +441,122 @@ pub fn load_config(
         .with_hint("Run `runtree docs --schema` or `runtree docs` to inspect the valid configuration format.")
     })?;
 
+    if !grants.is_empty() {
+        config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
+    }
     config.validate()?;
+    // Validate every named selection structurally, before reading any service
+    // inputs. A preset may target a machine with different files or credentials.
+    let catalog = crate::composition::catalog(&config);
+    for name in config.presets.keys() {
+        catalog.resolve(name).map_err(|mut err| {
+            let hint = match err.code.as_str() {
+                "INCOMPLETE_SELECTION" => {
+                    err.code = "INCOMPLETE_PRESET".into();
+                    format!("Add each missing service and its environment to `presets.{name}`.")
+                }
+                "CYCLIC_DEPENDENCY" => "Remove a dependency from the reported cycle.".into(),
+                _ => "Check the service names and references in this preset.".into(),
+            };
+            err.message = format!("Invalid preset `{name}`: {}", err.message);
+            err.with_detail("preset", name.clone().into())
+                .with_hint(hint)
+        })?;
+    }
+    // A personal preset is a selection snapshot, never a configuration overlay.
+    // A branch may not contain the same services as the checkout where it was saved.
+    let presets_dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
+    let mut personal_presets = Vec::new();
+    if let Ok(entries) = fs::read_dir(presets_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !runtree_protocol::is_valid_identifier(name) || config.presets.contains_key(name) {
+                continue;
+            }
+            let selections = fs::read(&path)
+                .ok()
+                .and_then(|v| serde_json::from_slice::<runtree_protocol::Selections>(&v).ok());
+            if let Some(plan) = selections.and_then(|map| {
+                crate::composition::catalog(&config)
+                    .compose(&crate::composition::Request::Explicit(map))
+                    .ok()
+            }) {
+                config.presets.insert(name.into(), plan.selections);
+                personal_presets.push(name.to_string());
+            } else {
+                user_config_warnings.push(format!(
+                    "Personal preset `{name}` is unavailable in this checkout."
+                ));
+            }
+        }
+    }
+    if deny_external {
+        for service in config.services.values_mut() {
+            for env in service.environments.values_mut() {
+                env.detect = None;
+            }
+        }
+    }
 
     Ok(LoadedConfig {
         config,
+        personal_presets,
         config_path,
         user_config_path,
         project_override_path,
         local_override_path,
         portability_warnings,
         user_config_warnings,
+    })
+}
+
+pub fn save_personal_preset(
+    repo_root: &Path,
+    config: &RuntreeConfig,
+    name: &str,
+    plan: &crate::composition::Composition,
+) -> RuntreeResult<()> {
+    use std::io::Write;
+    if !runtree_protocol::is_valid_identifier(name) {
+        return Err(RuntreeError::new(
+            "INVALID_PRESET",
+            "Enter a valid preset name",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    let conflict = || {
+        RuntreeError::new(
+            "PRESET_EXISTS",
+            format!("Preset `{name}` already exists"),
+            ExitCode::Conflict,
+        )
+    };
+    if config.presets.contains_key(name) {
+        return Err(conflict());
+    }
+    let dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
+    crate::paths::ensure_secure_dir(&dir)?;
+    let path = dir.join(format!("{name}.json"));
+    let data = serde_json::to_vec_pretty(&plan.selections).expect("selection names serialize");
+    let io_error = |e: std::io::Error| {
+        RuntreeError::new("PRESET_WRITE_FAILED", e.to_string(), ExitCode::GeneralError)
+    };
+    let mut file = fs::File::create_new(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            conflict()
+        } else {
+            io_error(e)
+        }
+    })?;
+    file.write_all(&data).map_err(|e| {
+        let _ = fs::remove_file(path);
+        io_error(e)
     })
 }
 
@@ -463,7 +674,7 @@ pub fn parse_env_command_output(
             "envCommand JSON output must be a top-level JSON object ({\"KEY\": \"VALUE\"})",
             ExitCode::InvalidArgs,
         )
-        .with_hint("Wrap or transform the output into a key-value JSON object, e.g. with `jq` or `shell: node`."));
+        .with_hint("Wrap or transform the output into a key-value JSON object."));
     };
 
     let mut out = BTreeMap::new();
@@ -481,4 +692,53 @@ pub fn parse_env_command_output(
         out.insert(k.clone(), s);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_merges_are_shallow_and_complete_before_preset_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtree.yaml");
+        let yaml = r#"
+version: 1
+project: merge
+services:
+  app:
+    environments:
+      base: &base
+        command: run
+        dependsOn: [db]
+        env: {BASE: old}
+      second: &second
+        command: other
+        confirm: true
+      test: &test
+        env: {TARGET: testing}
+        <<: [*base, *second]
+      final:
+        <<: *test
+        command: final
+  db:
+    environments:
+      test: {exports: {region: local}}
+presets: {full: {app: final, db: test}}
+"#;
+        fs::write(&path, yaml).unwrap();
+        let load = || load_config(dir.path(), dir.path(), None);
+        let loaded = load().unwrap();
+        let envs = &loaded.config.services["app"].environments;
+        assert_eq!(envs["test"].command, "run");
+        assert_eq!(envs["final"].command, "final");
+        assert!(envs["final"].confirm);
+        assert_eq!(envs["final"].env["TARGET"], "testing");
+        assert!(!envs["final"].env.contains_key("BASE"));
+        assert_eq!(envs["base"].env["BASE"], "old");
+        fs::write(&path, yaml.replace(", db: test", "")).unwrap();
+        assert_eq!(load().unwrap_err().code, "INCOMPLETE_PRESET");
+        fs::write(&path, yaml.replace("*test", "invalid")).unwrap();
+        assert_eq!(load().unwrap_err().code, "CONFIG_PARSE_ERROR");
+    }
 }

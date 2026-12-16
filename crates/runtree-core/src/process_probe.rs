@@ -1,7 +1,6 @@
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpStream};
-use std::process::Command;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -99,14 +98,11 @@ impl SystemProcessSnapshot {
             );
         }
 
-        let (listeners, mut probe_restricted, mut probe_warning) = list_listening_sockets();
-        if !probe_restricted && listeners.is_empty() && processes.len() <= 2 {
-            probe_restricted = true;
-            probe_warning = Some(
-                "OS socket/process probing appears restricted by sandbox permissions; external reuse detection and Docker reachability may differ from an unsandboxed shell."
-                    .to_string(),
-            );
-        }
+        let (listeners, probe_restricted, probe_warning) = match list_listening_sockets(&processes) {
+            Ok(sockets) => (sockets, false, None),
+            Err(error) => (Vec::new(), error.kind() == std::io::ErrorKind::PermissionDenied,
+                Some(format!("TCP listener inspection unavailable: {error}. Process ownership may be unverified."))),
+        };
         Self {
             processes,
             listeners,
@@ -115,7 +111,7 @@ impl SystemProcessSnapshot {
         }
     }
 
-    /// Lightweight PID/PPID-only scan (no `cmd`, `cwd`, or `lsof`) that collects all descendant PIDs
+    /// Lightweight PID/PPID-only scan (no command, CWD or socket lookup) collecting descendant PIDs
     /// (inclusive) rooted at `root_pids`. Used during service teardown and auto-restart so surviving
     /// grandchildren are captured before the parent exits and reparents them to PID 1.
     pub fn capture_descendants(root_pids: &[u32]) -> BTreeSet<u32> {
@@ -170,11 +166,12 @@ impl SystemProcessSnapshot {
         visited
     }
 
-    /// Finds the first listening TCP port owned by `root_pid` or any of its descendants.
+    /// Only a unique listener can identify a port without an explicit selection.
     pub fn find_listening_port_for_tree(&self, root_pid: u32) -> Option<u16> {
-        self.find_all_listening_ports_for_tree(root_pid)
-            .into_iter()
-            .next()
+        match self.find_all_listening_ports_for_tree(root_pid).as_slice() {
+            [port] => Some(*port),
+            _ => None,
+        }
     }
 
     /// Finds all distinct listening TCP ports owned by `root_pid` or any of its descendants.
@@ -220,31 +217,36 @@ pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_linux_proc_listeners() -> Option<Vec<ListeningSocket>> {
+fn list_listening_sockets(_: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
     use std::collections::HashMap;
     use std::fs;
 
     let mut read_any_table = false;
+    let mut last_error = None;
     let mut inode_ports: HashMap<u64, Vec<u16>> = HashMap::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(content) = fs::read_to_string(path) {
-            read_any_table = true;
-            for (port, inode) in parse_proc_net_tcp_listening_inodes(&content) {
-                inode_ports.entry(inode).or_default().push(port);
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
             }
+        };
+        read_any_table = true;
+        for (port, inode) in parse_proc_net_tcp_listening_inodes(&content) {
+            inode_ports.entry(inode).or_default().push(port);
         }
     }
     if !read_any_table {
-        return None;
+        return Err(last_error.expect("both socket tables failed"));
     }
     if inode_ports.is_empty() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
 
     let mut results = Vec::new();
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return Some(results);
-    };
+    fs::read_dir("/proc/self/fd")?;
+    let proc_entries = fs::read_dir("/proc")?;
     for entry in proc_entries.flatten() {
         let name = entry.file_name();
         let Some(pid_str) = name.to_str() else {
@@ -288,81 +290,62 @@ fn list_linux_proc_listeners() -> Option<Vec<ListeningSocket>> {
             }
         }
     }
-    Some(results)
+    Ok(results)
 }
 
-fn list_listening_sockets() -> (Vec<ListeningSocket>, bool, Option<String>) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(proc_listeners) = list_linux_proc_listeners() {
-            return (proc_listeners, false, None);
-        }
+#[cfg(target_os = "macos")]
+fn list_listening_sockets(processes: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
+    use nix::libc;
+    unsafe extern "C" {
+        fn runtree_tcp_listener_port(pid: i32, fd: i32) -> i32;
     }
 
-    let out = match Command::new("lsof")
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return (
-                Vec::new(),
-                true,
-                Some(format!(
-                    "Unable to run `lsof` due to sandbox/OS permissions ({e}); external reuse detection and Docker reachability may differ from an unsandboxed shell."
-                )),
-            );
-        }
-        Err(_) => return (Vec::new(), false, None),
-    };
-    if !out.status.success() && out.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let lower = stderr.to_ascii_lowercase();
-        let looks_restricted = lower.contains("permission denied")
-            || lower.contains("operation not permitted")
-            || lower.contains("not permitted")
-            || lower.contains("sandbox")
-            || lower.contains("eperm")
-            || lower.contains("eacces");
-        if looks_restricted {
-            return (
-                Vec::new(),
-                true,
-                Some(format!(
-                    "`lsof` socket inspection blocked by sandbox/OS permissions ({stderr}); external reuse detection may differ from an unsandboxed shell."
-                )),
-            );
-        }
-        return (Vec::new(), false, None);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    // Reuse a single descriptor buffer. A full buffer may indicate truncation.
+    let empty = libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 };
+    let mut fds = vec![empty; 128];
     let mut results = Vec::new();
-    let mut cur_pid: Option<u32> = None;
-    let mut cur_name = String::new();
-
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix('p') {
-            cur_pid = rest.trim().parse::<u32>().ok();
-            cur_name.clear();
-        } else if let Some(rest) = line.strip_prefix('c') {
-            cur_name = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix('n') {
-            if let Some(pid) = cur_pid {
-                // Format examples: "127.0.0.1:5432", "*:3000", "[::1]:8080"
-                if let Some(port_str) = rest.rsplit(':').next() {
-                    let clean = port_str.split_whitespace().next().unwrap_or(port_str);
-                    if let Ok(port) = clean.parse::<u16>() {
-                        results.push(ListeningSocket {
-                            pid,
-                            port,
-                            process_name: cur_name.clone(),
-                        });
-                    }
+    for (&pid, process) in processes {
+        let count = loop {
+            // SAFETY: proc_pidinfo gets a writable, aligned slice and its exact
+            // byte capacity, bounded below i32::MAX. No pointer is retained.
+            let bytes = unsafe {
+                libc::proc_pidinfo(pid as i32, libc::PROC_PIDLISTFDS, 0,
+                    fds.as_mut_ptr().cast(), size_of_val(fds.as_slice()) as i32)
+            };
+            if bytes <= 0 {
+                // Other users' processes and concurrently exited PIDs are normal.
+                if pid == std::process::id() {
+                    return Err(std::io::Error::last_os_error());
                 }
+                break 0;
+            }
+            let n = bytes as usize / size_of::<libc::proc_fdinfo>();
+            if n < fds.len() || fds.len() >= 1 << 20 {
+                break n.min(fds.len());
+            }
+            fds.resize(fds.len() * 2, empty);
+        };
+        for fd in &fds[..count] {
+            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                continue;
+            }
+            // SAFETY: scalar inputs; the SDK shim owns its output structure.
+            let port = unsafe { runtree_tcp_listener_port(pid as i32, fd.proc_fd) };
+            if port > 0 {
+                results.push(ListeningSocket {
+                    pid,
+                    port: port as u16,
+                    process_name: process.command.split_whitespace().next().unwrap_or_default().into(),
+                });
             }
         }
     }
-    (results, false, None)
+    Ok(results)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn list_listening_sockets(_: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Matches a `detect.process` pattern (either `/regex/flags` or case-insensitive substring).

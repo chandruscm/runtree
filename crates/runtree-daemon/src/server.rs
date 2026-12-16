@@ -18,16 +18,21 @@ const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ALLOCATE_PORTS_COUNT: usize = 128;
 
 use runtree_core::config::load_config;
-use runtree_core::paths::{daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir};
-use runtree_core::state::{release_all_shared_owners_for_worktree, release_worktree_slot};
-use runtree_core::worktree_state::remove_worktree_state;
+use runtree_core::paths::{
+    daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
+};
+use runtree_core::state::{
+    load_shared_state, release_all_shared_owners_for_worktree, release_worktree_slot,
+    shared_service_key,
+};
+use runtree_core::worktree_state::{load_worktree_state, remove_worktree_state};
 use runtree_protocol::{
     DaemonInfo, ExitCode, RpcMethod, RpcPushEvent, RpcRequest, RpcResponse, RpcResultData,
     RuntreeError, RuntreeResult, ServerFrame, ServiceScope,
 };
 
 use crate::proxy::ProxyManager;
-use crate::pty_manager::PtyManager;
+use crate::pty_manager::{LogStream, PtyManager};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,6 +238,7 @@ impl EnvCommandCache {
 }
 
 struct DaemonCtx {
+    runs: Mutex<BTreeMap<runtree_protocol::DeploymentKey, runtree_protocol::RunRecord>>,
     version: String,
     socket_path: PathBuf,
     started_at: String,
@@ -306,18 +312,31 @@ fn configured_reconcile_interval() -> Duration {
 /// Stops orphaned panes & proxy routes, releases shared-service ref-counts (stopping `runtree`-owned
 /// shared services when their ref-count reaches `0`), and releases worktree slots & stamps unless
 /// `worktree.postRemove` hooks are configured (in which case the stamp is preserved for `runtree wt gc`).
-pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
+pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager) -> usize {
     let panes = pty.list_panes();
     if panes.is_empty() {
         return 0;
     }
 
     let mut vanished: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let state = load_shared_state().ok();
+    let missing = |path: &str| !path.is_empty() && matches!(Path::new(path).try_exists(), Ok(false));
     for p in &panes {
-        if p.scope == ServiceScope::Shared || p.worktree_path.is_empty() {
+        if p.scope == ServiceScope::Shared {
+            let key = shared_service_key(&p.repo_root, &p.env_name, &p.service_id);
+            if let Some(owners) = state.as_ref().and_then(|s| s.shared_owner_paths.get(&key)) {
+                for path in owners.values().filter(|path| missing(path)) {
+                    let slug = load_worktree_state(path)
+                        .map(|state| state.worktree_slug)
+                        .unwrap_or_default();
+                    vanished
+                        .entry((p.repo_root.clone(), slug, path.clone()))
+                        .or_default();
+                }
+            }
             continue;
         }
-        if !Path::new(&p.worktree_path).is_dir() {
+        if missing(&p.worktree_path) {
             vanished
                 .entry((
                     p.repo_root.clone(),
@@ -335,13 +354,39 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
 
     let mut stopped_total = 0usize;
     for ((repo_root, wt_slug, wt_path), pane_ids) in vanished {
+        // Client connection IDs start at 1. The single-flight reconciler uses
+        // zero and retries on its next tick rather than waiting on a startup.
+        struct ReconcileGuard<'a>(&'a OpLockManager);
+        impl Drop for ReconcileGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_all_for_conn(0);
+            }
+        }
+        let _guard = ReconcileGuard(locks);
+        let mut busy = false;
+        for pane in panes.iter().filter(|p| {
+            p.repo_root == repo_root
+                && (p.scope == ServiceScope::Shared || p.worktree_path == wt_path)
+        }) {
+            if locks
+                .acquire(0, &pane.deployment_key().operation_lock(), "reconcile", 0)
+                .await
+                .is_err()
+            {
+                busy = true;
+                break;
+            }
+        }
+        if busy || !missing(&wt_path) {
+            continue;
+        }
         for pid in pane_ids {
             if pty.stop_and_remove_pane(&pid, false).await.is_ok() {
                 stopped_total += 1;
             }
         }
 
-        if let Ok(affected) = release_all_shared_owners_for_worktree(&repo_root, &wt_slug) {
+        if let Ok(affected) = release_all_shared_owners_for_worktree(&repo_root, &wt_path) {
             for (env_name, service_id, remaining) in affected {
                 if remaining.is_empty() {
                     let shared_panes: Vec<String> = pty
@@ -368,7 +413,9 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager) -> usize {
             .map(|l| !l.config.worktree.post_remove.is_empty())
             .unwrap_or(false);
         if !has_post_remove {
-            release_worktree_slot(&repo_root, &wt_slug);
+            if !wt_slug.is_empty() {
+                release_worktree_slot(&repo_root, &wt_slug);
+            }
             remove_worktree_state(&wt_path);
         }
     }
@@ -417,6 +464,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         }
     };
 
+    runtree_core::state::reset_daemon_owners()?;
     // Remove stale socket file if present (safe now that we exclusively own `daemon.lock`)
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
@@ -464,6 +512,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         pty,
         locks,
         env_cache,
+        runs: Mutex::default(),
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
         teardown_done_rx,
@@ -522,7 +571,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
 
                 // 2. Deleted-worktree reconciler (single-flight, non-blocking):
                 // automatically stops orphaned panes & routes when a harness deletes a worktree externally.
-                if ctx.pty.pane_count() > 0
+                if (ctx.pty.pane_count() > 0 || !ctx.runs.lock().unwrap().is_empty())
                     && last_reconcile.elapsed() >= reconcile_period
                     && !reconcile_running.swap(true, Ordering::SeqCst)
                 {
@@ -530,7 +579,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                     let rec_ctx = Arc::clone(&ctx);
                     let rec_flag = Arc::clone(&reconcile_running);
                     tokio::spawn(async move {
-                        let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty).await;
+                        let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty, &rec_ctx.locks).await;
+                        rec_ctx.runs.lock().unwrap().retain(|key, _| {
+                            !key.worktree_path.as_ref().is_some_and(|p| matches!(Path::new(p).try_exists(), Ok(false)))
+                        });
                         if cleaned > 0 {
                             rec_ctx.touch_activity();
                         }
@@ -541,6 +593,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                 // 3. Idle auto-shutdown: exit cleanly when completely idle for `idle_timeout`.
                 if !idle_timeout.is_zero()
                     && ctx.pty.pane_count() == 0
+                    && ctx.runs.lock().unwrap().is_empty()
                     && ctx.proxy.list_routes().is_empty()
                     && ctx.active_connections.load(Ordering::Relaxed) == 0
                     && ctx.locks.is_empty()
@@ -655,6 +708,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
     let mut filter_panes: HashSet<String> = HashSet::new();
     let mut include_lifecycle = false;
     let mut status_only = false;
+    let mut log_streams = None;
     let mut subscribed = false;
     let mut teardown_rx = ctx.teardown_done_rx.clone();
 
@@ -681,6 +735,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
+                                &mut log_streams,
                             ).await {
                                 break;
                             }
@@ -714,9 +769,28 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 RpcPushEvent::RoutesChanged => true,
                             };
                             if should_send {
+                                let mut output = None;
+                                let mut forward = true;
+                                if let Some(streams) = &mut log_streams {
+                                    if let RpcPushEvent::PaneOutput { pane_id, .. }
+                                        | RpcPushEvent::PaneStatus { pane_id, .. }
+                                        | RpcPushEvent::PaneRemoved { pane_id } = &push
+                                    {
+                                        output = streams.get_mut(pane_id).and_then(|s| s.output(&push));
+                                    }
+                                    forward = !matches!(push, RpcPushEvent::PaneOutput { .. });
+                                }
                                 match tokio::time::timeout(
                                     SUBSCRIBER_WRITE_TIMEOUT,
-                                    write_frame(&mut writer_half, &ServerFrame::Event(push)),
+                                    async {
+                                        if let Some(event) = output {
+                                            write_frame(&mut writer_half, &ServerFrame::Event(event)).await?;
+                                        }
+                                        if forward {
+                                            write_frame(&mut writer_half, &ServerFrame::Event(push)).await?;
+                                        }
+                                        Ok::<_, std::io::Error>(())
+                                    },
                                 )
                                 .await
                                 {
@@ -751,6 +825,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
+                                &mut log_streams,
                             )
                             .await
                             {
@@ -786,6 +861,7 @@ async fn process_client_line(
     filter_panes: &mut HashSet<String>,
     include_lifecycle: &mut bool,
     status_only: &mut bool,
+    log_streams: &mut Option<HashMap<String, LogStream>>,
 ) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -811,21 +887,50 @@ async fn process_client_line(
 
     let req_id = req.id;
     let outcome: RuntreeResult<RpcResultData> = match req.method {
+        // Legacy `stop --force` edits the owner ledger after listing panes,
+        // before sending any mutating RPC. Reject its snapshot request first.
+        ref method if (method.requires_current_protocol() || matches!(method, RpcMethod::ListPanes))
+            && req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
+        {
+            Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH", "This client cannot safely manage services on this daemon", ExitCode::Conflict)
+                .with_hint("Use the matching runtree binary or a separate --state-dir."))
+        }
         RpcMethod::Ping => {
-            let (proxy_listening, proxy_https, proxy_port, proxy_bind) = ctx.proxy.status().await;
+            let settings = ctx.proxy.settings().await;
             Ok(RpcResultData::Pong(DaemonInfo {
+                runs: ctx.runs.lock().unwrap().values().cloned().collect(),
+                protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
                 version: ctx.version.clone(),
                 socket_path: ctx.socket_path.to_string_lossy().to_string(),
                 started_at: ctx.started_at.clone(),
                 pane_count: ctx.pty.pane_count(),
                 route_count: ctx.proxy.list_routes().len(),
-                proxy_listening,
-                proxy_https,
-                proxy_port,
-                proxy_bind,
+                proxy_listening: settings.is_some(),
+                proxy_https: settings.as_ref().is_some_and(|s| s.https),
+                proxy_port: settings.as_ref().map(|s| s.port),
+                proxy_bind: settings.as_ref().and_then(|s| s.bind.clone()),
+                proxy_settings: settings,
             }))
         }
+        RpcMethod::RecordRun(run) => {
+            let mut runs = ctx.runs.lock().unwrap();
+            if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                Err(RuntreeError::new(
+                    "RUN_ID_CONFLICT",
+                    "The run ID is already in use",
+                    ExitCode::Conflict,
+                ))
+            } else {
+                runs.insert(run.key.clone(), run);
+                Ok(RpcResultData::Ok)
+            }
+        }
+        RpcMethod::ForgetRun(key) => {
+            ctx.runs.lock().unwrap().remove(&key);
+            Ok(RpcResultData::Ok)
+        }
+        RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),
         RpcMethod::ListPanes => Ok(RpcResultData::Panes(ctx.pty.list_panes())),
         RpcMethod::ListRoutes => Ok(RpcResultData::Routes(ctx.proxy.list_routes())),
         RpcMethod::AllocatePorts { count } => {
@@ -844,8 +949,8 @@ async fn process_client_line(
             }
         }
         RpcMethod::EnsureProxy(p_req) => ctx
-            .proxy
-            .ensure_listening(&p_req)
+            .pty
+            .ensure_proxy(&p_req)
             .await
             .map(|(listening, https, port)| RpcResultData::ProxyReady {
                 listening,
@@ -891,15 +996,37 @@ async fn process_client_line(
             .pty
             .read_logs(&pane_id, lines, strip_ansi)
             .map(|content| RpcResultData::Logs { pane_id, content }),
-        RpcMethod::SnapshotPane { pane_id } => ctx
-            .pty
-            .snapshot_pane(&pane_id)
-            .map(RpcResultData::Snapshot),
+        RpcMethod::FollowLogs { pane_ids, lines } => {
+            // Subscribe first. Each stream drops events already included in its snapshot.
+            let rx = ctx.events_tx.subscribe();
+            let mut streams = HashMap::new();
+            let snapshots = pane_ids
+                .iter()
+                .map(|id| {
+                    let (snapshot, stream) = ctx.pty.follow_logs(id, lines)?;
+                    streams.insert(id.clone(), stream);
+                    Ok(snapshot)
+                })
+                .collect::<RuntreeResult<Vec<_>>>();
+            snapshots.map(|snapshots| {
+                *event_rx = Some(rx);
+                *filter_panes = pane_ids.into_iter().collect();
+                *log_streams = Some(streams);
+                *include_lifecycle = false;
+                *status_only = false;
+                *subscribed = true;
+                RpcResultData::LogSnapshots(snapshots)
+            })
+        }
+        RpcMethod::SnapshotPane { pane_id } => {
+            ctx.pty.snapshot_pane(&pane_id).map(RpcResultData::Snapshot)
+        }
         RpcMethod::Subscribe {
             pane_ids,
             include_lifecycle: inc_lc,
             status_only: st_only,
         } => {
+            *log_streams = None;
             *filter_panes = pane_ids.into_iter().collect();
             *include_lifecycle = inc_lc;
             *status_only = st_only;

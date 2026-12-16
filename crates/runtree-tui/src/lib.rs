@@ -1,4 +1,5 @@
 pub mod app;
+pub mod composer;
 pub mod input;
 pub mod palette;
 pub mod pane_view;
@@ -89,15 +90,22 @@ mod tests {
             project: "demo".into(),
             repo_root: "/tmp/demo".into(),
             config_path: "/tmp/demo/runtree.yaml".into(),
-            default_env: "local".into(),
-            available_envs: vec!["local".into(), "staging".into()],
+            default_preset: Some("local".into()),
+            available_presets: vec!["local".into(), "staging".into()],
             daemon_running: true,
             daemon_pid: Some(999),
             proxy_listening: true,
             proxy_url: Some("http://127.0.0.1:1356".into()),
             worktrees: vec![WorktreeStatusGroup {
                 worktree: wt,
+                config_path: Some("/tmp/demo/runtree.yaml".into()),
+                config_error: None,
+                project: Some("demo".into()),
+                default_preset: Some("local".into()),
+                available_presets: vec!["local".into(), "staging".into()],
                 deployments: vec![DeploymentStatus {
+                    selections: Default::default(),
+                    preset: None,
                     worktree_slug: "main".into(),
                     worktree_path: "/tmp/demo".into(),
                     branch: Some("main".into()),
@@ -108,7 +116,11 @@ mod tests {
                     deployment_id: "rt-demo-main-local".into(),
                     running_count: 1,
                     total_count: 1,
+                    missing_required_env_files: vec![],
+                    missing_required_env_vars: vec![],
                     services: vec![ServiceRuntimeStatus {
+                        environment: "local".into(),
+                        ownership: "managed".into(),
                         id: "api".into(),
                         scope: ServiceScope::Worktree,
                         layout: SplitLayout::Horizontal,
@@ -255,10 +267,28 @@ mod tests {
         tiny_term
             .draw(|f| ui::draw_workspace(f, &view, &mut hits))
             .unwrap();
+
+        let mut workspace = snapshot.clone();
+        let mut unconfigured = workspace.worktrees[0].clone();
+        unconfigured.worktree.slug = "caller".into();
+        unconfigured.worktree.path = "caller".into();
+        unconfigured.config_path = None;
+        unconfigured.deployments.clear();
+        unconfigured.has_active_deployments = false;
+        let mut idle = unconfigured.clone();
+        idle.worktree.path = "idle".into();
+        idle.config_path = Some("/tmp/idle/runtree.yaml".into());
+        workspace.worktrees.insert(0, idle);
+        workspace.worktrees.insert(0, unconfigured);
+        assert_eq!(app::initial_worktree(&workspace, "caller", None), 2);
+        assert_eq!(app::initial_worktree(&workspace, "caller", Some("idle")), 1);
+        assert_eq!(app::initial_worktree(&workspace, "idle", None), 1);
+        workspace.worktrees.pop();
+        assert_eq!(app::initial_worktree(&workspace, "caller", None), 1);
     }
 
     #[test]
-    fn renders_command_palette_overlay_and_fuzzy_matches() {
+    fn renders_command_palette_and_compose_overlays_with_pure_ansi() {
         let snapshot = sample_snapshot();
         let filtered = vec![0usize];
         let tasks = vec![("migrate".to_string(), Some("Run DB migrations".to_string()))];
@@ -330,5 +360,28 @@ mod tests {
         assert!(rendered.contains("Workspace & View"));
         assert!(rendered.contains("Restart service"));
         assert!(!rendered.contains("Command Palette"));
+
+        // Draw Compose overlay inside the TUI frame and assert pure ANSI + scrim
+        let cfg = runtree_core::scaffolder::starter_config("demo");
+        let editor = composer::Composer::new(
+            &cfg,
+            "main",
+            runtree_core::composition::catalog(&cfg).default_request(),
+        );
+        let compose_modal = ui::ActiveModal::Compose(editor);
+        let compose_view = ui::UiStateView {
+            modal: &compose_modal,
+            ..view
+        };
+        terminal
+            .draw(|f| ui::draw_workspace(f, &compose_view, &mut hits))
+            .unwrap();
+
+        let compose_buf = terminal.backend().buffer();
+        assert_no_rgb_colors(compose_buf);
+        assert_eq!(compose_buf[(0, 0)].fg, Color::DarkGray);
+        let compose_rendered: String = compose_buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(compose_rendered.contains("Compose & Start"));
+        assert!(compose_rendered.contains("Preset:"));
     }
 }

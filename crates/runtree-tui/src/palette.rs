@@ -140,11 +140,19 @@ pub fn build_palette_items(
     let wt_slug = cur_wg
         .map(|w| w.worktree.slug.as_str())
         .unwrap_or("worktree");
+    let default_preset = cur_wg
+        .and_then(|w| w.default_preset.as_deref())
+        .or(snapshot.default_preset.as_deref())
+        .unwrap_or("custom");
     let env_name = cur_dep
-        .map(|d| d.env_name.as_str())
-        .unwrap_or(snapshot.default_env.as_str());
+        .map(|d| d.preset.as_deref().unwrap_or(d.env_name.as_str()))
+        .unwrap_or(default_preset);
     let svc_id = cur_svc.map(|s| s.id.as_str()).unwrap_or("service");
+    let svc_label = cur_svc
+        .map(|s| format!("{}={}", s.id, s.environment))
+        .unwrap_or_else(|| svc_id.to_string());
     let is_running = cur_dep.map(|d| d.running_count > 0).unwrap_or(false);
+    let run_count = cur_wg.map(|w| w.deployments.len()).unwrap_or(0);
 
     let task_preview = if task_ids.is_empty() {
         "no tasks in runtree.yaml".to_string()
@@ -169,17 +177,22 @@ pub fn build_palette_items(
         _ => "open browser or native app link".to_string(),
     };
 
-    let env_preview = if snapshot.available_envs.is_empty() {
-        env_name.to_string()
+    let available_presets = cur_wg
+        .map(|w| w.available_presets.as_slice())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(snapshot.available_presets.as_slice());
+    let env_preview = if run_count > 1 {
+        format!("cycle {run_count} runs in {wt_slug}")
+    } else if available_presets.is_empty() {
+        format!("compose service environments ({env_name})")
     } else {
-        snapshot
-            .available_envs
+        available_presets
             .iter()
-            .map(|e| {
-                if e == env_name {
-                    format!("{e} (active)")
+            .map(|p| {
+                if cur_dep.and_then(|d| d.preset.as_deref()) == Some(p.as_str()) {
+                    format!("{p} (active)")
                 } else {
-                    e.clone()
+                    p.clone()
                 }
             })
             .collect::<Vec<_>>()
@@ -195,7 +208,7 @@ pub fn build_palette_items(
     if !is_running {
         base_commands.push(PaletteItem {
             section: PaletteSection::ServiceAndStack,
-            label: "Start deployment".into(),
+            label: "Compose & start...".into(),
             detail: format!("{wt_slug} ({env_name})"),
             shortcut: "s".into(),
             command: PaletteCommand::Action(ToolbarAction::Start),
@@ -204,15 +217,15 @@ pub fn build_palette_items(
     base_commands.push(PaletteItem {
         section: PaletteSection::ServiceAndStack,
         label: "Restart service".into(),
-        detail: format!("{svc_id} · {wt_slug} ({env_name})"),
+        detail: format!("{svc_label} · {wt_slug}"),
         shortcut: "r".into(),
         command: PaletteCommand::Action(ToolbarAction::Restart),
     });
     if is_running {
         base_commands.push(PaletteItem {
             section: PaletteSection::ServiceAndStack,
-            label: "Stop service".into(),
-            detail: format!("{svc_id} · {wt_slug} ({env_name})"),
+            label: "Stop run".into(),
+            detail: format!("{wt_slug} ({env_name})"),
             shortcut: "x".into(),
             command: PaletteCommand::Action(ToolbarAction::Stop),
         });
@@ -233,7 +246,11 @@ pub fn build_palette_items(
     });
     base_commands.push(PaletteItem {
         section: PaletteSection::ServiceAndStack,
-        label: "Switch environment...".into(),
+        label: if run_count > 1 {
+            "Switch run".into()
+        } else {
+            "Compose / switch env...".into()
+        },
         detail: env_preview,
         shortcut: "e".into(),
         command: PaletteCommand::Action(ToolbarAction::SwitchEnv),
@@ -299,7 +316,7 @@ pub fn build_palette_items(
     if is_running {
         base_commands.push(PaletteItem {
             section: PaletteSection::ServiceAndStack,
-            label: "Start deployment".into(),
+            label: "Compose & start...".into(),
             detail: format!("{wt_slug} ({env_name})"),
             shortcut: "s".into(),
             command: PaletteCommand::Action(ToolbarAction::Start),
@@ -307,7 +324,7 @@ pub fn build_palette_items(
     } else {
         base_commands.push(PaletteItem {
             section: PaletteSection::ServiceAndStack,
-            label: "Stop deployment".into(),
+            label: "Stop run".into(),
             detail: format!("{wt_slug} ({env_name})"),
             shortcut: "x".into(),
             command: PaletteCommand::Action(ToolbarAction::Stop),
@@ -321,13 +338,18 @@ pub fn build_palette_items(
             .deployments
             .first()
             .map(|d| {
+                let lbl = d.preset.as_deref().unwrap_or(d.env_name.as_str());
                 if d.running_count > 0 {
-                    format!("{} · {}/{} running", d.env_name, d.running_count, d.total_count)
+                    format!("{lbl} · {}/{} running", d.running_count, d.total_count)
                 } else {
-                    format!("{} · idle", d.env_name)
+                    format!("{lbl} · idle")
                 }
             })
-            .unwrap_or_else(|| "idle".into());
+            .unwrap_or_else(|| match wg.config_error.as_ref() {
+                Some(err) if err.code == "CONFIG_NOT_FOUND" => "not configured".into(),
+                Some(_) => "config error".into(),
+                None => "idle".into(),
+            });
         all_candidates.push(PaletteItem {
             section: PaletteSection::Worktrees,
             label: format!("Worktree: {}", wg.worktree.slug),
@@ -349,7 +371,7 @@ pub fn build_palette_items(
                 .unwrap_or_else(|| format!("{} · {}", dep.worktree_slug, port_hint));
             all_candidates.push(PaletteItem {
                 section: PaletteSection::Services,
-                label: format!("Service: {}", svc.id),
+                label: format!("Service: {}={}", svc.id, svc.environment),
                 detail,
                 shortcut: if idx < 9 {
                     format!("{}", idx + 1)
