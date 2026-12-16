@@ -13,7 +13,7 @@ use runtree_protocol::{
     WorktreeInfo, parse_duration_ms,
 };
 
-use crate::cloud::detect_runtime_environment;
+use crate::runtime::detect_runtime_environment;
 use crate::config::load_dotenv_file;
 use crate::opener::resolve_preferred_app;
 use crate::paths::{ca_cert_path, expand_tilde_path};
@@ -489,12 +489,11 @@ impl ServiceEndpointRef {
         let port = if let Some(route) = route {
             Some(route.allocated_port.map(|p| p.to_string()).unwrap_or_else(|| port_preview(id, None)))
         } else {
-            ports.get("main")
-                .or_else(|| ports.get("default"))
-                .or_else(|| ports.get(id))
-                .or_else(|| if ports.len() == 1 { ports.values().next() } else { None })
-                .cloned()
-                .or_else(|| detect_port.map(|p| p.to_string()))
+            match ports.len() {
+                0 => detect_port.map(|p| p.to_string()),
+                1 => ports.values().next().cloned(),
+                _ => None,
+            }
         };
         let internal_url = route.zip(port.as_ref()).map(|(r, p)| {
             let scheme = if r.mode == RouteMode::Direct && r.https { "https" } else { "http" };
@@ -671,6 +670,11 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                         .unwrap_or("")
                         .to_string(),
                     "hostname" => ctx.service_hostname.unwrap_or("").to_string(),
+                    "port" if ctx.service_port.is_none()
+                        && ctx.service_ports.is_some_and(|p| p.len() > 1) => {
+                        missing = Some(expr.to_string());
+                        String::new()
+                    }
                     "port" => ctx.service_port.unwrap_or("").to_string(),
                     "internalUrl" => ctx.service_internal_url.unwrap_or("").to_string(),
                     other => {
@@ -729,7 +733,7 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                 )
                 .with_detail("property", property.into())
                 .with_hint(
-                    "Check the selected service environment's url, route, ports and exports.",
+                    "Check the selected environment's url, route, ports and exports. For multiple TCP ports use {{ ports.<name> }} or {{ services.<id>.ports.<name> }}.",
                 ),
             ));
         }
@@ -1369,7 +1373,7 @@ pub fn resolve_deployment_with_preview(
         }
     }
 
-    // Intercepting proxy injection (e.g. Proxyman)
+    // Forward proxy settings.
     let proxy_enabled = options
         .proxy_override
         .unwrap_or_else(|| config.proxy.as_ref().map(|p| p.enabled).unwrap_or(false));
@@ -1401,9 +1405,7 @@ pub fn resolve_deployment_with_preview(
             .map(expand_tilde_path)
             .filter(|s| !s.is_empty())
         {
-            insert_base_explicit(&mut env_base, "NODE_EXTRA_CA_CERTS".into(), ca.clone());
-            insert_base_explicit(&mut env_base, "SSL_CERT_FILE".into(), ca.clone());
-            insert_base_explicit(&mut env_base, "REQUESTS_CA_BUNDLE".into(), ca.clone());
+            insert_runtree_var(&mut env_base, "RUNTREE_PROXY_CA_CERT".into(), ca.clone());
             proxy_ca_cert = Some(ca);
         }
     }
@@ -1411,26 +1413,18 @@ pub fn resolve_deployment_with_preview(
     let resolved_routing_cert = config.routing.cert.as_deref().map(expand_tilde_path);
     let resolved_routing_key = config.routing.key.as_deref().map(expand_tilde_path);
 
-    // Built-in local HTTPS CA trust env vars ONLY when built-in proxy HTTPS is active (never in direct-only mode)
+    // Expose the local route certificate independently of the outbound proxy.
     let has_proxy_https_route = config.routing.enabled
         && config.routing.https
         && service_routes
             .values()
             .any(|r| r.as_ref().map(|spec| spec.mode == RouteMode::Proxy).unwrap_or(false));
-    if has_proxy_https_route && proxy_ca_cert.is_none() {
+    if has_proxy_https_route {
         let ca_file = resolved_routing_cert
             .clone()
             .or_else(|| ca_cert_path().ok().map(|p| p.to_string_lossy().to_string()));
         if let Some(ca) = ca_file {
-            if !env_base.contains_key("NODE_EXTRA_CA_CERTS") {
-                insert_base_explicit(&mut env_base, "NODE_EXTRA_CA_CERTS".into(), ca.clone());
-            }
-            if !env_base.contains_key("SSL_CERT_FILE") {
-                insert_base_explicit(&mut env_base, "SSL_CERT_FILE".into(), ca.clone());
-            }
-            if !env_base.contains_key("REQUESTS_CA_BUNDLE") {
-                insert_base_explicit(&mut env_base, "REQUESTS_CA_BUNDLE".into(), ca);
-            }
+            insert_runtree_var(&mut env_base, "RUNTREE_ROUTING_CA_CERT".into(), ca);
         }
     }
 
@@ -2379,7 +2373,6 @@ pub fn resolve_deployment_with_preview(
         routing_bind: runtime_env.effective_bind,
         routing_tld: config.routing.tld.clone(),
         routing_public_url: runtime_env.public_url,
-        detected_cloud_provider: runtime_env.provider,
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
     })

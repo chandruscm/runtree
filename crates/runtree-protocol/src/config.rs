@@ -913,7 +913,7 @@ pub struct ProxyConfig {
     /// Local intercepting proxy URL (e.g. Proxyman default `http://127.0.0.1:9090`).
     #[serde(default = "default_proxy_url")]
     pub url: String,
-    /// Path to proxy root CA PEM certificate (supports `~/` expansion; mirrored to `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`).
+    /// Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<String>,
     /// Value for `NO_PROXY` when proxy injection is active.
@@ -1004,13 +1004,13 @@ pub struct RoutingGlobalConfig {
     /// Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Bind IP address for the built-in proxy (`"127.0.0.1"` locally; auto-switches to `"0.0.0.0"` in cloud sandboxes/containers; override via `RUNTREE_BIND`).
+    /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// Optional external public origin (e.g. `"https://1356-abc.e2b.app"`). Auto-detected in Codespaces/E2B/Gitpod/Daytona/Fly or via `RUNTREE_PUBLIC_URL`.
+    /// External public origin. `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
-    /// Optional worktree slug served when requests arrive via an external cloud/tunnel/IP `Host` header (defaults to the main/active worktree).
+    /// Worktree slug eligible for external fallback routing (default: main worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_worktree: Option<String>,
     /// Optional custom TLS certificate path (e.g. mkcert); must be paired with `key`.

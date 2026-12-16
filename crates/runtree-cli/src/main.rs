@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode as StdExitCode};
 
 use runtree_core::clipboard::copy_to_clipboard;
-use runtree_core::cloud::{default_interactive_shell, detect_runtime_environment};
+use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
 use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{
@@ -1964,7 +1964,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         let route = s.route.as_ref();
                         let url = s.endpoint.as_deref().or_else(|| route.map(|r| r.url.as_str()))
                             .map(|url| resolved.sensitive.scrub(url));
-                        let port = reuse.and_then(|r| r.port).or_else(|| route.and_then(|r| r.allocated_port.or(r.app_port)));
+                        let port = reuse.and_then(|r| r.port)
+                            .or_else(|| route.and_then(|r| r.allocated_port.or(r.app_port)))
+                            .or_else(|| s.single_named_port());
                         // Auto ports stay null until the selected run has an allocation.
                         let mut ports = s.named_ports.clone();
                         for (name, port) in &s.allocated_ports {
@@ -5523,18 +5525,8 @@ async fn handle_doctor_cmd(
                 ""
             }
         );
-        if let Some(ref provider) = runtime_env.provider {
-            println!(
-                "  ✓ runtime: {} (bind: {}{})",
-                provider,
-                runtime_env.effective_bind,
-                runtime_env
-                    .public_url
-                    .as_deref()
-                    .map(|u| format!(", preview: {u}"))
-                    .unwrap_or_default()
-            );
-        }
+        println!("  proxy bind: {}{}", runtime_env.effective_bind,
+            runtime_env.public_url.as_ref().map(|u| format!(", preview: {u}")).unwrap_or_default());
         println!(
             "  {} daemon: {}",
             if daemon_info.is_some() {

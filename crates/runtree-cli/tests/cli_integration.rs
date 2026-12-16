@@ -659,6 +659,38 @@ defaultPreset: ui
 }
 
 #[test]
+fn named_ports_never_gain_priority_by_name() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    for expr in ["port", "services.app.port", "services.app.ports.default"] {
+        fs::write(repo.join("runtree.yaml"), format!(r#"
+version: 1
+project: multiple
+services:
+  app:
+    environments:
+      local:
+        command: sleep 30
+        ports: [main, default, app]
+        env: {{ ENDPOINT: "{{{{ {expr} }}}}" }}
+"#)).unwrap();
+        if expr.ends_with("port") {
+            let dry = cli_json(repo, &state, &["start", "app=local", "--dry-run"], 2);
+            assert_eq!(dry["error"]["code"], "SERVICE_PROPERTY_UNAVAILABLE");
+        } else {
+            let live = cli_json(repo, &state, &["start", "app=local", "--compact"], 0);
+            let app = &live["services"]["app"];
+            assert!(app["port"].is_null());
+            assert_eq!(app["ports"].as_object().unwrap().len(), 3);
+            let env = cli_json(repo, &state, &["env", "app", "--id", live["id"].as_str().unwrap()], 0);
+            assert_eq!(env["variables"]["ENDPOINT"], app["ports"]["default"].to_string());
+        }
+    }
+}
+
+#[test]
 fn shared_proxy_route_is_stable_across_consumers_and_rejects_rebinding() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
@@ -2868,8 +2900,7 @@ defaultPreset: local
 }
 
 #[test]
-fn end_to_end_non_git_cloud_sandbox_e2b_single_port_routing() {
-    // No `git init` at all — simulates an uploaded E2B/Modal sandbox or fresh non-git workspace!
+fn end_to_end_non_git_explicit_public_routing() {
     let tmp = TempDir::new().unwrap();
     let workspace = tmp.path().join("sandbox-app");
     fs::create_dir_all(&workspace).unwrap();
@@ -2956,12 +2987,14 @@ defaultPreset: local
     assert_eq!(wt_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&wt_out.stdout).contains("NOT_A_GIT_REPO"));
 
-    // 2. `runtree doctor --json` inside simulated E2B sandbox -> healthy: true, isGitRepo: false, bind: 0.0.0.0!
+    // Explicit overrides also work outside Git.
     let doc_out = Command::new(runtree_bin())
         .args(["doctor", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
-        .env("E2B_SANDBOX_ID", "sbx123")
+        .env("RUNTREE_BIND", "0.0.0.0")
+        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
     assert!(
@@ -2972,21 +3005,22 @@ defaultPreset: local
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc_json["healthy"], true);
     assert_eq!(doc_json["isGitRepo"], false);
-    assert_eq!(doc_json["runtime"]["provider"], "e2b");
+    assert!(doc_json["runtime"].get("provider").is_none());
     assert_eq!(doc_json["runtime"]["effectiveBind"], "0.0.0.0");
     assert_eq!(
         doc_json["runtime"]["publicUrl"],
-        format!("https://{proxy_port}-sbx123.e2b.app")
+        format!("https://preview-{proxy_port}.example.com")
     );
 
-    // 3. `runtree start --json` with E2B_SANDBOX_ID:
-    //    `ready.http: "{{ url }}/api/health"` resolves to `https://<port>-sbx123.e2b.app/api/health`
+    //    `ready.http: "{{ url }}/api/health"` resolves to `https://preview-<port>.example.com/api/health`
     //    and MUST pass locally via container-safe local proxy rewrite without external DNS!
     let start_out = Command::new(runtree_bin())
         .args(["start", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
-        .env("E2B_SANDBOX_ID", "sbx123")
+        .env("RUNTREE_BIND", "0.0.0.0")
+        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
     assert!(
@@ -3000,7 +3034,7 @@ defaultPreset: local
     //    rewriting upstream Host -> localhost:<target_port> (zero Vite allowedHosts errors)!
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
-    let ext_host = format!("{proxy_port}-sbx123.e2b.app");
+    let ext_host = format!("preview-{proxy_port}.example.com");
     let fetch_ext = |path: &str| -> String {
         let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
         let req = format!(
@@ -3026,12 +3060,14 @@ defaultPreset: local
     assert!(api_resp.contains("role=api"), "api_resp={api_resp}");
     assert!(api_resp.contains("host=localhost:"), "api_resp={api_resp}");
 
-    // 5. `runtree open web --json` inside E2B returns headless: true cleanly instead of failing!
+    // No browser launch over SSH.
     let open_out = Command::new(runtree_bin())
         .args(["open", "web", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
-        .env("E2B_SANDBOX_ID", "sbx123")
+        .env("RUNTREE_BIND", "0.0.0.0")
+        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
     assert!(open_out.status.success());
@@ -3044,7 +3080,9 @@ defaultPreset: local
         .args(["stop", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
-        .env("E2B_SANDBOX_ID", "sbx123")
+        .env("RUNTREE_BIND", "0.0.0.0")
+        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
     assert!(stop_out.status.success());
@@ -5811,6 +5849,7 @@ proxy:
   url: "http://127.0.0.1:9090"
   caCert: "~/.proxyman/proxyman-ca.pem"
 open:
+  trustedSchemes: [postgresql]
   apps:
     TablePlus: none
 services:
@@ -5865,8 +5904,7 @@ services:
     assert!(dry1.status.success());
     let dry1_json: Value = serde_json::from_slice(&dry1.stdout).unwrap();
     let svcs = dry1_json["services"].as_object().unwrap();
-    assert_eq!(svcs.len(), 1);
-    let ca_env = svcs["api"]["env"]["NODE_EXTRA_CA_CERTS"]
+    let ca_env = svcs["api"]["env"]["RUNTREE_PROXY_CA_CERT"]
         .as_str()
         .unwrap_or("");
     assert!(

@@ -730,13 +730,7 @@ impl<'a> LaunchBatch<'a> {
             .find(|p| p.pane_id == started.runner_pane_id)
             .and_then(|p| p.pid);
         if wait_ready && let Some(ready) = &svc.ready {
-            let allocated_port = started.allocated_port.or_else(|| {
-                if svc.allocated_ports.len() == 1 {
-                    svc.allocated_ports.values().next().copied()
-                } else {
-                    None
-                }
-            });
+            let allocated_port = started.allocated_port.or_else(|| svc.single_named_port());
             wait_for_service_ready(&ReadyProbeContext {
                 service_id: &svc.id,
                 runner_pane_id: Some(&started.runner_pane_id),
@@ -778,7 +772,7 @@ impl<'a> LaunchBatch<'a> {
             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
             allocated_port: started
                 .allocated_port
-                .or_else(|| svc.allocated_ports.values().next().copied()),
+                .or_else(|| svc.single_named_port()),
             allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
@@ -1023,7 +1017,7 @@ async fn start_prepared(
                             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
                             allocated_port: ex
                                 .port
-                                .or_else(|| svc.allocated_ports.values().next().copied()),
+                                .or_else(|| svc.single_named_port()),
                             allocated_ports: if !ex.allocated_ports.is_empty() {
                                 ex.allocated_ports.clone()
                             } else {

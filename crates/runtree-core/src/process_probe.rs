@@ -166,11 +166,12 @@ impl SystemProcessSnapshot {
         visited
     }
 
-    /// Finds the first listening TCP port owned by `root_pid` or any of its descendants.
+    /// Only a unique listener can identify a port without an explicit selection.
     pub fn find_listening_port_for_tree(&self, root_pid: u32) -> Option<u16> {
-        self.find_all_listening_ports_for_tree(root_pid)
-            .into_iter()
-            .next()
+        match self.find_all_listening_ports_for_tree(root_pid).as_slice() {
+            [port] => Some(*port),
+            _ => None,
+        }
     }
 
     /// Finds all distinct listening TCP ports owned by `root_pid` or any of its descendants.

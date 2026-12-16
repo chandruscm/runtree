@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-use runtree_core::cloud::default_interactive_shell;
+use runtree_core::runtime::default_interactive_shell;
 use runtree_core::command::{LaunchCommand, build_launch_command};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::resolver::apply_route_environment;

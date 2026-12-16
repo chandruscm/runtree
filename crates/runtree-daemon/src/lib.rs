@@ -150,7 +150,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_loop.status(), StatusCode::LOOP_DETECTED);
         let loop_text = r_loop.text().await.unwrap();
-        assert!(loop_text.contains("changeOrigin: true"));
+        assert!(loop_text.contains("destination Host header"));
 
         // Unknown host (404 listing active routes)
         let r_404 = client
@@ -930,7 +930,6 @@ mod tests {
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
-            detected_cloud_provider: None,
             routing_cert: None,
             routing_key: None,
         };
@@ -1279,7 +1278,6 @@ print(msg)
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
-            detected_cloud_provider: None,
             routing_cert: None,
             routing_key: None,
         };

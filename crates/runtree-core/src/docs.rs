@@ -87,7 +87,7 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
   - **Auto-links:** Path-mounted services auto-link to their first prefix (`http://<host>/api`), or set `route.link: false` to hide internal API mounts from `runtree open`.
 - **Dev Reverse-Proxy Gotcha (`changeOrigin: true`):** If you do keep a frontend dev proxy forwarding to `$RUNTREE_URL_API`, it MUST set `changeOrigin: true` (or target `{{ services.<api>.internalUrl }}`), otherwise the preserved `Host` header triggers `508 Loop Detected`.
 - **Cookie scope (`routing.shareCookies: true`, opt-in):** The proxy rewrites eligible `Set-Cookie` headers to `Domain=<project>.<tld>`, skipping `__Host-` cookies and unrelated external domains. In direct mode, ports alone do not isolate cookies on the same host. Session reuse depends on browser policy, cookie attributes and the application's session validation.
-- **Cloud Sandboxes, Containers, Dual-Stack Loopback & Remote Linux:** Locally binds dual-stack loopback (`127.0.0.1` + best-effort `[::1]`) and tries `[::1]` upstream fallback. Automatically binds `0.0.0.0` inside cloud sandboxes/containers (`routing.bind` / `RUNTREE_BIND`), auto-detects preview URLs for GitHub Codespaces, E2B, Daytona, Gitpod/Ona, and Fly.io (`routing.publicUrl` / `RUNTREE_PUBLIC_URL`), and rewrites upstream `Host` to `localhost:<port>` for external cloud `Host` headers. Socket inspection uses native macOS `libproc` and Linux `/proc/net/tcp{,6}`. `doctor` reports unavailable inspection in `checks.processProbe.warning`."#;
+- **Networking:** Default bind is loopback. Configure `routing.bind` and `routing.publicUrl` explicitly for remote access. `RUNTREE_BIND` and `RUNTREE_PUBLIC_URL` override these values."#;
 
 const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
@@ -113,9 +113,9 @@ const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 - **Personal Machine Preferences (`~/.runtree/config.yaml`) & Out-of-Tree Per-Repo Overrides (`~/.runtree/projects/<hash>/config.yaml`):**
   - Config merges in 4 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, `runtime`, and `open`) → optional out-of-tree per-repo `~/.runtree/projects/<repo-hash>/config.yaml` (full overrides with zero `.gitignore` modifications!) → optional repo-local `runtree.local.yaml`.
   - Keep committed `runtree.yaml` 100% team-portable across macOS, Linux, and WSL2 (`doctor` and `--dry-run` emit `portabilityWarnings` if committed config contains `/Users/...`, `/home/...`, `/opt/homebrew/...`, `proxy:`, `open:`, or non-default `routing.tld` in proxy mode).
-  - Use `open.schemes` / `open.apps` in `~/.runtree/config.yaml` to set your personal DB client across all repos (e.g. `open: { schemes: { postgresql: DBeaver, redis: none }, apps: { TablePlus: DBeaver } }`; `"none"` prints/copies the URI instead of launching). Missing macOS apps or Linux URI handlers fall back gracefully to printing/copying the clickable URI.
+  - HTTP and HTTPS work by default. For native links, authorize the URI scheme and choose your preferred client with personal `open.schemes` or `open.apps`. Use `"none"` to print the URI instead of launching.
   - To authorize a custom native scheme in the CLI and TUI, put `open: { trustedSchemes: [my-editor] }` in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. The project list replaces the global list. App mappings, committed config and `runtree.local.*` cannot grant permission. File and script schemes remain blocked.
-  - Paths in `proxy.caCert`, `routing.cert`, and `routing.key` automatically expand leading `~/`.
+  - `proxy.caCert`, `routing.cert`, and `routing.key` expand leading `~/`. Bind certificate paths explicitly in service `env`, e.g. `CUSTOM_CA: "{{ env.RUNTREE_PROXY_CA_CERT }}"` for an enabled outbound proxy, or `{{ env.RUNTREE_ROUTING_CA_CERT }}` for local HTTPS proxy routes.
 - **Invoking Shell Environment & State Directory:**
   - Runner panes execute directly (not through login shell rc files) and automatically receive the **invoking client's `PATH`** (even across a long-lived background daemon) unless overridden in `.env` or `env: { PATH: "/custom/bin:${PATH}" }`.
   - Managed processes get the invoking client's PATH, basic OS user, locale and temporary-directory settings, and resolved service variables. Forward additional host env vars with environment-level `envPassthrough: [AWS_PROFILE, VOLTA_HOME]`, CLI `--env-passthrough VAR`, or `inheritEnv: true` on a service. `envExclude` also filters inherited caller variables. The shell that launched the daemon supplies no implicit service secrets.
@@ -213,7 +213,7 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ wsOrigin }}` | `wss://local.example.io:4342` | routed service `env`, `envJson`, `command`, `ready`, `links` |
 | `{{ url }}` | `https://local.example.io:4342/app` (`origin` + optional `route.path`) | routed service `env`, `envJson`, `command`, `ready`, `links` |
 | `{{ localUrl }}` | `http://api.myapp.localhost:1356` (always local URL) | routed service `env`, `command`, `ready`, `links` |
-| `{{ publicUrl }}` | `https://1356-id.e2b.app` (cloud preview URL, or local URL) | routed service `env`, `command`, `ready`, `links` |
+| `{{ publicUrl }}` | `https://preview.example.com` (cloud preview URL, or local URL) | routed service `env`, `command`, `ready`, `links` |
 | `{{ hostname }}` | `api.myapp.localhost` or `local.example.io` | routed service `env`, `command`, `ready`, `links` |
 | `{{ port }}` | `4100` (allocated or `appPort`/`reuseExternal.port`) | service `env`, `command`, `ready`, `links` |
 | `{{ internalUrl }}` | `http://127.0.0.1:4100` (or `https://127.0.0.1:4100` in direct HTTPS mode) | service `env`, `command`, `ready`, `links` |
@@ -222,9 +222,9 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ services.<id>.wsOrigin }}` | `wss://local.example.io:4342` | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.url }}` | `https://local.example.io:4342/app` (or proxy/cloud URL) | `env`, `envJson`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.localUrl }}` | `http://api.myapp.localhost:1356` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.publicUrl }}` | `https://1356-id.e2b.app` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.publicUrl }}` | `https://preview.example.com` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.hostname }}` | `api.myapp.localhost` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
-| `{{ services.<id>.port }}` | `4100` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
+| `{{ services.<id>.port }}` | Route port or sole TCP port. With multiple TCP ports, specify the name below. | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.ports.<name> }}` | `4105` (cross-service TCP port) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ services.<id>.internalUrl }}` | `http://127.0.0.1:4100` (HTTP-routed services only; direct loopback avoids proxy loops) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `${VAR:-fallback}` | checks loaded `envFiles` first, then `env:`, then OS env (escape literal `${VAR}` as `$${VAR}`) | `env`, `command`, `ready`, `verify`, `links`, `tasks` |

@@ -602,7 +602,7 @@
       "description": "Optional HTTP/HTTPS intercepting proxy configuration (e.g. Proxyman, Charles, mitmproxy).",
       "properties": {
         "caCert": {
-          "description": "Path to proxy root CA PEM certificate (supports `~/` expansion; mirrored to `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`).",
+          "description": "Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.",
           "type": [
             "string",
             "null"
@@ -792,7 +792,7 @@
       "description": "Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).",
       "properties": {
         "bind": {
-          "description": "Bind IP address for the built-in proxy (`\"127.0.0.1\"` locally; auto-switches to `\"0.0.0.0\"` in cloud sandboxes/containers; override via `RUNTREE_BIND`).",
+          "description": "Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).",
           "type": [
             "string",
             "null"
@@ -806,7 +806,7 @@
           ]
         },
         "defaultWorktree": {
-          "description": "Optional worktree slug served when requests arrive via an external cloud/tunnel/IP `Host` header (defaults to the main/active worktree).",
+          "description": "Worktree slug eligible for external fallback routing (default: main worktree).",
           "type": [
             "string",
             "null"
@@ -851,7 +851,7 @@
           ]
         },
         "publicUrl": {
-          "description": "Optional external public origin (e.g. `\"https://1356-abc.e2b.app\"`). Auto-detected in Codespaces/E2B/Gitpod/Daytona/Fly or via `RUNTREE_PUBLIC_URL`.",
+          "description": "External public origin. `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"

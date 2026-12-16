@@ -1,5 +1,5 @@
 pub mod clipboard;
-pub mod cloud;
+pub mod runtime;
 pub mod composition;
 pub mod config;
 pub mod cow;
@@ -298,7 +298,7 @@ defaultPreset: local
     #[test]
     fn validates_opener_uri_allowlist() {
         assert!(opener::validate_link_url("http://myapp.localhost:1356").is_ok());
-        assert!(opener::validate_link_url("postgresql://127.0.0.1:5432/app").is_ok());
+        assert!(opener::validate_link_url("postgresql://127.0.0.1:5432/app").is_err());
         assert!(opener::validate_link_url("file:///etc/passwd").is_err());
         assert!(opener::validate_link_url("javascript:alert(1)").is_err());
     }
@@ -546,73 +546,25 @@ defaultPreset: local
     }
 
     #[test]
-    fn detects_cloud_sandboxes_and_preview_urls() {
-        let from_map = |pairs: &[(&str, &str)], has_docker: bool, is_macos: bool, cfg_pub: Option<&str>, cfg_bind: Option<&str>| {
-            let map: std::collections::HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect();
-            cloud::detect_runtime_environment_from(
-                move |k| map.get(k).cloned(),
-                has_docker,
-                is_macos,
-                1356,
-                cfg_pub,
-                cfg_bind,
-            )
+    fn only_explicit_settings_can_expose_the_proxy() {
+        let env = |name: &str| match name {
+            "CODESPACE_NAME" | "E2B_SANDBOX_ID" | "DEVCONTAINER" => Some("example".into()),
+            _ => None,
         };
-
-        // Plain macOS desktop
-        let local = from_map(&[], false, true, None, None);
-        assert_eq!(local.provider, None);
-        assert!(!local.is_cloud_sandbox);
+        let local = runtime::detect_runtime_environment_from(env, true, None, None);
         assert_eq!(local.effective_bind, "127.0.0.1");
-        assert_eq!(local.public_url, None);
-
-        // GitHub Codespaces
-        let cs = from_map(&[("CODESPACE_NAME", "turbo-barnacle")], true, false, None, None);
-        assert_eq!(cs.provider.as_deref(), Some("codespaces"));
-        assert!(cs.is_cloud_sandbox);
-        assert_eq!(cs.effective_bind, "0.0.0.0");
-        assert_eq!(
-            cs.public_url.as_deref(),
-            Some("https://turbo-barnacle-1356.app.github.dev")
-        );
-
-        // E2B sandbox
-        let e2b = from_map(&[("E2B_SANDBOX_ID", "sbx999")], true, false, None, None);
-        assert_eq!(e2b.provider.as_deref(), Some("e2b"));
-        assert_eq!(e2b.effective_bind, "0.0.0.0");
-        assert_eq!(e2b.public_url.as_deref(), Some("https://1356-sbx999.e2b.app"));
-
-        // Gitpod / Ona
-        let gp = from_map(
-            &[("GITPOD_WORKSPACE_URL", "https://abc-xyz.ws-eu.gitpod.io")],
-            true,
-            false,
-            None,
-            None,
-        );
-        assert_eq!(gp.provider.as_deref(), Some("gitpod"));
-        assert_eq!(
-            gp.public_url.as_deref(),
-            Some("https://1356-abc-xyz.ws-eu.gitpod.io")
-        );
-
-        // Explicit RUNTREE_PUBLIC_URL and RUNTREE_BIND take precedence
-        let overridden = from_map(
-            &[
-                ("E2B_SANDBOX_ID", "sbx999"),
-                ("RUNTREE_PUBLIC_URL", "https://preview.example.com/"),
-                ("RUNTREE_BIND", "127.0.0.1"),
-            ],
-            true,
-            false,
-            Some("https://from-config.example.com"),
-            Some("0.0.0.0"),
-        );
-        assert_eq!(overridden.public_url.as_deref(), Some("https://preview.example.com"));
-        assert_eq!(overridden.effective_bind, "127.0.0.1");
+        assert!(local.public_url.is_none());
+        assert!(!local.is_headless);
+        let overrides = |name: &str| match name {
+            "RUNTREE_BIND" => Some("127.0.0.1".into()),
+            "RUNTREE_PUBLIC_URL" => Some("https://preview.example.com/".into()),
+            _ => None,
+        };
+        let remote = runtime::detect_runtime_environment_from(overrides, false,
+            Some("https://other.example.com"), Some("0.0.0.0"));
+        assert_eq!(remote.effective_bind, "127.0.0.1");
+        assert_eq!(remote.public_url.as_deref(), Some("https://preview.example.com"));
+        assert!(remote.is_headless);
     }
 
     #[test]
@@ -2109,6 +2061,7 @@ services:
     environments:
       local:
         command: "/opt/homebrew/bin/node /Users/alice/dev/server.js"
+        env: {CUSTOM_CA: "{{ env.RUNTREE_PROXY_CA_CERT }}"}
         links:
           db:
             app: TablePlus
@@ -2186,13 +2139,15 @@ defaultPreset: local
         assert!(!ca.starts_with("~/"), "expected tilde expanded, got: {ca}");
         assert!(ca.ends_with("Library/Application Support/com.proxyman/ca.pem"));
         assert_eq!(
-            resolved.services[0].env.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+            resolved.services[0].env.get("CUSTOM_CA").map(String::as_str),
             Some(ca)
         );
-
+        for name in ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"] {
+            assert!(!resolved.services[0].env.contains_key(name));
+        }
         // OpenPreferencesConfig precedence: schemes > apps > repo app, and "none" -> PrintOnly
         let prefs = runtree_protocol::OpenPreferencesConfig {
-            trusted_schemes: vec![],
+            trusted_schemes: vec!["redis".into()],
             schemes: std::collections::BTreeMap::from([("redis".into(), "none".into())]),
             apps: std::collections::BTreeMap::from([("TablePlus".into(), "DBeaver".into())]),
         };
@@ -2211,7 +2166,7 @@ defaultPreset: local
             Some("none")
         );
         assert_eq!(
-            opener::open_link_target("redis://127.0.0.1:6379/0", Some("none")).unwrap(),
+            opener::open_link_with_preferences("redis://127.0.0.1:6379/0", Some("none"), Some(&prefs)).unwrap(),
             opener::OpenOutcome::PrintOnly
         );
     }

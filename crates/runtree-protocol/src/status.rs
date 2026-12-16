@@ -452,6 +452,14 @@ pub struct ResolvedService {
 }
 
 impl ResolvedService {
+    pub fn single_named_port(&self) -> Option<u16> {
+        if self.named_ports.len() == 1 {
+            self.allocated_ports.values().next().copied()
+        } else {
+            None
+        }
+    }
+
     pub fn origin_url(&self) -> Option<String> {
         self.route.as_ref().map(|r| r.origin.clone()).or_else(|| {
             url::Url::parse(self.endpoint.as_deref()?)
@@ -549,8 +557,6 @@ pub struct ResolvedDeployment {
     pub routing_tld: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_public_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detected_cloud_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

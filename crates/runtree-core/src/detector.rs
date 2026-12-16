@@ -656,20 +656,18 @@ fn evaluate_service_status(
     // Signal 1: Managed by runtree-daemon PTY
     if let Some(rp) = runner_pane {
         if rp.running {
-            let mut port = route_info
-                .map(|r| r.target_port)
-                .or(rp.route_port)
-                .or_else(|| rp.allocated_ports.values().next().copied());
-            if port.is_none() {
-                if let Some(pid) = rp.pid {
-                    port = sys_snap.find_listening_port_for_tree(pid);
-                }
-            }
             let live_named_ports = if !rp.allocated_ports.is_empty() {
                 rp.allocated_ports.clone()
             } else {
                 svc.allocated_ports.clone()
             };
+            let port = route_info.map(|r| r.target_port).or(rp.route_port).or_else(|| {
+                match live_named_ports.len() {
+                    0 => sys_snap.find_listening_port_for_tree(rp.pid?),
+                    1 => live_named_ports.values().next().copied(),
+                    _ => None,
+                }
+            });
 
             let state = if rp.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
                 ServiceState::Unhealthy

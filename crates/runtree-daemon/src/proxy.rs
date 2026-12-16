@@ -643,10 +643,9 @@ fn is_allowed_loopback_fallback_host(
 }
 
 /// Resolves `(route, via_external_fallback)`.
-/// Exact `*.localhost` / `*.<tld>` host matches take priority. When bound to non-loopback (`0.0.0.0`),
-/// requests arriving on external cloud preview domains (`*.e2b.app`, `*.app.github.dev`, `*.daytona.app`,
-/// `*.ts.net`, `*.trycloudflare.com`), bare `localhost`, or IP addresses fall back to the default
-/// deployment's routes while keeping unknown `*.<tld>` worktree hostnames strictly `404`.
+/// Exact `*.localhost` / `*.<tld>` host matches take priority.
+/// Requests arriving via an external hostname, bare localhost or an IP can
+/// use an unambiguous fallback route.
 /// When bound to loopback (`127.0.0.1` / `::1`), unrecognized external `Host` headers are rejected
 /// with `403 Forbidden` to prevent browser DNS-rebinding attacks against local dev servers.
 fn match_route(
@@ -715,7 +714,7 @@ async fn handle_proxy_request(
     bind_is_loopback: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
-    // 1. Loop detection (`changeOrigin: false` trap in Vite/Webpack/Next dev proxies)
+    // Reject forwarding loops.
     let hops = req
         .headers()
         .get(HOPS_HEADER)
@@ -729,7 +728,7 @@ async fn handle_proxy_request(
              Zero-change fixes in runtree.yaml (no app code changes needed):\n\
              1. Mount backend paths on the same hostname using `route: {{ paths: [\"/api\", \"/ws\"] }}` so runtree routes them directly.\n\
              2. Or point your dev proxy target env var at `{{{{ services.<backend>.internalUrl }}}}` (direct `http://127.0.0.1:<port>`).\n\
-             3. If proxying through a runtree hostname instead, ensure `changeOrigin: true` is enabled on both HTTP and WebSocket proxy rules.\n"
+             3. If forwarding through a runtree hostname, send the destination Host header for HTTP and WebSocket traffic.\n"
         );
         return Ok(Response::builder()
             .status(StatusCode::LOOP_DETECTED)
@@ -870,7 +869,7 @@ async fn handle_proxy_request(
         .and_then(|h| h.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| host.clone());
-    // Honor outer cloud edge proxy X-Forwarded-Proto (e.g. HTTPS terminated by Codespaces/E2B/Cloudflare)
+    // Honor the protocol supplied by an outer reverse proxy.
     let forwarded_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -935,8 +934,7 @@ async fn handle_proxy_request(
         out_builder = out_builder.header(k, v);
     }
 
-    // Rewrite upstream Host to `localhost:<port>` for external cloud/tunnel fallback requests so
-    // Vite (`allowedHosts`), Webpack, Rails, and Django accept traffic with zero app config edits!
+    // External hosts terminate here; address the upstream by its local authority.
     let upstream_host = if via_fallback {
         format!("localhost:{}", route.target_port)
     } else {

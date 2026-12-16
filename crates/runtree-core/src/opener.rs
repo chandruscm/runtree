@@ -3,21 +3,6 @@ use std::process::{Command, Stdio};
 
 use runtree_protocol::{ExitCode, OpenPreferencesConfig, RuntreeError, RuntreeResult};
 
-const ALLOWED_SCHEMES: &[&str] = &[
-    "http",
-    "https",
-    "mongodb",
-    "mongodb+srv",
-    "postgresql",
-    "postgres",
-    "redis",
-    "rediss",
-    "mysql",
-    "sqlite",
-    "tableplus",
-    "proxyman",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenOutcome {
     Launched,
@@ -102,7 +87,7 @@ fn validate_with_preferences(url: &str, prefs: Option<&OpenPreferencesConfig>) -
     let lower = scheme.to_ascii_lowercase();
     let trusted = runtree_protocol::is_trustable_uri_scheme(scheme)
         && prefs.is_some_and(|p| p.trusted_schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)));
-    if rest.is_empty() || !(ALLOWED_SCHEMES.contains(&lower.as_str()) || trusted) {
+    if rest.is_empty() || !(matches!(lower.as_str(), "http" | "https") || trusted) {
         return Err(RuntreeError::new(
             "UNSAFE_LINK_URI",
             "Link URI is empty or uses an untrusted scheme",
@@ -129,19 +114,15 @@ fn is_wsl() -> bool {
 
 fn is_headless_session() -> bool {
     let ssh = std::env::var("SSH_CONNECTION").is_ok() || std::env::var("SSH_TTY").is_ok();
-    let cloud = std::env::var("CODESPACE_NAME").is_ok()
-        || std::env::var("E2B_SANDBOX_ID").is_ok()
-        || std::env::var("DAYTONA_WORKSPACE_ID").is_ok()
-        || std::env::var("GITPOD_WORKSPACE_URL").is_ok();
     #[cfg(target_os = "macos")]
     {
-        ssh || cloud
+        ssh
     }
     #[cfg(not(target_os = "macos"))]
     {
         // WSL2 can launch Windows host browsers via `wslview` / `cmd.exe` even without X11/Wayland
         if is_wsl() {
-            return ssh || cloud;
+            return ssh;
         }
         let has_gui = std::env::var("DISPLAY")
             .map(|v| !v.trim().is_empty())
@@ -149,7 +130,7 @@ fn is_headless_session() -> bool {
             || std::env::var("WAYLAND_DISPLAY")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
-        ssh || cloud || !has_gui
+        ssh || !has_gui
     }
 }
 
