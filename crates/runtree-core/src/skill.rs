@@ -117,6 +117,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
 /// so `runtree doctor` detects actual config drift in generated agent docs.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     let summary = serde_json::json!({
+        "guideRevision": 2,
         "project": config.project,
         "notes": config.notes,
         "routing": {
@@ -184,7 +185,21 @@ pub(crate) fn start_target(config: &RuntreeConfig) -> String {
         .unwrap_or_else(|| "<service>=<environment>".into())
 }
 
-/// Renders strictly config-driven operating instructions for this repository (reused by both
+pub(crate) fn doctor_command(config: &RuntreeConfig) -> &'static str {
+    if config.default_preset.is_some() {
+        "runtree doctor --services"
+    } else {
+        "runtree doctor --services --select <service>=<environment>"
+    }
+}
+
+pub(crate) fn choices(config: &RuntreeConfig) -> String {
+    config.services.iter().flat_map(|(id, svc)| {
+        svc.environments.keys().map(move |name| format!("`{id}={name}`"))
+    }).collect::<Vec<_>>().join(", ")
+}
+
+/// Renders config-driven instructions for this repository
 /// `runtree prompt operate` and optional `.agents/skills/runtree/SKILL.md`).
 pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     let start_target = start_target(config);
@@ -298,10 +313,18 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             format!("- {}", names.join(", "))
         })
         .collect::<Vec<_>>();
+    let doctor = doctor_command(config);
     sections.push(format!(
-        "## Services and environments\n\n{}\n\n## Presets\n\n{}\n\nStart a preset with `runtree start -p <preset>` or list every `service=environment` pair explicitly, including required providers. Use `runtree start -i -p <preset>` to edit a copy. References read selected values and `dependsOn` orders startup; neither adds services. Use `runtree status --active --compact --json` for run IDs. Switch environments through selections, never by rewriting application `.env` files.",
-        service_list.join("\n"), env_list.join("\n")
+        "## Services and environments\n\n{}\n\nUse `runtree start -i` or list every `service=environment` pair explicitly, including required providers. For doctor, repeat `--select` for each pair. References read selected values and `dependsOn` orders startup; neither adds services. Inspect run IDs with `runtree status --active --compact --json`. Never rewrite application `.env` files to switch environments.",
+        service_list.join("\n")
     ));
+    if !env_list.is_empty() {
+        sections.push(format!(
+            "## Presets\n\n{}\n\nUse `runtree start -p <preset>` or `runtree start -i -p <preset>` to edit a copy.",
+            env_list.join("\n")
+        ));
+    }
+    sections.push("Press `s` in the composer to save a personal preset. Ask the user before adding a shared preset or choosing a default.".into());
 
     if feat.has_tasks {
         let task_lines: Vec<String> = config
@@ -347,7 +370,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             })
             .collect();
         sections.push(format!(
-            "## Prerequisites (`runtree doctor --services --json`)\n\n{}",
+            "## Prerequisites (`{doctor} --json`)\n\n{}",
             prereq_lines.join("\n")
         ));
     }
@@ -355,7 +378,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     // First-Time Machine Onboarding (tailored strictly to this config)
     let mut onboard_steps = Vec::new();
     onboard_steps.push(
-        "1. Verify `runtree` is installed (`command -v runtree`; if missing, install via `brew install chandruscm/tap/runtree`)."
+        "1. Verify the supplied `runtree` binary is available. Confirm the desired selection with the user."
             .to_string(),
     );
     let mut doctor_checks = vec!["service executables"];
@@ -369,7 +392,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         doctor_checks.push("missing env files/templates");
     }
     onboard_steps.push(format!(
-        "2. Run `runtree doctor --services --json` to verify {}.",
+        "2. Run `{doctor} --json` to verify {}.",
         doctor_checks.join(", ")
     ));
     let mut next_num = 3;
@@ -434,7 +457,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             wt_summary.push_str(&note);
         }
         if !config.worktree.post_create.is_empty() {
-            wt_summary.push_str(" Subsequent setup runs check watched lockfile/config hashes stored under `~/.runtree/worktrees/` and re-run affected hooks.");
+            wt_summary.push_str(" Subsequent setup runs check declared input hashes stored under `~/.runtree/worktrees/` and re-run affected hooks.");
         }
         sections.push(format!("## Worktree Hydration\n\n{wt_summary}"));
     }
@@ -485,7 +508,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         "- **Clean up orphaned state after external worktree deletion:** `runtree wt gc --json`"
             .to_string(),
     );
-    cmd_lines.push("- **Diagnostics & preflight:** `runtree doctor --services --compact --json` for failures and hints. Omit `--compact` for all checks.".to_string());
+    cmd_lines.push(format!("- **Diagnostics:** `{doctor} --compact --json` for failures and hints. Omit `--compact` for all checks."));
     sections.push(format!(
         "## Standard Agent Commands (Always Pass `--json`)\n\n{}",
         cmd_lines.join("\n")
@@ -513,7 +536,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     );
     if feat.uses_proxy {
         rules.push(
-            "If adding a frontend dev proxy pointing at `$RUNTREE_URL_<SERVICE>`, enable `changeOrigin: true` (or use `{{ services.<api>.internalUrl }}` / `route.paths`) so the built-in proxy does not return `508 Loop Detected`."
+            "For forwarding loops, check the upstream Host header and consider direct `{{ services.<id>.internalUrl }}` or `route.paths` routing."
                 .to_string(),
         );
     }
@@ -549,14 +572,16 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
 /// Builds the idempotent marker-delimited `AGENTS.md` summary snippet.
 pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     let start_target = start_target(config);
+    let doctor = doctor_command(config);
+    let available = choices(config);
     let feat = analyze_config_features(config);
     let mut onboard_line = if feat.has_env_files {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `{doctor} --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     } else {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `{doctor} --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     };
     if !config.worktree.clone.is_empty() {
@@ -572,7 +597,8 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     format!(
         "{AGENTS_SECTION_START}\n\
          ## Local Dev Services (`runtree`)\n\n\
-         This repository uses `runtree` to run services in independent combinations per git worktree.\n\
+         This repository uses `runtree` to run independent services per git worktree. Choices: {available}.\n\
+         Use `runtree start -i` or list each required pair explicitly (repeat `--select` for doctor). Ask before adding shared presets or a default.\n\
          {onboard_line}\n\
          - Inspect compact status & live URLs: `runtree status -w current --compact --json` or `runtree url <service>`\n\
          - Start current worktree: `runtree start {start_target} --compact --json`\n\

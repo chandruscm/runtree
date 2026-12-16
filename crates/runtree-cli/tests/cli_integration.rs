@@ -659,6 +659,45 @@ defaultPreset: ui
 }
 
 #[test]
+fn preset_free_checkout_supports_machine_checks_and_explicit_runs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    run_git(repo, &["init", "-b", "main"]);
+    run_git(repo, &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "--allow-empty", "-m", "fixture"]);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.join("settings.example"), "CHECK=ok\n").unwrap();
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: choices
+services:
+  app:
+    environments:
+      local: {command: sleep 30, envFiles: [settings], dependsOn: [store]}
+      other: {command: never-installed}
+  store:
+    environments:
+      test: {url: "https://example.test"}
+"#).unwrap();
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    assert_eq!(run(&["doctor"], 0)["healthy"], true);
+    assert_eq!(run(&["doctor", "--compact"], 0)["healthy"], true);
+    assert_eq!(run(&["status", "--compact"], 0)["idleWorktrees"].as_array().unwrap().len(), 1);
+    for args in [&["start"][..], &["explain"], &["doctor", "--services"]] {
+        assert_eq!(run(args, 2)["error"]["code"], "SELECTION_REQUIRED");
+    }
+    run(&["wt", "setup", "--from-example"], 0);
+    assert_eq!(fs::read_to_string(repo.join("settings")).unwrap(), "CHECK=ok\n");
+    let checks = run(&["doctor", "--services", "--select", "store=test,app=local"], 0);
+    assert_eq!(checks["checks"]["services"].as_array().unwrap().len(), 1);
+    let plan = run(&["explain", "app=local", "store=test"], 0);
+    let live = run(&["start", "store=test", "app=local", "--compact"], 0);
+    assert_eq!(live["id"], plan["id"]);
+    assert_eq!(run(&["status", "--compact"], 0)["deployments"][0]["id"], live["id"]);
+    run(&["stop", "--id", live["id"].as_str().unwrap()], 0);
+}
+
+#[test]
 fn named_ports_never_gain_priority_by_name() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();

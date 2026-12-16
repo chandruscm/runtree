@@ -112,7 +112,7 @@ impl DoctorSummary {
             } else {
                 "✖ checks failed"
             };
-            let target = if target.is_empty() { "default" } else { target };
+            let target = if target.is_empty() { "repository" } else { target };
             println!("{worktree} · {target} · {presets} valid preset(s) · {status}");
             for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
                 for issue in issues {

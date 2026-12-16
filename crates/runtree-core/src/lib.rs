@@ -1127,7 +1127,7 @@ defaultPreset: local
             Some("ERROR db missing"),
         );
         for expected in [
-            "runtree doctor --services --json",
+            "runtree doctor --services -p local --json",
             "--plain --grep error",
             "runtree verify",
             "details.lastFailure",

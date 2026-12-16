@@ -402,7 +402,19 @@ pub async fn run_tui(
     let mut status_message = String::from("Ready");
     let mut pending_run: Option<(String, String)> = None;
     let mut busy_label: Option<String> = None;
-    let mut modal = ActiveModal::None;
+    let mut modal = if let Some(group) = snapshot.worktrees.get(selected_wt_pos)
+        && group.deployments.is_empty()
+        && let Some(loaded) = configs.get(&group.worktree.path)
+        && loaded.config.default_preset.is_none()
+    {
+        ActiveModal::Compose(crate::composer::Composer::new(
+            &loaded.config,
+            &group.worktree.slug,
+            runtree_core::composition::catalog(&loaded.config).default_request(),
+        ))
+    } else {
+        ActiveModal::None
+    };
     let mut pane_buffers: HashMap<String, LocalPaneBuffer> = HashMap::new();
     let mut hits = HitRegions::default();
 

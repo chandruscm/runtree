@@ -65,7 +65,7 @@
       "description": "Detailed dynamic environment bootstrap command (`envCommand:`) cached strictly in daemon RAM (never written to disk).",
       "properties": {
         "command": {
-          "description": "Shell command or inline script that prints environment variables to stdout (e.g. `\"doppler secrets download --no-file --format json\"` or `\"aws secretsmanager get-secret-value ...\"`).",
+          "description": "Command or inline script that prints environment variables to stdout in the selected format.",
           "type": "string"
         },
         "format": {
@@ -74,7 +74,7 @@
           "description": "Output parser format (`auto` default | `json` | `dotenv`)."
         },
         "hint": {
-          "description": "Optional actionable hint shown if the command fails (e.g. `\"Run `doppler login` or `aws sso login`\"`).",
+          "description": "Optional recovery instructions shown if the command fails.",
           "type": [
             "string",
             "null"
@@ -197,7 +197,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM."
+          "description": "Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory."
         },
         "envExclude": {
           "description": "Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.",
@@ -488,7 +488,7 @@
       "description": "Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`."
     },
     "PostCreateHookObject": {
-      "description": "Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),\nStructured `worktree.postCreate` hook with optional input files for automatic lockfile-drift re-runs.",
+      "description": "Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),\nStructured `worktree.postCreate` hook with optional inputs for automatic re-execution.",
       "properties": {
         "command": {
           "description": "Shell command executed inside the worktree root.",
@@ -558,7 +558,7 @@
           ]
         },
         "hint": {
-          "description": "Actionable remediation hint shown when this check fails (e.g. `\"aws sso login --profile production\"`).",
+          "description": "Recovery instructions shown when this check fails.",
           "type": [
             "string",
             "null"
@@ -584,7 +584,7 @@
           ]
         },
         "skipIfReused": {
-          "description": "Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).",
+          "description": "Skip this check when the specified service is reused externally.",
           "type": [
             "string",
             "null"
@@ -599,7 +599,7 @@
       "type": "object"
     },
     "ProxyConfig": {
-      "description": "Optional HTTP/HTTPS intercepting proxy configuration (e.g. Proxyman, Charles, mitmproxy).",
+      "description": "Optional outbound HTTP/HTTPS proxy configuration.",
       "properties": {
         "caCert": {
           "description": "Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.",
@@ -620,7 +620,7 @@
         },
         "url": {
           "default": "http://127.0.0.1:9090",
-          "description": "Local intercepting proxy URL (e.g. Proxyman default `http://127.0.0.1:9090`).",
+          "description": "Local intercepting proxy URL.",
           "type": "string"
         }
       },
@@ -688,7 +688,7 @@
         },
         "interpolate": {
           "default": true,
-          "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).",
+          "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
           "type": "boolean"
         },
         "interval": {
@@ -799,7 +799,7 @@
           ]
         },
         "cert": {
-          "description": "Optional custom TLS certificate path (e.g. mkcert); must be paired with `key`.",
+          "description": "Optional custom TLS certificate path; must be paired with `key`.",
           "type": [
             "string",
             "null"
@@ -863,7 +863,7 @@
         },
         "tld": {
           "default": "localhost",
-          "description": "Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).",
+          "description": "Local domain suffix in `proxy` mode (default `localhost`).",
           "type": "string"
         }
       },
@@ -1120,7 +1120,7 @@
           ]
         },
         "paths": {
-          "description": "Optional URL path prefixes routed directly to this service on the same host in `proxy` mode (e.g. `[\"/api\", \"/socket.io\", \"/collab\"]`).\nLongest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.",
+          "description": "Optional URL path prefixes routed to this service on the same host in `proxy` mode (e.g. `[\"/api\", \"/ws\"]`).\nThe longest segment-aligned prefix wins.",
           "items": {
             "type": "string"
           },
@@ -1145,7 +1145,7 @@
           "description": "Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`)."
         },
         "subdomain": {
-          "description": "Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `\"api\"` -> `api.<project>.localhost`).",
+          "description": "Optional label before `<project>` in `proxy` mode (e.g. `\"api\"` gives `<run-id>.api.<project>.localhost` on the main checkout).",
           "type": [
             "string",
             "null"
@@ -1312,7 +1312,7 @@
         },
         "interpolate": {
           "default": true,
-          "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).",
+          "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
           "type": "boolean"
         },
         "shell": {
@@ -1440,7 +1440,7 @@
       "description": "Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),\n`runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.",
       "properties": {
         "autoHydrate": {
-          "description": "Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose lockfile/config inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).",
+          "description": "Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).",
           "type": "boolean"
         },
         "baseDir": {
@@ -1479,7 +1479,7 @@
           "type": "array"
         },
         "preRemove": {
-          "description": "Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).",
+          "description": "Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.",
           "items": {
             "type": "string"
           },

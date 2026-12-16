@@ -140,7 +140,7 @@ Global Options:
 
 Examples:
   runtree                               Open the full-screen 60fps TUI (or run init if unconfigured)
-  runtree start                         Start the default preset
+  runtree start                         Start a default preset if configured
   runtree start -i                      Compose a run interactively
   runtree start -p ui                   Start a complete preset
   runtree start api=local db=testing    Start a custom combination
@@ -271,10 +271,10 @@ enum Commands {
         /// Skip post-start `verify:` smoke checks
         #[arg(long)]
         no_verify: bool,
-        /// Inject intercepting proxy env vars (e.g. Proxyman)
+        /// Set outbound HTTP proxy environment variables
         #[arg(long)]
         proxy: bool,
-        /// Stay in foreground streaming color-prefixed `[service]` logs and stop on SIGINT/SIGTERM (ideal for CI/Docker)
+        /// Stream `[service]` logs in the foreground and stop on SIGINT/SIGTERM
         #[arg(short = 'f', long)]
         foreground: bool,
         /// Forward additional environment variable(s) from the invoking shell into services (repeatable)
@@ -1762,7 +1762,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &plan,
                 )?;
             }
-            // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` lockfile-drift check on `main`)
+            // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` input-drift check on `main`)
             // BEFORE `resolve_deployment` so freshly copied `.env` files and updated dependencies are ready immediately.
             let wt_setup_result = if !no_setup && loaded.config.worktree.auto_hydrate {
                 Some(hydrate_worktree(
@@ -3523,6 +3523,15 @@ async fn handle_status_cmd(
             if !issues.is_empty() {
                 payload["worktreeIssues"] = json!(issues);
             }
+            if !active_only && env_filter.is_none() {
+                let idle: Vec<_> = snap.worktrees.iter()
+                    .filter(|g| g.config_error.is_none() && g.deployments.is_empty())
+                    .map(|g| &g.worktree.slug)
+                    .collect();
+                if !idle.is_empty() {
+                    payload["idleWorktrees"] = json!(idle);
+                }
+            }
             if show_routes {
                 if let serde_json::Value::Object(ref mut map) = payload {
                     map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
@@ -3551,6 +3560,9 @@ async fn handle_status_cmd(
         for wg in &snap.worktrees {
             if let Some(err) = &wg.config_error {
                 println!("\n{} — {}", wg.worktree.slug, err.message);
+            } else if wg.deployments.is_empty() && !active_only && env_filter.is_none() {
+                println!("\n{} · idle — choose services with `runtree start -i -w {}`",
+                    wg.worktree.slug, wg.worktree.slug);
             }
             for dep in &wg.deployments {
                 let status_str = if dep.active { "ACTIVE" } else { "idle" };
@@ -3865,7 +3877,7 @@ async fn find_target_pane_id(
             "No services are currently running in runtree daemon",
             ExitCode::NotFound,
         )
-        .with_hint("Run `runtree start` first.")
+        .with_hint("Start a selection first with `runtree start -i` or `runtree start service=environment`.")
     })?;
     if !run.selections.contains_key(svc_id) {
         return Err(RuntreeError::new(
@@ -3996,7 +4008,7 @@ async fn handle_init_cmd(
     if interactive && format_flag.is_none() && !agents_only && !dry_run {
         if existing_any_cfg.is_some() {
             if let Ok(loaded) = load_config(&wt_path, &repo_root, explicit_cfg) {
-                let default_env = get_default_env_name(&loaded.config);
+                let default_env = loaded.config.default_preset.as_deref().unwrap_or("none");
                 let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
                 let stamped_ready = load_worktree_state(&wt_path.to_string_lossy())
                     .map(|r| r.state == "ready")
@@ -4033,7 +4045,7 @@ async fn handle_init_cmd(
                         prompts::SelectOption {
                             value: "bootstrap",
                             label: "Bootstrap this machine now",
-                            hint: Some("Initializes missing .env from .env.example, runs postCreate, and checks doctor --services"),
+                            hint: Some("Initializes missing env files from examples, runs postCreate, and checks doctor"),
                         },
                         prompts::SelectOption {
                             value: "author_prompt",
@@ -4132,13 +4144,13 @@ async fn handle_init_cmd(
                             explicit_cfg,
                             &ctx.current_worktree,
                             None,
-                            true,
+                            loaded.config.default_preset.is_some(),
                             true,
                             false,
                         )
                         .await;
                         println!(
-                            "\nNext: review any initialized `.env` values, then run `runtree start` or `runtree`."
+                            "\nNext: review initialized values, then choose services with `runtree start -i`."
                         );
                         return Ok(ExitCode::Ok);
                     }
@@ -4483,7 +4495,11 @@ async fn handle_init_cmd(
                 println!("  Commit:             runtree.yaml (only repository file created)");
             }
             println!("  Personal overrides: ~/.runtree/config.yaml or {proj_override_hint} (no .gitignore changes needed)");
-            println!("\nNext: run `runtree start` or `runtree` to open the TUI.");
+            if template {
+                println!("\nNext: edit the example command, then run `runtree start app=local`.");
+            } else {
+                println!("\nNext: choose services with `runtree start -i` or open the TUI with `runtree`.");
+            }
         }
     }
     Ok(ExitCode::Ok)
@@ -4524,6 +4540,10 @@ async fn handle_prompt_cmd(
             let env = env_name
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            if env.is_empty() {
+                return Err(RuntreeError::new("SELECTION_REQUIRED", "Choose a run to debug.", ExitCode::InvalidArgs)
+                    .with_hint("Use `runtree status --active` then `runtree prompt debug --id <id>` or supply --select service=environment."));
+            }
             let (info, panes, routes) = match DaemonClient::try_connect().await? {
                 Some(mut c) => (
                     c.ping().await.ok(),
@@ -4880,7 +4900,17 @@ async fn handle_doctor_cmd(
             let mut unconfigured_by_env: BTreeMap<String, serde_json::Value> = BTreeMap::new();
             let mut target_resolved: Option<ResolvedDeployment> = None;
 
-            let mut profiles = BTreeSet::from([&target_env]);
+            if target_env.is_empty() && check_services {
+                return Err(RuntreeError::new(
+                    "SELECTION_REQUIRED",
+                    "Choose the services to check.",
+                    ExitCode::InvalidArgs,
+                ).with_hint("Use `runtree doctor --services --select service=environment` (repeat --select for each provider) or run `runtree doctor` for repository checks."));
+            }
+            let mut profiles = BTreeSet::new();
+            if !target_env.is_empty() {
+                profiles.insert(&target_env);
+            }
             if !compact {
                 profiles.extend(loaded.config.presets.keys());
             }
@@ -4963,7 +4993,7 @@ async fn handle_doctor_cmd(
                 }
             }
 
-            let target_ok = target_resolved.is_some();
+            let target_ok = target_env.is_empty() || target_resolved.is_some();
             let link_warns = target_resolved
                 .as_ref()
                 .map(|r| r.link_warnings.clone())
@@ -5128,7 +5158,7 @@ async fn handle_doctor_cmd(
                     (
                         Some(false),
                         Some(
-                            "OS resolver did not resolve `*.localhost` — modern browsers resolve `*.localhost` natively, while CLI tools (`curl`, Node) on minimal Linux distros may need `systemd-resolved` or `libnss-myhostname`."
+                            "The OS resolver could not resolve `*.localhost`. Clients using system DNS may need a loopback mapping for the routed hostnames even if browsers work."
                                 .to_string(),
                         ),
                     )
@@ -5242,7 +5272,7 @@ async fn handle_doctor_cmd(
                 perm_denied,
                 svc_preflights,
                 prereq_results,
-                Some(target_env),
+                (!target_env.is_empty()).then_some(target_env),
                 dns_ok,
                 dns_note,
                 clone_hint,

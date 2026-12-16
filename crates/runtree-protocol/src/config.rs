@@ -360,14 +360,14 @@ pub struct ServiceRouteObject {
     /// Host for `$HOST` (loopback by default in proxy mode, unset by default in direct mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_host: Option<String>,
-    /// Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `"api"` -> `api.<project>.localhost`).
+    /// Optional label before `<project>` in `proxy` mode (e.g. `"api"` gives `<run-id>.api.<project>.localhost` on the main checkout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subdomain: Option<String>,
     /// Explicit base route name overriding `<subdomain>.<project>` in `proxy` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional URL path prefixes routed directly to this service on the same host in `proxy` mode (e.g. `["/api", "/socket.io", "/collab"]`).
-    /// Longest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.
+    /// Optional URL path prefixes routed to this service on the same host in `proxy` mode (e.g. `["/api", "/ws"]`).
+    /// The longest segment-aligned prefix wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Custom env var name for the allocated port (default `PORT`).
@@ -437,7 +437,7 @@ pub enum EnvCommandFormat {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvCommandObject {
-    /// Shell command or inline script that prints environment variables to stdout (e.g. `"doppler secrets download --no-file --format json"` or `"aws secretsmanager get-secret-value ..."`).
+    /// Command or inline script that prints environment variables to stdout in the selected format.
     pub command: String,
     /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,7 +454,7 @@ pub struct EnvCommandObject {
     /// When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).
     #[serde(default = "default_true")]
     pub required: bool,
-    /// Optional actionable hint shown if the command fails (e.g. `"Run `doppler login` or `aws sso login`"`).
+    /// Optional recovery instructions shown if the command fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
@@ -575,7 +575,7 @@ pub struct ReadyCheckConfig {
     /// Optional service ID whose resolved environment variables `command` probes inherit (merged on top of this service's env).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_from: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).
+    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Expected HTTP status code for `http` readiness checks (default 200).
@@ -813,7 +813,7 @@ pub struct EnvironmentConfig {
     /// Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
-    /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
+    /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command: Option<EnvCommandConfig>,
     /// Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.
@@ -871,7 +871,7 @@ pub struct TaskConfig {
     /// Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).
+    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Short description shown in `runtree run` help and dry-run previews.
@@ -903,14 +903,14 @@ pub struct TaskConfig {
     pub confirm: Option<bool>,
 }
 
-/// Optional HTTP/HTTPS intercepting proxy configuration (e.g. Proxyman, Charles, mitmproxy).
+/// Optional outbound HTTP/HTTPS proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
     /// Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).
     #[serde(default)]
     pub enabled: bool,
-    /// Local intercepting proxy URL (e.g. Proxyman default `http://127.0.0.1:9090`).
+    /// Local intercepting proxy URL.
     #[serde(default = "default_proxy_url")]
     pub url: String,
     /// Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.
@@ -968,10 +968,10 @@ pub struct PrerequisiteCheckConfig {
     /// Run if any selected service uses one of these environment names (empty = always).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
-    /// Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).
+    /// Skip this check when the specified service is reused externally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_reused: Option<String>,
-    /// Actionable remediation hint shown when this check fails (e.g. `"aws sso login --profile production"`).
+    /// Recovery instructions shown when this check fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// Maximum runtime for `command` checks (default `"10s"`).
@@ -998,7 +998,7 @@ pub struct RoutingGlobalConfig {
     /// Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).
     #[serde(default)]
     pub https: bool,
-    /// Local domain suffix in `proxy` mode (default `localhost`; set `test` in `~/.runtree/config.yaml` for macOS Proxyman routing).
+    /// Local domain suffix in `proxy` mode (default `localhost`).
     #[serde(default = "default_tld")]
     pub tld: String,
     /// Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).
@@ -1013,7 +1013,7 @@ pub struct RoutingGlobalConfig {
     /// Worktree slug eligible for external fallback routing (default: main worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_worktree: Option<String>,
-    /// Optional custom TLS certificate path (e.g. mkcert); must be paired with `key`.
+    /// Optional custom TLS certificate path; must be paired with `key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
     /// Optional custom TLS private key path; must be paired with `cert`.
@@ -1058,7 +1058,7 @@ impl RoutingGlobalConfig {
 }
 
 /// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
-/// Structured `worktree.postCreate` hook with optional input files for automatic lockfile-drift re-runs.
+/// Structured `worktree.postCreate` hook with optional inputs for automatic re-execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PostCreateHookObject {
@@ -1123,7 +1123,7 @@ pub struct WorktreeHooksConfig {
     /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_dir: Option<String>,
-    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose lockfile/config inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
+    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
     /// Per-command timeout for `postCreate` hooks (default `"5m"`).
@@ -1144,7 +1144,7 @@ pub struct WorktreeHooksConfig {
     /// Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create: Vec<PostCreateHook>,
-    /// Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).
+    /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
     /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).

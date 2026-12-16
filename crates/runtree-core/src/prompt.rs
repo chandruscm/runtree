@@ -55,6 +55,8 @@ pub fn build_onboard_prompt_with_runtime(
 ) -> String {
     let default_env = get_default_env_name(config);
     let start_target = crate::skill::start_target(config);
+    let doctor = crate::skill::doctor_command(config);
+    let available = crate::skill::choices(config);
     let platform = describe_host_platform();
 
     let mut shared_svcs = Vec::new();
@@ -104,7 +106,7 @@ pub fn build_onboard_prompt_with_runtime(
     // Fast read-only preflight snapshot for the default preset
     let mut preflight_lines = Vec::new();
     let mut uses_proxy = false;
-    if let Ok(resolved) = resolve_deployment(
+    if !default_env.is_empty() && let Ok(resolved) = resolve_deployment(
         config,
         worktree,
         &default_env,
@@ -154,7 +156,7 @@ pub fn build_onboard_prompt_with_runtime(
     }
 
     let preflight_block = if preflight_lines.is_empty() {
-        "  - (run `runtree doctor --services --json` to inspect runtimes)".to_string()
+        format!("  - Choose the required pairs, then run `{doctor} --json` (repeat `--select` per pair).")
     } else {
         preflight_lines.join("\n")
     };
@@ -239,24 +241,30 @@ pub fn build_onboard_prompt_with_runtime(
         .default_preset
         .as_deref()
         .unwrap_or("none — choose services with runtree start -i");
+    let default_summary = if config.default_preset.is_some() {
+        format!("Default managed services: worktree [{app_summary}], shared [{shared_summary}]")
+    } else {
+        "Ask which services to run. Include every required provider explicitly; do not invent presets or a default.".into()
+    };
     format!(
         r#"You are onboarding this developer's machine to run **`{project}`** locally using its existing **`runtree`** configuration.
 
 > **GOLDEN RULE — DO NOT EDIT COMMITTED CONFIG OR APP SOURCE:**
-> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, bundler configs (`vite.config.*`, `next.config.*`), or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences strictly in **`~/.runtree/config.yaml`** (machine-wide) or **`~/.runtree/projects/<hash>/config.yaml`** (per-repo, no `.gitignore` changes needed).
+> `{cfg_display}` is already configured and shared by the whole team. **Do NOT rewrite `runtree.yaml`**, application configs, or app source files unless the user explicitly reports a genuine repo bug. Put any personal machine preferences strictly in **`~/.runtree/config.yaml`** (machine-wide) or **`~/.runtree/projects/<hash>/config.yaml`** (per-repo, no `.gitignore` changes needed).
 
 ### Current Machine & Repo Snapshot
 - Platform: `{platform}` · Worktree: `{wt_slug}` (`isMain={is_main}`)
 - Committed config: `{cfg_display}` · Default preset: `{default_env}`
-- Managed services in the default preset: app `[{app_summary}]` · shared infra `[{shared_summary}]`
+- Available choices: {available}
+- {default_summary}
 - Bootstrap (`worktree.postCreate`): {post_create_line}{clone_note}
 - Local env files: {env_template_line}
 - Personal user config: {personal_cfg_status}
 - Live service preflight:
 {preflight_block}
 {notes_block}
-### Phase 1 — Verify Prerequisites (`runtree doctor --services --json`)
-1. Review `runtree explain {start_target} --json`, then `runtree doctor --services --compact --json` for failures and hints. Omit `--compact` for successful checks and sandbox details.
+### Phase 1 — Verify Prerequisites (`{doctor} --json`)
+1. Review `runtree explain {start_target} --json`, then `{doctor} --compact --json` for failures and hints. Omit `--compact` for successful checks and sandbox details.
 2. Resolve any failing prerequisite before booting services:
 {prereq_bullets}
 {env_phase}{bootstrap_phase}
@@ -267,7 +275,7 @@ pub fn build_onboard_prompt_with_runtime(
    - The live service URLs and quick commands: `runtree` (TUI), `runtree open`, `runtree url <service>`, `runtree stop`, and `runtree wt new <branch>`.
 
 ### Done Criteria
-- [ ] `runtree doctor --services --json` is healthy (`ok: true`) on this machine.
+- [ ] `{doctor} --json` is healthy (`ok: true`) on this machine.
 - [ ] `runtree start {start_target} --compact --json` exits `0`.
 - [ ] `git status` is clean — committed `runtree.yaml` and repo files were not modified.
 "#,
@@ -323,13 +331,13 @@ pub fn build_debug_prompt(
 ```
 {logs_section}
 ### Investigation Checklist
-1. Run `runtree doctor --services --json` and `runtree status --routes --json` to check daemon/proxy health, config warnings, sandbox restrictions (`--state-dir /tmp/runtree` if blocked), and service binary resolution.
+1. Run `runtree doctor --services {selector} --json` and `runtree status --routes --json` to check daemon/proxy health, configuration, sandbox restrictions (`--state-dir /tmp/runtree` if blocked), and executable availability.
 2. Search service logs cleanly with `runtree logs <service> -w {worktree_slug} {selector} -n 200 --plain --grep error` (or `--json`) and inspect resolved env vars with `runtree env <service> -w {worktree_slug} {selector} --json`. Compare with `--configured` to identify live route port/host overrides.
 3. Run `runtree verify -w {worktree_slug} {selector} --json` to see which post-start health/smoke checks are failing.
 4. Check the most common root causes:
-   - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), broken shims (`doctor --services`), missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).
+   - **Early crash (`exitCode: 7` / `SERVICE_EXITED`):** check missing `.env` or deps in a fresh worktree (`runtree wt setup --json`), missing executables, missing env vars, or unapplied dev-mode DB migrations (`runtree run <task>`).
    - **Readiness timeout or verify failure (`exitCode: 6`):** check `details.lastFailure` and OS-observed `details.listeningPorts`. Treat `details.portsMentionedInLogs` as clues only; a logged URL can point to another process.
-   - **`508 Loop Detected`:** frontend dev proxy forwarding to `$RUNTREE_URL_<SVC>` without `changeOrigin: true` (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
+   - **`508 Loop Detected`:** check forwarding rules and the upstream Host header (prefer `route.paths` or `{{{{ services.<api>.internalUrl }}}}`).
    - **Cross-worktree glitches:** compare live ports, origins, shared resources and per-worktree state. Trace how the application consumes those values before proposing overrides.
 5. After fixing the root cause, restart with `runtree restart <service> -w {worktree_slug} {selector} --compact --json`, re-run `runtree verify -w {worktree_slug} {selector} --json`, and confirm `runtree status -w {worktree_slug} {selector} --compact --json` reports the expected services running.
 "#
