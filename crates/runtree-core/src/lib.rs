@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod cloud;
+pub mod composition;
 pub mod config;
 pub mod cow;
 pub mod detector;

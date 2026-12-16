@@ -744,6 +744,120 @@ pub struct DetectRuleConfig {
     pub match_cwd: Option<bool>,
 }
 
+/// A service has no runtime defaults shared between environments.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceDefinition {
+    /// Complete, independent definitions. Select an environment explicitly, even when there is only one.
+    pub environments: BTreeMap<String, ServiceEnvironment>,
+}
+
+pub type Selections = BTreeMap<String, String>;
+
+/// One complete environment: a managed command, endpoint or configuration provider.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceEnvironment {
+    /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<String, String>,
+    /// Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verify: BTreeMap<String, VerifyCheckConfig>,
+    /// Machine checks included by `doctor --services` when this environment is selected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prerequisites: BTreeMap<String, PrerequisiteCheckConfig>,
+    /// Include this selection in the run's protected-environment confirmation.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Working directory relative to the worktree root (or repo root for `scope: shared`).
+    #[serde(default = "default_dot")]
+    pub dir: String,
+    /// Command executed in this service's runner PTY pane.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// `worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment.
+    #[serde(default)]
+    pub scope: ServiceScope,
+    /// Split direction between the runner PTY pane and secondary debug shell pane(s).
+    #[serde(default)]
+    pub layout: SplitLayout,
+    /// Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<SplitConfig>>,
+    /// Selected services that must start (and pass `ready`) first. This never adds services to a run.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
+    #[serde(default)]
+    pub before_start: Vec<String>,
+    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service starts and passes its `ready` probe (e.g. `seed`, warmup, or webhook setup), before dependent services start and before `verify:` runs.
+    #[serde(default)]
+    pub after_ready: Vec<String>,
+    /// Enable built-in collision-free HTTP/WS/TLS routing for this service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ServiceRouteConfig>,
+    /// Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).
+    /// Exposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<ServicePortsConfig>,
+    /// Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json: BTreeMap<String, Value>,
+    /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_json_patch: BTreeMap<String, Value>,
+    /// Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.
+    #[serde(default)]
+    pub env_files: Vec<EnvFileEntry>,
+    /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_command: Option<EnvCommandConfig>,
+    /// Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_exclude: Vec<String>,
+    /// Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
+    /// When `true`, forwards the full invoking client shell environment into this service before applying `.env` / `env:` overrides.
+    #[serde(default)]
+    pub inherit_env: bool,
+    /// Optional readiness probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyCheckConfig>,
+    /// Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthConfig>,
+    /// Opt in to using a matching, externally owned process instead of running command.
+    #[serde(
+        default,
+        rename = "reuseExternal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detect: Option<DetectRuleConfig>,
+    /// Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.
+    #[serde(default)]
+    pub links: BTreeMap<String, LinkTarget>,
+    /// Graceful signal sent when stopping this service.
+    #[serde(default)]
+    pub stop_signal: StopSignal,
+    /// Grace period before escalating to SIGTERM and SIGKILL.
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout: String,
+    /// Crash auto-restart policy (`never`, `on-failure`, or `always`).
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    /// Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).
+    #[serde(default = "default_max_restarts")]
+    pub max_restarts: u32,
+}
+
 /// Service definition managed inside its own built-in PTY workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

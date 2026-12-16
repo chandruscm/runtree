@@ -114,7 +114,22 @@ impl ServiceHealthState {
 pub enum ServiceOrigin {
     Runtree,
     External,
+    Remote,
+    Configuration,
     None,
+}
+
+impl ServiceOrigin {
+    pub fn ownership(self, scope: ServiceScope) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Configuration => "configuration",
+            Self::External => "external",
+            Self::Runtree if scope == ServiceScope::Shared => "shared",
+            Self::Runtree => "managed",
+            Self::None => "none",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
