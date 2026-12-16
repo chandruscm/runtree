@@ -477,15 +477,15 @@
     "PostCreateHook": {
       "anyOf": [
         {
-          "description": "Plain shell command executed in the worktree (lockfile inputs are inferred automatically for known package managers).",
+          "description": "Plain shell command executed in the worktree.",
           "type": "string"
         },
         {
           "$ref": "#/$defs/PostCreateHookObject",
-          "description": "Structured `postCreate` hook with optional explicit `inputs` and `injectFlags` toggle."
+          "description": "Structured `postCreate` hook with optional explicit `inputs`."
         }
       ],
-      "description": "Accepts a plain command string or `{ command, inputs, outputs, injectFlags, skipOnClone }`."
+      "description": "Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`."
     },
     "PostCreateHookObject": {
       "description": "Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),\nStructured `worktree.postCreate` hook with optional input files for automatic lockfile-drift re-runs.",
@@ -494,12 +494,8 @@
           "description": "Shell command executed inside the worktree root.",
           "type": "string"
         },
-        "injectFlags": {
-          "description": "Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.",
-          "type": "boolean"
-        },
         "inputs": {
-          "description": "Optional repo-relative file paths (e.g. `[\"frontend/pnpm-lock.yaml\", \"frontend/.npmrc\"]`) hashed to detect lockfile/config drift across `git pull` or branch switches. When omitted, `runtree` infers lockfiles and config files automatically across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`, `bundle`, `go`, and `composer`.",
+          "description": "Only changes to these declared repo-relative inputs trigger automatic re-execution.",
           "items": {
             "type": "string"
           },
@@ -1455,21 +1451,21 @@
           ]
         },
         "clone": {
-          "description": "Repo-relative heavy dependency or build-cache directories (e.g. `[\"node_modules\", \"backend/node_modules\", \".next/cache\"]`) seeded strictly via OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with zero initial disk duplication. Skipped cleanly (never byte-copied) on non-CoW filesystems like `ext4` or cross-volume mounts, falling back to `postCreate`. Avoid Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).",
+          "description": "Seed relocatable directories using native copy-on-write cloning when supported.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "copy": {
-          "description": "Repo-relative gitignored files or dirs copied (using OS Copy-on-Write when available, falling back to regular copy) from the main worktree into linked worktrees (e.g. `[\".env\", \"backend/.env\"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.",
+          "description": "Repository-relative files or directories to copy to linked worktrees. Existing targets are skipped unless forced.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "postCreate": {
-          "description": "Shell commands or `{ command, inputs, outputs, injectFlags, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.",
+          "description": "Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.",
           "items": {
             "$ref": "#/$defs/PostCreateHook"
           },
@@ -1494,7 +1490,7 @@
           "type": "string"
         },
         "symlink": {
-          "description": "Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).",
+          "description": "Repository-relative symlinks for read-only assets.",
           "items": {
             "type": "string"
           },

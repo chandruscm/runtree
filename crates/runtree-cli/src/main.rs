@@ -4974,7 +4974,7 @@ async fn handle_doctor_cmd(
                 .as_ref()
                 .map(|r| r.detect_warnings.clone())
                 .unwrap_or_default();
-            let mut config_warns = target_resolved
+            let config_warns = target_resolved
                 .as_ref()
                 .map(|r| r.config_warnings.clone())
                 .unwrap_or_default();
@@ -5134,20 +5134,6 @@ async fn handle_doctor_cmd(
             } else {
                 (None, None)
             };
-
-            // Lint `worktree.clone:` for Python `.venv` paths (hardcoded absolute shebangs break on clone)
-            for rel_clone in &loaded.config.worktree.clone {
-                let norm = rel_clone.trim().trim_end_matches('/');
-                if norm == ".venv"
-                    || norm == "venv"
-                    || norm.ends_with("/.venv")
-                    || norm.ends_with("/venv")
-                {
-                    config_warns.push(format!(
-                        "worktree.clone includes `{rel_clone}` — Python virtualenvs embed absolute shebang paths; prefer `uv sync --frozen` in `worktree.postCreate` instead."
-                    ));
-                }
-            }
 
             // Non-failing browser cookie scope advisory for direct mode or opt-in proxy shareCookies
             let mut direct_hosts: std::collections::BTreeSet<String> =
@@ -5926,7 +5912,7 @@ async fn handle_wt_cmd(
                     }
                     "not-configured" => {
                         println!(
-                            "No setup steps apply here. `worktree.copy`, `worktree.clone`, `worktree.symlink` and `.worktreeinclude` apply to linked worktrees; `worktree.postCreate` also runs on main. Pass `--from-example` to initialize missing `.env` templates."
+                            "No setup steps apply here. `worktree.copy`, `worktree.clone` and `worktree.symlink` apply to linked worktrees; `worktree.postCreate` also runs on main. Pass `--from-example` to initialize missing `.env` templates."
                         );
                     }
                     "already-hydrated" => {
@@ -6024,9 +6010,6 @@ async fn handle_wt_cmd(
                                     "  ✓ postCreate ({}ms, {}): `{}`",
                                     d.duration_ms, reason_note, d.command
                                 );
-                                if let Some(ref eff) = d.effective_command {
-                                    println!("      ↳ effective command: `{eff}`");
-                                }
                             }
                         } else {
                             for cmd in &res.post_create_ran {

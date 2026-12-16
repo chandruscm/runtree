@@ -1067,24 +1067,21 @@ pub struct PostCreateHookObject {
     pub outputs: Vec<String>,
     /// Shell command executed inside the worktree root.
     pub command: String,
-    /// Optional repo-relative file paths (e.g. `["frontend/pnpm-lock.yaml", "frontend/.npmrc"]`) hashed to detect lockfile/config drift across `git pull` or branch switches. When omitted, `runtree` infers lockfiles and config files automatically across `pnpm`, `npm`, `yarn`, `bun`, `uv`/`poetry`/`pip`, `cargo`, `bundle`, `go`, and `composer`.
+    /// Only changes to these declared repo-relative inputs trigger automatic re-execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
-    /// Automatically inject non-interactive CLI flags for recognized package managers (e.g. `--config.confirmModulesPurge=false` on `pnpm install`). Defaults to `true`.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub inject_flags: bool,
     /// Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub skip_on_clone: bool,
 }
 
-/// Accepts a plain command string or `{ command, inputs, outputs, injectFlags, skipOnClone }`.
+/// Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PostCreateHook {
-    /// Plain shell command executed in the worktree (lockfile inputs are inferred automatically for known package managers).
+    /// Plain shell command executed in the worktree.
     Command(String),
-    /// Structured `postCreate` hook with optional explicit `inputs` and `injectFlags` toggle.
+    /// Structured `postCreate` hook with optional explicit `inputs`.
     Object(PostCreateHookObject),
 }
 
@@ -1107,13 +1104,6 @@ impl PostCreateHook {
         match self {
             Self::Command(_) => None,
             Self::Object(o) => o.inputs.as_deref(),
-        }
-    }
-
-    pub fn inject_flags(&self) -> bool {
-        match self {
-            Self::Command(_) => true,
-            Self::Object(o) => o.inject_flags,
         }
     }
 
@@ -1142,16 +1132,16 @@ pub struct WorktreeHooksConfig {
         skip_serializing_if = "is_default_worktree_setup_timeout"
     )]
     pub setup_timeout: String,
-    /// Repo-relative gitignored files or dirs copied (using OS Copy-on-Write when available, falling back to regular copy) from the main worktree into linked worktrees (e.g. `[".env", "backend/.env"]`). Skips files that already exist unless `--force` is passed. If empty and `.worktreeinclude` exists at the repo root, gitignored files matching `.worktreeinclude` are copied automatically.
+    /// Repository-relative files or directories to copy to linked worktrees. Existing targets are skipped unless forced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy: Vec<String>,
-    /// Repo-relative heavy dependency or build-cache directories (e.g. `["node_modules", "backend/node_modules", ".next/cache"]`) seeded strictly via OS Copy-on-Write (`clonefile(2)` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS) with zero initial disk duplication. Skipped cleanly (never byte-copied) on non-CoW filesystems like `ext4` or cross-volume mounts, falling back to `postCreate`. Avoid Python `.venv` (hardcoded shebangs — prefer `uv sync --frozen`).
+    /// Seed relocatable directories using native copy-on-write cloning when supported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clone: Vec<String>,
-    /// Advanced escape hatch: repo-relative paths symlinked into linked worktrees (for large read-only assets/models only — never symlink `node_modules` or `.venv`; use `clone` or `postCreate` instead).
+    /// Repository-relative symlinks for read-only assets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands or `{ command, inputs, outputs, injectFlags, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
+    /// Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_create: Vec<PostCreateHook>,
     /// Shell commands executed inside a worktree right before `runtree wt rm` deletes it (e.g. dropping per-worktree DBs or `docker compose down -v`).

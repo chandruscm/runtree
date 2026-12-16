@@ -2061,57 +2061,7 @@ defaultPreset: local
 
 
     #[test]
-    fn worktreeinclude_fallback_copies_only_gitignored_matches_and_respects_negation() {
-        let dir = TempDir::new().unwrap();
-        let run_git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(st.success(), "git {args:?} failed");
-        };
-        run_git(&["init", "-b", "main"]);
-        run_git(&["config", "user.email", "dev@example.com"]);
-        run_git(&["config", "user.name", "Dev"]);
-
-        fs::write(dir.path().join(".gitignore"), ".env\n**/.env\n*.secret\n").unwrap();
-        fs::write(
-            dir.path().join(".worktreeinclude"),
-            "# local secrets\n.env\n**/.env\n*.secret\n!skip.secret\ntracked.txt\n",
-        )
-        .unwrap();
-        fs::write(dir.path().join("tracked.txt"), "tracked\n").unwrap();
-        run_git(&["add", ".gitignore", ".worktreeinclude", "tracked.txt"]);
-        run_git(&["commit", "-m", "init"]);
-
-        // Create gitignored files
-        fs::write(dir.path().join(".env"), "A=1\n").unwrap();
-        fs::create_dir_all(dir.path().join("backend")).unwrap();
-        fs::write(dir.path().join("backend/.env"), "B=2\n").unwrap();
-        fs::write(dir.path().join("keep.secret"), "S=1\n").unwrap();
-        fs::write(dir.path().join("skip.secret"), "S=2\n").unwrap();
-
-        let (entries, raw) = worktrees::resolve_worktreeinclude_entries(dir.path());
-        assert!(raw.is_some());
-        assert!(entries.contains(&".env".to_string()), "entries={entries:?}");
-        assert!(
-            entries.contains(&"backend/.env".to_string()),
-            "entries={entries:?}"
-        );
-        assert!(
-            entries.contains(&"keep.secret".to_string()),
-            "entries={entries:?}"
-        );
-        assert!(
-            !entries.contains(&"skip.secret".to_string()),
-            "negated pattern must be excluded: {entries:?}"
-        );
-        assert!(
-            !entries.contains(&"tracked.txt".to_string()),
-            "tracked files must NEVER be returned by .worktreeinclude: {entries:?}"
-        );
-
+    fn worktree_hooks_render_the_main_checkout_path() {
         // Verify `{{ worktree.mainPath }}` template expansion in render_worktree_hook_with_main
         let wt = WorktreeInfo {
             path: "/tmp/wt-a".into(),
@@ -2272,6 +2222,9 @@ defaultPreset: local
         fs::write(dir.path().join(".env.example"), "APP_SECRET=changeme\n").unwrap();
         fs::create_dir_all(dir.path().join("apps/api")).unwrap();
         fs::write(dir.path().join("apps/api/.env.sample"), "API_KEY=demo\n").unwrap();
+        fs::write(dir.path().join("apps/api/settings.example"), "VERSION=1\n").unwrap();
+        fs::write(dir.path().join("apps/api/prefs.example"), "USER=local\n").unwrap();
+        fs::write(dir.path().join("prefs"), "USER=custom\n").unwrap();
 
         let yaml = r#"
 version: 1
@@ -2290,7 +2243,7 @@ services:
         command: "echo api"
       staging:
         dir: apps/api
-        envFiles: [{"path": ".env.staging", "required": true}, .env]
+        envFiles: [{"path": ".env.staging", "required": true}, .env, apps/api/settings, prefs]
         command: "echo api"
 presets:
   local:
@@ -2302,6 +2255,8 @@ defaultPreset: local
 "#;
         let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let pairs = worktrees::find_missing_env_template_pairs(&cfg, dir.path());
+        assert_eq!(pairs["apps/api/settings"], "apps/api/settings.example");
+        assert!(!pairs.contains_key("apps/api/prefs"));
         assert_eq!(pairs.get(".env").map(String::as_str), Some(".env.example"));
         assert_eq!(
             pairs.get("apps/api/.env").map(String::as_str),
@@ -2536,106 +2491,6 @@ defaultPreset: local
         )
         .unwrap_err();
         assert_eq!(sym_err.code, "PATH_ESCAPE");
-    }
-
-    #[test]
-    fn post_create_noninteractive_pnpm_flag_injection_and_prompt_detection_work() {
-        assert_eq!(
-            worktrees::prepare_post_create_command("pnpm install --frozen-lockfile", true),
-            "pnpm --config.confirmModulesPurge=false install --frozen-lockfile"
-        );
-        assert_eq!(
-            worktrees::prepare_post_create_command(
-                "pnpm --dir frontend install --frozen-lockfile",
-                true
-            ),
-            "pnpm --config.confirmModulesPurge=false --dir frontend install --frozen-lockfile"
-        );
-        assert_eq!(
-            worktrees::prepare_post_create_command(
-                "cd frontend && corepack pnpm i --frozen-lockfile",
-                true
-            ),
-            "cd frontend && corepack pnpm --config.confirmModulesPurge=false i --frozen-lockfile"
-        );
-        // Non-install subcommands, already-configured commands, and injectFlags=false stay untouched
-        assert_eq!(
-            worktrees::prepare_post_create_command("pnpm --dir frontend run build", true),
-            "pnpm --dir frontend run build"
-        );
-        assert_eq!(
-            worktrees::prepare_post_create_command(
-                "pnpm --config.confirmModulesPurge=false install",
-                true
-            ),
-            "pnpm --config.confirmModulesPurge=false install"
-        );
-        assert_eq!(
-            worktrees::prepare_post_create_command("pnpm install --frozen-lockfile", false),
-            "pnpm install --frozen-lockfile"
-        );
-
-        // Prompt abort detection
-        assert!(matches!(
-            worktrees::inspect_post_create_output_for_prompts(
-                "? The modules directory at \"frontend/node_modules\" will be removed and reinstalled from scratch. Proceed? (Y/n) ‣ true\nAborted."
-            ),
-            worktrees::NonInteractivePromptCheck::Warning(_)
-        ));
-        assert!(matches!(
-            worktrees::inspect_post_create_output_for_prompts(
-                "ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY Cannot remove node_modules without TTY"
-            ),
-            worktrees::NonInteractivePromptCheck::Aborted(_)
-        ));
-        assert!(matches!(
-            worktrees::inspect_post_create_output_for_prompts(
-                "Do you want to continue? [Y/n] continuing with default"
-            ),
-            worktrees::NonInteractivePromptCheck::Warning(_)
-        ));
-        assert_eq!(
-            worktrees::inspect_post_create_output_for_prompts(
-                "Lockfile is up to date, resolution step is skipped\nDone in 412ms"
-            ),
-            worktrees::NonInteractivePromptCheck::Clean
-        );
-    }
-
-    #[test]
-    fn post_create_input_inference_covers_monorepo_package_managers() {
-        let pnpm_inputs =
-            worktrees::infer_post_create_inputs("pnpm --dir frontend install --frozen-lockfile");
-        assert!(pnpm_inputs.contains(&"pnpm-lock.yaml".to_string()));
-        assert!(pnpm_inputs.contains(&".npmrc".to_string()));
-        assert!(pnpm_inputs.contains(&"frontend/pnpm-lock.yaml".to_string()));
-        assert!(pnpm_inputs.contains(&"frontend/.npmrc".to_string()));
-
-        let uv_inputs = worktrees::infer_post_create_inputs("uv sync --frozen --directory backend");
-        assert!(uv_inputs.contains(&"backend/uv.lock".to_string()));
-        assert!(uv_inputs.contains(&"backend/pyproject.toml".to_string()));
-
-        let bun_inputs =
-            worktrees::infer_post_create_inputs("cd apps/web && bun install --frozen-lockfile");
-        assert!(bun_inputs.contains(&"apps/web/bun.lock".to_string()));
-        assert!(bun_inputs.contains(&"apps/web/bun.lockb".to_string()));
-        assert!(bun_inputs.contains(&"apps/web/bunfig.toml".to_string()));
-
-        let npm_inputs = worktrees::infer_post_create_inputs("npm --prefix client ci");
-        assert!(npm_inputs.contains(&"client/package-lock.json".to_string()));
-        assert!(npm_inputs.contains(&"client/.npmrc".to_string()));
-
-        let cargo_inputs = worktrees::infer_post_create_inputs(
-            "cargo fetch --manifest-path crates/api/Cargo.toml",
-        );
-        assert!(cargo_inputs.contains(&"crates/api/Cargo.lock".to_string()));
-
-        let go_inputs = worktrees::infer_post_create_inputs("cd services/auth && go mod download");
-        assert!(go_inputs.contains(&"services/auth/go.sum".to_string()));
-        assert!(go_inputs.contains(&"services/auth/go.mod".to_string()));
-
-        let bundle_inputs = worktrees::infer_post_create_inputs("bundle install");
-        assert!(bundle_inputs.contains(&"Gemfile.lock".to_string()));
     }
 
     #[test]
@@ -3231,7 +3086,6 @@ project: cowtest
 worktree:
   clone:
     - backend/node_modules
-    - backend/.venv
     - backend/plain
     - backend/alias
   postCreate:
@@ -3304,11 +3158,6 @@ defaultPreset: local
                 &worktrees::HydrateOptions::default(),
             )
             .unwrap();
-            assert!(
-                res_same.warnings.iter().any(|w| w.contains(".venv")),
-                "expected .venv clone warning: {:?}",
-                res_same.warnings
-            );
             // `skipOnClone: false` hook ALWAYS runs
             assert!(wt_same.join("always_ran.txt").is_file());
             assert!(wt_same.join("unrelated").is_file());

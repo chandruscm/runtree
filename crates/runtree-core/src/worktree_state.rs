@@ -58,18 +58,10 @@ pub fn hash_worktree_input_files(
     (format!("fnv1a64:{}", fnv1a64_hex(&combined)), per_file)
 }
 
-/// Computes a stable hash of only the worktree hydration configuration (and optional `.worktreeinclude`
-/// file contents) so unrelated edits to services/links do not spuriously re-run `postCreate`.
-pub fn compute_worktree_config_hash(
-    worktree_cfg: &WorktreeHooksConfig,
-    worktreeinclude_content: Option<&str>,
-) -> String {
+/// Ignore changes outside worktree setup when validating the hydration stamp.
+pub fn compute_worktree_config_hash(worktree_cfg: &WorktreeHooksConfig) -> String {
     let serialized = serde_json::to_string(worktree_cfg).unwrap_or_default();
-    let combined = match worktreeinclude_content {
-        Some(inc) => format!("{serialized}\n--worktreeinclude--\n{inc}"),
-        None => serialized,
-    };
-    format!("fnv1a64:{}", fnv1a64_hex(&combined))
+    format!("fnv1a64:{}", fnv1a64_hex(&serialized))
 }
 
 /// Out-of-tree hydration stamp and worktree metadata record stored under `~/.runtree/worktrees/<hash>.json`.

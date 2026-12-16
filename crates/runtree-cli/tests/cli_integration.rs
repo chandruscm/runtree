@@ -5356,7 +5356,7 @@ defaultPreset: local
 }
 
 #[test]
-fn external_worktree_lazy_auto_hydration_wt_setup_worktreeinclude_and_wt_local_init_doctor() {
+fn external_worktree_lazy_auto_hydration_wt_setup_and_wt_local_init_doctor() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
@@ -6152,7 +6152,7 @@ defaultPreset: staging
 }
 
 #[test]
-fn post_create_lockfile_drift_on_main_noninteractive_pnpm_and_prompt_abort_detection() {
+fn post_create_uses_explicit_inputs_and_preserves_commands_and_exit_status() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
@@ -6166,29 +6166,14 @@ fn post_create_lockfile_drift_on_main_noninteractive_pnpm_and_prompt_abort_detec
     fs::create_dir_all(&fake_bin).unwrap();
     let _guard = DaemonGuard::for_state_dir(&state_dir);
 
-    // Fake `pnpm` reproducing pnpm@9's exact non-TTY exit-0 interactive purge abort when
-    // `frontend/.npmrc` sets `public-hoist-pattern` without `--config.confirmModulesPurge=false`.
+    // A recognized name and diagnostic text must not affect argv or exit status.
     let pnpm_script = fake_bin.join("pnpm");
     fs::write(
         &pnpm_script,
         format!(
             r#"#!/bin/sh
-echo "PNPM:$*|DL=$COREPACK_ENABLE_DOWNLOAD_PROMPT|PIN=$COREPACK_ENABLE_AUTO_PIN|YES=$npm_config_yes|PIP=$PIP_NO_INPUT" >> '{}'
-if [ -f "frontend/.npmrc" ] && grep -q "public-hoist-pattern" "frontend/.npmrc"; then
-  case "$*" in
-    *--config.confirmModulesPurge=false*)
-      mkdir -p frontend/node_modules
-      echo "PURGED_AND_INSTALLED" > frontend/node_modules/.installed
-      exit 0
-      ;;
-    *)
-      printf 'ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY\n'
-      exit 0
-      ;;
-  esac
-fi
-mkdir -p frontend/node_modules
-echo "INSTALLED_INITIAL" > frontend/node_modules/.installed
+echo "PNPM:$*" >> '{}'
+echo ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY
 exit 0
 "#,
             hook_log.display()
@@ -6229,7 +6214,8 @@ routing:
   enabled: false
 worktree:
   postCreate:
-    - "pnpm --dir frontend install --frozen-lockfile"
+    - command: "pnpm --dir frontend install --frozen-lockfile"
+      inputs: [frontend/.npmrc]
     - "uv sync --frozen --directory backend"
     - command: "echo CODEGEN >> '{}'"
       inputs: ["prisma/schema.prisma"]
@@ -6249,7 +6235,7 @@ defaultPreset: local
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    // 1. Initial `runtree start` on `main` runs all 3 `postCreate` hooks with non-interactive flags/env
+    // 1. Initial `runtree start` on `main` runs all 3 `postCreate` hooks as declared
     let start1 = Command::new(runtree_bin())
         .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
         .current_dir(&repo)
@@ -6269,21 +6255,14 @@ defaultPreset: local
         .unwrap();
     assert_eq!(details1.len(), 3);
     assert_eq!(details1[0]["reason"], "initial");
-    assert_eq!(
-        details1[0]["effectiveCommand"],
-        "pnpm --config.confirmModulesPurge=false --dir frontend install --frozen-lockfile"
-    );
-
     let log1 = fs::read_to_string(&hook_log).unwrap();
-    assert!(
-        log1.contains(&format!("PNPM:--config.confirmModulesPurge=false --dir frontend install --frozen-lockfile|DL=0|PIN=0|YES=true|PIP={}\n", std::env::var("PIP_NO_INPUT").unwrap_or_default())),
-        "expected injected pnpm flag + non-interactive env vars, got:\n{log1}"
-    );
+    assert!(log1.lines().any(|line| line == "PNPM:--dir frontend install --frozen-lockfile"));
     assert!(log1.contains("UV:sync --frozen --directory backend"));
     assert!(log1.contains("CODEGEN"));
     assert_eq!(log1.lines().count(), 3);
 
-    // 2. Second `runtree start` on `main` with unchanged lockfiles hits `<2ms` cache (`already-hydrated`)
+    // A plain hook has no implicit watched files.
+    fs::write(repo.join("backend/uv.lock"), "changed").unwrap();
     let start2 = Command::new(runtree_bin())
         .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
         .current_dir(&repo)
@@ -6301,7 +6280,6 @@ defaultPreset: local
 
     // 3. Simulate `git pull` adding `frontend/.npmrc` with `public-hoist-pattern[]=pdfjs-dist` on `main`:
     //    `runtree start` detects `frontend/.npmrc` drift, re-runs ONLY the `pnpm` hook (skipping `uv` & `CODEGEN`),
-    //    and succeeds cleanly because `--config.confirmModulesPurge=false` suppresses pnpm's non-TTY abort!
     fs::write(
         repo.join("frontend/.npmrc"),
         "public-hoist-pattern[]=pdfjs-dist\n",
@@ -6333,12 +6311,6 @@ defaultPreset: local
     assert_eq!(
         details3[0]["changedInputs"],
         serde_json::json!(["frontend/.npmrc"])
-    );
-    assert_eq!(
-        fs::read_to_string(repo.join("frontend/node_modules/.installed"))
-            .unwrap()
-            .trim(),
-        "PURGED_AND_INSTALLED"
     );
     assert_eq!(
         fs::read_to_string(&hook_log).unwrap().lines().count(),
@@ -6381,55 +6353,6 @@ defaultPreset: local
         serde_json::json!(["prisma/schema.prisma"])
     );
     assert_eq!(fs::read_to_string(&hook_log).unwrap().lines().count(), 5);
-
-    // 5. If `injectFlags: false` opts out of `--config.confirmModulesPurge=false` and a tool silently
-    //    exits `0` after aborting an interactive `(Y/n)` prompt on `/dev/null`, `runtree` catches it
-    //    and fails fast with `POST_CREATE_INTERACTIVE_ABORT` (exit code 7)!
-    let opt_out_yaml = r#"
-version: 1
-project: heylio
-routing:
-  enabled: false
-worktree:
-  postCreate:
-    - command: "pnpm --dir frontend install --frozen-lockfile"
-      injectFlags: false
-services:
-  app:
-    environments:
-      local:
-        command: "echo ok"
-presets:
-  local:
-    app: local
-defaultPreset: local
-"#;
-    fs::write(repo.join("runtree.yaml"), opt_out_yaml).unwrap();
-    let abort_out = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "wt",
-            "setup",
-            "--force",
-            "--json",
-        ])
-        .current_dir(&repo)
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert_eq!(
-        abort_out.status.code(),
-        Some(7),
-        "expected exit code 7 on silent interactive prompt abort, got {:?}: {}",
-        abort_out.status.code(),
-        String::from_utf8_lossy(&abort_out.stdout)
-    );
-    let abort_json: Value = serde_json::from_slice(&abort_out.stdout).unwrap();
-    assert_eq!(
-        abort_json["error"]["code"],
-        "POST_CREATE_INTERACTIVE_ABORT"
-    );
 
     let stop_out = Command::new(runtree_bin())
         .args([
