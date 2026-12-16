@@ -298,6 +298,12 @@ pub enum RpcMethod {
         lines: usize,
         strip_ansi: bool,
     },
+    /// Subscribe and take redacted scrollback in one operation. Unlike an
+    /// interactive terminal subscription, only complete log lines are sent.
+    FollowLogs {
+        pane_ids: Vec<String>,
+        lines: usize,
+    },
     SnapshotPane {
         pane_id: String,
     },
@@ -378,6 +384,7 @@ pub enum RpcResultData {
         content: String,
     },
     Snapshot(PaneSnapshot),
+    LogSnapshots(Vec<PaneSnapshot>),
     EnvCommandResult {
         vars: BTreeMap<String, String>,
         cached: bool,

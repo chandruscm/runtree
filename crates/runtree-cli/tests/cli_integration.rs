@@ -247,6 +247,59 @@ defaultPreset: dev
 }
 
 #[test]
+fn log_streams_redact_renamed_secrets_across_pty_writes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(root.join("runtree.yaml"), r#"
+version: 1
+project: privacy
+services:
+  material:
+    environments:
+      dev:
+        env: {PRIVATE_KEY: "canary-stream-value"}
+        exports: {alias: "{{ env.PRIVATE_KEY }}"}
+  app:
+    environments:
+      dev:
+        env: {RENAMED: "{{ services.material.exports.alias }}"}
+        command: 'echo "boot $RENAMED"; printf "split canary-"; sleep 1; echo "stream-value"; printf "later %s" "$RENAMED"'
+presets: {dev: {app: dev, material: dev}}
+defaultPreset: dev
+"#).unwrap();
+    for args in [
+        &["logs", "app", "--plain", "--follow"][..],
+        &["start", "--foreground"],
+    ] {
+        if args[0] == "logs" {
+            cli_json(root, &state, &["start"], 0);
+        }
+        let output = Command::new(runtree_bin())
+            .current_dir(root)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{args:?} {output:?}");
+        for label in ["boot", "split", "later"] {
+            assert!(
+                text.contains(&format!("{label} ***REDACTED***")),
+                "{args:?} {text}"
+            );
+        }
+        assert!(
+            !text.contains("canary-") && !text.contains("stream-value"),
+            "{text}"
+        );
+        cli_json(root, &state, &["stop", "--all"], 0);
+    }
+}
+
+#[test]
 fn incomplete_selections_report_all_required_providers_before_side_effects() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

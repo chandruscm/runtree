@@ -6,7 +6,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -184,7 +184,8 @@ fn spawn_reader_thread(
     reader_pane: Arc<Mutex<ManagedPane>>,
     reader_tx: broadcast::Sender<RpcPushEvent>,
     reader_pane_id: String,
-) {
+) -> mpsc::Receiver<()> {
+    let (done, drained) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; READ_BUF_BYTES];
         loop {
@@ -210,7 +211,9 @@ fn spawn_reader_thread(
                 Err(_) => break,
             }
         }
+        let _ = done.send(());
     });
+    drained
 }
 
 impl ManagedPane {
@@ -309,6 +312,79 @@ impl ManagedPane {
             let start = lines.len().saturating_sub(max_lines);
             lines[start..].join("\n")
         }
+    }
+}
+
+/// PTY reads can split even a single UTF-8 character, let alone a secret.
+/// Keep unfinished lines in the daemon, including the tail of the snapshot.
+pub(crate) struct LogStream {
+    sensitive: runtree_protocol::SensitiveValues,
+    pending: Vec<u8>,
+    discarding: bool,
+    seq: u64,
+}
+
+impl LogStream {
+    fn lines(&mut self, bytes: &[u8], finish: bool) -> String {
+        let mut output = String::new();
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + chunk.len() > MAX_REPLAY_BYTES {
+                self.discarding = true;
+                self.pending.clear();
+            }
+            if !self.discarding {
+                self.pending.extend_from_slice(chunk);
+            }
+            if chunk.ends_with(b"\n") {
+                self.flush(&mut output);
+            }
+        }
+        if finish && (self.discarding || !self.pending.is_empty()) {
+            self.flush(&mut output);
+        }
+        output
+    }
+
+    fn flush(&mut self, output: &mut String) {
+        if self.discarding {
+            output.push_str("[runtree] incomplete log line omitted\n");
+            self.discarding = false;
+        } else {
+            let line = String::from_utf8_lossy(&self.pending);
+            output.push_str(&self.sensitive.scrub(line.trim_end_matches(['\r', '\n'])));
+            output.push('\n');
+            self.pending.clear();
+        }
+    }
+
+    pub(crate) fn output(&mut self, event: &RpcPushEvent) -> Option<RpcPushEvent> {
+        let (pane_id, content) = match event {
+            RpcPushEvent::PaneOutput {
+                pane_id,
+                seq,
+                data_b64,
+            } if *seq > self.seq => {
+                if *seq != self.seq + 1 {
+                    // A lagged subscriber may have lost the start of this line.
+                    self.pending.clear();
+                    self.discarding = true;
+                }
+                self.seq = *seq;
+                (pane_id, self.lines(&B64.decode(data_b64).ok()?, false))
+            }
+            RpcPushEvent::PaneStatus {
+                pane_id,
+                running: false,
+                ..
+            }
+            | RpcPushEvent::PaneRemoved { pane_id } => (pane_id, self.lines(&[], true)),
+            _ => return None,
+        };
+        (!content.is_empty()).then(|| RpcPushEvent::PaneOutput {
+            pane_id: pane_id.clone(),
+            seq: self.seq,
+            data_b64: B64.encode(content),
+        })
     }
 }
 
@@ -1121,7 +1197,7 @@ impl PtyManager {
 
         let _ = self.events_tx.send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
 
-        spawn_reader_thread(
+        let mut reader_drained = spawn_reader_thread(
             reader,
             Arc::clone(&managed),
             self.events_tx.clone(),
@@ -1150,6 +1226,10 @@ impl PtyManager {
                 let started_at = Instant::now();
                 let status = current_child.wait();
                 let uptime = started_at.elapsed();
+                // Exit flushes partial lines in log subscribers. Let the reader
+                // publish the last bytes first, including any split secrets.
+                // Descendants can hold the slave PTY open after the child exits.
+                let _ = reader_drained.recv_timeout(Duration::from_millis(250));
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
@@ -1174,8 +1254,6 @@ impl PtyManager {
                 if should_restart && !health_triggered {
                     let check_fatal = !has_stabilized || matches!(exit_code, Some(126) | Some(127));
                     if check_fatal {
-                        // Brief pause so the PTY reader thread flushes final error lines
-                        std::thread::sleep(Duration::from_millis(40));
                         let tail = waiter_pane
                             .lock()
                             .map(|g| g.read_logs(25, true))
@@ -1283,7 +1361,7 @@ impl PtyManager {
                                         g.info.consecutive_failures = 0;
                                         g.info.last_health_error = None;
                                     }
-                                    spawn_reader_thread(
+                                    reader_drained = spawn_reader_thread(
                                         new_reader,
                                         Arc::clone(&waiter_pane),
                                         waiter_tx.clone(),
@@ -1483,6 +1561,48 @@ impl PtyManager {
 
         let guard = pane_arc.lock().expect("pane lock");
         Ok(guard.sensitive.hide(&guard.read_logs(lines, strip_ansi)))
+    }
+
+    pub(crate) fn follow_logs(
+        &self,
+        pane_id: &str,
+        lines: usize,
+    ) -> RuntreeResult<(PaneSnapshot, LogStream)> {
+        let pane = self
+            .panes
+            .lock()
+            .expect("panes map lock")
+            .get(pane_id)
+            .cloned()
+            .ok_or_else(|| {
+                RuntreeError::new(
+                    "PANE_NOT_FOUND",
+                    format!("Pane \"{pane_id}\" not found"),
+                    ExitCode::NotFound,
+                )
+            })?;
+        let guard = pane.lock().expect("pane lock");
+        let mut stream = LogStream {
+            sensitive: guard.sensitive.clone(),
+            pending: Vec::new(),
+            discarding: guard.replay_ring.len() == guard.max_replay_bytes,
+            seq: guard.seq,
+        };
+        let pane = guard.info.clone();
+        let bytes = guard.replay_bytes();
+        drop(guard);
+        let rendered = stream.lines(&bytes, !pane.running);
+        let start = rendered
+            .match_indices('\n')
+            .rev()
+            .nth(lines)
+            .map_or(0, |(i, _)| i + 1);
+        let snapshot = PaneSnapshot {
+            pane,
+            replay_b64: B64.encode(&rendered[start..]),
+            seq: stream.seq,
+        };
+        Ok((snapshot, stream))
     }
 
     pub fn snapshot_pane(&self, pane_id: &str) -> RuntreeResult<PaneSnapshot> {

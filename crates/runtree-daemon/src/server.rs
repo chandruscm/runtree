@@ -32,7 +32,7 @@ use runtree_protocol::{
 };
 
 use crate::proxy::ProxyManager;
-use crate::pty_manager::PtyManager;
+use crate::pty_manager::{LogStream, PtyManager};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -708,6 +708,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
     let mut filter_panes: HashSet<String> = HashSet::new();
     let mut include_lifecycle = false;
     let mut status_only = false;
+    let mut log_streams = None;
     let mut subscribed = false;
     let mut teardown_rx = ctx.teardown_done_rx.clone();
 
@@ -734,6 +735,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
+                                &mut log_streams,
                             ).await {
                                 break;
                             }
@@ -767,9 +769,28 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 RpcPushEvent::RoutesChanged => true,
                             };
                             if should_send {
+                                let mut output = None;
+                                let mut forward = true;
+                                if let Some(streams) = &mut log_streams {
+                                    if let RpcPushEvent::PaneOutput { pane_id, .. }
+                                        | RpcPushEvent::PaneStatus { pane_id, .. }
+                                        | RpcPushEvent::PaneRemoved { pane_id } = &push
+                                    {
+                                        output = streams.get_mut(pane_id).and_then(|s| s.output(&push));
+                                    }
+                                    forward = !matches!(push, RpcPushEvent::PaneOutput { .. });
+                                }
                                 match tokio::time::timeout(
                                     SUBSCRIBER_WRITE_TIMEOUT,
-                                    write_frame(&mut writer_half, &ServerFrame::Event(push)),
+                                    async {
+                                        if let Some(event) = output {
+                                            write_frame(&mut writer_half, &ServerFrame::Event(event)).await?;
+                                        }
+                                        if forward {
+                                            write_frame(&mut writer_half, &ServerFrame::Event(push)).await?;
+                                        }
+                                        Ok::<_, std::io::Error>(())
+                                    },
                                 )
                                 .await
                                 {
@@ -804,6 +825,7 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
+                                &mut log_streams,
                             )
                             .await
                             {
@@ -839,6 +861,7 @@ async fn process_client_line(
     filter_panes: &mut HashSet<String>,
     include_lifecycle: &mut bool,
     status_only: &mut bool,
+    log_streams: &mut Option<HashMap<String, LogStream>>,
 ) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -973,15 +996,37 @@ async fn process_client_line(
             .pty
             .read_logs(&pane_id, lines, strip_ansi)
             .map(|content| RpcResultData::Logs { pane_id, content }),
-        RpcMethod::SnapshotPane { pane_id } => ctx
-            .pty
-            .snapshot_pane(&pane_id)
-            .map(RpcResultData::Snapshot),
+        RpcMethod::FollowLogs { pane_ids, lines } => {
+            // Subscribe first. Each stream drops events already included in its snapshot.
+            let rx = ctx.events_tx.subscribe();
+            let mut streams = HashMap::new();
+            let snapshots = pane_ids
+                .iter()
+                .map(|id| {
+                    let (snapshot, stream) = ctx.pty.follow_logs(id, lines)?;
+                    streams.insert(id.clone(), stream);
+                    Ok(snapshot)
+                })
+                .collect::<RuntreeResult<Vec<_>>>();
+            snapshots.map(|snapshots| {
+                *event_rx = Some(rx);
+                *filter_panes = pane_ids.into_iter().collect();
+                *log_streams = Some(streams);
+                *include_lifecycle = false;
+                *status_only = false;
+                *subscribed = true;
+                RpcResultData::LogSnapshots(snapshots)
+            })
+        }
+        RpcMethod::SnapshotPane { pane_id } => {
+            ctx.pty.snapshot_pane(&pane_id).map(RpcResultData::Snapshot)
+        }
         RpcMethod::Subscribe {
             pane_ids,
             include_lifecycle: inc_lc,
             status_only: st_only,
         } => {
+            *log_streams = None;
             *filter_panes = pane_ids.into_iter().collect();
             *include_lifecycle = inc_lc;
             *status_only = st_only;

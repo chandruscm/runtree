@@ -369,6 +369,21 @@ impl DaemonClient {
         }
     }
 
+    pub async fn follow_logs(
+        &mut self,
+        pane_ids: Vec<String>,
+        lines: usize,
+    ) -> RuntreeResult<Vec<PaneSnapshot>> {
+        match self.call(RpcMethod::FollowLogs { pane_ids, lines }).await? {
+            RpcResultData::LogSnapshots(snapshots) => Ok(snapshots),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected followLogs reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
     pub async fn snapshot_pane(&mut self, pane_id: &str) -> RuntreeResult<PaneSnapshot> {
         match self
             .call(RpcMethod::SnapshotPane {
