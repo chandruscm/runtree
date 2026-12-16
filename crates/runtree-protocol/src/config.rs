@@ -357,7 +357,7 @@ pub struct ServiceRouteObject {
     /// Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `"/app"`). Distinct from proxy-mode `paths:`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Optional explicit bind host injected into `$HOST` / CLI `--host` flag (defaults to `"127.0.0.1"` in `proxy` mode; omitted in `direct` mode so existing framework host configs like `vite.config.*` `server.host` are preserved).
+    /// Host for `$HOST` (loopback by default in proxy mode, unset by default in direct mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_host: Option<String>,
     /// Optional subdomain prefix before `<project>` in `proxy` mode (e.g. `"api"` -> `api.<project>.localhost`).
@@ -370,9 +370,6 @@ pub struct ServiceRouteObject {
     /// Longest matching prefix wins, bypassing frontend dev proxies and CORS with zero source-file changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// When true (default), allocates an isolated port, injects `$PORT` (and `$HOST` in proxy mode), and injects CLI port flags for known dev frameworks.
-    #[serde(default = "default_true")]
-    pub inject_flags: bool,
     /// Custom env var name for the allocated port (default `PORT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_var: Option<String>,
@@ -442,7 +439,7 @@ pub enum EnvCommandFormat {
 pub struct EnvCommandObject {
     /// Shell command or inline script that prints environment variables to stdout (e.g. `"doppler secrets download --no-file --format json"` or `"aws secretsmanager get-secret-value ..."`).
     pub command: String,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Output parser format (`auto` default | `json` | `dotenv`).
@@ -569,7 +566,7 @@ pub struct ReadyCheckConfig {
     /// Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment or `envFrom` service env. Must exit 0 when ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`). Runs `command` directly as an inline script with zero shell quoting.
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Optional working directory relative to worktree/repo root for `command` probes (defaults to the service's `dir`; lets DB probes run inside e.g. `apps/server` so project packages resolve cleanly).
@@ -635,7 +632,7 @@ pub struct ServiceHealthObject {
     /// Optional shell/interpreter command health probe (must exit 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Optional working directory relative to worktree/repo root for `command` health probes.
@@ -712,7 +709,7 @@ pub struct VerifyCheckConfig {
     /// Optional command check (executed in `dir` with resolved env; must exit 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Working directory relative to worktree root for `command` checks (default `"."`).
@@ -868,10 +865,10 @@ pub struct TaskConfig {
     /// One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"node --input-type=module"`, `"python3"`, `"bash"`, `"ruby"`, `"bun"`, `"php"`; default `/bin/sh`). Passes `command` directly as argv with zero shell quoting so scripts stay inside `runtree.yaml`.
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
-    /// Optional path to a script file relative to `dir` / worktree root (prefer inline `shell:` + `command: |` to keep setup in a single `runtree.yaml` file). Specify either `file` or `command`.
+    /// Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline JS/bash scripts; default `true`).
@@ -956,7 +953,7 @@ pub struct PrerequisiteCheckConfig {
     /// Shell command or inline script that must exit 0 (runs with caller `PATH`/env; output is scrubbed and only shown on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Optional interpreter for `command` (e.g. `"node"`, `"python3"`, `"bash"`; default `/bin/sh`).
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).

@@ -23,8 +23,8 @@ use runtree_core::detector::{
     RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot,
 };
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
-use runtree_core::framework::{
-    ServicePreflightResult, check_service_binary_preflight_with_external, preview_dry_run_command,
+use runtree_core::command::{
+    ServicePreflightResult, check_service_binary_preflight_with_external, runner_command,
 };
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_with_preferences};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
@@ -388,7 +388,7 @@ enum Commands {
         /// Override working directory (relative to worktree root, or absolute path)
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
-        /// Execute command through an interpreter (e.g. `sh`, `bash`, `python3`, `node --input-type=module`)
+        /// Interpreter and all arguments, e.g. --shell "sh -c"; script is appended as one argument
         #[arg(long, value_name = "INTERPRETER")]
         shell: Option<String>,
         /// Override or add environment variable(s) for this execution (`KEY=VAL`, repeatable)
@@ -507,7 +507,7 @@ enum Commands {
 
     /// Verify git, daemon, proxy port, config, duplicate links, SKILL.md sync, and optional service binaries (pass `-p <PRESET>` to check a specific environment)
     Doctor {
-        /// Preflight-check every enabled service's executable in PATH and probe runtime shims (`--version`)
+        /// Check selected service executables on PATH without running them
         #[arg(long)]
         services: bool,
         /// Summarize failures, warnings and recovery hints for the selected composition
@@ -1917,16 +1917,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .services
                     .iter()
                     .map(|s| {
-                        let (eff_cmd, fw_detected, injected_flags) = preview_dry_run_command(s);
-                        let mut svc_runtime_notes = s.runtime_notes.clone();
-                        if let Some(ref r) = s.route {
-                            if r.inject_flags && r.app_port.is_none() && fw_detected.is_none() {
-                                svc_runtime_notes.push(
-                                    "No known dev-server CLI detected for automatic flag injection; service must read $PORT (or set route.appPort)."
-                                        .to_string(),
-                                );
-                            }
-                        }
                         let reuse = reusable(&s.id);
                         let would_reuse = reuse.map(|st| {
                             if st.origin == ServiceOrigin::External && st.port.is_none() {
@@ -1991,8 +1981,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             if let Some(wr) = would_reuse {
                                 obj.insert("wouldReuse".into(), wr);
                             }
-                            if !svc_runtime_notes.is_empty() {
-                                obj.insert("runtimeNotes".into(), json!(svc_runtime_notes));
+                            if !s.runtime_notes.is_empty() {
+                                obj.insert("runtimeNotes".into(), json!(s.runtime_notes));
                             }
                             if !s.missing_env_files.is_empty() {
                                 obj.insert("missingEnvFiles".into(), json!(s.missing_env_files));
@@ -2007,9 +1997,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "dir": s.dir,
                                 "cwd": s.cwd,
                                 "command": resolved.sensitive.scrub(&s.command),
-                                "effectiveCommand": resolved.sensitive.scrub(&eff_cmd),
-                                "frameworkDetected": fw_detected,
-                                "injectedFlags": injected_flags,
+                                "effectiveCommand": resolved.sensitive.scrub(runner_command(s)),
                                 "scope": s.scope,
                                 "layout": s.layout,
                                 "dependsOn": s.depends_on,
@@ -2021,15 +2009,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "maxRestarts": s.max_restarts,
                                 "wouldReuse": would_reuse,
                                 "env": resolved.sensitive.env(&s.env, false),
-                                "runtimeNotes": svc_runtime_notes,
+                                "runtimeNotes": s.runtime_notes,
                                 "missingEnvFiles": s.missing_env_files,
                                 "links": resolved.sensitive.links(&s.links),
                             })
                         };
-                        for field in ["runtimeNotes", "injectedFlags"] {
-                            if let Some(value) = row.get_mut(field) {
-                                resolved.sensitive.hide_json(value);
-                            }
+                        if let Some(value) = row.get_mut("runtimeNotes") {
+                            resolved.sensitive.hide_json(value);
                         }
                         (s.id.clone(), row)
                     })
@@ -2183,16 +2169,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                     for s in &resolved.services {
-                        let (eff_cmd, fw_detected, _) = preview_dry_run_command(s);
-                        let mut svc_runtime_notes = s.runtime_notes.clone();
-                        if let Some(ref r) = s.route {
-                            if r.inject_flags && r.app_port.is_none() && fw_detected.is_none() {
-                                svc_runtime_notes.push(
-                                    "No known dev-server CLI detected for automatic flag injection; service must read $PORT (or set route.appPort)."
-                                        .to_string(),
-                                );
-                            }
-                        }
                         let url_part = s
                             .route
                             .as_ref()
@@ -2208,7 +2184,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             "  - {} ({:?}): `{}`{}",
                             s.id,
                             s.scope,
-                            resolved.sensitive.scrub(&eff_cmd),
+                            resolved.sensitive.scrub(runner_command(s)),
                             url_part
                         );
                         if !s.before_start.is_empty() {
@@ -2227,7 +2203,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 println!("      wouldReuse: already running in runtree");
                             }
                         }
-                        for note in &svc_runtime_notes {
+                        for note in &s.runtime_notes {
                             println!("      note: {}", resolved.sensitive.scrub(&note));
                         }
                         if !s.missing_env_files.is_empty() {
@@ -2414,9 +2390,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "  ● {:<14} [{}]{}{}",
                         s.service_id, s.action, endpoint_str, note_str
                     );
-                    if let Some(ref eff) = s.effective_command {
-                        println!("      ↳ effective command: `{eff}`");
-                    }
                 }
                 for v in &res.verify_results {
                     println!("  ✓ verify {} ({}ms)", v.id, v.duration_ms);
@@ -5025,7 +4998,7 @@ async fn handle_doctor_cmd(
                                 .map(|svc| {
                                     check_service_binary_preflight_with_external(
                                         &svc.id,
-                                        &svc.command,
+                                        runner_command(svc),
                                         Path::new(&svc.cwd),
                                         &svc.env,
                                         caller_path.as_deref(),
@@ -5333,9 +5306,9 @@ async fn handle_doctor_cmd(
         .unwrap_or(false);
     let sandbox_restricted = known_sandbox || any_service_sandbox_restricted;
     let sandbox_warning: Option<String> = if sandbox_restricted && service_checks.is_some() {
-        let mut msg = "Running inside a restricted sandbox; service binary checks (e.g. nvm/volta/corepack shims) may be unreliable — re-run unsandboxed to verify.".to_string();
+        let mut msg = "Running inside a restricted sandbox; service binary checks may be unreliable — re-run unsandboxed to verify.".to_string();
         if proc_probe_snap.probe_restricted {
-            msg.push_str(" OS socket/process probing is also restricted, so external reuse detection and Docker reachability may differ from an unsandboxed shell.");
+            msg.push_str(" OS socket/process probing is also restricted, so external reuse detection may differ from an unsandboxed shell.");
         }
         Some(msg)
     } else if sandbox_restricted {
@@ -5654,7 +5627,7 @@ async fn handle_doctor_cmd(
             for s in svc_list {
                 if s.ok {
                     let ver = s
-                        .version
+                        .reuse
                         .as_deref()
                         .map(|v| format!(" ({v})"))
                         .unwrap_or_default();

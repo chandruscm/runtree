@@ -8,7 +8,7 @@ use runtree_core::{
 };
 use runtree_protocol::{ResolvedDeployment, RuntreeConfig, RuntreeResult, WorktreeInfo};
 
-/// Service shells and exec see final framework overrides for managed routes.
+/// Service shells and exec see final environment overrides for managed routes.
 /// Tasks, links and checks use configured values with live endpoint bindings.
 pub async fn resolve_service_context(
     config: &RuntreeConfig,

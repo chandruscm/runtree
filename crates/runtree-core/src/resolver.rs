@@ -104,17 +104,17 @@ pub fn extract_live_allocated_ports(
     (route_ports, named_ports)
 }
 
-/// Apply the final route overrides and return the bind host for framework flags.
+/// Apply the final route environment overrides.
 /// A direct hostVar alone exports the hostname without forcing an interface.
-pub fn apply_route_environment<'a>(
+pub fn apply_route_environment(
     env: &mut BTreeMap<String, String>,
     port: u16,
     mode: RouteMode,
     hostname: &str,
-    bind_host: Option<&'a str>,
+    bind_host: Option<&str>,
     port_var: Option<&str>,
     host_var: Option<&str>,
-) -> Option<&'a str> {
+) {
     env.insert(port_var.unwrap_or("PORT").to_string(), port.to_string());
     let bind = match mode {
         RouteMode::Proxy => Some(bind_host.unwrap_or("127.0.0.1")),
@@ -125,7 +125,6 @@ pub fn apply_route_environment<'a>(
     } else if let Some(key) = host_var {
         env.insert(key.to_string(), hostname.to_string());
     }
-    bind
 }
 
 pub fn env_cmd_scope_service(svc_id: &str) -> String {
@@ -263,7 +262,6 @@ pub fn compute_route_spec(
         subdomain,
         explicit_name,
         paths,
-        inject_flags,
         port_var,
         host_var,
         app_port,
@@ -271,7 +269,7 @@ pub fn compute_route_spec(
     ) = match service_route {
         ServiceRouteConfig::Enabled(false) => return None,
         ServiceRouteConfig::Enabled(true) => (
-            None, None, None, None, None, None, None, vec![], true, None, None, None, true,
+            None, None, None, None, None, None, None, vec![], None, None, None, true,
         ),
         ServiceRouteConfig::Detailed(obj) => (
             obj.mode,
@@ -282,7 +280,6 @@ pub fn compute_route_spec(
             obj.subdomain.clone(),
             obj.name.clone(),
             normalize_route_paths(&obj.paths),
-            obj.inject_flags,
             obj.port_var.clone(),
             obj.host_var.clone(),
             obj.app_port,
@@ -332,7 +329,6 @@ pub fn compute_route_spec(
             allocated_port: effective_port,
             internal_url,
             bind_host: explicit_bind_host,
-            inject_flags,
             port_var,
             host_var,
             app_port,
@@ -418,7 +414,6 @@ pub fn compute_route_spec(
         allocated_port: effective_port,
         internal_url,
         bind_host: explicit_bind_host.or_else(|| Some("127.0.0.1".to_string())),
-        inject_flags,
         port_var,
         host_var,
         app_port,

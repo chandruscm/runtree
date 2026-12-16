@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use runtree_core::cloud::default_interactive_shell;
-use runtree_core::framework::{LaunchCommand, build_launch_command, build_launch_command_with_host};
+use runtree_core::command::{LaunchCommand, build_launch_command};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::resolver::apply_route_environment;
 use runtree_protocol::{
@@ -77,18 +77,6 @@ type SpawnedPtyTuple = (
     Box<dyn portable_pty::Child + Send + Sync>,
     Option<u32>,
 );
-
-fn is_fatal_boot_failure(exit_code: Option<i32>, recent_tail: &str) -> bool {
-    if matches!(exit_code, Some(126) | Some(127)) {
-        return true;
-    }
-    let lower = recent_tail.to_ascii_lowercase();
-    lower.contains("module_not_found")
-        || lower.contains("cannot find module")
-        || lower.contains("command not found")
-        || lower.contains("enoent")
-        || lower.contains("no such file or directory")
-}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_child_pty(
@@ -571,7 +559,6 @@ impl PtyManager {
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
-        let mut effective_bind_host = Some("127.0.0.1");
         for port in req.allocated_ports.values() {
             self.check_fixed_port_available(&req.service_id, *port)?;
         }
@@ -600,7 +587,7 @@ impl PtyManager {
             };
             allocated_port = Some(target_port);
 
-            effective_bind_host = apply_route_environment(
+            apply_route_environment(
                 &mut svc_env,
                 target_port,
                 route_spec.mode,
@@ -643,22 +630,9 @@ impl PtyManager {
             let is_runner = split.kind == PaneKind::Runner;
             let launch = if is_runner {
                 let raw_cmd = split.command.as_deref().unwrap_or(&req.command);
-                let inject = req.route.as_ref().map(|r| r.inject_flags).unwrap_or(false);
-                build_launch_command_with_host(
-                    raw_cmd,
-                    Some(std::path::Path::new(&split.cwd)),
-                    allocated_port,
-                    effective_bind_host,
-                    inject,
-                )
+                build_launch_command(raw_cmd)
             } else if let Some(ref custom_cmd) = split.command {
-                build_launch_command(
-                    custom_cmd,
-                    Some(std::path::Path::new(&split.cwd)),
-                    None,
-                    "127.0.0.1",
-                    false,
-                )
+                build_launch_command(custom_cmd)
             } else {
                 LaunchCommand::Direct(vec![default_interactive_shell()])
             };
@@ -1051,13 +1025,7 @@ impl PtyManager {
         }
         let (launch, kind) = if let Some(ref cmd) = req.command {
             (
-                build_launch_command(
-                    cmd,
-                    Some(std::path::Path::new(&req.cwd)),
-                    None,
-                    "127.0.0.1",
-                    false,
-                ),
+                build_launch_command(cmd),
                 PaneKind::Custom,
             )
         } else {
@@ -1249,40 +1217,27 @@ impl PtyManager {
                             RestartPolicy::Always => true,
                         });
 
-                // Fail-fast guard: never burn backoff retries on deterministic startup failures
-                // (exit 126/127, fatal module/command errors, or crashes within 2s of initial launch).
-                if should_restart && !health_triggered {
-                    let check_fatal = !has_stabilized || matches!(exit_code, Some(126) | Some(127));
-                    if check_fatal {
-                        let tail = waiter_pane
-                            .lock()
-                            .map(|g| g.read_logs(25, true))
-                            .unwrap_or_default();
-                        let fatal_reason = if is_fatal_boot_failure(exit_code, &tail) {
-                            Some(format!(
-                                "\r\n\x1b[31m[runtree] fatal startup error detected (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
-                                exit_code.unwrap_or(1)
-                            ))
-                        } else if !has_stabilized {
-                            Some(format!(
-                                "\r\n\x1b[31m[runtree] process exited within 2s of initial launch (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
-                                exit_code.unwrap_or(1)
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some(notice) = fatal_reason {
-                            if let Ok(mut g) = waiter_pane.lock() {
-                                let seq = g.push_output(notice.as_bytes());
-                                let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
-                                    pane_id: waiter_pane_id.clone(),
-                                    seq,
-                                    data_b64: B64.encode(notice.as_bytes()),
-                                });
-                            }
-                            should_restart = false;
-                        }
+                // Only process status and uptime determine boot failure, never application output.
+                let launch_error = matches!(exit_code, Some(126 | 127));
+                if should_restart && !health_triggered && (launch_error || !has_stabilized) {
+                    let reason = if launch_error {
+                        "process returned a command execution error"
+                    } else {
+                        "process exited within 2s of initial launch"
+                    };
+                    let notice = format!(
+                        "\r\n\x1b[31m[runtree] {reason} (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
+                        exit_code.unwrap_or(1)
+                    );
+                    if let Ok(mut g) = waiter_pane.lock() {
+                        let seq = g.push_output(notice.as_bytes());
+                        let _ = waiter_tx.send(RpcPushEvent::PaneOutput {
+                            pane_id: waiter_pane_id.clone(),
+                            seq,
+                            data_b64: B64.encode(notice.as_bytes()),
+                        });
                     }
+                    should_restart = false;
                 }
 
                 if should_restart {

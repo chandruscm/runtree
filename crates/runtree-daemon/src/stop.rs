@@ -151,8 +151,6 @@ pub(crate) async fn stop_locked(
                 allocated_ports: Default::default(),
                 pid: None,
                 runner_pane_id: None,
-                effective_command: None,
-                injected_flags: vec![],
             };
             if origin == ServiceOrigin::External {
                 action.action = "kept-external".into();

@@ -2209,7 +2209,7 @@ defaultPreset: local
     assert_eq!(doc_json["zeroExternalDependencies"], true);
 
     // 4. dry-run via `up` alias -> exit 0, secrets redacted cleanly (empty & _EXPIRES_IN preserved),
-    // package.json script flag injection previewed, and missingEnvFiles surfaced!
+    // manifest scripts do not change the command, and missingEnvFiles are surfaced.
     let dry_out = Command::new(runtree_bin())
         .args(["up", "-p", "local", "--dry-run", "--json"])
         .current_dir(&repo)
@@ -2223,17 +2223,12 @@ defaultPreset: local
     assert!(!dry_txt.contains("tok_abc123456"));
     let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
     let web_svc = &dry_json["services"]["web"];
-    assert_eq!(web_svc["frameworkDetected"], "vite");
+    assert!(web_svc.get("frameworkDetected").is_none());
     assert_eq!(
         web_svc["missingEnvFiles"],
         serde_json::json!([".env.optional.missing"])
     );
-    assert!(
-        web_svc["effectiveCommand"]
-            .as_str()
-            .unwrap()
-            .contains("pnpm run dev --port <web-port> --strictPort --host 127.0.0.1")
-    );
+    assert_eq!(web_svc["effectiveCommand"], "pnpm run dev");
     assert_eq!(web_svc["env"]["JWT_TOKEN_EXPIRES_IN"], "30d");
     assert_eq!(web_svc["env"]["AWS_S3_ACCESS_KEY_ID"], "");
 
@@ -3433,7 +3428,7 @@ defaultPreset: dev
 }
 
 #[test]
-fn doctor_services_preflight_detects_missing_and_broken_runtime_shims() {
+fn doctor_services_checks_paths_without_running_tools() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
@@ -3491,7 +3486,7 @@ defaultPreset: local
         .env("PATH", &custom_path)
         .output()
         .unwrap();
-    // Should exit non-zero because broken & missing services failed preflight
+    // Only the missing executable fails; the installed executable must not run.
     assert!(!doc_out.status.success());
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc_json["healthy"], false);
@@ -3502,14 +3497,8 @@ defaultPreset: local
     assert_eq!(good["ok"], true);
 
     let broken = svcs.iter().find(|s| s["service"] == "broken").unwrap();
-    assert_eq!(broken["ok"], false);
-    assert!(
-        broken["error"]
-            .as_str()
-            .unwrap()
-            .contains("MODULE_NOT_FOUND"),
-        "expected MODULE_NOT_FOUND in broken error: {broken}"
-    );
+    assert_eq!(broken["ok"], true);
+    assert!(broken.get("version").is_none());
 
     let missing = svcs.iter().find(|s| s["service"] == "missing").unwrap();
     assert_eq!(missing["ok"], false);
@@ -3559,7 +3548,7 @@ services:
   crasher:
     environments:
       local:
-        command: "sh -c 'echo Error: MODULE_NOT_FOUND >&2; exit 1'"
+        command: "sh -c 'echo Error: command not found >&2; exit 127'"
         restart: on-failure
         maxRestarts: 5
         ready:
@@ -3810,6 +3799,7 @@ services:
 tasks:
   file-setup:
     envFrom: app
+    shell: sh
     file: scripts/setup.sh
   raw-check:
     envFrom: app
@@ -3991,7 +3981,7 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
     assert_eq!(bad_sec.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&bad_sec.stdout).contains("SECTION_NOT_FOUND"));
 
-    // 2. Repo with `.env`, top-level `env:`, inline `shell: python3` multiline task,
+    // 2. Repo with `.env`, top-level `env:`, inline `shell: python3 -c` multiline task,
     //    and a `scope: shared` service whose detect port is externally bound!
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -4043,7 +4033,7 @@ services:
 tasks:
   inline-py:
     envFrom: web
-    shell: python3
+    shell: python3 -c
     interpolate: false
     command: |
       import os
@@ -4327,7 +4317,7 @@ services:
 tasks:
   seed:
     envFrom: server
-    shell: python3
+    shell: python3 -c
     interpolate: false
     command: |
       import os, urllib.request
@@ -4728,22 +4718,8 @@ defaultPreset: local
     let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
     let svcs = &dry_v["services"];
     let cf = &svcs["client-filter"];
-    assert_eq!(cf["frameworkDetected"], "vite");
-    assert!(
-        cf["effectiveCommand"]
-            .as_str()
-            .unwrap_or("")
-            .contains("--strictPort"),
-        "expected injected flags in effectiveCommand: {cf}"
-    );
-    let srv = &svcs["server"];
-    assert!(
-        srv["runtimeNotes"].as_array().unwrap().iter().any(|n| n
-            .as_str()
-            .unwrap_or("")
-            .contains("No known dev-server CLI detected")),
-        "expected flag-injection warning note on python3 server: {srv}"
-    );
+    assert_eq!(cf["effectiveCommand"], cf["command"]);
+    assert!(cf.get("injectedFlags").is_none());
 
     // 2b. Start `local`, verify `logs server --plain --tail 3` emits raw plain text (<=3 lines, NOT JSON!)
     let start_ok = Command::new(runtree_bin())
@@ -7620,7 +7596,7 @@ services:
     environments:
       local:
         envCommand:
-          shell: python3
+          shell: python3 -c
           format: json
           ttl: 10m
           timeout: 10s
@@ -8056,14 +8032,14 @@ defaultPreset: local
     assert_eq!(exit_42.status.code(), Some(42));
     assert_eq!(String::from_utf8_lossy(&exit_42.stdout).trim(), "raw-line");
 
-    // 3. `--shell sh` expands resolved env vars & pipes; omitted `-s` runs in worktree root with deployment env
+    // 3. `--shell 'sh -c'` expands resolved env vars & pipes; omitted `-s` runs in worktree root with deployment env
     let root_shell = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "exec",
             "--shell",
-            "sh",
+            "sh -c",
             "--",
             "printf '%s|%s|%s' \"$(basename \"$PWD\")\" \"$ENV_SCOPE_VAR\" \"$RUNTREE_PORT_API\"",
         ])
@@ -8087,7 +8063,7 @@ defaultPreset: local
             "-s",
             "api",
             "--shell",
-            "sh",
+            "sh -c",
             "--",
             "echo 'DATABASE_URL=postgres://u:mysecretpw@127.0.0.1:5432/db'; echo 'err-note' >&2",
         ])
@@ -8112,7 +8088,7 @@ defaultPreset: local
             "-s",
             "api",
             "--shell",
-            "sh",
+            "sh -c",
             "--",
             "echo 'bad-stderr' >&2; exit 5",
         ])

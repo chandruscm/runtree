@@ -55,18 +55,11 @@ struct SkillFeatures {
     uses_direct: bool,
     direct_hosts: Vec<String>,
     has_shared_or_detect: bool,
-    uses_docker: bool,
     has_env_files: bool,
     has_verify: bool,
     has_tasks: bool,
     has_prereqs: bool,
     has_worktree_hooks: bool,
-}
-
-pub(crate) fn uses_container_runtime(command: &str) -> bool {
-    crate::framework::extract_primary_executable(command).is_some_and(|bin| {
-        matches!(Path::new(&bin).file_name().and_then(|s| s.to_str()), Some("docker" | "podman"))
-    })
 }
 
 fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
@@ -94,9 +87,6 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     let has_shared_or_detect = config
         .environments()
         .any(|s| s.scope == ServiceScope::Shared || s.detect.is_some());
-    let uses_docker = config
-        .environments()
-        .any(|s| uses_container_runtime(&s.command));
     let has_env_files = config.environments().any(|s| !s.env_files.is_empty());
     let has_verify =
         !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty());
@@ -115,7 +105,6 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
         uses_direct,
         direct_hosts: direct_hosts.into_iter().collect(),
         has_shared_or_detect,
-        uses_docker,
         has_env_files,
         has_verify,
         has_tasks,
@@ -373,9 +362,6 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     if feat.has_prereqs {
         doctor_checks.push("configured prerequisites");
     }
-    if feat.uses_docker {
-        doctor_checks.push("Docker/Podman daemon reachability");
-    }
     if feat.uses_proxy {
         doctor_checks.push("reverse-proxy port availability");
     }
@@ -481,7 +467,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         cmd_lines.push("- **Run one-shot tasks:** `runtree run <task> --json`".to_string());
     }
     cmd_lines.push(
-        "- **Run an ad-hoc command in a service's resolved CWD & env:** `runtree exec -s <service> -- <cmd...>` (pass `--json` for captured/redacted stdout+stderr, `--shell sh` for pipes/env expansion)"
+        "- **Run an ad-hoc command in a service's resolved CWD & env:** `runtree exec -s <service> -- <cmd...>` (pass `--json` for captured/redacted stdout+stderr, `--shell 'sh -c'` for pipes/env expansion)"
             .to_string(),
     );
     if feat.has_worktree_hooks || feat.has_env_files {

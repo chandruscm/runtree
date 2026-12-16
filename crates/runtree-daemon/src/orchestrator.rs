@@ -5,7 +5,6 @@ use tokio::process::Command;
 
 pub use crate::stop::{stop_all_deployments, stop_deployment, stop_selection};
 use runtree_core::detector::RuntimeSnapshot;
-use runtree_core::framework::preview_dry_run_command;
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, env_cmd_scope_service, resolve_deployment,
     resolve_task, with_resolution_context,
@@ -43,10 +42,6 @@ pub struct ServiceActionResult {
     pub allocated_ports: BTreeMap<String, u16>,
     pub pid: Option<u32>,
     pub runner_pane_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub injected_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -319,31 +314,13 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
                 ExitCode::NotFound,
             ));
         }
-        use std::os::unix::fs::PermissionsExt;
-        let is_exec = std::fs::metadata(p)
-            .map(|m| (m.permissions().mode() & 0o111) != 0)
-            .unwrap_or(false);
-        if is_exec {
-            Command::new(p)
+        if task.shell.is_some() {
+            build_interpreter_command(task.shell.as_deref(), file_path)?
         } else {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let interpreter = match ext.as_str() {
-                "mjs" | "js" | "cjs" => "node",
-                "py" => "python3",
-                "rb" => "ruby",
-                "bash" => "bash",
-                _ => "/bin/sh",
-            };
-            let mut c = Command::new(interpreter);
-            c.arg(p);
-            c
+            Command::new(p)
         }
     } else {
-        build_interpreter_command(task.shell.as_deref(), &task.command)
+        build_interpreter_command(task.shell.as_deref(), &task.command)?
     };
     cmd.current_dir(&task.cwd).envs(&task.env);
 
@@ -421,7 +398,7 @@ pub async fn execute_adhoc_passthrough(
     exec: &ResolvedExec,
     timeout_ms: Option<u64>,
 ) -> RuntreeResult<i32> {
-    let mut cmd = build_exec_command(exec);
+    let mut cmd = build_exec_command(exec)?;
     let display_cmd = exec.sensitive.argv(&exec.command).join(" ");
 
     match timeout_ms {
@@ -432,9 +409,7 @@ pub async fn execute_adhoc_passthrough(
                     format!("Failed to execute `{display_cmd}` in {}: {e}", exec.cwd),
                     ExitCode::GeneralError,
                 )
-                .with_hint(
-                    "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
-                )
+                .with_hint("Check the working directory, executable permissions and PATH.")
             })?;
             Ok(exit_status_to_code(status))
         }
@@ -448,9 +423,7 @@ pub async fn execute_adhoc_passthrough(
                     format!("Failed to execute `{display_cmd}` in {}: {e}", exec.cwd),
                     ExitCode::GeneralError,
                 )
-                .with_hint(
-                    "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
-                )
+                .with_hint("Check the working directory, executable permissions and PATH.")
             })?;
             let child_pid = child.id();
             match tokio::time::timeout(Duration::from_millis(ms), child.wait()).await {
@@ -496,7 +469,7 @@ pub async fn execute_adhoc_captured(
     timeout_ms: u64,
 ) -> RuntreeResult<ExecResult> {
     let started = std::time::Instant::now();
-    let cmd = build_exec_command(exec);
+    let cmd = build_exec_command(exec)?;
     let display_cmd = exec.sensitive.argv(&exec.command).join(" ");
 
     let output = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
@@ -507,9 +480,7 @@ pub async fn execute_adhoc_captured(
                 format!("Failed to execute `{display_cmd}` in {}: {err}", exec.cwd),
                 ExitCode::GeneralError,
             )
-            .with_hint(
-                "Verify the binary is installed and on PATH (run `runtree doctor --services`).",
-            ),
+            .with_hint("Check the working directory, executable permissions and PATH."),
             CommandTimeoutError::TimedOut => RuntreeError::new(
                 "EXEC_TIMEOUT",
                 format!("Command `{display_cmd}` timed out after {timeout_ms}ms"),
@@ -786,7 +757,6 @@ impl<'a> LaunchBatch<'a> {
             })
             .await?;
         }
-        let (command, _, injected_flags) = preview_dry_run_command(svc);
         let url = started
             .route
             .as_ref()
@@ -812,9 +782,6 @@ impl<'a> LaunchBatch<'a> {
             allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
-            effective_command: (!injected_flags.is_empty())
-                .then(|| resolved.sensitive.scrub(&command)),
-            injected_flags,
         })
     }
 }
@@ -984,8 +951,6 @@ async fn start_prepared(
                     pid: None,
                     runner_pane_id: None,
                     note: None,
-                    effective_command: None,
-                    injected_flags: vec![],
                 });
                 continue;
             }
@@ -1070,8 +1035,6 @@ async fn start_prepared(
                                 .iter()
                                 .find(|p| p.kind == PaneKind::Runner)
                                 .map(|p| p.pane_id.clone()),
-                            effective_command: None,
-                            injected_flags: vec![],
                         });
                         continue;
                     }
@@ -1532,7 +1495,6 @@ fn build_start_service_request(
         proxy_tld: Some(resolved.routing_tld.clone()),
         bind_host: r.bind_host.clone(),
         is_default_fallback: r.is_default_fallback,
-        inject_flags: r.inject_flags,
         port_var: r.port_var.clone(),
         host_var: r.host_var.clone(),
         app_port: r.app_port,

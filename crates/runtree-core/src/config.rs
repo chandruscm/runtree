@@ -674,7 +674,7 @@ pub fn parse_env_command_output(
             "envCommand JSON output must be a top-level JSON object ({\"KEY\": \"VALUE\"})",
             ExitCode::InvalidArgs,
         )
-        .with_hint("Wrap or transform the output into a key-value JSON object, e.g. with `jq` or `shell: node`."));
+        .with_hint("Wrap or transform the output into a key-value JSON object."));
     };
 
     let mut out = BTreeMap::new();

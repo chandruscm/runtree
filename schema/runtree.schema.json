@@ -86,7 +86,7 @@
           "type": "boolean"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
@@ -581,7 +581,7 @@
           "type": "boolean"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
@@ -706,7 +706,7 @@
           "type": "object"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"node --input-type=module\"`, `\"python3\"`, `\"bash\"`, `\"ruby\"`, `\"bun\"`, `\"php\"`; default `/bin/sh`). Runs `command` directly as an inline script with zero shell quoting.",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
@@ -989,7 +989,7 @@
           "type": "object"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"python3\"`, `\"bash\"`; default `/bin/sh`).",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
@@ -1073,7 +1073,7 @@
           ]
         },
         "bindHost": {
-          "description": "Optional explicit bind host injected into `$HOST` / CLI `--host` flag (defaults to `\"127.0.0.1\"` in `proxy` mode; omitted in `direct` mode so existing framework host configs like `vite.config.*` `server.host` are preserved).",
+          "description": "Host for `$HOST` (loopback by default in proxy mode, unset by default in direct mode).",
           "type": [
             "string",
             "null"
@@ -1092,11 +1092,6 @@
             "string",
             "null"
           ]
-        },
-        "injectFlags": {
-          "default": true,
-          "description": "When true (default), allocates an isolated port, injects `$PORT` (and `$HOST` in proxy mode), and injects CLI port flags for known dev frameworks.",
-          "type": "boolean"
         },
         "link": {
           "default": true,
@@ -1313,7 +1308,7 @@
           "type": "object"
         },
         "file": {
-          "description": "Optional path to a script file relative to `dir` / worktree root (prefer inline `shell:` + `command: |` to keep setup in a single `runtree.yaml` file). Specify either `file` or `command`.",
+          "description": "Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.",
           "type": [
             "string",
             "null"
@@ -1325,7 +1320,7 @@
           "type": "boolean"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"node --input-type=module\"`, `\"python3\"`, `\"bash\"`, `\"ruby\"`, `\"bun\"`, `\"php\"`; default `/bin/sh`). Passes `command` directly as argv with zero shell quoting so scripts stay inside `runtree.yaml`.",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
@@ -1423,7 +1418,7 @@
           "type": "string"
         },
         "shell": {
-          "description": "Optional interpreter for `command` (e.g. `\"node\"`, `\"node --input-type=module\"`, `\"python3\"`, `\"bash\"`, `\"ruby\"`, `\"bun\"`, `\"php\"`; default `/bin/sh`).",
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"

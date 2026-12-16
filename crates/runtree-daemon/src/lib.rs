@@ -394,7 +394,7 @@ mod tests {
         );
         let logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
         assert!(
-            logs.contains("skipping auto-restart to fail fast"),
+            logs.contains("process exited within 2s of initial launch (code 1); skipping auto-restart to fail fast"),
             "expected fail-fast notice in logs: {logs}"
         );
         assert!(
@@ -967,7 +967,11 @@ import os
 msg = f"PY_INLINE_OK val={os.environ.get('TEST_VAL')} quotes='single' \"double\""
 print(msg)
 "#;
-        let out = probes::build_interpreter_command(Some("python3"), py_script)
+        for name in ["node", "unfamiliar"] {
+            let cmd = probes::build_interpreter_command(Some(&format!("{name} 'one argument'")), "source").unwrap();
+            assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["one argument", "source"]);
+        }
+        let out = probes::build_interpreter_command(Some("python3 -c"), py_script).unwrap()
             .env("TEST_VAL", "42")
             .output()
             .await
@@ -1656,7 +1660,6 @@ print(msg)
                     proxy_tld: None,
                     bind_host: None,
                     is_default_fallback: false,
-                    inject_flags: false,
                     port_var: None,
                     host_var: None,
                     app_port: None,
@@ -1897,7 +1900,6 @@ print(msg)
                         proxy_tld: None,
                         bind_host: None,
                         is_default_fallback: false,
-                        inject_flags: false,
                         port_var: Some("PORT".into()),
                         host_var: None,
                         app_port: None,
@@ -1971,7 +1973,6 @@ print(msg)
                     proxy_tld: None,
                     bind_host: None,
                     is_default_fallback: false,
-                    inject_flags: false,
                     port_var: Some("PORT".into()),
                     host_var: None,
                     app_port: Some(fixed_port),
@@ -2484,7 +2485,7 @@ print(msg)
             command: vec![
                 "echo \"DATABASE_URL=postgres://admin:supersecretpass@127.0.0.1:5432/app\"; echo \"warn: ok\" >&2".into(),
             ],
-            shell: Some("sh".into()),
+            shell: Some("sh -c".into()),
             env: BTreeMap::from([("CUSTOM_GREETING".into(), "hello".into())]),
             env_exclude: vec![],
             confirm: false,
@@ -2506,7 +2507,7 @@ print(msg)
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec!["echo boom >&2; exit 3".into()],
-            shell: Some("sh".into()),
+            shell: Some("sh -c".into()),
             env: BTreeMap::new(),
             env_exclude: vec![],
             confirm: false,

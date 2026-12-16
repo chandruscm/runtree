@@ -252,7 +252,6 @@ pub struct ResolvedRouteSpec {
     pub internal_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_host: Option<String>,
-    pub inject_flags: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_var: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

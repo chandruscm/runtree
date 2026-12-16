@@ -527,14 +527,9 @@ async fn build_early_exit_error(
     let code_label = exit_code
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".into());
-    let lower_recent = recent.to_ascii_lowercase();
-    let looks_like_missing_bin = exit_code == Some(127)
-        || lower_recent.contains("module_not_found")
-        || lower_recent.contains("cannot find module")
-        || lower_recent.contains("command not found");
-    let hint = if looks_like_missing_bin {
+    let hint = if matches!(exit_code, Some(126 | 127)) {
         format!(
-            "Looks like a missing binary or broken runtime shim in PATH. Run `runtree doctor --services --json` to verify resolved executables, or inspect `runtree logs {service_id}`."
+            "Check executable permissions and PATH. Run `runtree doctor --services --select service=environment --json` with the same selections, or inspect `runtree logs {service_id}`."
         )
     } else {
         format!(
@@ -738,61 +733,18 @@ async fn check_probe_once(
     }
 }
 
-/// Builds a direct interpreter invocation for inline `tasks:`, `ready.command`, or `verify.command`
-/// scripts without wrapping in `/bin/sh -c` when a language `shell:` is specified.
-pub fn build_interpreter_command(shell: Option<&str>, script: &str) -> Command {
-    let raw = shell.map(str::trim).filter(|s| !s.is_empty());
-    let Some(spec) = raw else {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
-        return cmd;
-    };
-
-    if spec.eq_ignore_ascii_case("node-esm") {
-        let mut cmd = Command::new("node");
-        cmd.args(["--input-type=module", "-e", script]);
-        return cmd;
-    }
-
-    let tokens: Vec<&str> = spec.split_whitespace().collect();
-    if tokens.is_empty() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
-        return cmd;
-    }
-
-    let bin = tokens[0];
-    let mut args: Vec<&str> = tokens[1..].to_vec();
-    let last_is_eval_flag = args
-        .last()
-        .map(|a| matches!(*a, "-c" | "-e" | "-r" | "--eval" | "-E" | "eval"))
-        .unwrap_or(false);
-
-    if !last_is_eval_flag {
-        let effective_tool = tokens
-            .iter()
-            .rev()
-            .find(|t| !t.starts_with('-'))
-            .copied()
-            .unwrap_or(bin);
-        let base = std::path::Path::new(effective_tool)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(effective_tool)
-            .to_ascii_lowercase();
-        let flag = match base.as_str() {
-            "node" | "nodejs" | "bun" | "ruby" | "perl" => "-e",
-            "php" => "-r",
-            "deno" => "eval",
-            _ => "-c",
-        };
-        args.push(flag);
-    }
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args);
-    cmd.arg(script);
-    cmd
+/// Append exactly one argument (inline source or file path) to the specified argv.
+pub fn build_interpreter_command(shell: Option<&str>, script: &str) -> RuntreeResult<Command> {
+    let tokens = runtree_core::command::tokenize_simple_command(shell.unwrap_or("/bin/sh -c"))
+        .filter(|argv| argv.first().is_some_and(|bin| !bin.is_empty()))
+        .ok_or_else(|| RuntreeError::new(
+            "INVALID_INTERPRETER",
+            "Expected an executable and arguments with balanced quotes.",
+            ExitCode::InvalidArgs,
+        ).with_hint("For inline shell scripts use `shell: sh -c`. For script files use `shell: sh`."))?;
+    let mut cmd = Command::new(&tokens[0]);
+    cmd.args(&tokens[1..]).arg(script);
+    Ok(cmd)
 }
 
 pub(crate) struct BoundedCommandOutput {
@@ -836,14 +788,14 @@ pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
 /// Builds a `tokio::process::Command` for an ad-hoc `runtree exec` invocation:
 /// - Uses direct argv execution when `exec.shell` is `None`, or `build_interpreter_command` when set.
 /// - Sets `cwd`, strips host-shell vars matching `exec.env_exclude`, and applies `exec.env` on top.
-pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Command {
+pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> RuntreeResult<Command> {
     let mut cmd = if let Some(ref interp) = exec.shell {
         let script = if exec.command.len() == 1 {
             exec.command[0].clone()
         } else {
             exec.command.join(" ")
         };
-        build_interpreter_command(Some(interp.as_str()), &script)
+        build_interpreter_command(Some(interp.as_str()), &script)?
     } else {
         let mut c = Command::new(&exec.command[0]);
         if exec.command.len() > 1 {
@@ -860,7 +812,7 @@ pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Comma
         }
     }
     cmd.envs(&exec.env);
-    cmd
+    Ok(cmd)
 }
 
 /// Spawns `cmd` in its own Unix process group with `kill_on_drop(true)` and bounded output capture.
@@ -965,7 +917,7 @@ async fn run_probe_command(
     timeout: Duration,
     in_daemon: bool,
 ) -> Result<(), String> {
-    let mut cmd = build_interpreter_command(shell, cmd_str);
+    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| e.message)?;
     if in_daemon {
         cmd.env_clear();
     }
@@ -1007,7 +959,7 @@ pub async fn eval_env_command_direct(
     caller_env: &BTreeMap<String, String>,
     hint: Option<&str>,
 ) -> RuntreeResult<BTreeMap<String, String>> {
-    let mut cmd = build_interpreter_command(shell, command);
+    let mut cmd = build_interpreter_command(shell, command)?;
     cmd.env_clear().current_dir(cwd);
     for (k, v) in caller_env {
         cmd.env(k, v);
@@ -1077,7 +1029,7 @@ pub async fn run_prerequisite_command(
     cwd: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut cmd = build_interpreter_command(shell, cmd_str);
+    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| e.message)?;
     cmd.current_dir(cwd);
     match run_command_with_timeout(cmd, timeout).await {
         Ok(out) if out.status.success() => Ok(()),

@@ -3,7 +3,7 @@ use std::path::Path;
 use runtree_protocol::{RouteMode, RuntreeConfig, ServiceScope, WorktreeInfo};
 
 use crate::detector::RuntimeSnapshot;
-use crate::framework::check_service_binary_preflight_with_external;
+use crate::command::check_service_binary_preflight_with_external;
 use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::skill::{clone_guidance, render_operating_instructions};
@@ -104,7 +104,6 @@ pub fn build_onboard_prompt_with_runtime(
     // Fast read-only preflight snapshot for the default preset
     let mut preflight_lines = Vec::new();
     let mut uses_proxy = false;
-    let mut uses_docker = false;
     if let Ok(resolved) = resolve_deployment(
         config,
         worktree,
@@ -128,10 +127,9 @@ pub fn build_onboard_prompt_with_runtime(
             if svc.command.is_empty() {
                 continue;
             }
-            uses_docker |= crate::skill::uses_container_runtime(&svc.command);
             let check = check_service_binary_preflight_with_external(
                 &svc.id,
-                &svc.command,
+                crate::command::runner_command(svc),
                 Path::new(&svc.cwd),
                 &svc.env,
                 caller_path.as_deref(),
@@ -139,7 +137,7 @@ pub fn build_onboard_prompt_with_runtime(
             );
             if check.ok {
                 let ver = check
-                    .version
+                    .reuse
                     .as_deref()
                     .map(|v| format!(" ({v})"))
                     .unwrap_or_default();
@@ -206,12 +204,6 @@ pub fn build_onboard_prompt_with_runtime(
     {
         prereq_bullets.push(
             "   - Failing `prerequisites` checks: follow each check's `hint` (e.g. auth login, cert setup, or `/etc/hosts` entry)."
-                .to_string(),
-        );
-    }
-    if uses_docker {
-        prereq_bullets.push(
-            "   - `daemon_stopped` on Docker/Podman services: check the configured container runtime. External reuse requires an explicit matching `reuseExternal` rule."
                 .to_string(),
         );
     }

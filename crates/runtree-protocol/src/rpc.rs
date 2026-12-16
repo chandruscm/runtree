@@ -151,7 +151,6 @@ pub struct RouteRegistrationSpec {
     pub bind_host: Option<String>,
     #[serde(default)]
     pub is_default_fallback: bool,
-    pub inject_flags: bool,
     pub port_var: Option<String>,
     pub host_var: Option<String>,
     pub app_port: Option<u16>,

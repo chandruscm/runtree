@@ -5,7 +5,7 @@ pub mod config;
 pub mod cow;
 pub mod detector;
 pub mod docs;
-pub mod framework;
+pub mod command;
 pub mod opener;
 pub mod paths;
 pub mod process_probe;
@@ -25,109 +25,14 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn framework_flag_injection_works_and_avoids_duplicates() {
-        assert_eq!(
-            framework::build_launch_command("vite", None, Some(4123), "127.0.0.1", true),
-            framework::LaunchCommand::Direct(vec![
-                "vite".into(),
-                "--port".into(),
-                "4123".into(),
-                "--strictPort".into(),
-                "--host".into(),
-                "127.0.0.1".into()
-            ])
-        );
-        assert_eq!(
-            framework::build_launch_command("pnpm exec next dev", None, Some(4200), "127.0.0.1", true),
-            framework::LaunchCommand::Direct(vec![
-                "pnpm".into(),
-                "exec".into(),
-                "next".into(),
-                "dev".into(),
-                "-p".into(),
-                "4200".into(),
-                "-H".into(),
-                "127.0.0.1".into()
-            ])
-        );
-        assert_eq!(
-            framework::build_launch_command("vite --port 9999", None, Some(4123), "127.0.0.1", true),
-            framework::LaunchCommand::Direct(vec![
-                "vite".into(),
-                "--port".into(),
-                "9999".into(),
-                "--strictPort".into(),
-                "--host".into(),
-                "127.0.0.1".into()
-            ])
-        );
-        assert_eq!(
-            framework::build_launch_command("FOO=bar vite && echo hi", None, Some(4123), "127.0.0.1", true),
-            framework::LaunchCommand::Shell("FOO=bar vite && echo hi".into())
-        );
-
-        // Resolving package.json scripts (`pnpm dev`, `pnpm run dev`, `npm run dev`)
-        let dir = TempDir::new().unwrap();
-        fs::write(
-            dir.path().join("package.json"),
-            r#"{"scripts":{"dev":"vite","web":"next dev","fixed":"vite --port 5173"}}"#,
-        )
-        .unwrap();
-
-        let p_pnpm = framework::build_launch_plan("pnpm run dev", Some(dir.path()), Some("4101"), "127.0.0.1", true);
-        assert_eq!(p_pnpm.framework.as_deref(), Some("vite"));
-        assert_eq!(
-            p_pnpm.launch,
-            framework::LaunchCommand::Direct(vec![
-                "pnpm".into(),
-                "run".into(),
-                "dev".into(),
-                "--port".into(),
-                "4101".into(),
-                "--strictPort".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-            ])
-        );
-
-        let p_npm = framework::build_launch_plan("npm run web", Some(dir.path()), Some("4102"), "127.0.0.1", true);
-        assert_eq!(p_npm.framework.as_deref(), Some("next"));
-        assert_eq!(
-            p_npm.launch,
-            framework::LaunchCommand::Direct(vec![
-                "npm".into(),
-                "run".into(),
-                "web".into(),
-                "--".into(),
-                "-p".into(),
-                "4102".into(),
-                "-H".into(),
-                "127.0.0.1".into(),
-            ])
-        );
-
-        // Does not duplicate --port already declared inside package.json script
-        let p_fixed = framework::build_launch_plan("pnpm fixed", Some(dir.path()), Some("4103"), "127.0.0.1", true);
-        assert!(!p_fixed.injected_flags.contains(&"--port".to_string()));
-        assert!(p_fixed.injected_flags.contains(&"--host".to_string()));
-
-        // Unwraps cross-env, dotenv --, and leading KEY=VAL inside package.json scripts!
-        fs::write(
-            dir.path().join("package.json"),
-            r#"{"scripts":{"cross":"cross-env NODE_ENV=development vite","dot":"dotenv -e .env -- next dev","inline":"NODE_ENV=dev vite"}}"#,
-        )
-        .unwrap();
-        let p_cross = framework::build_launch_plan("pnpm cross", Some(dir.path()), Some("4104"), "127.0.0.1", true);
-        assert_eq!(p_cross.framework.as_deref(), Some("vite"));
-        assert!(p_cross.injected_flags.contains(&"--port".to_string()));
-
-        let p_dot = framework::build_launch_plan("npm run dot", Some(dir.path()), Some("4105"), "127.0.0.1", true);
-        assert_eq!(p_dot.framework.as_deref(), Some("next"));
-        assert!(p_dot.injected_flags.contains(&"-p".to_string()));
-
-        let p_inline = framework::build_launch_plan("bun run inline", Some(dir.path()), Some("4106"), "127.0.0.1", true);
-        assert_eq!(p_inline.framework.as_deref(), Some("vite"));
-        assert!(p_inline.injected_flags.contains(&"--strictPort".to_string()));
+    fn launch_preserves_arguments_for_any_executable() {
+        use command::{build_launch_command, LaunchCommand};
+        for bin in ["vite", "unknown-server"] {
+            assert_eq!(build_launch_command(&format!("{bin} 'two words' \"\"")),
+                LaunchCommand::Direct(vec![bin.into(), "two words".into(), String::new()]));
+        }
+        let script = "FOO=bar app && echo done";
+        assert_eq!(build_launch_command(script), LaunchCommand::Shell(script.into()));
     }
 
     #[test]
@@ -803,80 +708,6 @@ defaultPreset: local
     }
 
     #[test]
-    fn expanded_framework_and_serverless_flag_injection() {
-        // Cloudflare Wrangler dev vs deploy (deploy must NOT receive flags)
-        for cmd in ["vite build", "next lint", "astro check", "storybook build", "ng test",
-                    "wrangler deploy dev", "rails generate server", "uvicorn --help",
-                    "flask --app run routes", "wrangler -c dev deploy", "vite --mode dev build",
-                    "vite optimize", "flask --app api routes run"] {
-            let plan = framework::build_launch_plan(cmd, None, Some("4120"), "127.0.0.1", true);
-            assert!(plan.injected_flags.is_empty(), "{cmd}: {plan:?}");
-        }
-        let explicit = framework::build_launch_plan("next dev -p3000 -Hlocalhost", None, Some("4120"), "127.0.0.1", true);
-        assert!(explicit.injected_flags.is_empty());
-        for cmd in ["flask --app api run", "python3 -m flask --app=api --debug run",
-                    "wrangler --config dev.toml dev", "vite ./frontend", "vite frontend",
-                    "vite --mode dev ./frontend", "next dev -profile"] {
-            let plan = framework::build_launch_plan(cmd, None, Some("4120"), "127.0.0.1", true);
-            assert!(plan.injected_flags.iter().any(|s| s == "4120"), "{cmd}: {plan:?}");
-            assert!(plan.injected_flags.iter().any(|s| s == "127.0.0.1"), "{cmd}: {plan:?}");
-        }
-        let p_wrangler = framework::build_launch_plan("wrangler dev", None, Some("4120"), "127.0.0.1", true);
-        assert_eq!(p_wrangler.framework.as_deref(), Some("wrangler"));
-        assert_eq!(p_wrangler.injected_flags, vec!["--port", "4120", "--ip", "127.0.0.1"]);
-
-        let p_wrangler_deploy = framework::build_launch_plan("wrangler deploy", None, Some("4120"), "127.0.0.1", true);
-        assert_eq!(p_wrangler_deploy.framework, None);
-        assert!(p_wrangler_deploy.injected_flags.is_empty());
-
-        // Python FastAPI, Flask, Gunicorn, Django
-        let p_fastapi = framework::build_launch_plan("uv run fastapi dev app/main.py", None, Some("4121"), "127.0.0.1", true);
-        assert_eq!(p_fastapi.framework.as_deref(), Some("fastapi"));
-        assert_eq!(p_fastapi.injected_flags, vec!["--port", "4121", "--host", "127.0.0.1"]);
-
-        let p_flask = framework::build_launch_plan("python3 -m flask run", None, Some("4122"), "127.0.0.1", true);
-        assert_eq!(p_flask.framework.as_deref(), Some("flask"));
-        assert_eq!(p_flask.injected_flags, vec!["--port", "4122", "--host", "127.0.0.1"]);
-
-        let p_gunicorn = framework::build_launch_plan("poetry run gunicorn app:wsgi", None, Some("4123"), "127.0.0.1", true);
-        assert_eq!(p_gunicorn.framework.as_deref(), Some("gunicorn"));
-        assert_eq!(p_gunicorn.injected_flags, vec!["-b", "127.0.0.1:4123"]);
-
-        let p_django = framework::build_launch_plan("python3 manage.py runserver", None, Some("4124"), "127.0.0.1", true);
-        assert_eq!(p_django.framework.as_deref(), Some("django"));
-        assert_eq!(p_django.injected_flags, vec!["127.0.0.1:4124"]);
-
-        let p_django_fixed = framework::build_launch_plan("python3 manage.py runserver 0.0.0.0:8000", None, Some("4124"), "127.0.0.1", true);
-        assert_eq!(p_django_fixed.framework.as_deref(), Some("django"));
-        assert!(p_django_fixed.injected_flags.is_empty());
-
-        // Ruby Rails, Storybook, Webpack, Laravel Artisan, Hugo, Eleventy
-        let p_rails = framework::build_launch_plan("bundle exec rails s", None, Some("4125"), "127.0.0.1", true);
-        assert_eq!(p_rails.framework.as_deref(), Some("rails"));
-        assert_eq!(p_rails.injected_flags, vec!["-p", "4125", "-b", "127.0.0.1"]);
-
-        let p_sb = framework::build_launch_plan("npx storybook dev", None, Some("4126"), "127.0.0.1", true);
-        assert_eq!(p_sb.framework.as_deref(), Some("storybook"));
-        assert_eq!(p_sb.injected_flags, vec!["-p", "4126", "--host", "127.0.0.1"]);
-
-        let p_wp = framework::build_launch_plan("npx webpack serve", None, Some("4127"), "127.0.0.1", true);
-        assert_eq!(p_wp.framework.as_deref(), Some("webpack"));
-        assert_eq!(p_wp.injected_flags, vec!["--port", "4127", "--host", "127.0.0.1"]);
-
-        let p_artisan = framework::build_launch_plan("php artisan serve", None, Some("4128"), "127.0.0.1", true);
-        assert_eq!(p_artisan.framework.as_deref(), Some("artisan"));
-        assert_eq!(p_artisan.injected_flags, vec!["--port=4128", "--host=127.0.0.1"]);
-
-        let p_hugo = framework::build_launch_plan("hugo server -D", None, Some("4129"), "127.0.0.1", true);
-        assert_eq!(p_hugo.framework.as_deref(), Some("hugo"));
-        assert_eq!(p_hugo.injected_flags, vec!["--port", "4129", "--bind", "127.0.0.1"]);
-
-        let p_11ty = framework::build_launch_plan("npx eleventy --serve", None, Some("4130"), "127.0.0.1", true);
-        assert_eq!(p_11ty.framework.as_deref(), Some("eleventy"));
-        assert_eq!(p_11ty.injected_flags, vec!["--port=4130"]);
-    }
-
-    #[test]
     fn resolves_db_slug_worktree_slot_named_tcp_ports_and_hooks() {
         assert_eq!(worktrees::db_slug("feat/Auth-v2"), "feat_auth_v2");
         assert_eq!(worktrees::db_slug("123-fix-bug"), "wt_123_fix_bug");
@@ -1054,36 +885,33 @@ defaultPreset: local
     }
 
     #[test]
-    fn preflight_detects_missing_and_broken_runtime_shims() {
+    fn preflight_checks_executables_without_invoking_them() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
 
-        // Create a broken `pnpm` shim that exits 1 with MODULE_NOT_FOUND on `--version`
         let fake_pnpm = bin_dir.join("pnpm");
         fs::write(
             &fake_pnpm,
-            "#!/bin/sh\necho 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' >&2\nexit 1\n",
+            "#!/bin/sh\ntouch ran\nexit 1\n",
         )
         .unwrap();
         fs::set_permissions(&fake_pnpm, fs::Permissions::from_mode(0o755)).unwrap();
 
         let empty_env = std::collections::BTreeMap::new();
-        let broken = framework::check_service_binary_preflight(
+        let broken = command::check_service_binary_preflight(
             "server",
             "pnpm dev",
             dir.path(),
             &empty_env,
             Some(&bin_dir.to_string_lossy()),
         );
-        assert!(!broken.ok);
-        assert!(
-            broken.error.as_deref().unwrap_or("").contains("MODULE_NOT_FOUND"),
-            "expected MODULE_NOT_FOUND in preflight error: {broken:?}"
-        );
+        assert!(broken.ok);
+        assert!(!dir.path().join("ran").exists());
+        assert_eq!(command::extract_primary_executable("dotenv -- app").as_deref(), Some("dotenv"));
 
-        let missing = framework::check_service_binary_preflight(
+        let missing = command::check_service_binary_preflight(
             "api",
             "definitely-missing-runtree-bin-xyz",
             dir.path(),
@@ -1093,7 +921,7 @@ defaultPreset: local
         assert!(!missing.ok);
         assert!(missing.resolved_path.is_none());
 
-        let valid = framework::check_service_binary_preflight(
+        let valid = command::check_service_binary_preflight(
             "sh_svc",
             "FOO=1 /bin/sh -c 'echo hi'",
             dir.path(),
@@ -1398,7 +1226,7 @@ services:
 tasks:
   init:
     envFrom: web
-    shell: node --input-type=module
+    shell: node --input-type=module -e
     interpolate: false
     command: "console.log(process.env.DATABASE_URL)"
 presets:
@@ -1478,7 +1306,7 @@ defaultPreset: local
             &BTreeMap::from([("DATABASE_URL".into(), "postgres://scratch".into())]),
         )
         .unwrap();
-        assert_eq!(task.shell.as_deref(), Some("node --input-type=module"));
+        assert_eq!(task.shell.as_deref(), Some("node --input-type=module -e"));
         assert_eq!(task.env.get("DATABASE_URL").unwrap(), "postgres://scratch");
 
         // Docs sectioning
@@ -1842,89 +1670,19 @@ defaultPreset: local
     }
 
     #[test]
-    fn sandbox_permission_error_detector_catches_corepack_and_erofs() {
-        use crate::framework::looks_like_sandbox_permission_error;
+    fn sandbox_detection_requires_permission_evidence() {
+        use crate::command::looks_like_sandbox_permission_error;
 
         assert!(looks_like_sandbox_permission_error(
             "Error: EROFS: read-only file system, mkdir '/Users/dev/.cache/node/corepack'"
         ));
-        assert!(looks_like_sandbox_permission_error(
+        assert!(!looks_like_sandbox_permission_error(
             "Corepack is about to download pnpm: Error: fetch failed (ENOTFOUND registry.npmjs.org)"
         ));
         assert!(looks_like_sandbox_permission_error("EPERM: operation not permitted"));
         assert!(!looks_like_sandbox_permission_error(
             "Error: Cannot find module './broken-local-file.js'"
         ));
-    }
-
-    #[test]
-    fn workspace_filter_commands_inject_framework_flags_across_package_managers() {
-        let dir = TempDir::new().unwrap();
-        let client_dir = dir.path().join("apps/client");
-        fs::create_dir_all(&client_dir).unwrap();
-        fs::write(
-            dir.path().join("package.json"),
-            r#"{"name":"root-monorepo","scripts":{"dev":"echo root-only"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            client_dir.join("package.json"),
-            r#"{"name":"@docmost/client","scripts":{"dev":"vite"}}"#,
-        )
-        .unwrap();
-
-        let cases = [
-            ("pnpm --filter ./apps/client run dev", false),
-            ("pnpm -F @docmost/client dev", false),
-            ("pnpm --dir apps/client run dev", false),
-            ("npm -w apps/client run dev", true),
-            ("npm --workspace @docmost/client run dev", true),
-            ("yarn --cwd apps/client dev", false),
-            ("yarn workspace @docmost/client dev", false),
-            ("bun --cwd apps/client run dev", false),
-        ];
-
-        for (cmd, expects_npm_sep) in cases {
-            let plan = framework::build_launch_plan(
-                cmd,
-                Some(dir.path()),
-                Some("4123"),
-                "127.0.0.1",
-                true,
-            );
-            assert_eq!(
-                plan.framework.as_deref(),
-                Some("vite"),
-                "expected vite detection for `{cmd}`, got: {plan:?}"
-            );
-            assert!(
-                plan.injected_flags.iter().any(|f| f == "--port"),
-                "expected --port injected for `{cmd}`, got: {:?}",
-                plan.injected_flags
-            );
-            let display = plan.launch.display_string();
-            assert!(
-                display.contains("--port 4123") && display.contains("--strictPort"),
-                "expected injected flags in `{display}` for `{cmd}`"
-            );
-            if expects_npm_sep {
-                assert!(
-                    display.contains(" -- --port 4123"),
-                    "expected `--` separator for npm command `{display}`"
-                );
-            }
-        }
-
-        // Non-existent workspace filter must NOT fall back to root package.json
-        let missing = framework::build_launch_plan(
-            "pnpm --filter ./apps/nonexistent run dev",
-            Some(dir.path()),
-            Some("4123"),
-            "127.0.0.1",
-            true,
-        );
-        assert!(missing.framework.is_none());
-        assert!(missing.injected_flags.is_empty());
     }
 
     #[test]
@@ -2668,7 +2426,7 @@ defaultPreset: local
     fn service_preflight_honors_external_reuse_when_binary_missing() {
         let dir = TempDir::new().unwrap();
         let env = std::collections::BTreeMap::new();
-        let missing = framework::check_service_binary_preflight_with_external(
+        let missing = command::check_service_binary_preflight_with_external(
             "postgres",
             "definitely-missing-docker-bin-xyz run postgres:18",
             dir.path(),
@@ -2679,7 +2437,7 @@ defaultPreset: local
         assert!(!missing.ok);
         assert_eq!(missing.status, "missing");
 
-        let reused = framework::check_service_binary_preflight_with_external(
+        let reused = command::check_service_binary_preflight_with_external(
             "postgres",
             "definitely-missing-docker-bin-xyz run postgres:18",
             dir.path(),
@@ -2689,7 +2447,7 @@ defaultPreset: local
         );
         assert!(reused.ok);
         assert_eq!(reused.status, "reused_external");
-        assert!(reused.version.as_deref().unwrap_or("").contains("5432"));
+        assert!(reused.reuse.as_deref().unwrap_or("").contains("5432"));
     }
 
     #[test]
@@ -2881,7 +2639,7 @@ defaultPreset: local
     }
 
     #[test]
-    fn direct_mode_routing_origins_flag_injection_and_no_local_ca() {
+    fn direct_mode_routing_origins_explicit_command_and_no_local_ca() {
         use runtree_protocol::{RouteMode, RuntreeConfig};
         use std::collections::BTreeMap;
 
@@ -2963,24 +2721,7 @@ defaultPreset: staging
             "direct-only HTTPS must not inject runtree proxy local CA"
         );
 
-        // Framework flag injection in direct mode (bind_host = None): injects --port + --strictPort, NOT --host
-        let plan = framework::build_launch_plan_with_host(
-            "vite",
-            None,
-            Some("4342"),
-            None,
-            true,
-        );
-        let rendered_cmd = match &plan.launch {
-            framework::LaunchCommand::Direct(args) => args.join(" "),
-            framework::LaunchCommand::Shell(s) => s.clone(),
-        };
-        assert!(rendered_cmd.contains("--port 4342"), "cmd={rendered_cmd}");
-        assert!(rendered_cmd.contains("--strictPort"), "cmd={rendered_cmd}");
-        assert!(
-            !rendered_cmd.contains("--host"),
-            "direct mode without bindHost must not override vite server.host: {rendered_cmd}"
-        );
+        assert_eq!(web.command, "vite");
 
         // Per-service direct mode works even when `routing.enabled: false`
         let per_svc_yaml = r#"
