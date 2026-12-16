@@ -1334,7 +1334,7 @@ defaultPreset: local
         let dir = TempDir::new().unwrap();
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
         for expected in ["only `runtree.yaml`", "runtree start PAIRS",
-            "Omit `presets` and `defaultPreset` unless explicitly requested"] {
+            "Omit `presets` and `defaultPreset` unless explicitly requested", "runtree start -i"] {
             assert!(setup.contains(expected), "missing {expected}");
         }
 

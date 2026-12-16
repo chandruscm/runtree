@@ -1129,7 +1129,13 @@ async fn trigger_toolbar_action(
 
     match action {
         ToolbarAction::Start => {
-            *modal = ActiveModal::EnvPicker { selected: 0 };
+            if let (Some(loaded), Some(group)) = (loaded, cur_wg) {
+                *modal = ActiveModal::Compose(crate::composer::Composer::new(
+                    &loaded.config,
+                    &group.worktree.slug,
+                    runtree_core::composition::catalog(&loaded.config).default_request(),
+                ));
+            }
         }
         ToolbarAction::Stop => {
             if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
@@ -1713,22 +1719,19 @@ fn handle_modal_key(
                 *modal = ActiveModal::None;
             }
         }
-        ActiveModal::EnvPicker { selected } => match key.code {
-            KeyCode::Esc => *modal = ActiveModal::None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                *modal = ActiveModal::EnvPicker {
-                    selected: selected.saturating_sub(1),
-                };
+        ActiveModal::Compose(mut editor) => {
+            let (Some(wg), Some(loaded)) = (cur_wg, loaded) else {
+                *modal = ActiveModal::None;
+                return;
+            };
+            if editor.worktree != wg.worktree.slug {
+                *modal = ActiveModal::None;
+                return;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let next = (selected + 1).min(cur_wg.map_or(0, |wg| wg.available_presets.len()).saturating_sub(1));
-                *modal = ActiveModal::EnvPicker { selected: next };
-            }
-            KeyCode::Enter => {
-                if let (Some(wg), Some(loaded)) = (cur_wg, loaded)
-                    && let Some(preset) = wg.available_presets.get(selected)
-                    && let Ok(plan) = runtree_core::composition::catalog(&loaded.config).resolve(preset)
-                {
+            match editor.handle(key, &loaded.config, ctx.repo_root.as_ref()) {
+                crate::composer::Action::Edit => *modal = ActiveModal::Compose(editor),
+                crate::composer::Action::Cancel => *modal = ActiveModal::None,
+                crate::composer::Action::Start(plan) => {
                     if plan.protected.is_empty() {
                         *modal = ActiveModal::None;
                         launch_start(
@@ -1750,8 +1753,7 @@ fn handle_modal_key(
                     }
                 }
             }
-            _ => {}
-        },
+        }
         ActiveModal::ConfirmEnv {
             plan,
             restart,

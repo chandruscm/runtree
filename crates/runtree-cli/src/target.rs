@@ -72,7 +72,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 "A preset cannot be combined with individual selections",
                 ExitCode::InvalidArgs,
             ).with_hint(format!(
-                "List every service=environment explicitly or use `-p {preset}` alone."
+                "List every service=environment explicitly or edit a copy with `runtree start -i -p {preset}`."
             )));
         }
     }

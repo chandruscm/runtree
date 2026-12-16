@@ -17,7 +17,7 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
 1. Inspect the repository's development instructions, actual commands and configuration. Identify independently usable services, their supported local or remote environments, and required providers. Use `runtree docs --section composition` first and consult other sections or `runtree docs --schema <Definition> --fields-only` only as needed.
 2. Create or update only `runtree.yaml` (version 1). Preserve existing choices. Leave application sources and .env files untouched; keep secrets out of configuration and output. Define complete `services.<id>.environments.<name>` entries. Declare commands, port arguments, inputs, readiness and dependencies explicitly. Pass resolved values through process environments. Prefer existing commands and inline checks.
 3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree start PAIRS --dry-run --compact --json`. Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
-4. Check the diff. Report available choices, working example commands, what you verified live, blockers and any runs left active. Ask which workflows the user wants before adding presets. Omit `presets` and `defaultPreset` unless explicitly requested."#, repo_root.display())
+4. Check the diff. Report available choices, working example commands, what you verified live, blockers and any runs left active. Show `runtree start -i` and how to save a personal preset. Ask which workflows the user wants before adding presets. Omit `presets` and `defaultPreset` unless explicitly requested."#, repo_root.display())
 }
 
 fn describe_host_platform() -> String {
@@ -246,7 +246,7 @@ pub fn build_onboard_prompt_with_runtime(
     let default_env = config
         .default_preset
         .as_deref()
-        .unwrap_or("none — choose services explicitly");
+        .unwrap_or("none — choose services with runtree start -i");
     format!(
         r#"You are onboarding this developer's machine to run **`{project}`** locally using its existing **`runtree`** configuration.
 

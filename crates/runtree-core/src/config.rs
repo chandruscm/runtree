@@ -36,12 +36,24 @@ static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: RuntreeConfig,
+    personal_presets: Vec<String>,
     pub config_path: PathBuf,
     pub user_config_path: Option<PathBuf>,
     pub project_override_path: Option<PathBuf>,
     pub local_override_path: Option<PathBuf>,
     pub portability_warnings: Vec<String>,
     pub user_config_warnings: Vec<String>,
+}
+
+impl LoadedConfig {
+    /// Generated repository guides and drift checks must agree across machines.
+    pub fn agent_config(&self) -> std::borrow::Cow<'_, RuntreeConfig> {
+        let mut config = std::borrow::Cow::Borrowed(&self.config);
+        for name in &self.personal_presets {
+            config.to_mut().presets.remove(name);
+        }
+        config
+    }
 }
 
 fn restrict_external_reuse(layer: &mut Value) -> RuntreeResult<bool> {
@@ -451,6 +463,39 @@ pub fn load_config(
                 .with_hint(hint)
         })?;
     }
+    // A personal preset is a selection snapshot, never a configuration overlay.
+    // A branch may not contain the same services as the checkout where it was saved.
+    let presets_dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
+    let mut personal_presets = Vec::new();
+    if let Ok(entries) = fs::read_dir(presets_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !runtree_protocol::is_valid_identifier(name) || config.presets.contains_key(name) {
+                continue;
+            }
+            let selections = fs::read(&path)
+                .ok()
+                .and_then(|v| serde_json::from_slice::<runtree_protocol::Selections>(&v).ok());
+            if let Some(plan) = selections.and_then(|map| {
+                crate::composition::catalog(&config)
+                    .compose(&crate::composition::Request::Explicit(map))
+                    .ok()
+            }) {
+                config.presets.insert(name.into(), plan.selections);
+                personal_presets.push(name.to_string());
+            } else {
+                user_config_warnings.push(format!(
+                    "Personal preset `{name}` is unavailable in this checkout."
+                ));
+            }
+        }
+    }
     if deny_external {
         for service in config.services.values_mut() {
             for env in service.environments.values_mut() {
@@ -461,12 +506,57 @@ pub fn load_config(
 
     Ok(LoadedConfig {
         config,
+        personal_presets,
         config_path,
         user_config_path,
         project_override_path,
         local_override_path,
         portability_warnings,
         user_config_warnings,
+    })
+}
+
+pub fn save_personal_preset(
+    repo_root: &Path,
+    config: &RuntreeConfig,
+    name: &str,
+    plan: &crate::composition::Composition,
+) -> RuntreeResult<()> {
+    use std::io::Write;
+    if !runtree_protocol::is_valid_identifier(name) {
+        return Err(RuntreeError::new(
+            "INVALID_PRESET",
+            "Enter a valid preset name",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    let conflict = || {
+        RuntreeError::new(
+            "PRESET_EXISTS",
+            format!("Preset `{name}` already exists"),
+            ExitCode::Conflict,
+        )
+    };
+    if config.presets.contains_key(name) {
+        return Err(conflict());
+    }
+    let dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
+    crate::paths::ensure_secure_dir(&dir)?;
+    let path = dir.join(format!("{name}.json"));
+    let data = serde_json::to_vec_pretty(&plan.selections).expect("selection names serialize");
+    let io_error = |e: std::io::Error| {
+        RuntreeError::new("PRESET_WRITE_FAILED", e.to_string(), ExitCode::GeneralError)
+    };
+    let mut file = fs::File::create_new(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            conflict()
+        } else {
+            io_error(e)
+        }
+    })?;
+    file.write_all(&data).map_err(|e| {
+        let _ = fs::remove_file(path);
+        io_error(e)
     })
 }
 

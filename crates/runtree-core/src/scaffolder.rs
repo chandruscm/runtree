@@ -64,7 +64,7 @@ fn render_starter_yaml(config: &serde_json::Value) -> String {
     let body = serde_yaml_ng::to_string(config).unwrap_or_default();
     format!(
         "# yaml-language-server: $schema={HOSTED_SCHEMA_URL}\n\
-         # Replace the example command, then run `runtree start app=local`.\n\
+         # Replace the example command, then run `runtree start app=local` or `runtree start -i`.\n\
          # Personal overrides live out-of-tree in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` (no `.gitignore` edits required).\n\
          {body}"
     )

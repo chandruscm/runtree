@@ -1,0 +1,345 @@
+//! Shared terminal editor for `start -i` and the workspace Start action.
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    widgets::{Block, Borders, Clear, List, ListState, Paragraph, Wrap},
+};
+use runtree_core::{
+    composition::{Composition, Request, catalog},
+    config::save_personal_preset,
+};
+use runtree_protocol::{
+    ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections, ServiceScope,
+};
+use std::{
+    io::{self, IsTerminal},
+    path::Path,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composer {
+    pub worktree: String,
+    request: Request,
+    cursor: usize,
+    rows: Vec<String>,
+    preview: String,
+    message: String,
+    save_name: Option<String>,
+}
+
+pub enum Action {
+    Edit,
+    Cancel,
+    Start(Composition),
+}
+
+fn cycle(options: &[String], current: Option<&String>, forward: bool) -> Option<String> {
+    let index = current
+        .and_then(|v| options.iter().position(|o| o == v))
+        .map_or(0, |i| i + 1);
+    let next = if forward {
+        index + 1
+    } else {
+        index + options.len()
+    } % (options.len() + 1);
+    next.checked_sub(1).map(|i| options[i].clone())
+}
+
+impl Composer {
+    pub fn new(config: &RuntreeConfig, worktree: &str, request: Request) -> Self {
+        let mut editor = Self {
+            worktree: worktree.into(),
+            request,
+            cursor: 0,
+            rows: vec![],
+            preview: String::new(),
+            message: String::new(),
+            save_name: None,
+        };
+        editor.update(config);
+        editor
+    }
+
+    fn plan(&self, config: &RuntreeConfig) -> RuntreeResult<Composition> {
+        catalog(config).compose(&self.request)
+    }
+
+    fn update(&mut self, config: &RuntreeConfig) {
+        let result = self.plan(config);
+        let (label, choices) = match &self.request {
+            Request::Preset(name) => (name.as_str(), config.presets.get(name)),
+            Request::Explicit(map) => ("Custom", Some(map)),
+        };
+        self.preview = match &result {
+            Ok(plan) => {
+                format!(
+                    "runtree start -w {} {}",
+                    self.worktree,
+                    plan.key().replace(',', " ")
+                )
+            }
+            Err(err) => err.message.clone(),
+        };
+        self.rows = vec![format!("Preset: {label}")];
+        let missing = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.details.as_ref()?.get("missing")?.as_object());
+        for (id, service) in &config.services {
+            let label = match choices
+                .and_then(|map| map.get(id))
+                .and_then(|name| service.environments.get(name).map(|env| (name, env)))
+            {
+                None => match missing.and_then(|m| m.get(id)?.get("requiredBy")?.as_array()) {
+                    Some(required) => format!(
+                        "—  Required by {}",
+                        required
+                            .iter()
+                            .filter_map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    None => "—".into(),
+                },
+                Some((name, env)) => {
+                    let provider = if let Some(url) = &env.url {
+                        url.as_str()
+                    } else if env.command.is_empty() {
+                        "configuration"
+                    } else if env.scope == ServiceScope::Shared {
+                        "shared"
+                    } else {
+                        "managed"
+                    };
+                    let protected = if env.confirm { " · protected" } else { "" };
+                    format!("{name} · {provider}{protected}")
+                }
+            };
+            self.rows.push(format!("{id}: {label}"));
+        }
+    }
+
+    pub fn handle(&mut self, key: KeyEvent, config: &RuntreeConfig, root: &Path) -> Action {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Cancel;
+        }
+        if let Some(name) = self.save_name.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.save_name = None,
+                KeyCode::Char(c) => name.push(c),
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Enter => {
+                    let name = self.save_name.take().unwrap();
+                    self.message = match self
+                        .plan(config)
+                        .and_then(|p| save_personal_preset(root, config, &name, &p))
+                    {
+                        Ok(()) => format!("Saved: runtree start -p {name}"),
+                        Err(e) => e.message,
+                    };
+                }
+                _ => {}
+            }
+            return Action::Edit;
+        }
+        self.message.clear();
+        self.cursor = self.cursor.min(config.services.len());
+        match key.code {
+            KeyCode::Esc => return Action::Cancel,
+            KeyCode::Char('s') => match self.plan(config) {
+                Ok(_) => self.save_name = Some(String::new()),
+                Err(e) => self.message = e.message,
+            },
+            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(config.services.len())
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                let forward = key.code != KeyCode::Left;
+                if self.cursor == 0 {
+                    let names: Vec<_> = config.presets.keys().cloned().collect();
+                    let current = match &self.request {
+                        Request::Preset(name) => Some(name),
+                        Request::Explicit(_) => None,
+                    };
+                    self.request = match cycle(&names, current, forward) {
+                        Some(name) => Request::Preset(name),
+                        None => Request::Explicit(Selections::new()),
+                    };
+                } else {
+                    let (id, service) = config.services.iter().nth(self.cursor - 1).unwrap();
+                    // The first edit detaches a complete copy of the preset.
+                    let mut choices = match &self.request {
+                        Request::Preset(name) => {
+                            config.presets.get(name).cloned().unwrap_or_default()
+                        }
+                        Request::Explicit(map) => map.clone(),
+                    };
+                    let names: Vec<_> = service.environments.keys().cloned().collect();
+                    match cycle(&names, choices.get(id), forward) {
+                        Some(name) => choices.insert(id.clone(), name),
+                        None => choices.remove(id),
+                    };
+                    self.request = Request::Explicit(choices);
+                }
+                self.update(config);
+            }
+            KeyCode::Enter => match self.plan(config) {
+                Ok(plan) => return Action::Start(plan),
+                Err(e) => self.message = e.message,
+            },
+            _ => {}
+        }
+        Action::Edit
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" Start · {} ", self.worktree));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [list, preview, help] = Layout::vertical([
+            Constraint::Min(2),
+            Constraint::Length(3),
+            Constraint::Length(2),
+        ])
+        .areas(inner);
+        let items = List::new(self.rows.clone())
+            .highlight_symbol("▸ ")
+            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
+        frame.render_stateful_widget(
+            items,
+            list,
+            &mut ListState::default().with_selected(Some(self.cursor)),
+        );
+        frame.render_widget(
+            Paragraph::new(self.preview.as_str()).wrap(Wrap { trim: true }),
+            preview,
+        );
+        let hint = if let Some(name) = &self.save_name {
+            format!("Save personal preset: {name}▏")
+        } else if self.message.is_empty() {
+            "↑↓ move · ←→ change · s save · Enter continue · Esc cancel".into()
+        } else {
+            self.message.clone()
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(Color::Yellow)),
+            help,
+        );
+    }
+}
+
+pub fn interactive(
+    config: &RuntreeConfig,
+    root: &Path,
+    worktree: &str,
+    request: Request,
+) -> RuntreeResult<Option<Composition>> {
+    // Missing choices are editable. Unknown names have no corresponding row.
+    if let Err(e) = catalog(config).compose(&request)
+        && !matches!(
+            e.code.as_str(),
+            "SELECTION_REQUIRED" | "INCOMPLETE_SELECTION" | "CYCLIC_DEPENDENCY"
+        )
+    {
+        return Err(e);
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(RuntreeError::new(
+            "TTY_REQUIRED",
+            "Interactive selection requires a terminal",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use `runtree start -p <preset>` or `runtree start service=environment`."));
+    }
+    use crossterm::terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    };
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            let _ =
+                crossterm::execute!(io::stderr(), crossterm::cursor::Show, LeaveAlternateScreen);
+        }
+    }
+    let run = || -> io::Result<_> {
+        enable_raw_mode()?;
+        let _guard = Guard;
+        crossterm::execute!(io::stderr(), EnterAlternateScreen)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
+        let mut editor = Composer::new(config, worktree, request);
+        loop {
+            terminal.draw(|f| editor.draw(f, f.area()))?;
+            if let Event::Key(key) = crossterm::event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                match editor.handle(key, config, root) {
+                    Action::Cancel => return Ok(None),
+                    Action::Edit => {}
+                    Action::Start(plan) => return Ok(Some(plan)),
+                }
+            }
+        }
+    };
+    run().map_err(|e| RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_preset_keeps_other_choices_and_requires_explicit_repair() {
+        let root = Path::new(".");
+        let mut config = runtree_core::scaffolder::starter_config("example");
+        config.presets.insert("demo".into(), [("app".into(), "local".into())].into());
+        config.default_preset = Some("demo".into());
+        let mut app = config.services["app"].clone();
+        config.services.insert("db".into(), app.clone());
+        let mut env = app.environments.remove("local").unwrap();
+        env.depends_on.push("db".into());
+        env.confirm = true;
+        config
+            .services
+            .get_mut("app")
+            .unwrap()
+            .environments
+            .insert("test".into(), env);
+        let initial = catalog(&config).default_request();
+        let mut editor = Composer::new(&config, "main", initial.clone());
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &config, root)
+        };
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Right);
+        assert!(editor.rows[0].contains("Custom"));
+        assert!(editor.rows[2].contains("Required by app=test"));
+        assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
+        press(&mut editor, KeyCode::Char('s'));
+        assert!(editor.save_name.is_none());
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Right);
+        let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
+            panic!("complete selection did not launch");
+        };
+        assert_eq!(plan.preset, None);
+        assert_eq!(plan.key(), "app=test,db=local");
+        assert_eq!(plan.protected, ["app=test"]);
+        assert_eq!(
+            catalog(&config).compose(&initial).unwrap().key(),
+            "app=local"
+        );
+        assert!(matches!(press(&mut editor, KeyCode::Esc), Action::Cancel));
+    }
+}

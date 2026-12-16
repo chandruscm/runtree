@@ -35,7 +35,7 @@ pub enum FocusArea {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
-    EnvPicker { selected: usize },
+    Compose(crate::composer::Composer),
     ConfirmEnv {
         plan: runtree_core::composition::Composition,
         restart: Option<Option<String>>,
@@ -749,38 +749,10 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
-        ActiveModal::EnvPicker { selected } => {
-            let Some(group) = view.filtered_wt_indices.get(view.selected_wt_pos)
-                .and_then(|&idx| view.snapshot.worktrees.get(idx)) else { return };
-            let popup = centered_rect(50, (group.available_presets.len() as u16 + 5).max(8), area);
-            frame.render_widget(Clear, popup);
-            let items: Vec<ListItem> = group
-                .available_presets
-                .iter()
-                .enumerate()
-                .map(|(i, env_name)| {
-                    let prefix = if i == *selected { "▸ " } else { "  " };
-                    let suffix = if Some(env_name) == group.default_preset.as_ref() {
-                        " (default)"
-                    } else {
-                        ""
-                    };
-                    let style = if i == *selected {
-                        Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    ListItem::new(format!("{prefix}{env_name}{suffix}")).style(style)
-                })
-                .collect();
-            let list = List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Start Preset (Enter to start · Esc to cancel) "),
-            );
-            frame.render_widget(list, popup);
-        }
+        ActiveModal::Compose(editor) => editor.draw(
+            frame,
+            centered_rect(85, area.height.saturating_sub(4), area),
+        ),
         ActiveModal::ConfirmEnv { plan, restart, .. } => {
             let popup = centered_rect(80, 10, area);
             frame.render_widget(Clear, popup);

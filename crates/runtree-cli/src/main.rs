@@ -97,7 +97,7 @@ Getting Started:
   runtree                        Open the interactive workspace across Git worktrees
 
 Core Workflow:
-  start [SVC=ENV...]     Start a preset or explicit selections (-p) [alias: up]
+  start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
   restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
   verify                 Run post-start `verify:` smoke checks against the active stack
@@ -140,8 +140,10 @@ Global Options:
 Examples:
   runtree                               Open the full-screen 60fps TUI (or run init if unconfigured)
   runtree start                         Start the default preset
+  runtree start -i                      Compose a run interactively
   runtree start -p ui                   Start a complete preset
   runtree start api=local db=testing    Start a custom combination
+  runtree start -i -p ui -w feat-auth   Customize a copy of `ui` in worktree `feat-auth`
   runtree restart api                   Restart `api` in current worktree
   runtree logs api -f                   Follow live logs for `api`
   runtree stop --id 6d2fb7a84c15        Stop one run listed in status
@@ -229,6 +231,12 @@ enum Commands {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
         services: Vec<String>,
+        /// Pick environments and preview the equivalent command in a terminal
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// Save this selection as a personal preset outside the checkout
+        #[arg(long, conflicts_with = "dry_run", value_name = "NAME")]
+        save_preset: Option<String>,
         /// Preview resolved routes, commands, and redacted env vars without starting (exit 0; never requires --yes)
         #[arg(long)]
         dry_run: bool,
@@ -1632,11 +1640,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         }
         Some(Commands::Start {
             mut services,
+            interactive,
+            save_preset,
             dry_run,
             allow_missing_env,
             compact,
             no_reuse,
-            yes,
+            mut yes,
             no_wait,
             no_tasks,
             no_setup,
@@ -1666,7 +1676,34 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     services.iter().map(String::as_str),
                 )?,
             };
-            let plan = catalog.compose(&request)?;
+            let plan = if interactive {
+                let Some(plan) = runtree_tui::composer::interactive(
+                    &loaded.config,
+                    &repo_root,
+                    &wt.slug,
+                    request,
+                )?
+                else {
+                    return Ok(ExitCode::Ok);
+                };
+                if !dry_run && !yes && !plan.protected.is_empty() {
+                    eprint!(
+                        "Start with protected selections {}? [y/N] ",
+                        plan.protected.join(", ")
+                    );
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer).map_err(|e| {
+                        RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError)
+                    })?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        return Ok(ExitCode::Ok);
+                    }
+                    yes = true;
+                }
+                plan
+            } else {
+                catalog.compose(&request)?
+            };
             let env = plan.key();
 
             // Check protected environment confirmation BEFORE running lazy worktree hydration
@@ -1686,6 +1723,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )));
             }
 
+            if let Some(name) = save_preset {
+                runtree_core::config::save_personal_preset(
+                    &repo_root,
+                    &loaded.config,
+                    &name,
+                    &plan,
+                )?;
+            }
             // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` lockfile-drift check on `main`)
             // BEFORE `resolve_deployment` so freshly copied `.env` files and updated dependencies are ready immediately.
             let wt_setup_result = if !no_setup && loaded.config.worktree.auto_hydrate {
@@ -4245,7 +4290,7 @@ async fn handle_init_cmd(
 
     if agents_only {
         let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-        starter_cfg = loaded.config;
+        starter_cfg = loaded.agent_config().into_owned();
     } else {
         let (filename, content) = serialize_starter_config(&ctx.repo_name, format);
         let candidate_path = wt_path.join(filename);
@@ -4272,7 +4317,7 @@ async fn handle_init_cmd(
                                 return Ok(ExitCode::Ok);
                             }
                             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-                            starter_cfg = loaded.config;
+                            starter_cfg = loaded.agent_config().into_owned();
                             write_cfg = false;
                         }
                         Some(true) => {}
@@ -4396,7 +4441,7 @@ async fn handle_init_cmd(
                 .default_preset
                 .as_ref()
                 .map(|name| format!("runtree start -p {name}"))
-                .unwrap_or_else(|| "runtree docs --section composition".to_string()),
+                .unwrap_or_else(|| "runtree start -i".to_string()),
             "runtree status".to_string(),
             "runtree doctor".to_string(),
         ]
@@ -4997,7 +5042,7 @@ async fn handle_doctor_cmd(
             };
 
             let skill_base = loaded.config_path.parent().unwrap_or(&wt_path);
-            let skill_st = check_skill_sync(skill_base, &loaded.config);
+            let skill_st = check_skill_sync(skill_base, &loaded.agent_config());
             let rt_env = detect_runtime_environment(&loaded.config.routing);
             let target = target_resolved.as_ref();
             let port = target.map(|d| d.routing_port).unwrap_or_else(|| loaded.config.routing.effective_port());

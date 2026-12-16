@@ -310,7 +310,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         })
         .collect::<Vec<_>>();
     sections.push(format!(
-        "## Services and environments\n\n{}\n\n## Presets\n\n{}\n\nStart a preset with `runtree start -p <preset>` or list every `service=environment` pair explicitly, including required providers. References read selected values and `dependsOn` orders startup; neither adds services. Use `runtree status --active --compact --json` for run IDs. Switch environments through selections, never by rewriting application `.env` files.",
+        "## Services and environments\n\n{}\n\n## Presets\n\n{}\n\nStart a preset with `runtree start -p <preset>` or list every `service=environment` pair explicitly, including required providers. Use `runtree start -i -p <preset>` to edit a copy. References read selected values and `dependsOn` orders startup; neither adds services. Use `runtree status --active --compact --json` for run IDs. Switch environments through selections, never by rewriting application `.env` files.",
         service_list.join("\n"), env_list.join("\n")
     ));
 

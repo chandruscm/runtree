@@ -371,7 +371,7 @@ tasks:
 }
 
 #[test]
-fn validate_all_project_presets() {
+fn validate_all_project_presets_but_skip_stale_personal_selections() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let state = root.join("state");
@@ -397,6 +397,8 @@ defaultPreset: ui
 "#;
     let run = |args: &[&str], code| cli_json(root, &state, args, code);
     fs::write(&path, config).unwrap();
+    run(&["start", "app=dev", "--save-preset", "mine"], 0);
+    run(&["stop", "-p", "mine"], 0);
     let changed = config.replace("command: sleep 30", "command: sleep 30, dependsOn: [db]");
     fs::write(&path, changed.replace("app: dev, db: test", "app: dev")).unwrap();
     let err = run(&["start", "--dry-run"], 2);
@@ -409,6 +411,16 @@ defaultPreset: ui
     fs::write(&path, &changed).unwrap();
     let ui = run(&["start", "--dry-run"], 0);
     assert_eq!(ui["selections"], serde_json::json!({"app": "remote"}));
+    assert!(ui["userConfigWarnings"].to_string().contains("mine"));
+    assert_eq!(
+        run(&["start", "-p", "mine"], 3)["error"]["code"],
+        "PRESET_NOT_FOUND"
+    );
+    fs::write(&path, config).unwrap();
+    assert_eq!(
+        run(&["start", "-p", "mine", "--dry-run"], 0)["selections"]["app"],
+        "dev"
+    );
 }
 
 #[test]
@@ -458,7 +470,7 @@ defaultPreset: ui
     );
     for args in [
         &["start", "-p", "ui", "api=prod"][..],
-        &["start", "-p", "ui", "--select", "api=stage"],
+        &["start", "-p", "ui", "--select", "api=stage", "-i"],
         &["doctor", "-p", "ui", "--select", "api=stage"],
         &["start", "app=local", "--select", "app=local"],
         &["--select", "api=prod", "start", "--select", "api=stage"],
@@ -584,7 +596,7 @@ defaultPreset: ui
     run(&["stop", "--id", b], 0);
     assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
     fs::write(repo.join("runtree.yaml"), config).unwrap();
-    let remote = run(&["start", "api=stage"], 0);
+    let remote = run(&["start", "api=stage", "--save-preset", "personal-api"], 0);
     let url = run(&["url", "api", "--id", remote["id"].as_str().unwrap()], 0);
     assert_eq!(url["origin"], "https://stage.example.test");
     assert_eq!(url["url"], "https://stage.example.test/api");
@@ -592,6 +604,19 @@ defaultPreset: ui
         run(&["url", "check"], 0)["url"],
         "https://stage.example.test/ok"
     );
+    assert_eq!(run(&["start", "-p", "personal-api"], 0)["id"], remote["id"]);
+    assert_eq!(
+        run(&["start", "--save-preset", "personal-api"], 5)["error"]["code"],
+        "PRESET_EXISTS"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("runtree.yaml")).unwrap(),
+        config
+    );
+    run(&["init", "--agents-only", "--yes"], 0);
+    let guide = fs::read_to_string(repo.join(".agents/skills/runtree/SKILL.md")).unwrap();
+    assert!(!guide.contains("personal-api"));
+    assert!(guide.contains("runtree start -p ui"));
     assert_eq!(
         run(&["status", "--active", "--compact"], 0)["deployments"][0]["id"],
         remote["id"]

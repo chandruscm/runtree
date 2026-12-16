@@ -111,7 +111,7 @@ impl Composition {
 
 fn invalid(code: &str, message: String) -> RuntreeError {
     RuntreeError::new(code, message, ExitCode::InvalidArgs)
-        .with_hint("Check the configured services and environments.")
+        .with_hint("Run `runtree start -i` to inspect services and environments.")
 }
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
@@ -334,13 +334,13 @@ impl Catalog<'_> {
                         "available",
                         serde_json::json!(self.presets.keys().collect::<Vec<_>>()),
                     )
-                    .with_hint("Check the configured presets.")
+                    .with_hint("Run `runtree start -i` to choose a preset.")
                 })?,
             ),
         };
         if selections.is_empty() {
             return Err(invalid("SELECTION_REQUIRED", "No services selected".into())
-                .with_hint("List service=environment pairs or use -p <preset>."));
+                .with_hint("List service=environment pairs, use -p <preset>, or choose services with `runtree start -i`."));
         }
 
         let mut services = BTreeMap::new();
@@ -407,7 +407,7 @@ impl Catalog<'_> {
         invalid("INCOMPLETE_SELECTION", message)
             .with_detail("missing", serde_json::json!(details))
             .with_hint(format!(
-                "Add the missing selections to `runtree start {}`.",
+                "Add the missing selections or run `runtree start -i {}`.",
                 selection_key(selections).replace(',', " ")
             ))
     }
