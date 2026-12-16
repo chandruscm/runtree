@@ -109,8 +109,8 @@ mod tests {
             "version": 1,
             "project": "demo",
             "routing": { "port": 0 },
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_port.validate().is_err());
@@ -118,8 +118,8 @@ mod tests {
         let bad_project: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "../escape",
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_project.validate().is_err());
@@ -127,9 +127,9 @@ mod tests {
         let bad_task_dep: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "services": { "web": { "command": "echo hi" } },
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
             "tasks": { "seed": { "command": "echo seed", "dependsOn": ["missing_db"] } },
-            "environments": { "local": { "services": ["web"] } }
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_task_dep.validate().is_err());
@@ -168,14 +168,14 @@ mod tests {
                 "node": { "command": "node --version", "environments": ["local"] }
             },
             "services": {
-                "webapp": {
+                "webapp": { "environments": { "local": {
                     "command": "npm run dev",
                     "route": { "path": "/app" },
                     "envJson": { "URLS": { "eu": "{{ origin }}" } },
                     "envJsonPatch": { "REGIONS": { "eu": "{{ origin }}" } }
-                }
+                } } }
             },
-            "environments": { "local": { "services": ["webapp"] } }
+            "presets": { "local": { "webapp": "local" } }
         }))
         .unwrap();
         assert!(valid.validate().is_ok(), "expected valid config: {:?}", valid.validate());
@@ -186,9 +186,9 @@ mod tests {
             "project": "demo",
             "routing": { "mode": "direct", "host": "local.example.io" },
             "services": {
-                "api": { "command": "node app.js", "route": { "paths": ["/api"] } }
+                "api": { "environments": { "local": { "command": "node app.js", "route": { "paths": ["/api"] } } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_direct_paths.validate().is_err());
@@ -199,9 +199,9 @@ mod tests {
             "project": "demo",
             "routing": { "mode": "direct" },
             "services": {
-                "api": { "command": "node app.js", "route": { "subdomain": "api" } }
+                "api": { "environments": { "local": { "command": "node app.js", "route": { "subdomain": "api" } } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_direct_sub.validate().is_err());
@@ -211,9 +211,9 @@ mod tests {
             "version": 1,
             "project": "demo",
             "services": {
-                "api": { "command": "node app.js", "route": { "host": "local.example.io" } }
+                "api": { "environments": { "local": { "command": "node app.js", "route": { "host": "local.example.io" } } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_proxy_host.validate().is_err());
@@ -224,9 +224,9 @@ mod tests {
             "project": "demo",
             "routing": { "mode": "direct" },
             "services": {
-                "web": { "command": "npm run dev", "route": { "path": "app" } }
+                "web": { "environments": { "local": { "command": "npm run dev", "route": { "path": "app" } } } }
             },
-            "environments": { "local": { "services": ["web"] } }
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_path.validate().is_err());
@@ -235,9 +235,8 @@ mod tests {
         let bad_env_json_key: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "envJson": { "1BAD-KEY": { "a": 1 } },
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "envJson": { "1BAD-KEY": { "a": 1 } }, "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_env_json_key.validate().is_err());
@@ -247,8 +246,8 @@ mod tests {
             "version": 1,
             "project": "demo",
             "prerequisites": { "empty": { "hint": "nothing configured" } },
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(empty_prereq.validate().is_err());
@@ -258,8 +257,8 @@ mod tests {
             "version": 1,
             "project": "demo",
             "prerequisites": { "aws": { "command": "aws --version", "skipIfReused": "missing_svc" } },
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(bad_prereq_svc.validate().is_err());
@@ -275,8 +274,8 @@ mod tests {
                     { "command": "node scripts/init.js", "skipOnClone": false }
                 ]
             },
-            "services": { "web": { "command": "echo hi" } },
-            "environments": { "local": { "services": ["web"] } }
+            "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+            "presets": { "local": { "web": "local" } }
         }))
         .unwrap();
         assert!(valid_clone.validate().is_ok());
@@ -286,8 +285,8 @@ mod tests {
                 "version": 1,
                 "project": "demo",
                 "worktree": { "clone": [bad_path] },
-                "services": { "web": { "command": "echo hi" } },
-                "environments": { "local": { "services": ["web"] } }
+                "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
+                "presets": { "local": { "web": "local" } }
             }))
             .unwrap();
             assert!(bad_clone.validate().is_err(), "expected invalid clone path: {bad_path}");
@@ -310,20 +309,13 @@ mod tests {
             "version": 1,
             "project": "demo",
             "services": {
-                "api": {
+                "api": { "environments": { "local": {
                     "command": "npm start",
                     "ready": { "http": "http://127.0.0.1:4000/health" },
                     "health": true
-                }
+                } } }
             },
-            "environments": {
-                "local": {
-                    "services": ["api"],
-                    "serviceOverrides": {
-                        "api": { "health": false }
-                    }
-                }
-            }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(valid_health_inherit.validate().is_ok());
@@ -332,7 +324,7 @@ mod tests {
             "version": 1,
             "project": "demo",
             "services": {
-                "api": {
+                "api": { "environments": { "local": {
                     "command": "npm start",
                     "health": {
                         "http": "http://127.0.0.1:4000/health",
@@ -341,9 +333,9 @@ mod tests {
                         "failures": 2,
                         "action": "restart"
                     }
-                }
+                } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(valid_health_explicit.validate().is_ok());
@@ -352,8 +344,8 @@ mod tests {
         let bad_health_no_ready: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "services": { "api": { "command": "npm start", "health": true } },
-            "environments": { "local": { "services": ["api"] } }
+            "services": { "api": { "environments": { "local": { "command": "npm start", "health": true } } } },
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_health_no_ready.validate().is_err());
@@ -363,12 +355,12 @@ mod tests {
             "version": 1,
             "project": "demo",
             "services": {
-                "api": {
+                "api": { "environments": { "local": {
                     "command": "npm start",
                     "health": { "http": "http://127.0.0.1:4000/health", "interval": "500ms" }
-                }
+                } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_health_interval.validate().is_err());
@@ -378,12 +370,12 @@ mod tests {
             "version": 1,
             "project": "demo",
             "services": {
-                "api": {
+                "api": { "environments": { "local": {
                     "command": "npm start",
                     "health": { "http": "http://127.0.0.1:4000/health", "failures": 0 }
-                }
+                } } }
             },
-            "environments": { "local": { "services": ["api"] } }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_health_failures.validate().is_err());
@@ -392,9 +384,8 @@ mod tests {
         let valid_env_cmd: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "envCommand": "doppler secrets download --no-file --format json",
             "services": {
-                "api": {
+                "api": { "environments": { "local": {
                     "command": "npm start",
                     "envCommand": {
                         "command": "aws secretsmanager get-secret-value --secret-id dev",
@@ -404,14 +395,9 @@ mod tests {
                         "required": false,
                         "hint": "aws sso login"
                     }
-                }
+                } } }
             },
-            "environments": {
-                "local": {
-                    "services": ["api"],
-                    "envCommand": { "command": "echo FOO=bar", "format": "dotenv", "ttl": "0s" }
-                }
-            }
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(valid_env_cmd.validate().is_ok());
@@ -419,9 +405,8 @@ mod tests {
         let bad_env_cmd_empty: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "envCommand": "   ",
-            "services": { "api": { "command": "npm start" } },
-            "environments": { "local": { "services": ["api"] } }
+            "services": { "api": { "environments": { "local": { "envCommand": "   ", "command": "npm start" } } } },
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_env_cmd_empty.validate().is_err());
@@ -429,9 +414,8 @@ mod tests {
         let bad_env_cmd_timeout: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
             "project": "demo",
-            "envCommand": { "command": "echo A=1", "timeout": "50ms" },
-            "services": { "api": { "command": "npm start" } },
-            "environments": { "local": { "services": ["api"] } }
+            "services": { "api": { "environments": { "local": { "envCommand": { "command": "echo A=1", "timeout": "50ms" }, "command": "npm start" } } } },
+            "presets": { "local": { "api": "local" } }
         }))
         .unwrap();
         assert!(bad_env_cmd_timeout.validate().is_err());

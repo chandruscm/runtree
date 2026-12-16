@@ -36,17 +36,16 @@ struct RefreshCoordinator {
 use runtree_core::config::LoadedConfig;
 use runtree_core::detector::{StatusSnapshotFilter, WorkspaceSnapshot, build_workspace_snapshot};
 use runtree_core::opener::open_link_with_preferences;
-use runtree_core::resolver::{
-    ResolveOptions, contains_unallocated_port, resolve_deployment, resolve_task,
-};
+use runtree_core::resolver::{contains_unallocated_port, resolve_task};
 use runtree_core::worktrees::{
     HydrateOptions, create_worktree, discover_repo_context, hydrate_worktree,
     register_worktree_metadata,
 };
 use runtree_daemon::client::DaemonClient;
+use runtree_daemon::live::resolve_service_context;
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, collect_caller_env, execute_task, restart_service_or_deployment, start_deployment,
-    stop_all_deployments, stop_deployment,
+    StartOptions, StopOptions, collect_caller_env, execute_task, restart_service_or_deployment,
+    start_deployment, stop_all_deployments, stop_selection,
 };
 use runtree_protocol::{
     CreateSplitRequest, ExitCode, PaneInfo, RepoContext, RepoStatusSnapshot, RpcPushEvent,
@@ -58,16 +57,170 @@ use crate::pane_view::LocalPaneBuffer;
 use crate::ui::{ActiveModal, FocusArea, HitRegions, ToolbarAction, UiStateView, draw_workspace};
 
 pub struct TuiLaunchOptions {
-    pub initial_worktree_slug: Option<String>,
+    pub initial_worktree_path: Option<String>,
     pub initial_env_name: Option<String>,
     pub initial_service_id: Option<String>,
 }
 
 enum BgOutcome {
     Snapshot(WorkspaceSnapshot, RepoContext),
-    ActionDone { message: String, refresh: bool },
+    Started {
+        path: String,
+        id: String,
+        message: String,
+    },
+    ActionDone {
+        message: String,
+        refresh: bool,
+    },
     ActionError(String),
-    PaneSnapshot { pane_id: String, replay: Vec<u8> },
+    PaneSnapshot {
+        pane_id: String,
+        replay: Vec<u8>,
+    },
+}
+
+enum RunAction {
+    Task(String),
+    Open(String),
+    Split(String, usize),
+}
+
+// Snapshots are for display only: they contain redacted links and never fetch
+// dynamic inputs. Resolve live values only for the action the user requested.
+fn launch_action(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    worktree: &runtree_protocol::WorktreeInfo,
+    selection: &str,
+    action: RunAction,
+    busy_label: &mut Option<String>,
+    bg_tx: &mpsc::UnboundedSender<BgOutcome>,
+) {
+    let repo = ctx.repo_root.clone();
+    let config = config.clone();
+    let wt = worktree.clone();
+    let key = selection.to_string();
+    let tx = bg_tx.clone();
+    *busy_label = Some(match &action {
+        RunAction::Task(id) => format!("Running task `{id}`..."),
+        RunAction::Open(id) => format!("Opening `{id}`..."),
+        RunAction::Split(id, _) => format!("Opening shell in `{id}`..."),
+    });
+    tokio::spawn(async move {
+        let result: RuntreeResult<String> = async {
+            let plan = runtree_core::composition::catalog(&config).resolve(&key)?;
+            if plan.key() != key {
+                return Err(RuntreeError::new(
+                    "RUN_CONFIG_CHANGED",
+                    "Dependencies changed. Review the selection before continuing.",
+                    ExitCode::Conflict,
+                ));
+            }
+            let configured = !matches!(action, RunAction::Split(..));
+            let resolved =
+                resolve_service_context(&config, &repo, &wt, &key, false, configured).await?;
+            match action {
+                RunAction::Task(id) => {
+                    let task = resolve_task(&config, &resolved, &id)?;
+                    let result = execute_task(&task).await?;
+                    Ok(format!("Task `{id}` completed ({}ms)", result.duration_ms))
+                }
+                RunAction::Open(id) => {
+                    use runtree_core::opener::OpenOutcome;
+                    let link = resolved.links.iter().find(|l| l.id == id).ok_or_else(|| {
+                        RuntreeError::new(
+                            "LINK_NOT_FOUND",
+                            format!("Unknown link `{id}`"),
+                            ExitCode::NotFound,
+                        )
+                    })?;
+                    if contains_unallocated_port(&link.url) {
+                        return Err(RuntreeError::new(
+                            "SERVICE_NOT_RUNNING",
+                            format!(
+                                "Start service before opening {id} (dynamic port not allocated yet)"
+                            ),
+                            ExitCode::NotFound,
+                        ));
+                    }
+                    let url = resolved.sensitive.scrub(&link.url);
+                    let outcome = open_link_with_preferences(
+                        &link.url,
+                        link.app.as_deref(),
+                        config.open.as_ref(),
+                    )
+                    .map_err(|e| resolved.sensitive.error(e))?;
+                    Ok(match outcome {
+                        OpenOutcome::Launched => format!("Opened {id} ({url})"),
+                        OpenOutcome::HeadlessFallback => format!("Headless — open {id}: {url}"),
+                        OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. } => {
+                            if runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok() {
+                                format!("Copied {id} URL: {url}")
+                            } else {
+                                format!("{id}: {url}")
+                            }
+                        }
+                    })
+                }
+                RunAction::Split(id, number) => {
+                    let svc = resolved
+                        .services
+                        .iter()
+                        .find(|s| s.id == id && s.managed)
+                        .ok_or_else(|| {
+                            RuntreeError::new(
+                                "SERVICE_NOT_MANAGED",
+                                format!("No managed service `{id}`"),
+                                ExitCode::Conflict,
+                            )
+                        })?;
+                    let (caller_path, caller_env) = collect_caller_env(svc, &[]);
+                    let deployment_id = match svc.scope {
+                        ServiceScope::Shared => runtree_core::resolver::make_shared_deployment_id(
+                            &resolved.project,
+                            &svc.environment,
+                        ),
+                        ServiceScope::Worktree => resolved.deployment_id.clone(),
+                    };
+                    let mut client = DaemonClient::connect_or_spawn().await?;
+                    let mut sensitive = resolved
+                        .sensitive
+                        .relevant_to(&svc.env.values().cloned().collect::<Vec<_>>().join("\n"));
+                    sensitive.record_env(&caller_env);
+                    let pane = client
+                        .create_split(CreateSplitRequest {
+                            sensitive,
+                            deployment_id,
+                            repo_root: repo,
+                            worktree_slug: wt.slug,
+                            worktree_path: wt.path,
+                            env_name: resolved.service_key(svc).env_name,
+                            service_id: id,
+                            scope: svc.scope,
+                            name: format!("shell-{number}"),
+                            cwd: svc.cwd.clone(),
+                            command: None,
+                            env: svc.env.clone(),
+                            caller_path,
+                            caller_env,
+                            cols: 80,
+                            rows: 24,
+                        })
+                        .await?;
+                    Ok(format!("Opened split `{}`", pane.name))
+                }
+            }
+        }
+        .await;
+        let _ = tx.send(match result {
+            Ok(message) => BgOutcome::ActionDone {
+                message,
+                refresh: true,
+            },
+            Err(e) => BgOutcome::ActionError(e.message),
+        });
+    });
 }
 
 struct TerminalGuard {
@@ -124,8 +277,12 @@ pub(crate) fn initial_worktree(
 ) -> usize {
     let groups = &snapshot.worktrees;
     requested
-        .and_then(|slug| groups.iter().position(|g| g.worktree.slug == slug))
-        .or_else(|| groups.iter().position(|g| g.worktree.slug == current && g.config_path.is_some()))
+        .and_then(|path| groups.iter().position(|g| g.worktree.path == path))
+        .or_else(|| {
+            groups
+                .iter()
+                .position(|g| g.worktree.path == current && g.config_path.is_some())
+        })
         .or_else(|| groups.iter().position(|g| g.has_active_deployments))
         .or_else(|| groups.iter().position(|g| g.config_path.is_some()))
         .unwrap_or(0)
@@ -183,16 +340,46 @@ pub async fn run_tui(
     let mut filtered_wt_indices: Vec<usize> = (0..snapshot.worktrees.len()).collect();
     let mut selected_wt_pos = initial_worktree(
         &snapshot,
-        &ctx.current_worktree.slug,
-        launch_opts.initial_worktree_slug.as_deref(),
+        &ctx.current_worktree_path,
+        launch_opts.initial_worktree_path.as_deref(),
     );
     let mut selected_dep_idx = launch_opts
         .initial_env_name
         .as_deref()
         .and_then(|env| {
-            snapshot.worktrees.get(selected_wt_pos)?.deployments.iter().position(|d| d.env_name == env)
+            let group = snapshot.worktrees.get(selected_wt_pos)?;
+            if env.contains('=') {
+                return group.deployments.iter().position(|d| d.env_name == env);
+            }
+            let key = configs
+                .get(&group.worktree.path)
+                .and_then(|l| {
+                    runtree_core::composition::catalog(&l.config)
+                        .resolve(env)
+                        .ok()
+                })
+                .map(|p| p.key());
+            group
+                .deployments
+                .iter()
+                .position(|d| d.env_name == env || Some(&d.env_name) == key.as_ref())
         })
-        .unwrap_or(0);
+        .map(Ok)
+        .unwrap_or_else(|| {
+            if launch_opts
+                .initial_env_name
+                .as_ref()
+                .is_some_and(|env| env.contains('='))
+            {
+                Err(RuntreeError::new(
+                    "RUN_NOT_FOUND",
+                    "The selected run is no longer available",
+                    ExitCode::NotFound,
+                ))
+            } else {
+                Ok(0)
+            }
+        })?;
     let mut selected_svc_idx: usize = launch_opts
         .initial_service_id
         .as_deref()
@@ -213,6 +400,7 @@ pub async fn run_tui(
     let mut mouse_enabled = true;
     let mut filter_text = String::new();
     let mut status_message = String::from("Ready");
+    let mut pending_run: Option<(String, String)> = None;
     let mut busy_label: Option<String> = None;
     let mut modal = ActiveModal::None;
     let mut pane_buffers: HashMap<String, LocalPaneBuffer> = HashMap::new();
@@ -633,8 +821,15 @@ pub async fn run_tui(
                             selected_wt_pos = pos;
                         }
                         let group = same.map(|pos| &snapshot.worktrees[filtered_wt_indices[pos]]);
-                        selected_dep_idx = group.and_then(|g| g.deployments.iter()
-                            .position(|d| Some(&d.env_name) == old_env.as_ref())).unwrap_or(0);
+                        let just_started = pending_run.as_ref().and_then(|(path, id)| {
+                            let g = group.filter(|g| &g.worktree.path == path)?;
+                            g.deployments.iter().position(|d| &d.deployment_id == id)
+                        });
+                        if just_started.is_some() || pending_run.as_ref().is_some_and(|(path, _)| Some(path) != old_path.as_ref()) {
+                            pending_run = None;
+                        }
+                        selected_dep_idx = just_started.or_else(|| group.and_then(|g| g.deployments.iter()
+                            .position(|d| Some(&d.env_name) == old_env.as_ref()))).unwrap_or(0);
                         let dep = group.and_then(|g| g.deployments.get(selected_dep_idx));
                         selected_svc_idx = dep.and_then(|d| d.services.iter()
                             .position(|s| Some(&s.id) == old_service.as_ref())).unwrap_or(0);
@@ -657,6 +852,14 @@ pub async fn run_tui(
                         if old_focus != focused_pane_id {
                             input_mode = false;
                         }
+                        dirty = true;
+                        render_deadline = None;
+                    }
+                    BgOutcome::Started { path, id, message } => {
+                        busy_label = None;
+                        status_message = message;
+                        pending_run = Some((path, id));
+                        spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                         dirty = true;
                         render_deadline = None;
                     }
@@ -902,7 +1105,7 @@ async fn trigger_toolbar_action(
     action: ToolbarAction,
     ctx: &RepoContext,
     loaded: Option<&LoadedConfig>,
-    explicit_config: &Option<PathBuf>,
+    _explicit_config: &Option<PathBuf>,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: usize,
@@ -919,41 +1122,25 @@ async fn trigger_toolbar_action(
         .get(selected_wt_pos)
         .and_then(|&idx| snapshot.worktrees.get(idx));
     let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
-    if loaded.is_none() && !matches!(action, ToolbarAction::StopAll) {
+    if loaded.is_none() && !matches!(action, ToolbarAction::StopAll | ToolbarAction::Stop) {
         *status_message = "Select a configured worktree first".into();
         return;
     }
 
     match action {
         ToolbarAction::Start => {
-            let Some(LoadedConfig { config, config_path, .. }) = loaded else { return };
-            if config.environments.len() == 1 {
-                let env_name = config.environments.keys().next().unwrap().clone();
-                if config
-                    .environments
-                    .get(&env_name)
-                    .map(|e| e.confirm)
-                    .unwrap_or(false)
-                {
-                    *modal = ActiveModal::ConfirmEnv { env_name };
-                } else if let Some(wg) = cur_wg {
-                    launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
-                }
-            } else {
-                *modal = ActiveModal::EnvPicker { selected: 0 };
-            }
+            *modal = ActiveModal::EnvPicker { selected: 0 };
         }
         ToolbarAction::Stop => {
-            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
+            if let (Some(wg), Some(dep)) = (cur_wg, cur_dep) {
                 let ctx_c = ctx.clone();
-                let cfg_c = loaded.config.clone();
-                let path_c = loaded.config_path.clone();
                 let wt_c = wg.worktree.clone();
                 let env_c = dep.env_name.clone();
                 let tx = bg_tx.clone();
                 *busy_label = Some(format!("Stopping {} ({})...", wt_c.slug, env_c));
                 tokio::spawn(async move {
-                    match stop_deployment(&ctx_c, &cfg_c, &path_c, &wt_c, &env_c, &StopOptions::default()).await {
+                    match stop_selection(&ctx_c, &wt_c, &env_c, None, &StopOptions::default()).await
+                    {
                         Ok(_) => {
                             let _ = tx.send(BgOutcome::ActionDone {
                                 message: format!("Stopped {} ({})", wt_c.slug, env_c),
@@ -970,38 +1157,31 @@ async fn trigger_toolbar_action(
         ToolbarAction::Restart => {
             if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 let svc_id = dep.services.get(selected_svc_idx).map(|s| s.id.clone());
-                let ctx_c = ctx.clone();
-                let cfg_c = loaded.config.clone();
-                let path_c = loaded.config_path.clone();
-                let wt_c = wg.worktree.clone();
-                let env_c = dep.env_name.clone();
-                let tx = bg_tx.clone();
-                let label = svc_id.as_deref().unwrap_or("deployment").to_string();
-                *busy_label = Some(format!("Restarting {label}..."));
-                let svc_list: Vec<String> = svc_id.clone().into_iter().collect();
-                tokio::spawn(async move {
-                    match restart_service_or_deployment(
-                        &ctx_c,
-                        &cfg_c,
-                        &path_c,
-                        &wt_c,
-                        &env_c,
-                        &svc_list,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let _ = tx.send(BgOutcome::ActionDone {
-                                message: format!("Restarted {label}"),
-                                refresh: true,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(BgOutcome::ActionError(e.message));
-                        }
-                    }
-                });
+                let Ok(plan) =
+                    runtree_core::composition::catalog(&loaded.config).resolve(&dep.env_name)
+                else {
+                    *status_message =
+                        "Dependencies changed. Stop this run and start the new selection.".into();
+                    return;
+                };
+                if plan.protected.is_empty() {
+                    launch_restart(
+                        ctx,
+                        &loaded.config,
+                        &loaded.config_path,
+                        &wg.worktree,
+                        &dep.env_name,
+                        svc_id,
+                        busy_label,
+                        bg_tx,
+                    );
+                } else {
+                    *modal = ActiveModal::ConfirmEnv {
+                        plan,
+                        restart: Some(svc_id),
+                        worktree: wg.worktree.path.clone(),
+                    };
+                }
             }
         }
         ToolbarAction::Task => {
@@ -1013,59 +1193,19 @@ async fn trigger_toolbar_action(
         ToolbarAction::AddSplit => {
             if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 if let Some(svc_st) = dep.services.get(selected_svc_idx) {
-                    if let Ok(resolved) = resolve_deployment(
+                    if svc_st.origin != runtree_protocol::ServiceOrigin::Runtree {
+                        *status_message = "Select a managed service to add a shell split".into();
+                        return;
+                    }
+                    launch_action(
+                        ctx,
                         &loaded.config,
                         &wg.worktree,
                         &dep.env_name,
-                        &ctx.repo_root,
-                        &ResolveOptions::default(),
-                    ) {
-                        if let Some(svc_res) = resolved.services.iter().find(|s| s.id == svc_st.id) {
-                            let eff_dep_id = match svc_res.scope {
-                                ServiceScope::Shared => resolved.shared_deployment_id.clone(),
-                                ServiceScope::Worktree => resolved.deployment_id.clone(),
-                            };
-                            let split_num = svc_st.panes.len() + 1;
-                            let (caller_path, caller_env) = collect_caller_env(svc_res, &[]);
-                            let req = CreateSplitRequest {
-                                deployment_id: eff_dep_id,
-                                repo_root: ctx.repo_root.clone(),
-                                worktree_slug: wg.worktree.slug.clone(),
-                                worktree_path: wg.worktree.path.clone(),
-                                env_name: dep.env_name.clone(),
-                                service_id: svc_res.id.clone(),
-                                scope: svc_res.scope,
-                                name: format!("shell-{split_num}"),
-                                cwd: svc_res.cwd.clone(),
-                                command: None,
-                                env: svc_res.env.clone(),
-                                caller_path,
-                                caller_env,
-                                cols: 80,
-                                rows: 24,
-                            };
-                            let tx = bg_tx.clone();
-                            *busy_label = Some(format!("Opening shell split in {}...", svc_res.id));
-                            tokio::spawn(async move {
-                                match DaemonClient::connect_or_spawn().await {
-                                    Ok(mut c) => match c.create_split(req).await {
-                                        Ok(pane) => {
-                                            let _ = tx.send(BgOutcome::ActionDone {
-                                                message: format!("Opened split `{}`", pane.name),
-                                                refresh: true,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(BgOutcome::ActionError(e.message));
-                                        }
-                                    },
-                                    Err(e) => {
-                                        let _ = tx.send(BgOutcome::ActionError(e.message));
-                                    }
-                                }
-                            });
-                        }
-                    }
+                        RunAction::Split(svc_st.id.clone(), svc_st.panes.len() + 1),
+                        busy_label,
+                        bg_tx,
+                    );
                 }
             }
         }
@@ -1092,11 +1232,10 @@ async fn trigger_toolbar_action(
         }
         ToolbarAction::StopAll => {
             let ctx_c = ctx.clone();
-            let path_c = explicit_config.clone();
             let tx = bg_tx.clone();
             *busy_label = Some("Stopping all deployments...".into());
             tokio::spawn(async move {
-                match stop_all_deployments(&ctx_c, path_c.as_deref(), &StopOptions::default()).await {
+                match stop_all_deployments(&ctx_c, None, &StopOptions::default()).await {
                     Ok(list) => {
                         let _ = tx.send(BgOutcome::ActionDone {
                             message: format!("Stopped {} active deployment(s)", list.len()),
@@ -1113,12 +1252,49 @@ async fn trigger_toolbar_action(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_restart(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: &std::path::Path,
+    worktree: &runtree_protocol::WorktreeInfo,
+    env: &str,
+    svc_id: Option<String>,
+    busy_label: &mut Option<String>,
+    bg_tx: &mpsc::UnboundedSender<BgOutcome>,
+) {
+    let ctx_c = ctx.clone();
+    let cfg_c = config.clone();
+    let path_c = config_path.to_path_buf();
+    let wt_c = worktree.clone();
+    let env_c = env.to_owned();
+    let tx = bg_tx.clone();
+    let label = svc_id.as_deref().unwrap_or("deployment").to_string();
+    *busy_label = Some(format!("Restarting {label}..."));
+    let svc_list: Vec<String> = svc_id.clone().into_iter().collect();
+    tokio::spawn(async move {
+        match restart_service_or_deployment(&ctx_c, &cfg_c, &path_c, &wt_c, &env_c, &svc_list, true)
+            .await
+        {
+            Ok(_) => {
+                let _ = tx.send(BgOutcome::ActionDone {
+                    message: format!("Restarted {label}"),
+                    refresh: true,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BgOutcome::ActionError(e.message));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_start(
     ctx: &RepoContext,
     config: &RuntreeConfig,
     config_path: &PathBuf,
     worktree: &runtree_protocol::WorktreeInfo,
-    env_name: &str,
+    plan: runtree_core::composition::Composition,
     busy_label: &mut Option<String>,
     status_message: &mut String,
     bg_tx: &mpsc::UnboundedSender<BgOutcome>,
@@ -1127,7 +1303,7 @@ fn launch_start(
     let cfg_c = config.clone();
     let path_c = config_path.clone();
     let wt_c = worktree.clone();
-    let env_c = env_name.to_string();
+    let env_c = plan.key();
     let tx = bg_tx.clone();
     *busy_label = Some(format!("Starting {} ({})...", wt_c.slug, env_c));
     *status_message = format!("Starting {} ({})...", wt_c.slug, env_c);
@@ -1174,7 +1350,7 @@ fn launch_start(
                 run_verify: true,
                 no_reuse: false,
                 proxy_override: None,
-                services: vec![],
+                preset: plan.preset,
                 env_passthrough: vec![],
                 show_progress: false,
                 refresh_env: false,
@@ -1183,14 +1359,15 @@ fn launch_start(
         .await
         {
             Ok(res) => {
-                let _ = tx.send(BgOutcome::ActionDone {
+                let _ = tx.send(BgOutcome::Started {
+                    path: wt_c.path,
                     message: format!(
-                        "Started {} ({}) — {} services ready",
+                        "Started {} · {} — {} services ready",
                         res.worktree_slug,
-                        res.env_name,
+                        res.deployment_id,
                         res.services.len()
                     ),
-                    refresh: true,
+                    id: res.deployment_id,
                 });
             }
             Err(e) => {
@@ -1525,12 +1702,14 @@ fn handle_modal_key(
         .get(*selected_wt_pos)
         .and_then(|&idx| snapshot.worktrees.get(idx));
     let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
-    let envs = cur_wg.map(|wg| wg.available_envs.as_slice()).unwrap_or_default();
 
     match modal.clone() {
         ActiveModal::None => {}
         ActiveModal::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 *modal = ActiveModal::None;
             }
         }
@@ -1542,36 +1721,92 @@ fn handle_modal_key(
                 };
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let next = (selected + 1).min(envs.len().saturating_sub(1));
+                let next = (selected + 1).min(cur_wg.map_or(0, |wg| wg.available_presets.len()).saturating_sub(1));
                 *modal = ActiveModal::EnvPicker { selected: next };
             }
             KeyCode::Enter => {
-                if let (Some(env_name), Some(LoadedConfig { config, config_path, .. })) =
-                    (envs.get(selected).cloned(), loaded)
+                if let (Some(wg), Some(loaded)) = (cur_wg, loaded)
+                    && let Some(preset) = wg.available_presets.get(selected)
+                    && let Ok(plan) = runtree_core::composition::catalog(&loaded.config).resolve(preset)
                 {
-                    if config.environments.get(&env_name).map(|e| e.confirm).unwrap_or(false) {
-                        *modal = ActiveModal::ConfirmEnv { env_name };
-                    } else {
+                    if plan.protected.is_empty() {
                         *modal = ActiveModal::None;
-                        if let Some(wg) = cur_wg {
-                            launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
-                        }
+                        launch_start(
+                            ctx,
+                            &loaded.config,
+                            &loaded.config_path,
+                            &wg.worktree,
+                            plan,
+                            busy_label,
+                            status_message,
+                            bg_tx,
+                        );
+                    } else {
+                        *modal = ActiveModal::ConfirmEnv {
+                            plan,
+                            restart: None,
+                            worktree: wg.worktree.path.clone(),
+                        };
                     }
                 }
             }
             _ => {}
         },
-        ActiveModal::ConfirmEnv { env_name } => match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
+        ActiveModal::ConfirmEnv {
+            plan,
+            restart,
+            worktree,
+        } => match key.code {
+            KeyCode::Char('y') => {
                 *modal = ActiveModal::None;
-                if let (Some(wg), Some(LoadedConfig { config, config_path, .. })) = (cur_wg, loaded) {
-                    launch_start(ctx, config, config_path, &wg.worktree, &env_name, busy_label, status_message, bg_tx);
+                if let (
+                    Some(wg),
+                    Some(LoadedConfig {
+                        config,
+                        config_path,
+                        ..
+                    }),
+                ) = (cur_wg, loaded)
+                    && wg.worktree.path == worktree
+                {
+                    let env_name = plan.key();
+                    if !runtree_core::composition::catalog(config)
+                        .resolve(&env_name)
+                        .is_ok_and(|latest| {
+                            latest.selections == plan.selections
+                                && latest.protected == plan.protected
+                        })
+                    {
+                        *status_message =
+                            "Selection changed. Review the environments again.".into();
+                        return;
+                    }
+                    if let Some(svc) = restart {
+                        launch_restart(
+                            ctx,
+                            config,
+                            config_path,
+                            &wg.worktree,
+                            &env_name,
+                            svc,
+                            busy_label,
+                            bg_tx,
+                        );
+                    } else {
+                        launch_start(
+                            ctx,
+                            config,
+                            config_path,
+                            &wg.worktree,
+                            plan,
+                            busy_label,
+                            status_message,
+                            bg_tx,
+                        );
+                    }
                 }
             }
-            KeyCode::Char('n') | KeyCode::Esc => {
-                *modal = ActiveModal::None;
-                *status_message = "Cancelled remote start".into();
-            }
+            KeyCode::Char('n') | KeyCode::Esc => *modal = ActiveModal::None,
             _ => {}
         },
         ActiveModal::TaskPicker { selected } => match key.code {
@@ -1587,74 +1822,61 @@ fn handle_modal_key(
             }
             KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let (Some((task_id, _)), Some(wg), Some(dep), Some(LoadedConfig { config, .. })) =
-                    (task_ids.get(selected), cur_wg, cur_dep, loaded)
+                if let (
+                    Some((task_id, _)),
+                    Some(wg),
+                    Some(dep),
+                    Some(LoadedConfig { config, .. }),
+                ) = (task_ids.get(selected), cur_wg, cur_dep, loaded)
                 {
-                    if let Ok(resolved) = resolve_deployment(
-                        config,
-                        &wg.worktree,
-                        &dep.env_name,
-                        &ctx.repo_root,
-                        &ResolveOptions::default(),
-                    ) {
-                        if let Ok(task) = resolve_task(config, &resolved, task_id) {
-                            if task.confirm {
-                                *modal = ActiveModal::ConfirmTask {
-                                    task_id: task_id.clone(),
-                                };
-                            } else {
-                                let tx = bg_tx.clone();
-                                let tid = task_id.clone();
-                                *busy_label = Some(format!("Running task `{tid}`..."));
-                                tokio::spawn(async move {
-                                    match execute_task(&task).await {
-                                        Ok(r) => {
-                                            let _ = tx.send(BgOutcome::ActionDone {
-                                                message: format!("Task `{}` completed ({}ms)", r.task_id, r.duration_ms),
-                                                refresh: false,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(BgOutcome::ActionError(e.message));
-                                        }
-                                    }
-                                });
-                            }
+                    let plan = runtree_core::composition::catalog(config).resolve(&dep.env_name);
+                    match plan {
+                        Err(e) => *status_message = e.message,
+                        Ok(p)
+                            if !p.protected.is_empty()
+                                || config.tasks[task_id].confirm.unwrap_or(false) =>
+                        {
+                            *modal = ActiveModal::ConfirmTask {
+                                task_id: task_id.clone(),
+                                protected: p.protected,
+                            };
                         }
+                        Ok(_) => launch_action(
+                            ctx,
+                            config,
+                            &wg.worktree,
+                            &dep.env_name,
+                            RunAction::Task(task_id.clone()),
+                            busy_label,
+                            bg_tx,
+                        ),
                     }
                 }
             }
             _ => {}
         },
-        ActiveModal::ConfirmTask { task_id } => match key.code {
+        ActiveModal::ConfirmTask { task_id, protected } => match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 *modal = ActiveModal::None;
-                if let (Some(wg), Some(dep), Some(LoadedConfig { config, .. })) = (cur_wg, cur_dep, loaded) {
-                    if let Ok(resolved) = resolve_deployment(
-                        config,
-                        &wg.worktree,
-                        &dep.env_name,
-                        &ctx.repo_root,
-                        &ResolveOptions::default(),
-                    ) {
-                        if let Ok(task) = resolve_task(config, &resolved, &task_id) {
-                            let tx = bg_tx.clone();
-                            let tid = task_id.clone();
-                            *busy_label = Some(format!("Running task `{tid}`..."));
-                            tokio::spawn(async move {
-                                match execute_task(&task).await {
-                                    Ok(r) => {
-                                        let _ = tx.send(BgOutcome::ActionDone {
-                                            message: format!("Task `{}` completed ({}ms)", r.task_id, r.duration_ms),
-                                            refresh: false,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(BgOutcome::ActionError(e.message));
-                                    }
-                                }
-                            });
-                        }
+                if let (Some(wg), Some(dep), Some(LoadedConfig { config, .. })) =
+                    (cur_wg, cur_dep, loaded)
+                {
+                    if runtree_core::composition::catalog(config)
+                        .resolve(&dep.env_name)
+                        .is_ok_and(|plan| plan.protected == protected)
+                    {
+                        launch_action(
+                            ctx,
+                            config,
+                            &wg.worktree,
+                            &dep.env_name,
+                            RunAction::Task(task_id),
+                            busy_label,
+                            bg_tx,
+                        );
+                    } else {
+                        *status_message =
+                            "Selection changed. Review the environments again.".into();
                     }
                 }
             }
@@ -1679,53 +1901,18 @@ fn handle_modal_key(
                 }
                 KeyCode::Enter => {
                     *modal = ActiveModal::None;
-                    if let Some(link) = links.get(selected) {
-                        if contains_unallocated_port(&link.url) {
-                            *status_message = format!(
-                                "Start service before opening {} (dynamic port not allocated yet)",
-                                link.id
-                            );
-                        } else {
-                            let prefs = loaded.and_then(|l| l.config.open.as_ref());
-                            match open_link_with_preferences(&link.url, link.app.as_deref(), prefs) {
-                                Ok(runtree_core::opener::OpenOutcome::Launched) => {
-                                    *status_message = format!("Opened {} ({})", link.id, link.url);
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::HeadlessFallback) => {
-                                    *status_message =
-                                        format!("Headless — open {}: {}", link.id, link.url);
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::PrintOnly) => {
-                                    let copied =
-                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
-                                            .is_ok();
-                                    *status_message = if copied {
-                                        format!("Copied {} URL to clipboard: {}", link.id, link.url)
-                                    } else {
-                                        format!("{}: {}", link.id, link.url)
-                                    };
-                                }
-                                Ok(runtree_core::opener::OpenOutcome::AppFallback {
-                                    requested_app,
-                                    ..
-                                }) => {
-                                    let copied =
-                                        runtree_core::clipboard::copy_to_clipboard(&link.url)
-                                            .is_ok();
-                                    let app_note = requested_app
-                                        .map(|a| format!("{a} unavailable — "))
-                                        .unwrap_or_default();
-                                    *status_message = if copied {
-                                        format!("{app_note}copied {} URL: {}", link.id, link.url)
-                                    } else {
-                                        format!("{app_note}{}: {}", link.id, link.url)
-                                    };
-                                }
-                                Err(e) => {
-                                    *status_message = format!("Open failed: {}", e.message);
-                                }
-                            }
-                        }
+                    if let (Some(link), Some(wg), Some(dep), Some(loaded)) =
+                        (links.get(selected), cur_wg, cur_dep, loaded)
+                    {
+                        launch_action(
+                            ctx,
+                            &loaded.config,
+                            &wg.worktree,
+                            &dep.env_name,
+                            RunAction::Open(link.id.clone()),
+                            busy_label,
+                            bg_tx,
+                        );
                     }
                 }
                 _ => {}

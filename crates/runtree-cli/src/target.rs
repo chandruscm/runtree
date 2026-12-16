@@ -1,0 +1,222 @@
+use crate::{Cli, Commands};
+use runtree_core::{composition::Request, worktrees::discover_repo_context};
+use runtree_daemon::client::DaemonClient;
+use runtree_protocol::{
+    ExitCode, RepoContext, RunRecord, RuntreeError, RuntreeResult, WorktreeInfo,
+};
+use serde_json::json;
+use std::path::Path;
+
+/// Canonical keys from active runs are already complete. Expanding one against
+/// today's dependencies could redirect a terminal to a different process.
+pub async fn pane_run(
+    ctx: &RepoContext,
+    wt: &WorktreeInfo,
+    config: Option<&Path>,
+    selector: Option<&str>,
+) -> RuntreeResult<RunRecord> {
+    let key = match selector {
+        Some(key) if key.contains('=') => key.to_owned(),
+        preset => {
+            let loaded = runtree_core::config::load_config(
+                wt.path.as_ref(),
+                ctx.repo_root.as_ref(),
+                config,
+            )?;
+            runtree_core::composition::catalog(&loaded.config)
+                .resolve(preset.unwrap_or_default())?
+                .key()
+        }
+    };
+    if let Some(mut client) = DaemonClient::try_connect().await?
+        && let Some(run) = client.ping().await?.runs.into_iter().find(|r| {
+            r.key.repo_root == ctx.repo_root
+                && r.key.worktree_path.as_ref() == Some(&wt.path)
+                && r.key.env_name == key
+        })
+    {
+        return Ok(run);
+    }
+    Err(
+        RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
+            .with_hint("List active IDs with `runtree status --active --compact --json`."),
+    )
+}
+
+/// Resolve an active run once, before dispatch. Never infer a run for `start`:
+/// explicit selections are independent of what happens to be running.
+pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
+    let args = &cli.selectors;
+    if args.preset.len() > 1 || args.id.len() > 1 {
+        return Err(RuntreeError::new(
+            "SELECTION_CONFLICT",
+            "Specify a single preset or run ID",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    let preset = args.preset.first();
+    let id = args.id.first();
+    if let Some(preset) = preset {
+        if !runtree_protocol::is_valid_identifier(preset) {
+            return Err(RuntreeError::new(
+                "INVALID_PRESET",
+                "Expected a preset name after --preset",
+                ExitCode::InvalidArgs,
+            ));
+        }
+        if !args.select.is_empty()
+            || matches!(&cli.command, Some(Commands::Start { services, .. }) if !services.is_empty())
+        {
+            return Err(RuntreeError::new(
+                "SELECTION_CONFLICT",
+                "A preset cannot be combined with individual selections",
+                ExitCode::InvalidArgs,
+            ).with_hint(format!(
+                "List every service=environment explicitly or use `-p {preset}` alone."
+            )));
+        }
+    }
+    let explicit = id.is_some();
+    if (explicit || matches!(cli.command, Some(Commands::Stop { all: true, .. })))
+        && (preset.is_some() || !args.select.is_empty())
+    {
+        return Err(RuntreeError::new(
+            "SELECTION_CONFLICT",
+            "A preset or individual selections cannot be combined with --id or --all",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    if matches!(
+        cli.command,
+        Some(Commands::Start { .. } | Commands::Stop { all: true, .. })
+    ) {
+        if explicit {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "Use --id with a single existing run",
+                ExitCode::InvalidArgs,
+            ));
+        }
+        return Ok(preset.cloned());
+    }
+    if !explicit
+        && args.select.is_empty()
+        && (preset.is_some()
+            || !matches!(
+                cli.command,
+                Some(
+                    Commands::Stop { .. }
+                        | Commands::Restart { .. }
+                        | Commands::Logs { .. }
+                        | Commands::Attach { .. }
+                        | Commands::Env { .. }
+                        | Commands::Open { .. }
+                        | Commands::Url { .. }
+                        | Commands::Shell { .. }
+                        | Commands::Exec { .. }
+                        | Commands::Run { .. }
+                        | Commands::Verify
+                )
+            ))
+    {
+        return Ok(preset.cloned());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
+    let ctx = discover_repo_context(&cwd)?;
+    let wt = runtree_core::worktrees::resolve_worktree(&ctx, cli.worktree.as_deref())?;
+    if !args.select.is_empty() {
+        let loaded = runtree_core::config::load_config(
+            wt.path.as_ref(),
+            ctx.repo_root.as_ref(),
+            cli.config.as_deref(),
+        )?;
+        let request = Request::explicit(args.select.iter().map(String::as_str))?;
+        let plan = runtree_core::composition::catalog(&loaded.config).compose(&request)?;
+        return Ok(Some(plan.key()));
+    }
+    let services: &[String] = match &cli.command {
+        Some(Commands::Stop { services, .. } | Commands::Restart { services, .. }) => services,
+        Some(
+            Commands::Logs { service, .. }
+            | Commands::Attach { service, .. }
+            | Commands::Env { service, .. }
+            | Commands::Shell { service, .. }
+            | Commands::Exec { service, .. },
+        ) => service.as_slice(),
+        _ => &[],
+    };
+    let mut runs = match DaemonClient::try_connect().await? {
+        Some(mut client) => {
+            if explicit
+                || matches!(
+                    cli.command,
+                    Some(Commands::Stop { .. } | Commands::Restart { .. })
+                )
+            {
+                client.ensure_compatible().await?;
+            }
+            client.ping().await?.runs
+        }
+        None => vec![],
+    };
+    runs.retain(|run| {
+        run.key.repo_root == ctx.repo_root
+            && (explicit && cli.worktree.is_none()
+                || run.key.worktree_path.as_ref() == Some(&wt.path))
+            && id.is_none_or(|id| id == &run.id)
+            && (explicit || services.iter().all(|id| run.origins.contains_key(id)))
+    });
+    match runs.as_slice() {
+        [] if explicit => {
+            Err(
+                RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
+                    .with_hint("List active IDs with `runtree status --active --compact --json`."),
+            )
+        }
+        [] => Ok(None),
+        [run] => {
+            if explicit {
+                cli.worktree = run.key.worktree_path.clone();
+            }
+            if !matches!(
+                cli.command,
+                Some(
+                    Commands::Stop { .. }
+                        | Commands::Status { .. }
+                        | Commands::Logs { .. }
+                        | Commands::Attach { .. }
+                )
+            ) {
+                let path = run.key.worktree_path.as_deref().unwrap_or(&wt.path);
+                let loaded = runtree_core::config::load_config(
+                    path.as_ref(),
+                    ctx.repo_root.as_ref(),
+                    cli.config.as_deref(),
+                )?;
+                if !runtree_core::composition::catalog(&loaded.config)
+                    .resolve(&run.key.env_name)
+                    .is_ok_and(|plan| plan.selections == run.selections)
+                {
+                    return Err(RuntreeError::new(
+                        "RUN_CONFIG_CHANGED",
+                        "The recorded selection is no longer valid in this configuration",
+                        ExitCode::Conflict,
+                    )
+                    .with_hint(format!(
+                        "Stop the old run with `runtree stop --id {}` and start the new selection.",
+                        run.id
+                    )));
+                }
+            }
+            Ok(Some(run.key.env_name.clone()))
+        }
+        _ => Err(RuntreeError::new(
+            "AMBIGUOUS_RUN",
+            "Multiple runs match this worktree",
+            ExitCode::Conflict,
+        )
+        .with_detail("runs", json!(runs))
+        .with_hint("Pass --id <id> from `runtree status --active --compact --json`.")),
+    }
+}

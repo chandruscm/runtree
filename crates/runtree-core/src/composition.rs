@@ -1,7 +1,7 @@
 //! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
 use regex::Regex;
 use runtree_protocol::{
-    ServiceEnvironment, ExitCode, RuntreeError, RuntreeResult, Selections, ServiceDefinition,
+    EnvironmentConfig, ExitCode, RuntreeError, RuntreeResult, Selections, ServiceConfig,
     ServiceOrigin, TaskConfig,
 };
 use serde::Serialize;
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub struct Catalog<'a> {
-    pub services: &'a BTreeMap<String, ServiceDefinition>,
+    pub services: &'a BTreeMap<String, ServiceConfig>,
     pub presets: &'a BTreeMap<String, Selections>,
     pub default_preset: Option<&'a str>,
     pub tasks: &'a BTreeMap<String, TaskConfig>,
@@ -102,9 +102,9 @@ impl Composition {
 
     pub fn environment<'a>(
         &self,
-        services: &'a BTreeMap<String, ServiceDefinition>,
+        services: &'a BTreeMap<String, ServiceConfig>,
         id: &str,
-    ) -> &'a ServiceEnvironment {
+    ) -> &'a EnvironmentConfig {
         &services[id].environments[&self.selections[id]]
     }
 }
@@ -210,9 +210,18 @@ fn ordered(
     Ok(order)
 }
 
+pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
+    Catalog {
+        services: &config.services,
+        presets: &config.presets,
+        default_preset: config.default_preset.as_deref(),
+        tasks: &config.tasks,
+    }
+}
+
 impl Catalog<'_> {
     /// Also available to the editor while the selection is incomplete.
-    pub fn service_plan(&self, env: &ServiceEnvironment) -> ServicePlan {
+    pub fn service_plan(&self, env: &EnvironmentConfig) -> ServicePlan {
         let origin = if env.url.is_some() {
             ServiceOrigin::Remote
         } else if env.command.is_empty() {
@@ -275,7 +284,7 @@ impl Catalog<'_> {
         }
     }
 
-    fn environment(&self, id: &str, name: &str) -> RuntreeResult<&ServiceEnvironment> {
+    fn environment(&self, id: &str, name: &str) -> RuntreeResult<&EnvironmentConfig> {
         let service = self.services.get(id).ok_or_else(|| {
             RuntreeError::new(
                 "SERVICE_NOT_FOUND",
@@ -407,6 +416,181 @@ impl Catalog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_payloads_do_not_require_providers() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: literal
+services:
+  app:
+    environments:
+      dev:
+        command: sleep 10
+        beforeStart: [setup]
+        ready:
+          tcp: "localhost:9000"
+          interpolate: false
+          tcpSend: "{{ services.example.url }}"
+        health:
+          command: "echo {{ services.example.url }}"
+          interpolate: false
+        verify:
+          check:
+            description: "Test {{ services.example.url }}"
+            command: "echo {{ services.example.url }}"
+            interpolate: false
+tasks:
+  setup:
+    description: "Configure {{ services.example.url }}"
+    command: "echo {{ services.example.url }}"
+    interpolate: false
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            catalog(&config).resolve("app=dev").unwrap().key(),
+            "app=dev"
+        );
+    }
+
+    #[test]
+    fn resolves_only_selected_providers_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join(".env.test"), "SOURCE=testing").unwrap();
+        let config = serde_yaml_ng::from_str::<runtree_protocol::RuntreeConfig>(
+            r#"
+version: 1
+project: sample
+services:
+  app:
+    environments:
+      dev:
+        command: echo
+        exports: {label: "{{ env.BUCKET }}"}
+        envFiles: [{path: ".env.{{ services.api.environment }}", required: true}]
+        env:
+          BACKEND: "{{ services.api.origin }}"
+          WS: "{{ services.api.wsOrigin }}"
+          BUCKET: "{{ services.storage.exports.region.bucket }}"
+        envJson:
+          STRUCTURED: {envFrom: application-defined}
+  api:
+    environments:
+      staging: {command: unused, envFiles: [{path: absent, required: true}]}
+      test: {url: "https://example.test:9443/entry"}
+  storage:
+    environments:
+      local:
+        exports: {region.bucket: "dev-{{ run.id }}"}
+        verify:
+          echo: {command: "echo {{ services.app.exports.label }}"}
+presets:
+  ui: {app: dev, api: test, storage: local}
+tasks:
+  inspect:
+    envFrom: api
+    envFiles: [{path: ".env.{{ environment }}", required: true}]
+    command: "echo {{ origin }} {{ env.SOURCE }}"
+verify:
+  app: {command: "echo {{ services.app.environment }}"}
+  settings: {envFrom: storage, command: "echo {{ environment }}"}
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let plan = catalog(&config).resolve("ui").unwrap();
+        let ctx = crate::worktrees::discover_repo_context(path).unwrap();
+        let dep = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            &plan.key(),
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        let app = dep.services.iter().find(|s| s.id == "app").unwrap();
+        assert_eq!(app.env["SOURCE"], "testing");
+        assert_eq!(app.env["BACKEND"], "https://example.test:9443");
+        assert_eq!(app.env["WS"], "wss://example.test:9443");
+        assert_eq!(app.env["BUCKET"], format!("dev-{}", dep.deployment_id));
+        assert_eq!(
+            dep.verify[2].command.as_deref(),
+            Some(format!("echo dev-{}", dep.deployment_id).as_str())
+        );
+        let task = crate::resolver::resolve_task(&config, &dep, "inspect").unwrap();
+        assert_eq!(task.command, "echo https://example.test:9443 testing");
+        let settings = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            "storage=local,api=test,app=dev",
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(settings.deployment_id, dep.deployment_id);
+        let api = crate::resolver::resolve_deployment(
+            &config,
+            &ctx.worktrees[0],
+            "api=test",
+            &ctx.repo_root,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(api.verify.is_empty());
+        assert_eq!(
+            dep.services.iter().filter(|s| !s.splits.is_empty()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn export_order_is_independent_of_startup_and_each_rejects_cycles() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: ordering
+services:
+  app:
+    environments:
+      dev:
+        command: app
+        dependsOn: [cache]
+        exports: {region: local}
+      cyclic:
+        command: app
+        exports: {region: "{{ services.cache.exports.region }}"}
+  cache:
+    environments:
+      dev:
+        command: cache
+        exports: {region: "{{ services.app.exports.region }}"}
+      cyclic:
+        command: cache
+        dependsOn: [app]
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let catalog = catalog(&config);
+        let plan = catalog.resolve("app=dev,cache=dev").unwrap();
+        assert_eq!(plan.startup_order, ["cache", "app"]);
+        assert_eq!(plan.value_order, ["app", "cache"]);
+        assert!(plan.services["app"].reads_from.is_empty());
+        assert!(plan.services["cache"].export_inputs.contains("app"));
+        assert!(plan.services["cache"].waits_for.is_empty());
+        for (selection, kind) in [
+            ("app=cyclic,cache=dev", "export"),
+            ("app=dev,cache=cyclic", "startup"),
+        ] {
+            let err = catalog.resolve(selection).unwrap_err();
+            assert_eq!(err.code, "CYCLIC_DEPENDENCY");
+            assert!(err.message.contains(kind));
+        }
+    }
 
     #[test]
     fn validate_providers_without_expanding_and_keep_url_cycles_separate_from_waits() {

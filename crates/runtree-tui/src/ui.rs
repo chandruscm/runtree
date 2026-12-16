@@ -36,12 +36,27 @@ pub enum FocusArea {
 pub enum ActiveModal {
     None,
     EnvPicker { selected: usize },
-    ConfirmEnv { env_name: String },
-    TaskPicker { selected: usize },
-    ConfirmTask { task_id: String },
-    LinkPicker { selected: usize },
-    NewWorktree { input: String },
-    Filter { input: String },
+    ConfirmEnv {
+        plan: runtree_core::composition::Composition,
+        restart: Option<Option<String>>,
+        worktree: String,
+    },
+    TaskPicker {
+        selected: usize,
+    },
+    ConfirmTask {
+        task_id: String,
+        protected: Vec<String>,
+    },
+    LinkPicker {
+        selected: usize,
+    },
+    NewWorktree {
+        input: String,
+    },
+    Filter {
+        input: String,
+    },
     Help,
 }
 
@@ -145,7 +160,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     let cur_dep = cur_wt.and_then(|wg| wg.deployments.get(view.selected_dep_idx));
 
     let dep_label = match (cur_wt, cur_dep) {
-        (Some(wg), Some(dep)) => format!("{} · {}", wg.worktree.slug, dep.env_name),
+        (Some(wg), Some(dep)) => format!(
+            "{} · {} · {}",
+            wg.worktree.slug, dep.deployment_id, dep.env_name
+        ),
         (Some(wg), None) => wg.worktree.slug.clone(),
         _ => "no worktree".to_string(),
     };
@@ -293,20 +311,35 @@ fn render_sidebar(
             continue;
         };
         let is_selected = row_i == view.selected_wt_pos;
-        let dep = wg.deployments.get(if is_selected { view.selected_dep_idx } else { 0 });
+        let run_index = if is_selected {
+            view.selected_dep_idx
+        } else {
+            0
+        };
+        let dep = wg.deployments.get(run_index);
         let (dot, dot_color, summary) = match dep {
             Some(d) if d.active => (
                 "●",
                 Color::Green,
-                format!(" {} {}/{}", d.env_name, d.running_count, d.total_count),
+                format!(
+                    " {}/{} · {}",
+                    run_index + 1,
+                    wg.deployments.len(),
+                    d.preset.as_deref().unwrap_or(&d.deployment_id)
+                ),
             ),
             Some(d) if d.running_count > 0 => (
                 "◆",
                 Color::Yellow,
-                format!(" {} {}/{}", d.env_name, d.running_count, d.total_count),
+                format!(" {} {}/{}", d.deployment_id, d.running_count, d.total_count),
             ),
-            None if wg.config_error.as_ref().is_some_and(|e| e.code == "CONFIG_NOT_FOUND") =>
-                ("○", Color::DarkGray, " not configured".to_string()),
+            None if wg
+                .config_error
+                .as_ref()
+                .is_some_and(|e| e.code == "CONFIG_NOT_FOUND") =>
+            {
+                ("○", Color::DarkGray, " not configured".to_string())
+            }
             None if wg.config_error.is_some() => ("!", Color::Yellow, " config error".to_string()),
             _ => ("○", Color::DarkGray, " idle".to_string()),
         };
@@ -357,10 +390,13 @@ fn render_sidebar(
         .and_then(|wg| wg.deployments.get(view.selected_dep_idx));
 
     let svc_title = match cur_dep {
-        Some(d) if !d.missing_required_env_files.is_empty() || !d.missing_required_env_vars.is_empty() => {
-            format!(" Services ({}) · env incomplete ", d.env_name)
+        Some(d)
+            if !d.missing_required_env_files.is_empty()
+                || !d.missing_required_env_vars.is_empty() =>
+        {
+            " Services · env incomplete ".to_string()
         }
-        Some(d) => format!(" Services ({}) ", d.env_name),
+        Some(d) => format!(" Services · {} ", d.deployment_id),
         None => " Services ".to_string(),
     };
     let svc_block = Block::default()
@@ -380,6 +416,7 @@ fn render_sidebar(
                     ("▲", Color::Yellow)
                 }
                 ServiceState::Running => ("●", Color::Green),
+                ServiceState::Configured => ("↗", Color::Cyan),
                 ServiceState::Starting => ("◐", Color::Yellow),
                 ServiceState::External => ("◆", Color::Yellow),
                 ServiceState::Unhealthy => ("✖", Color::Red),
@@ -400,9 +437,11 @@ fn render_sidebar(
                 Span::styled(dot, Style::default().fg(dot_color)),
                 Span::raw(" "),
                 Span::styled(
-                    svc.id.clone(),
+                    format!("{}={}", svc.id, svc.environment),
                     if is_selected {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::Gray)
                     },
@@ -458,6 +497,7 @@ fn render_right_workspace(
                 }
                 ServiceState::Running => "●",
                 ServiceState::External => "◆",
+                ServiceState::Configured => "↗",
                 ServiceState::Unhealthy => "✖",
                 _ => "○",
             };
@@ -495,9 +535,13 @@ fn render_right_workspace(
     let viewport = rows[1];
     let Some(dep) = cur_dep else {
         let message = match group.and_then(|wg| wg.config_error.as_ref()) {
-            Some(err) if err.code == "CONFIG_NOT_FOUND" =>
-                "Not configured. Run `runtree init` in this checkout to set it up.",
+            Some(err) if err.code == "CONFIG_NOT_FOUND" => {
+                "Not configured. Run `runtree init` in this checkout to set it up."
+            }
             Some(err) => &err.message,
+            None if group.is_some() => {
+                "No run selected. Press [s] to choose services and environments."
+            }
             None => "No worktree selected",
         };
         render_empty_viewport(frame, viewport, message);
@@ -538,15 +582,24 @@ fn render_right_workspace(
     }
 
     if svc.panes.is_empty() {
-        let info = if svc.state == ServiceState::External {
+        let info = if svc.state == ServiceState::Configured {
+            let detail = svc
+                .url
+                .as_deref()
+                .unwrap_or("Provides configuration values");
+            format!(
+                "{}={} · {}\n{detail}\n\nPress [s] to compose services or [e] to switch runs.",
+                svc.id, svc.environment, svc.ownership
+            )
+        } else if svc.state == ServiceState::External {
             format!(
                 "Service `{}` is running externally (PID: {}, port: {}).\n\
-                 runtree reuses external processes safely without managing their terminal.\n\n\
-                 Press [+] to open a pre-loaded debug shell pane for `{}`.",
+                 Runtree does not manage its terminal.",
                 svc.id,
                 svc.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-                svc.port.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-                svc.id
+                svc.port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "?".into()),
             )
         } else {
             let url_line = svc
@@ -556,8 +609,8 @@ fn render_right_workspace(
                 .unwrap_or_default();
             format!(
                 "Service `{}` is stopped.{url_line}\n\n\
-                 Press [s] to start `{}` ({}) and launch live PTY runner + debug shell splits.",
-                svc.id, dep.worktree_slug, dep.env_name
+                 Press [s] to choose services and environments in `{}`.",
+                svc.id, dep.worktree_slug
             )
         };
         render_empty_viewport(frame, viewport, &info);
@@ -674,7 +727,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
         ),
         Span::styled(
             format!(
-                " │ [Tab] Focus · Click/Enter pane to type (Ctrl+\\ exits) · [w] Close split{compare_hint} · [m] Mouse: {mouse_tag} · [?] Help · [q] Quit"
+                " │ [e] Switch run · [Tab] Focus · Click/Enter pane to type (Ctrl+\\ exits) · [w] Close split{compare_hint} · [m] Mouse: {mouse_tag} · [?] Help · [q] Quit"
             ),
             Style::default().fg(Color::DarkGray),
         ),
@@ -685,7 +738,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     let popup_w = ((r.width as u32 * percent_x as u32) / 100)
-        .clamp(36, r.width.saturating_sub(4) as u32) as u16;
+        .max(36)
+        .min(r.width.saturating_sub(2) as u32) as u16;
     let popup_h = height.min(r.height.saturating_sub(4)).max(5);
     let x = r.x + (r.width.saturating_sub(popup_w)) / 2;
     let y = r.y + (r.height.saturating_sub(popup_h)) / 2;
@@ -698,15 +752,15 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
         ActiveModal::EnvPicker { selected } => {
             let Some(group) = view.filtered_wt_indices.get(view.selected_wt_pos)
                 .and_then(|&idx| view.snapshot.worktrees.get(idx)) else { return };
-            let popup = centered_rect(50, (group.available_envs.len() as u16 + 5).max(8), area);
+            let popup = centered_rect(50, (group.available_presets.len() as u16 + 5).max(8), area);
             frame.render_widget(Clear, popup);
             let items: Vec<ListItem> = group
-                .available_envs
+                .available_presets
                 .iter()
                 .enumerate()
                 .map(|(i, env_name)| {
                     let prefix = if i == *selected { "▸ " } else { "  " };
-                    let suffix = if Some(env_name) == group.default_env.as_ref() {
+                    let suffix = if Some(env_name) == group.default_preset.as_ref() {
                         " (default)"
                     } else {
                         ""
@@ -723,16 +777,21 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Start Environment (Enter to start · Esc to cancel) "),
+                    .title(" Start Preset (Enter to start · Esc to cancel) "),
             );
             frame.render_widget(list, popup);
         }
-        ActiveModal::ConfirmEnv { env_name } => {
-            let popup = centered_rect(55, 8, area);
+        ActiveModal::ConfirmEnv { plan, restart, .. } => {
+            let popup = centered_rect(80, 10, area);
             frame.render_widget(Clear, popup);
             let text = format!(
-                "\nEnvironment `{env_name}` has confirm: true (remote/protected target).\n\n\
-                 Press [y] or [Enter] to start, or [n] / [Esc] to cancel."
+                "\nProtected: {}\n\nPress [y] to {} or [Esc] to cancel.",
+                plan.protected.join(", "),
+                if restart.is_some() {
+                    "restart"
+                } else {
+                    "start"
+                }
             );
             let p = Paragraph::new(text)
                 .alignment(Alignment::Center)
@@ -741,15 +800,20 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                     Block::default()
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(Color::Yellow))
-                        .title(" Confirm Remote Environment "),
+                        .title(" Confirm Protected Environments "),
                 );
             frame.render_widget(p, popup);
         }
-        ActiveModal::ConfirmTask { task_id } => {
-            let popup = centered_rect(55, 8, area);
+        ActiveModal::ConfirmTask { task_id, protected } => {
+            let popup = centered_rect(75, 10, area);
             frame.render_widget(Clear, popup);
+            let targets = if protected.is_empty() {
+                String::new()
+            } else {
+                format!("\nProtected: {}", protected.join(", "))
+            };
             let text = format!(
-                "\nTask `{task_id}` requires confirmation (confirm: true).\n\n\
+                "\nTask `{task_id}` requires confirmation.{targets}\n\n\
                  Press [y] or [Enter] to run, or [n] / [Esc] to cancel."
             );
             let p = Paragraph::new(text)

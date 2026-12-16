@@ -710,6 +710,9 @@ pub fn resolve_worktree(ctx: &RepoContext, selector: Option<&str>) -> RuntreeRes
     }
     let slug_sel = slugify(raw);
 
+    if let Some(wt) = ctx.worktrees.iter().find(|w| w.path == raw) {
+        return Ok(wt.clone());
+    }
     if let Some(wt) = ctx.worktrees.iter().find(|w| w.slug == raw) {
         return Ok(wt.clone());
     }
@@ -1726,7 +1729,7 @@ pub fn inspect_post_create_output_for_prompts(output: &str) -> NonInteractivePro
     NonInteractivePromptCheck::Clean
 }
 
-/// Scans configured `envFiles` (root, default environment, and enabled services) plus `worktree.copy`
+/// Scans configured `envFiles` in the default preset plus `worktree.copy`
 /// env entries for missing `.env*` files that have a sibling `.example` / `.sample` / `.template` file.
 /// Returns a map of `missing_relative_path -> template_relative_path`.
 pub fn find_missing_env_template_pairs(
@@ -1734,41 +1737,18 @@ pub fn find_missing_env_template_pairs(
     wt_dir: &Path,
 ) -> BTreeMap<String, String> {
     let mut candidates: BTreeSet<String> = BTreeSet::new();
-    for entry in &config.env_files {
-        let p = entry.path().trim();
-        if !p.is_empty() {
-            candidates.insert(p.to_string());
-        }
-    }
-    let default_env_name = config
-        .environments
-        .iter()
-        .find(|(_, e)| e.default == Some(true))
-        .map(|(k, _)| k.as_str())
-        .or_else(|| config.environments.contains_key("local").then_some("local"))
-        .or_else(|| config.environments.keys().next().map(String::as_str));
-
-    if let Some(env_k) = default_env_name {
-        if let Some(env_cfg) = config.environments.get(env_k) {
-            for entry in &env_cfg.env_files {
+    if let Ok(selection) = crate::composition::catalog(config).resolve("") {
+        for svc_id in selection.selections.keys() {
+            let svc = selection.environment(&config.services, svc_id);
+            let prefix = if svc.dir == "." {
+                String::new()
+            } else {
+                format!("{}/", svc.dir.trim_end_matches('/'))
+            };
+            for entry in &svc.env_files {
                 let p = entry.path().trim();
                 if !p.is_empty() {
-                    candidates.insert(p.to_string());
-                }
-            }
-            for svc_id in &env_cfg.services {
-                if let Some(svc) = config.services.get(svc_id) {
-                    let prefix = if svc.dir == "." {
-                        String::new()
-                    } else {
-                        format!("{}/", svc.dir.trim_end_matches('/'))
-                    };
-                    for entry in &svc.env_files {
-                        let p = entry.path().trim();
-                        if !p.is_empty() {
-                            candidates.insert(format!("{prefix}{p}"));
-                        }
-                    }
+                    candidates.insert(format!("{prefix}{p}"));
                 }
             }
         }

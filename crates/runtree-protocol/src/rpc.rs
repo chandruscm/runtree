@@ -7,10 +7,10 @@ use crate::status::{
     DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
 };
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Public deployment IDs are display labels. Only the exact environment and
-/// checkout path (None for repository-wide services) identify an owner.
+/// For a checkout, env_name is the canonical, reversible selection key. For
+/// shared processes it is the exact service environment, independent of consumers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentKey {
@@ -20,6 +20,19 @@ pub struct DeploymentKey {
 }
 
 impl DeploymentKey {
+    pub fn operation_lock(&self) -> String {
+        if self.worktree_path.is_none() {
+            // Serialize acquisition of multiple shared providers without lock ordering cycles.
+            Self::shared_operation_lock(&self.repo_root)
+        } else {
+            self.lock_key()
+        }
+    }
+
+    pub fn shared_operation_lock(repo_root: &str) -> String {
+        format!("shared:{repo_root}")
+    }
+
     pub fn new(repo: &str, env: &str, path: &str, scope: ServiceScope) -> Self {
         Self {
             repo_root: repo.into(),
@@ -30,6 +43,75 @@ impl DeploymentKey {
 
     pub fn lock_key(&self) -> String {
         serde_json::to_string(self).expect("deployment key contains only strings")
+    }
+}
+
+/// Minimal daemon metadata, including runs with no local PTY. Never store commands or variables here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub id: String,
+    pub key: DeploymentKey,
+    pub worktree_slug: String,
+    pub selections: crate::Selections,
+    pub scopes: BTreeMap<String, ServiceScope>,
+    /// Only providers still attached to this run. Selections remain immutable.
+    pub origins: BTreeMap<String, crate::ServiceOrigin>,
+    pub dependencies: BTreeMap<String, Vec<String>>,
+    pub preset: Option<String>,
+}
+
+impl RunRecord {
+    pub fn service_key(&self, id: &str) -> DeploymentKey {
+        match self.scopes[id] {
+            ServiceScope::Shared => DeploymentKey::new(
+                &self.key.repo_root,
+                &self.selections[id],
+                "",
+                ServiceScope::Shared,
+            ),
+            ServiceScope::Worktree => self.key.clone(),
+        }
+    }
+}
+
+impl crate::ResolvedDeployment {
+    pub fn service_key(&self, svc: &crate::ResolvedService) -> DeploymentKey {
+        let name = match svc.scope {
+            ServiceScope::Shared => &svc.environment,
+            ServiceScope::Worktree => &self.env_name,
+        };
+        DeploymentKey::new(&self.repo_root, name, &self.worktree.path, svc.scope)
+    }
+
+    pub fn run_record(&self) -> RunRecord {
+        RunRecord {
+            id: self.deployment_id.clone(),
+            key: DeploymentKey::new(
+                &self.repo_root,
+                &self.env_name,
+                &self.worktree.path,
+                ServiceScope::Worktree,
+            ),
+            worktree_slug: self.worktree.slug.clone(),
+            selections: self
+                .services
+                .iter()
+                .map(|s| (s.id.clone(), s.environment.clone()))
+                .collect(),
+            scopes: self
+                .services
+                .iter()
+                .map(|s| (s.id.clone(), s.scope))
+                .collect(),
+            dependencies: self
+                .services
+                .iter()
+                .map(|s| (s.id.clone(), s.depends_on.clone()))
+                .collect(),
+            origins: BTreeMap::new(),
+            preset: self.preset.clone(),
+        }
     }
 }
 
@@ -84,6 +166,8 @@ pub struct RouteRegistrationSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartServiceRequest {
+    #[serde(default)]
+    pub sensitive: crate::SensitiveValues,
     pub deployment_id: String,
     pub repo_root: String,
     pub worktree_slug: String,
@@ -138,6 +222,8 @@ pub struct StopServiceRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSplitRequest {
+    #[serde(default)]
+    pub sensitive: crate::SensitiveValues,
     pub deployment_id: String,
     pub repo_root: String,
     pub worktree_slug: String,
@@ -183,6 +269,9 @@ pub struct EnsureProxyRequest {
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
+    RecordRun(RunRecord),
+    ForgetRun(DeploymentKey),
+    CheckLaunch(Box<StartServiceRequest>),
     ListPanes,
     ListRoutes,
     AllocatePorts {

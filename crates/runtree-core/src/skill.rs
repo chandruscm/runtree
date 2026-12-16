@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runtree_protocol::{
-    ExitCode, RouteMode, RuntreeConfig, RuntreeError, RuntreeResult, ServiceConfig,
+    EnvironmentConfig, ExitCode, RouteMode, RuntreeConfig, RuntreeError, RuntreeResult,
     ServiceRouteConfig, ServiceScope,
 };
 
@@ -26,7 +26,10 @@ pub fn agents_md_path(repo_root: &Path) -> PathBuf {
     repo_root.join("AGENTS.md")
 }
 
-fn effective_service_route_mode(config: &RuntreeConfig, svc: &ServiceConfig) -> Option<RouteMode> {
+fn effective_service_route_mode(
+    config: &RuntreeConfig,
+    svc: &EnvironmentConfig,
+) -> Option<RouteMode> {
     match svc.route.as_ref()? {
         ServiceRouteConfig::Enabled(false) => None,
         ServiceRouteConfig::Enabled(true) => {
@@ -70,7 +73,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     let mut uses_proxy = false;
     let mut uses_direct = false;
     let mut direct_hosts = std::collections::BTreeSet::new();
-    for svc in config.services.values() {
+    for svc in config.environments() {
         match effective_service_route_mode(config, svc) {
             Some(RouteMode::Proxy) => uses_proxy = true,
             Some(RouteMode::Direct) => {
@@ -89,17 +92,17 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
         }
     }
     let has_shared_or_detect = config
-        .services
-        .values()
+        .environments()
         .any(|s| s.scope == ServiceScope::Shared || s.detect.is_some());
-    let uses_docker = config.services.values().any(|s| uses_container_runtime(&s.command));
-    let has_env_files = !config.env_files.is_empty()
-        || config.environments.values().any(|e| !e.env_files.is_empty())
-        || config.services.values().any(|s| !s.env_files.is_empty());
-    let has_verify = !config.verify.is_empty()
-        || config.environments.values().any(|e| !e.verify.is_empty());
+    let uses_docker = config
+        .environments()
+        .any(|s| uses_container_runtime(&s.command));
+    let has_env_files = config.environments().any(|s| !s.env_files.is_empty());
+    let has_verify =
+        !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty());
     let has_tasks = !config.tasks.is_empty();
-    let has_prereqs = !config.prerequisites.is_empty();
+    let has_prereqs = !config.prerequisites.is_empty()
+        || config.environments().any(|e| !e.prerequisites.is_empty());
     let has_worktree_hooks = !config.worktree.copy.is_empty()
         || !config.worktree.clone.is_empty()
         || !config.worktree.symlink.is_empty()
@@ -136,11 +139,13 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
             "port": config.routing.effective_port(),
         },
         "services": config.services.iter().map(|(id, s)| (id, serde_json::json!({
-            "scope": s.scope,
-            "hasRoute": s.route.is_some(),
-            "hasPorts": s.ports.is_some(),
-            "hasDetect": s.detect.is_some(),
-            "dependsOn": s.depends_on,
+            "environments": s.environments.iter().map(|(name, e)| (name, serde_json::json!({
+                "scope": e.scope, "hasRoute": e.route.is_some(), "hasPorts": e.ports.is_some(),
+                "hasDetect": e.detect.is_some(), "dependsOn": e.depends_on, "confirm": e.confirm,
+                "verify": e.verify.keys().collect::<Vec<_>>(),
+                "prerequisites": e.prerequisites.iter().map(|(id, p)| (id, &p.description, &p.hint)).collect::<Vec<_>>(),
+                "exports": e.exports.keys().collect::<Vec<_>>(), "remote": e.url.is_some(),
+            }))).collect::<std::collections::BTreeMap<_,_>>(),
         }))).collect::<std::collections::BTreeMap<_, _>>(),
         "tasks": config.tasks.keys().collect::<Vec<_>>(),
         "prerequisites": config.prerequisites.keys().collect::<Vec<_>>(),
@@ -152,12 +157,8 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
             "symlink": config.worktree.symlink,
             "postCreate": config.worktree.post_create,
         },
-        "environments": config.environments.iter().map(|(k, e)| (k, serde_json::json!({
-            "default": e.default,
-            "confirm": e.confirm,
-            "services": e.services,
-            "verify": e.verify.keys().collect::<Vec<_>>(),
-        }))).collect::<std::collections::BTreeMap<_, _>>(),
+        "presets": config.presets,
+        "defaultPreset": config.default_preset,
     });
     fnv1a64_hex(&summary.to_string())
 }
@@ -186,36 +187,41 @@ pub(crate) fn clone_guidance(config: &RuntreeConfig) -> Option<String> {
     Some(note)
 }
 
+pub(crate) fn start_target(config: &RuntreeConfig) -> String {
+    config
+        .default_preset
+        .as_ref()
+        .map(|name| format!("-p {name}"))
+        .unwrap_or_else(|| "<service>=<environment>".into())
+}
+
 /// Renders strictly config-driven operating instructions for this repository (reused by both
 /// `runtree prompt operate` and optional `.agents/skills/runtree/SKILL.md`).
 pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
-    let default_env = get_default_env_name(config);
+    let start_target = start_target(config);
     let feat = analyze_config_features(config);
 
+    let default_env = get_default_env_name(config);
     let env_list: Vec<String> = config
-        .environments
+        .presets
         .iter()
         .map(|(name, cfg)| {
-            let mut flags = Vec::new();
-            if cfg.default == Some(true) {
-                flags.push("default");
-            }
-            if cfg.confirm {
-                flags.push("requires `--yes`");
-            }
-            let badge = if flags.is_empty() {
-                String::new()
+            let badge = if name == &default_env {
+                " (default)"
             } else {
-                format!(" ({})", flags.join(", "))
+                ""
             };
-            let desc = cfg
-                .description
-                .as_deref()
-                .map(|d| format!(" — {d}"))
-                .unwrap_or_default();
+            let confirm = if crate::composition::catalog(config)
+                .resolve(name)
+                .is_ok_and(|s| !s.protected.is_empty())
+            {
+                " (requires `--yes`)"
+            } else {
+                ""
+            };
             format!(
-                "- `{name}`{badge}: services `[{}]`{desc}",
-                cfg.services.join(", ")
+                "- `{name}`{badge}{confirm}: `{}`",
+                crate::composition::selection_key(cfg).replace(',', " ")
             )
         })
         .collect();
@@ -279,9 +285,33 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         ));
     }
 
+    let service_list = config
+        .services
+        .iter()
+        .map(|(id, svc)| {
+            let names = svc
+                .environments
+                .iter()
+                .map(|(name, env)| {
+                    let kind = if env.url.is_some() {
+                        "remote"
+                    } else if env.command.is_empty() {
+                        "configuration"
+                    } else if env.scope == ServiceScope::Shared {
+                        "shared"
+                    } else {
+                        "managed"
+                    };
+                    let protected = if env.confirm { ", protected" } else { "" };
+                    format!("`{id}={name}` ({kind}{protected})")
+                })
+                .collect::<Vec<_>>();
+            format!("- {}", names.join(", "))
+        })
+        .collect::<Vec<_>>();
     sections.push(format!(
-        "## Configured Environments\n\n{}",
-        env_list.join("\n")
+        "## Services and environments\n\n{}\n\n## Presets\n\n{}\n\nStart a preset with `runtree start -p <preset>` or list every `service=environment` pair explicitly, including required providers. References read selected values and `dependsOn` orders startup; neither adds services. Use `runtree status --active --compact --json` for run IDs. Switch environments through selections, never by rewriting application `.env` files.",
+        service_list.join("\n"), env_list.join("\n")
     ));
 
     if feat.has_tasks {
@@ -301,9 +331,18 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     }
 
     if feat.has_prereqs {
+        let scoped = config.services.iter().flat_map(|(id, service)| {
+            service.environments.iter().flat_map(move |(name, env)| {
+                env.prerequisites
+                    .iter()
+                    .map(move |(key, p)| (format!("{id}={name}: {key}"), p))
+            })
+        });
         let prereq_lines: Vec<String> = config
             .prerequisites
             .iter()
+            .map(|(id, p)| (id.clone(), p))
+            .chain(scoped)
             .map(|(id, p)| {
                 let desc = p
                     .description
@@ -356,12 +395,12 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     }
     if !config.worktree.post_create.is_empty() {
         onboard_steps.push(format!(
-            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start -e {default_env} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
+            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start {start_target} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
         next_num += 1;
     } else {
         onboard_steps.push(format!(
-            "{next_num}. Start the stack with `runtree start -e {default_env} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
+            "{next_num}. Start the stack with `runtree start {start_target} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
         next_num += 1;
     }
@@ -416,7 +455,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
 
     // Standard Agent Commands (strictly config-relevant)
     let mut cmd_lines = vec![
-        "Global flags accepted everywhere: `-w <worktree>`, `-e <env>`, `--json`.".to_string(),
+        "Select a worktree with `-w <worktree>`. Use `--id <id>` to target a run or `--select service=environment` to specify choices.".to_string(),
         String::new(),
         "- **Compact live status & URLs:** `runtree status -w current --compact --json` (or `--active --compact --json`)"
             .to_string(),
@@ -425,10 +464,10 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         "- **Inspect a service environment:** `runtree env <service> --json` (redacted; compare `--configured` for values before live port/host injection)"
             .to_string(),
         format!(
-            "- **Preview resolved commands, ports & env:** `runtree start -e {default_env} --dry-run --compact --json`. Symbols like `<api-port>` and `<api-metrics-port>` identify unallocated ports; get live URLs after startup."
+            "- **Preview resolved commands, ports & env:** `runtree start {start_target} --dry-run --compact --json`. Symbols like `<api-port>` and `<api-metrics-port>` identify unallocated ports; get live URLs after startup."
         ),
         format!(
-            "- **Start current worktree (or specific service + deps):** `runtree start -e {default_env} --compact --json` (add `--yes` for `confirm: true` environments; omit `--compact` for successful task logs)"
+            "- **Start a complete selection in this worktree:** `runtree start {start_target} --compact --json` (add `--yes` for `confirm: true` environments; omit `--compact` for successful task logs)"
         ),
         "- **Read service logs (ANSI-stripped, secret-redacted):** `runtree logs <service> -n 200 --plain --grep error`"
             .to_string(),
@@ -522,15 +561,15 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
 
 /// Builds the idempotent marker-delimited `AGENTS.md` summary snippet.
 pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
-    let default_env = get_default_env_name(config);
+    let start_target = start_target(config);
     let feat = analyze_config_features(config);
     let mut onboard_line = if feat.has_env_files {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, initialize missing env files via `runtree wt setup --from-example --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     } else {
         format!(
-            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start --env {default_env} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
+            "- First-time machine setup (fresh clone): `runtree doctor --services --json`, then `runtree start {start_target} --compact --json` (put personal prefs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`; never edit committed `runtree.yaml`)"
         )
     };
     if !config.worktree.clone.is_empty() {
@@ -546,12 +585,12 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     format!(
         "{AGENTS_SECTION_START}\n\
          ## Local Dev Services (`runtree`)\n\n\
-         This repository uses `runtree` to run services per git worktree and environment.\n\
+         This repository uses `runtree` to run services in independent combinations per git worktree.\n\
          {onboard_line}\n\
          - Inspect compact status & live URLs: `runtree status -w current --compact --json` or `runtree url <service>`\n\
-         - Start current worktree: `runtree start --env {default_env} --compact --json`\n\
+         - Start current worktree: `runtree start {start_target} --compact --json`\n\
          - Read service logs: `runtree logs <service> -n 120 --plain`\n\
-         - Stop current worktree: `runtree stop --env {default_env} --json`\n\
+         - Stop current worktree: `runtree stop --id <id> --json`\n\
          - Full operating guide: `.agents/skills/runtree/SKILL.md` (or run `runtree prompt operate`)\n\
          {AGENTS_SECTION_END}"
     )
@@ -805,12 +844,12 @@ pub fn check_skill_sync(repo_root: &Path, config: &RuntreeConfig) -> SkillSyncSt
             exists: false,
             path: path_str,
             in_sync: false,
-            missing_envs: config.environments.keys().cloned().collect(),
+            missing_envs: config.presets.keys().cloned().collect(),
         };
     };
 
     let mut missing = Vec::new();
-    for env_name in config.environments.keys() {
+    for env_name in config.presets.keys() {
         if !content.contains(&format!("`{env_name}`")) {
             missing.push(env_name.clone());
         }

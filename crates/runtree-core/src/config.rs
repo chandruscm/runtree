@@ -44,6 +44,23 @@ pub struct LoadedConfig {
     pub user_config_warnings: Vec<String>,
 }
 
+fn restrict_external_reuse(layer: &mut Value) -> RuntreeResult<bool> {
+    let Some(runtime) = layer.as_object_mut().and_then(|m| m.remove("runtime")) else {
+        return Ok(false);
+    };
+    runtime
+        .get("allowExternalReuse")
+        .and_then(Value::as_bool)
+        .map(|allowed| !allowed)
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "CONFIG_INVALID",
+                "runtime.allowExternalReuse must be a boolean in personal preferences",
+                ExitCode::InvalidArgs,
+            )
+        })
+}
+
 pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
     for name in CONFIG_FILENAMES {
         let p = search_dir.join(name);
@@ -62,6 +79,36 @@ fn find_local_override(search_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
+    use serde_yaml_ng::Value as Yaml;
+
+    // apply_merge consumes the source mapping as-is. Expand children first so
+    // an anchor that itself uses a merge is complete before another map uses it.
+    fn expand(node: &mut Yaml) -> Result<(), serde_yaml_ng::Error> {
+        match node {
+            Yaml::Mapping(map) => {
+                for value in map.values_mut() {
+                    expand(value)?;
+                }
+                if map.contains_key("<<") {
+                    node.apply_merge()?;
+                }
+            }
+            Yaml::Sequence(items) => {
+                for item in items {
+                    expand(item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut document = serde_yaml_ng::from_str(content)?;
+    expand(&mut document)?;
+    serde_yaml_ng::from_value(document)
 }
 
 fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
@@ -94,7 +141,7 @@ fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
                 ExitCode::InvalidArgs,
             )
         }),
-        _ => serde_yaml_ng::from_str::<Value>(&content).map_err(|e| {
+        _ => parse_yaml(&content).map_err(|e| {
             RuntreeError::new(
                 "CONFIG_PARSE_ERROR",
                 format!("Failed to parse YAML {}: {e}", path.display()),
@@ -343,9 +390,12 @@ pub fn load_config(
     let portability_warnings = lint_committed_config_portability(&raw);
 
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
+    let mut deny_external = false;
     let user_config_path = find_user_config_file();
     if let Some(ref user_path) = user_config_path {
-        let user_raw = config_layer(user_path, roots, &mut grants, &mut user_config_warnings)?;
+        let mut user_raw = config_layer(user_path, roots, &mut grants, &mut user_config_warnings)?;
+        // A personal prohibition is a ceiling, not a value a later project layer can override.
+        deny_external |= restrict_external_reuse(&mut user_raw)?;
         let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
         user_config_warnings.extend(warns);
         deep_merge(&mut raw, filtered_user);
@@ -355,7 +405,9 @@ pub fn load_config(
     // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
     let project_override_path = find_project_user_config_file(repo_root);
     if let Some(ref proj_ov_path) = project_override_path {
-        let proj_ov_val = config_layer(proj_ov_path, roots, &mut grants, &mut user_config_warnings)?;
+        let mut proj_ov_val =
+            config_layer(proj_ov_path, roots, &mut grants, &mut user_config_warnings)?;
+        deny_external |= restrict_external_reuse(&mut proj_ov_val)?;
         deep_merge(&mut raw, proj_ov_val);
     }
 
@@ -381,6 +433,31 @@ pub fn load_config(
         config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
     }
     config.validate()?;
+    // Validate every named selection structurally, before reading any service
+    // inputs. A preset may target a machine with different files or credentials.
+    let catalog = crate::composition::catalog(&config);
+    for name in config.presets.keys() {
+        catalog.resolve(name).map_err(|mut err| {
+            let hint = match err.code.as_str() {
+                "INCOMPLETE_SELECTION" => {
+                    err.code = "INCOMPLETE_PRESET".into();
+                    format!("Add each missing service and its environment to `presets.{name}`.")
+                }
+                "CYCLIC_DEPENDENCY" => "Remove a dependency from the reported cycle.".into(),
+                _ => "Check the service names and references in this preset.".into(),
+            };
+            err.message = format!("Invalid preset `{name}`: {}", err.message);
+            err.with_detail("preset", name.clone().into())
+                .with_hint(hint)
+        })?;
+    }
+    if deny_external {
+        for service in config.services.values_mut() {
+            for env in service.environments.values_mut() {
+                env.detect = None;
+            }
+        }
+    }
 
     Ok(LoadedConfig {
         config,
@@ -525,4 +602,53 @@ pub fn parse_env_command_output(
         out.insert(k.clone(), s);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_merges_are_shallow_and_complete_before_preset_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtree.yaml");
+        let yaml = r#"
+version: 1
+project: merge
+services:
+  app:
+    environments:
+      base: &base
+        command: run
+        dependsOn: [db]
+        env: {BASE: old}
+      second: &second
+        command: other
+        confirm: true
+      test: &test
+        env: {TARGET: testing}
+        <<: [*base, *second]
+      final:
+        <<: *test
+        command: final
+  db:
+    environments:
+      test: {exports: {region: local}}
+presets: {full: {app: final, db: test}}
+"#;
+        fs::write(&path, yaml).unwrap();
+        let load = || load_config(dir.path(), dir.path(), None);
+        let loaded = load().unwrap();
+        let envs = &loaded.config.services["app"].environments;
+        assert_eq!(envs["test"].command, "run");
+        assert_eq!(envs["final"].command, "final");
+        assert!(envs["final"].confirm);
+        assert_eq!(envs["final"].env["TARGET"], "testing");
+        assert!(!envs["final"].env.contains_key("BASE"));
+        assert_eq!(envs["base"].env["BASE"], "old");
+        fs::write(&path, yaml.replace(", db: test", "")).unwrap();
+        assert_eq!(load().unwrap_err().code, "INCOMPLETE_PRESET");
+        fs::write(&path, yaml.replace("*test", "invalid")).unwrap();
+        assert_eq!(load().unwrap_err().code, "CONFIG_PARSE_ERROR");
+    }
 }

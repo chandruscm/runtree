@@ -4,6 +4,161 @@ use std::sync::LazyLock;
 
 pub const REDACTED: &str = "***REDACTED***";
 
+/// Per-resolution redaction material. Only sent over the private launch RPC,
+/// never included in status, persisted selections or diagnostic Debug output.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SensitiveValues(std::collections::BTreeSet<String>);
+
+impl std::fmt::Debug for SensitiveValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SensitiveValues(..)")
+    }
+}
+
+impl SensitiveValues {
+    pub fn record(&mut self, key: &str, value: &str) {
+        if !is_secret_key(key) || value.is_empty() {
+            return;
+        }
+        self.0.insert(value.into());
+        // JSON string escaping must not undo the classification of an interpolated leaf.
+        let encoded = serde_json::to_string(value).unwrap();
+        self.0.insert(encoded[1..encoded.len() - 1].to_owned());
+        // Link query parameters are serialized after interpolation.
+        self.0
+            .insert(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
+    }
+
+    pub fn record_url(&mut self, raw: &str) {
+        let Ok(url) = url::Url::parse(raw) else {
+            return;
+        };
+        for pair in url.query().unwrap_or_default().split('&') {
+            if let Some((key, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
+                self.record(&key, &value);
+                if let Some((_, encoded)) = pair.split_once('=') {
+                    self.record(&key, encoded);
+                }
+            }
+        }
+    }
+
+    pub fn record_env(&mut self, map: &BTreeMap<String, String>) {
+        for (key, value) in map {
+            self.record(key, value);
+            if value.starts_with(['{', '['])
+                && let Ok(json) = serde_json::from_str(value)
+            {
+                self.record_json(&json);
+            }
+        }
+    }
+
+    fn record_json(&mut self, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(obj) => {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        self.record(k, s);
+                    }
+                    self.record_json(v);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    self.record_json(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn relevant_to(&self, text: &str) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|v| text.contains(v.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub fn hide(&self, text: &str) -> String {
+        let mut matches: Vec<_> = self
+            .0
+            .iter()
+            .filter(|s| text.contains(s.as_str()))
+            .collect();
+        matches.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        matches
+            .into_iter()
+            .fold(text.to_owned(), |t, value| t.replace(value, REDACTED))
+    }
+
+    pub fn scrub(&self, text: &str) -> String {
+        scrub_text(&self.hide(text))
+    }
+
+    pub fn argv(&self, args: &[String]) -> Vec<String> {
+        scrub_argv(args)
+            .into_iter()
+            .map(|s| self.hide(&s))
+            .collect()
+    }
+
+    pub fn links(&self, links: &[crate::ResolvedLink]) -> Vec<crate::ResolvedLink> {
+        links
+            .iter()
+            .cloned()
+            .map(|mut link| {
+                link.url = self.scrub(&link.url);
+                link.label = self.hide(&link.label);
+                link
+            })
+            .collect()
+    }
+
+    pub fn env(&self, map: &BTreeMap<String, String>, reveal: bool) -> BTreeMap<String, String> {
+        let mut result = redact_env_map(map, reveal);
+        if !reveal {
+            for value in result.values_mut() {
+                if self.0.iter().any(|s| value.contains(s)) {
+                    *value = REDACTED.into();
+                }
+            }
+        }
+        result
+    }
+
+    pub fn hide_json(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => *s = self.hide(s),
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    self.hide_json(v);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for v in obj.values_mut() {
+                    self.hide_json(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn error(&self, mut err: crate::RuntreeError) -> crate::RuntreeError {
+        err.message = self.hide(&err.message);
+        err.hint = err.hint.map(|s| self.hide(&s));
+        if let Some(details) = &mut err.details {
+            for v in details.values_mut() {
+                self.hide_json(v);
+            }
+        }
+        err
+    }
+}
+
 static SECRET_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:^|_|-)(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|jwt|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|webhook)(?:$|_|-)",
@@ -55,11 +210,18 @@ static SECRET_OPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Keep argument boundaries, including a quoted value containing whitespace.
 pub fn scrub_argv(args: &[String]) -> Vec<String> {
     let mut hide_next = false;
-    args.iter().map(|arg| {
-        let hidden = hide_next;
-        hide_next = !hidden && arg.starts_with("--") && !arg.contains(['=', ' ']) && is_secret_key(arg);
-        if hidden { REDACTED.into() } else { scrub_text(arg) }
-    }).collect()
+    args.iter()
+        .map(|arg| {
+            let hidden = hide_next;
+            hide_next =
+                !hidden && arg.starts_with("--") && !arg.contains(['=', ' ']) && is_secret_key(arg);
+            if hidden {
+                REDACTED.into()
+            } else {
+                scrub_text(arg)
+            }
+        })
+        .collect()
 }
 
 static INLINE_KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -84,15 +246,14 @@ pub fn scrub_text(input: &str) -> String {
     let s3 = INLINE_BEARER_RE.replace_all(&s2, format!("$1{REDACTED}"));
     let s4 = INLINE_KNOWN_TOKEN_RE.replace_all(&s3, REDACTED);
     let s5 = INLINE_KV_SECRET_RE.replace_all(&s4, format!("$1$2{REDACTED}"));
-    SECRET_OPTION_RE.replace_all(&s5, format!("$1$2{REDACTED}")).into_owned()
+    SECRET_OPTION_RE
+        .replace_all(&s5, format!("$1$2{REDACTED}"))
+        .into_owned()
 }
 
 /// Redacts secret environment keys and scrubs inline credentials in remaining values.
 /// Empty values remain `""` so unset variables remain clearly distinguishable.
-pub fn redact_env_map(
-    env: &BTreeMap<String, String>,
-    reveal: bool,
-) -> BTreeMap<String, String> {
+pub fn redact_env_map(env: &BTreeMap<String, String>, reveal: bool) -> BTreeMap<String, String> {
     if reveal {
         return env.clone();
     }

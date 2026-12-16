@@ -1,10 +1,12 @@
 pub mod client;
+pub mod live;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod probes;
 pub mod proxy;
 pub mod pty_manager;
 pub mod server;
+mod stop;
 pub mod tls;
 
 #[cfg(test)]
@@ -188,6 +190,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-test-main-local".into(),
                 repo_root: "/tmp".into(),
                 worktree_slug: "main".into(),
@@ -271,6 +274,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-restart-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -332,6 +336,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-failfast-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -427,6 +432,7 @@ mod tests {
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-path-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().to_string(),
                 worktree_slug: "main".into(),
@@ -825,6 +831,7 @@ mod tests {
         .await;
 
         let dep = runtree_protocol::ResolvedDeployment {
+            sensitive: Default::default(),
             project: "verifytest".into(),
             repo_root: "/tmp".into(),
             worktree: runtree_protocol::WorktreeInfo {
@@ -839,9 +846,7 @@ mod tests {
                 origin: runtree_protocol::AgentOrigin::Main,
             },
             env_name: "local".into(),
-            is_default_env: true,
-            env_description: None,
-            env_color: "2E8B57".into(),
+            preset: None,
             confirm: false,
             deployment_id: "rt-verifytest-main-local".into(),
             shared_deployment_id: "rt-verifytest-shared-local".into(),
@@ -1093,6 +1098,7 @@ print(msg)
         // Use the host's real interactive shell (e.g. /bin/zsh or /bin/bash) which ignores SIGTERM!
         let shell_bin = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let mut request = StartServiceRequest {
+            sensitive: Default::default(),
             deployment_id: "rt-faststop-main-local".into(),
             repo_root: "/tmp".into(),
             worktree_slug: "main".into(),
@@ -1210,6 +1216,7 @@ print(msg)
         };
 
         let dep = runtree_protocol::ResolvedDeployment {
+            sensitive: Default::default(),
             project: "v8verify".into(),
             repo_root: "/tmp".into(),
             worktree: runtree_protocol::WorktreeInfo {
@@ -1224,9 +1231,7 @@ print(msg)
                 origin: runtree_protocol::AgentOrigin::Main,
             },
             env_name: "local".into(),
-            is_default_env: true,
-            env_description: None,
-            env_color: "2E8B57".into(),
+            preset: None,
             confirm: false,
             deployment_id: "rt-v8verify-main-local".into(),
             shared_deployment_id: "rt-v8verify-shared-local".into(),
@@ -1315,6 +1320,7 @@ print(msg)
         );
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-tree-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().into(),
                 worktree_slug: "main".into(),
@@ -1387,6 +1393,7 @@ print(msg)
         let tmp = tempfile::TempDir::new().unwrap();
         let pid_file = tmp.path().join("task_gc.pid");
         let task = runtree_protocol::ResolvedTask {
+            sensitive: Default::default(),
             id: "hang".into(),
             dir: ".".into(),
             description: None,
@@ -1532,6 +1539,7 @@ print(msg)
         let cmd = format!("sh -c '{script}'");
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-restart-main-local".into(),
                 repo_root: tmp.path().to_string_lossy().into(),
                 worktree_slug: "main".into(),
@@ -1617,6 +1625,7 @@ print(msg)
 
         let started = mgr
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-reconcile-wt-vanished-local".into(),
                 repo_root: main_dir.to_string_lossy().into(),
                 worktree_slug: "wt-vanished".into(),
@@ -1857,6 +1866,7 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let res = pty
                 .start_service(StartServiceRequest {
+                    sensitive: Default::default(),
                     deployment_id: format!("rt-direct-{slug}-local"),
                     repo_root: cwd.clone(),
                     worktree_slug: slug.into(),
@@ -1930,6 +1940,7 @@ print(msg)
         let fixed_port = blocker.local_addr().unwrap().port();
         let clash = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-direct-wt-c-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "wt-c".into(),
@@ -2044,6 +2055,7 @@ print(msg)
         };
         let started_warn = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-health-main-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "main".into(),
@@ -2167,6 +2179,7 @@ print(msg)
         };
         let started_restart = pty
             .start_service(StartServiceRequest {
+                sensitive: Default::default(),
                 deployment_id: "rt-health-main-local".into(),
                 repo_root: cwd.clone(),
                 worktree_slug: "main".into(),
@@ -2449,6 +2462,7 @@ print(msg)
 
         // 1. Passthrough preserves exact non-zero exit code (42)
         let exec_42 = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec!["python3".into(), "-c".into(), "import sys; sys.exit(42)".into()],
@@ -2464,6 +2478,7 @@ print(msg)
 
         // 2. Captured mode runs via `--shell`, separates stdout/stderr, and redacts secrets
         let exec_cap = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec![
@@ -2487,6 +2502,7 @@ print(msg)
 
         // 3. Captured non-zero exit returns EXEC_FAILED (exit 7) with processExitCode + stderr
         let exec_fail = ResolvedExec {
+            sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec!["echo boom >&2; exit 3".into()],
@@ -2506,6 +2522,7 @@ print(msg)
 
         // 4. Timeout reaps child process group cleanly (both passthrough and captured)
         let exec_slow = ResolvedExec {
+            sensitive: Default::default(),
             service_id: None,
             cwd,
             command: vec!["sleep".into(), "20".into()],

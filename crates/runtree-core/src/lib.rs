@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_deployment_prunes_deps_and_namespaces_links() {
+    fn resolves_selected_dependencies_and_namespaces_links() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(".env"), "PORT=3000\nAPP_SECRET=topsecret\n").unwrap();
         fs::write(
@@ -171,42 +171,73 @@ version: 1
 project: sample
 services:
   db:
-    command: echo db
-    scope: shared
-    links:
-      tableplus:
-        url: "postgresql://127.0.0.1:5432/db"
-        app: TablePlus
+    environments:
+      local:
+        envFiles: [".env"]
+        command: echo db
+        scope: shared
+        links:
+          tableplus:
+            url: "postgresql://127.0.0.1:5432/db"
+            app: TablePlus
   redis:
-    command: echo redis
-    scope: shared
-    links:
-      tableplus:
-        url: "redis://127.0.0.1:6379"
-        app: TablePlus
+    environments:
+      local:
+        envFiles: [".env"]
+        command: echo redis
+        scope: shared
+        links:
+          tableplus:
+            url: "redis://127.0.0.1:6379"
+            app: TablePlus
   api:
-    dir: apps/api
-    command: uvicorn main:app
-    dependsOn: [db, redis]
-    route:
-      subdomain: api
-    env:
-      WEB_ORIGIN: "{{ services.web.url }}"
+    environments:
+      local:
+        envFiles: [".env"]
+        dir: apps/api
+        command: uvicorn main:app
+        dependsOn: [db, redis]
+        route:
+          subdomain: api
+        env:
+          WEB_ORIGIN: "{{ services.web.url }}"
+      staging:
+        confirm: true
+        dir: apps/api
+        command: uvicorn main:app
+
+        route:
+          subdomain: api
+        env:
+          WEB_ORIGIN: "{{ services.web.url }}"
   web:
-    dir: apps/web
-    command: vite
-    dependsOn: [api]
-    route: true
-    env:
-      VITE_API: "{{ services.api.url }}"
-environments:
+    environments:
+      local:
+        envFiles: [".env"]
+        dir: apps/web
+        command: vite
+        dependsOn: [api]
+        route: true
+        env:
+          VITE_API: "{{ services.api.url }}"
+      staging:
+        confirm: true
+        dir: apps/web
+        command: vite
+        dependsOn: [api]
+        route: true
+        env:
+          VITE_API: "{{ services.api.url }}"
+presets:
   local:
-    default: true
-    envFiles: [.env]
-    services: [db, redis, api, web]
+    db: local
+    redis: local
+    api: local
+    web: local
   staging:
-    confirm: true
-    services: [api, web]
+    api: staging
+    web: staging
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -242,11 +273,11 @@ environments:
         let web = local_dep.services.iter().find(|s| s.id == "web").unwrap();
         assert_eq!(
             web.route.as_ref().unwrap().url,
-            "http://feat-ui.sample.localhost:1356"
+            format!("http://{}.feat-ui.sample.localhost:1356", local_dep.deployment_id)
         );
         assert_eq!(
             web.env.get("VITE_API").unwrap(),
-            "http://feat-ui.api.sample.localhost:1356"
+            &format!("http://{}.feat-ui.api.sample.localhost:1356", local_dep.deployment_id)
         );
         assert!(!web.runtime_notes.is_empty());
 
@@ -255,7 +286,7 @@ environments:
         assert!(local_dep.links.iter().any(|l| l.id == "db.tableplus"));
         assert!(local_dep.links.iter().any(|l| l.id == "redis.tableplus"));
 
-        // Staging should automatically prune db & redis from api.dependsOn
+        // The staging API declares no dependencies on the local stores.
         let staging_dep = resolver::resolve_deployment(
             &loaded.config,
             &wt,
@@ -268,7 +299,7 @@ environments:
         assert!(stg_api.depends_on.is_empty());
         assert_eq!(
             stg_api.route.as_ref().unwrap().hostname,
-            "staging.feat-ui.api.sample.localhost"
+            format!("{}.feat-ui.api.sample.localhost", staging_dep.deployment_id)
         );
     }
 
@@ -287,27 +318,28 @@ version: 1
 project: qtest
 services:
   db:
-    command: echo db
-    scope: shared
-    envFiles: [.env.missing.svc]
-    links:
-      pg:
-        url: "{{ env.DATABASE_URL }}"
-        app: TablePlus
-        query:
-          statusColor: "{{ env.color }}"
-          environment: "{{ env.name }}"
-      redis:
-        url: "{{ env.REDIS_URL }}"
-        app: TablePlus
-        query:
-          statusColor: "{{ env.color }}"
-environments:
+    environments:
+      local:
+        command: echo db
+        scope: shared
+        env: {color: "2E8B57"}
+        envFiles: [".env", ".env.missing.env", .env.missing.svc]
+        links:
+          pg:
+            url: "{{ env.DATABASE_URL }}"
+            app: TablePlus
+            query:
+              statusColor: "{{ env.color }}"
+              environment: "{{ environment }}"
+          redis:
+            url: "{{ env.REDIS_URL }}"
+            app: TablePlus
+            query:
+              statusColor: "{{ env.color }}"
+presets:
   local:
-    default: true
-    color: "2E8B57"
-    envFiles: [.env, .env.missing.env]
-    services: [db]
+    db: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -340,10 +372,13 @@ environments:
         );
         let redis = dep.links.iter().find(|l| l.id == "redis").unwrap();
         assert_eq!(redis.url, "redis://127.0.0.1:6379?statusColor=2E8B57");
-        assert_eq!(dep.missing_env_files, vec![".env.missing.env".to_string()]);
+        assert!(dep.missing_env_files.is_empty());
         assert_eq!(
             dep.services[0].missing_env_files,
-            vec![".env.missing.svc".to_string()]
+            vec![
+                ".env.missing.env".to_string(),
+                ".env.missing.svc".to_string()
+            ]
         );
     }
 
@@ -371,10 +406,23 @@ environments:
 version: 1
 project: links
 open: { trustedSchemes: [committed] }
-services: { worker: { command: sleep } }
-environments: { local: { services: [worker] } }
-"#).unwrap();
-        fs::write(repo.path().join("runtree.local.yaml"), "open: { trustedSchemes: [local] }").unwrap();
+services:
+  worker:
+    environments:
+      local:
+        command: sleep
+presets:
+  local:
+    worker: local
+defaultPreset: local
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("runtree.local.yaml"),
+            "open: { trustedSchemes: [local] }",
+        )
+        .unwrap();
         paths::with_test_home(home.path(), || {
             let load = || config::load_config(repo.path(), repo.path(), None);
             let check = |url: &str| {
@@ -411,52 +459,7 @@ environments: { local: { services: [worker] } }
     }
 
     #[test]
-    fn setup_discovery_reports_evidence_without_inventing_a_runtime() {
-        let root = TempDir::new().unwrap();
-        let dir = root.path();
-        assert_eq!(prompt::scan_repo_hints(dir).package_manager(), "unknown");
-        fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = []").unwrap();
-        let rust = prompt::scan_repo_hints(dir);
-        let (cfg, summary) = scaffolder::detect_starter_config(dir, "sample");
-        cfg.validate().unwrap();
-        assert!(summary.template && summary.services.is_empty());
-        assert!(!cfg.services["app"].command.contains("npm"));
-        assert!(rust.is_monorepo);
-        assert_eq!(rust.package_manager(), "cargo");
-        fs::write(dir.join("compose.dev.yaml"), "services: {}").unwrap();
-        fs::write(dir.join("package.json"), r#"{"packageManager":"bun@1","scripts":{"worker":"secret-body"}}"#).unwrap();
-        let hints = prompt::scan_repo_hints(dir);
-        assert_eq!(hints.package_manager(), "mixed");
-        assert!(hints.scripts["package.json"].contains("worker"));
-        let setup = prompt::build_setup_prompt(dir, "sample");
-        assert!(setup.contains("compose.dev.yaml") && setup.contains("worker"));
-        assert!(!setup.contains("secret-body"));
-    }
-
-    #[test]
-    fn starter_install_hooks_distinguish_mixed_and_conflicting_evidence() {
-        let root = TempDir::new().unwrap();
-        let dir = root.path();
-        fs::write(dir.join("package.json"), r#"{"packageManager":"npm@10","scripts":{"dev":"vite"}}"#).unwrap();
-        fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
-        let starter = || scaffolder::detect_starter_config(dir, "sample").0;
-        assert!(starter().worktree.post_create.is_empty());
-        assert!(prompt::build_setup_prompt(dir, "sample").contains("Conflicting package managers"));
-        fs::write(dir.join("package-lock.json"), "{}").unwrap();
-        fs::write(dir.join("uv.lock"), "").unwrap();
-        let ambiguous = starter();
-        assert_eq!(ambiguous.worktree.post_create.len(), 1);
-        assert_eq!(ambiguous.worktree.post_create[0].command(), "uv sync --frozen");
-        assert!(ambiguous.notes.iter().any(|s| s.contains("Conflicting package managers")));
-        fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
-        let mixed = starter();
-        assert_eq!(mixed.worktree.post_create.len(), 2);
-        assert_eq!(mixed.worktree.post_create[1].command(), "npm ci");
-        assert_eq!(mixed.services["app"].command, "npm run dev");
-    }
-
-    #[test]
-    fn scaffolds_monorepo_with_docker_compose() {
+    fn starter_is_minimal_and_preset_free_even_with_manifests() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
         fs::write(
@@ -473,28 +476,20 @@ environments: { local: { services: [worker] } }
         fs::create_dir_all(dir.path().join("apps/api")).unwrap();
         fs::write(dir.path().join("apps/api/pyproject.toml"), "[project]\nname='api'\n").unwrap();
 
-        let (cfg, summary) = scaffolder::detect_starter_config(dir.path(), "Demo App");
-        assert!(summary.is_monorepo);
-        assert!(summary.has_docker_compose);
-        assert!(!cfg.services.contains_key("postgres"));
-        assert!(!cfg.services.contains_key("redis"));
-        assert!(cfg.services.values().all(|s| s.depends_on.is_empty()));
-        assert!(cfg.services.contains_key("web"));
-        assert!(!cfg.services.contains_key("api"));
-        assert!(cfg.services["web"].route.is_none());
-        assert!(cfg.environments.contains_key("local"));
-        assert!(!cfg.environments.contains_key("staging"));
+        let cfg = scaffolder::starter_config("Demo App");
+        assert_eq!(cfg.services.len(), 1);
+        assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
 
         // Verify multi-format serialization, idempotent .gitignore, and AGENTS.md sync
-        let (f_yaml, c_yaml) = scaffolder::serialize_starter_config(&cfg, scaffolder::ConfigFormat::Yaml);
+        let (f_yaml, c_yaml) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Yaml);
         assert_eq!(f_yaml, "runtree.yaml");
         assert!(c_yaml.contains("yaml-language-server"));
 
-        let (f_jsonc, c_jsonc) = scaffolder::serialize_starter_config(&cfg, scaffolder::ConfigFormat::Jsonc);
+        let (f_jsonc, c_jsonc) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Jsonc);
         assert_eq!(f_jsonc, "runtree.jsonc");
         assert!(c_jsonc.starts_with("// runtree configuration"));
 
-        let (f_json, c_json) = scaffolder::serialize_starter_config(&cfg, scaffolder::ConfigFormat::Json);
+        let (f_json, c_json) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Json);
         assert_eq!(f_json, "runtree.json");
         assert!(serde_json::from_str::<serde_json::Value>(&c_json).is_ok());
 
@@ -529,33 +524,38 @@ version: 1
 project: zeroapp
 services:
   backend:
-    command: echo backend
-    route:
-      paths: ["/api/", "/socket.io", "/api"]
-    ports: [metrics]
-    ready: { http: "{{ internalUrl }}/health" }
+    environments:
+      local:
+        command: echo backend
+        route:
+          paths: ["/api/", "/socket.io", "/api"]
+        ports: [metrics]
+        ready: { http: "{{ internalUrl }}/health" }
   frontend:
-    command: echo frontend
-    dependsOn: [backend]
-    route: true
-    env:
-      API_INTERNAL: "{{ services.backend.internalUrl }}"
-      API_PORT: "{{ services.backend.port }}"
-      SELF_PORT: "{{ port }}"
-      SELF_INTERNAL: "{{ internalUrl }}"
-    envJson:
-      ENDPOINTS: { nested: {} }
-    envJsonPatch:
-      ENDPOINTS: { nested: { metrics: "{{ services.backend.ports.metrics }}" } }
-    links:
-      dashboard: "http://localhost:{{ services.backend.ports.metrics }}/dashboard"
+    environments:
+      local:
+        command: echo frontend
+        dependsOn: [backend]
+        route: true
+        env:
+          API_INTERNAL: "{{ services.backend.internalUrl }}"
+          API_PORT: "{{ services.backend.port }}"
+          SELF_PORT: "{{ port }}"
+          SELF_INTERNAL: "{{ internalUrl }}"
+        envJson:
+          ENDPOINTS: { nested: {} }
+        envJsonPatch:
+          ENDPOINTS: { nested: { metrics: "{{ services.backend.ports.metrics }}" } }
+        links:
+          dashboard: "http://localhost:{{ services.backend.ports.metrics }}/dashboard"
 tasks:
   show:
     command: "echo {{ services.backend.port }} {{ services.backend.ports.metrics }}"
-environments:
+presets:
   local:
-    default: true
-    services: [backend, frontend]
+    backend: local
+    frontend: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -738,21 +738,26 @@ routing:
   publicUrl: "https://1356-demo.e2b.app"
 services:
   api:
-    command: echo api
-    route:
-      paths: ["/api"]
+    environments:
+      local:
+        command: echo api
+        route:
+          paths: ["/api"]
   web:
-    dir: apps/web
-    command: echo web
-    route: true
-    env:
-      PUBLIC_ORIGIN: "{{ url }}"
-      LOCAL_ORIGIN: "{{ localUrl }}"
-      API_LOCAL: "{{ services.api.localUrl }}"
-environments:
+    environments:
+      local:
+        dir: apps/web
+        command: echo web
+        route: true
+        env:
+          PUBLIC_ORIGIN: "{{ url }}"
+          LOCAL_ORIGIN: "{{ localUrl }}"
+          API_LOCAL: "{{ services.api.localUrl }}"
+presets:
   local:
-    default: true
-    services: [api, web]
+    api: local
+    web: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -788,11 +793,11 @@ environments:
         assert_eq!(web.env.get("PUBLIC_ORIGIN").unwrap(), "https://1356-demo.e2b.app");
         assert_eq!(
             web.env.get("LOCAL_ORIGIN").unwrap(),
-            "http://cloudapp.localhost:1356"
+            &format!("http://{}.cloudapp.localhost:1356", dep.deployment_id)
         );
         assert_eq!(
             web.env.get("API_LOCAL").unwrap(),
-            "http://cloudapp.localhost:1356"
+            &format!("http://{}.cloudapp.localhost:1356", dep.deployment_id)
         );
         assert!(web.route.as_ref().unwrap().is_default_fallback);
     }
@@ -889,23 +894,28 @@ worktree:
     - "echo dropped {{ worktree.dbSlug }}"
 services:
   postgres:
-    command: "echo pg on {{ ports.db }}"
-    ports:
-      db: auto
-      metrics: 9187
-    env:
-      COMPOSE_PROJECT_NAME: "{{ project }}_{{ worktree.dbSlug }}"
+    environments:
+      local:
+        command: "echo pg on {{ ports.db }}"
+        ports:
+          db: auto
+          metrics: 9187
+        env:
+          COMPOSE_PROJECT_NAME: "{{ project }}_{{ worktree.dbSlug }}"
   api:
-    command: "echo api"
-    dependsOn: [postgres]
-    env:
-      DATABASE_URL: "postgresql://pg:pg@127.0.0.1:{{ services.postgres.ports.db }}/{{ project }}_{{ worktree.dbSlug }}"
-      METRICS_PORT: "{{ services.postgres.ports.metrics }}"
-      SLOT_NUM: "{{ worktree.slot }}"
-environments:
+    environments:
+      local:
+        command: "echo api"
+        dependsOn: [postgres]
+        env:
+          DATABASE_URL: "postgresql://pg:pg@127.0.0.1:{{ services.postgres.ports.db }}/{{ project }}_{{ worktree.dbSlug }}"
+          METRICS_PORT: "{{ services.postgres.ports.metrics }}"
+          SLOT_NUM: "{{ worktree.slot }}"
+presets:
   local:
-    default: true
-    services: [postgres, api]
+    postgres: local
+    api: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -976,25 +986,32 @@ environments:
             r#"
 version: 1
 project: linkapp
-envPassthrough: [AWS_PROFILE]
 services:
   api:
-    command: echo api
-    envPassthrough: [VOLTA_HOME]
-    route:
-      paths: ["/api", "/socket.io"]
+    environments:
+      local:
+        command: echo api
+        envPassthrough: [AWS_PROFILE, VOLTA_HOME]
+        route:
+          paths: ["/api", "/socket.io"]
   hidden:
-    command: echo hidden
-    route:
-      paths: ["/internal"]
-      link: false
+    environments:
+      local:
+        command: echo hidden
+        route:
+          paths: ["/internal"]
+          link: false
   web:
-    command: echo web
-    route: true
-environments:
+    environments:
+      local:
+        command: echo web
+        route: true
+presets:
   local:
-    default: true
-    services: [api, hidden, web]
+    api: local
+    hidden: local
+    web: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -1022,12 +1039,12 @@ environments:
 
         // `api` auto-links to its first mounted path (`/api`), NOT frontend `/`
         let api_link = dep.links.iter().find(|l| l.id == "api").unwrap();
-        assert_eq!(api_link.url, "http://linkapp.localhost:1356/api");
+        assert_eq!(api_link.url, format!("http://{}.linkapp.localhost:1356/api", dep.deployment_id));
         // `hidden` opted out via `route.link: false`
         assert!(dep.links.iter().all(|l| l.id != "hidden"));
         // `web` auto-links to root
         let web_link = dep.links.iter().find(|l| l.id == "web").unwrap();
-        assert_eq!(web_link.url, "http://linkapp.localhost:1356");
+        assert_eq!(web_link.url, format!("http://{}.linkapp.localhost:1356", dep.deployment_id));
         // Merged `envPassthrough`
         let api_svc = dep.services.iter().find(|s| s.id == "api").unwrap();
         assert_eq!(
@@ -1123,22 +1140,25 @@ version: 1
 project: v4app
 services:
   api:
-    command: "echo api"
-    route: true
-    ready:
-      http: "{{ internalUrl }}/health"
-      headers:
-        X-Check-Env: "{{ env.name }}"
-      bodyContains: '"status":"ok"'
-      bodyNotContains:
-        - "Something went wrong"
-        - "degraded"
-      json:
-        status: "ok"
-        info.database.status: "up"
-        meta.project: "{{ project }}"
-      command: "node -e 'const x = 1; console.log(`${x}`);'"
-      interpolate: false
+    environments:
+      local:
+        verify: {"api-json": {"http": "{{ services.api.internalUrl }}/health", "json": {"status": "ok"}}}
+        command: "echo api"
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          headers:
+            X-Check-Env: "{{ environment }}"
+          bodyContains: '"status":"ok"'
+          bodyNotContains:
+            - "Something went wrong"
+            - "degraded"
+          json:
+            status: "ok"
+            info.database.status: "up"
+            meta.project: "{{ project }}"
+          command: "node -e 'const x = 1; console.log(`${x}`);'"
+          interpolate: false
 tasks:
   inline-escaped:
     envFrom: api
@@ -1155,15 +1175,10 @@ verify:
     http: "{{ services.api.url }}/"
     status: 200
     bodyNotContains: "Something went wrong"
-environments:
+presets:
   local:
-    default: true
-    services: [api]
-    verify:
-      api-json:
-        http: "{{ services.api.internalUrl }}/health"
-        json:
-          status: "ok"
+    api: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -1201,9 +1216,19 @@ environments:
 
         // Verify checks merge root + env cleanly
         assert_eq!(resolved.verify.len(), 2);
-        let api_chk = resolved.verify.iter().find(|v| v.id == "api-json").unwrap();
-        assert_eq!(api_chk.http.as_deref(), Some("http://127.0.0.1:4321/health"));
-        assert_eq!(api_chk.json.get("status").unwrap(), &serde_json::json!("ok"));
+        let api_chk = resolved
+            .verify
+            .iter()
+            .find(|v| v.id == "api.api-json")
+            .unwrap();
+        assert_eq!(
+            api_chk.http.as_deref(),
+            Some("http://127.0.0.1:4321/health")
+        );
+        assert_eq!(
+            api_chk.json.get("status").unwrap(),
+            &serde_json::json!("ok")
+        );
 
         // Escaped `$${n}` -> `${n}`, while `${MISSING_VAR:-ok}` -> `ok` and `{{ worktree.dbSlug }}` -> `feat_v4_test`
         let escaped_task = resolver::resolve_task(&cfg, &resolved, "inline-escaped").unwrap();
@@ -1235,13 +1260,16 @@ version: 1
 project: bad
 services:
   api:
-    command: echo hi
+    environments:
+      local:
+        command: echo hi
 tasks:
   escape:
     file: ../outside.sh
-environments:
+presets:
   local:
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let bad_cfg: RuntreeConfig = serde_yaml_ng::from_str(bad_yaml).unwrap();
         assert!(bad_cfg.validate().is_err());
@@ -1249,7 +1277,7 @@ environments:
 
     #[test]
     fn write_agent_docs_tracks_created_unchanged_and_updated_diffs() {
-        use runtree_protocol::{EnvironmentConfig, RuntreeConfig};
+        use runtree_protocol::RuntreeConfig;
         use std::collections::BTreeMap;
 
         let dir = TempDir::new().unwrap();
@@ -1258,11 +1286,13 @@ version: 1
 project: diffdemo
 services:
   web:
-    command: echo web
-environments:
+    environments:
+      local:
+        command: echo web
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#;
         let mut cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let first = skill::write_agent_docs(dir.path(), &cfg).unwrap();
@@ -1276,23 +1306,9 @@ environments:
         assert!(second.changes.iter().all(|c| c.status == "unchanged"));
 
         // Add a staging env -> SKILL.md should be "updated" with `+ - `staging`...` in diff preview!
-        cfg.environments.insert(
+        cfg.presets.insert(
             "staging".into(),
-            EnvironmentConfig {
-                default: None,
-                description: Some("Staging env".into()),
-                color: None,
-                services: vec!["web".into()],
-                env_files: vec![],
-                env_command: None,
-                env: BTreeMap::new(),
-                env_json: BTreeMap::new(),
-                env_json_patch: BTreeMap::new(),
-                links: BTreeMap::new(),
-                service_overrides: BTreeMap::new(),
-                verify: BTreeMap::new(),
-                confirm: true,
-            },
+            BTreeMap::from([("web".into(), "local".into())]),
         );
         let third = skill::write_agent_docs(dir.path(), &cfg).unwrap();
         assert!(third.updated_skill);
@@ -1314,78 +1330,13 @@ environments:
     }
 
     #[test]
-    fn setup_and_debug_prompts_detect_repo_hints_and_include_key_checklists() {
+    fn setup_and_debug_prompts_give_actionable_instructions() {
         let dir = TempDir::new().unwrap();
-        let apps_server = dir.path().join("apps/server");
-        let apps_client = dir.path().join("apps/client");
-        fs::create_dir_all(&apps_server).unwrap();
-        fs::create_dir_all(&apps_client).unwrap();
-        fs::write(dir.path().join(".env.example"), "APP_URL=http://localhost:3000\n").unwrap();
-        fs::write(dir.path().join("Procfile"), "worker: pnpm worker\n").unwrap();
-        fs::write(
-            apps_server.join("package.json"),
-            r#"{"name":"server","dependencies":{"typeorm":"^0.3.0"},"scripts":{"dev":"nest start --watch"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            apps_client.join("package.json"),
-            r#"{"name":"client","dependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite"}}"#,
-        )
-        .unwrap();
-        fs::write(apps_client.join("vite.config.ts"), "export default {};").unwrap();
-        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
-        fs::create_dir_all(apps_client.join(".next/cache")).unwrap();
-        fs::create_dir_all(dir.path().join("packages/common/node_modules")).unwrap();
-        fs::create_dir_all(apps_server.join(".venv")).unwrap();
-        std::os::unix::fs::symlink("../../node_modules", apps_server.join("node_modules")).unwrap();
-
-        let setup = prompt::build_setup_prompt(dir.path(), "my-app");
-        // Repo-aware detected snapshot lines
-        assert!(setup.contains("Detected env files: `.env.example`"), "setup={setup}");
-        assert!(!setup.contains("typeorm"));
-        assert!(setup.contains("deterministic infrastructure primitives"));
-        assert!(
-            setup.contains("Detected frontend/proxy configs: `apps/client/vite.config.ts`"),
-            "setup={setup}"
-        );
-        assert!(setup.contains("Detected `Procfile`"), "setup={setup}");
-        let candidates = setup
-            .lines()
-            .find(|line| line.contains("`worktree.clone` candidates"))
-            .unwrap();
-        assert!(candidates.contains("`node_modules`"));
-        assert!(candidates.contains("apps/client/.next/cache"));
-        assert!(candidates.contains("packages/common/node_modules"));
-        assert!(!candidates.contains("apps/server"));
-
-        // Strict zero-source-change contract, stack-agnostic guidance, & properly rendered template syntax
-        for expected in [
-            "ZERO-SOURCE-CHANGE CONTRACT (STRICT)",
-            "The **only** repository file you may create or modify is **`runtree.yaml`**",
-            "Never silently modify application code to make verification pass",
-            "Phase 4 — Repository Integrity Check",
-            "git status --short",
-            "mode: direct",
-            "envJson:",
-            "envJsonPatch:",
-            "prerequisites:",
-            "idempotent",
-            "Copy-on-Write",
-            "skipOnClone: false",
-            "worktree.postCreate",
-            "runtree wt setup --dry-run --json",
-            "re-running `runtree start --compact --json`",
-            "Single-File Principle",
-            "interpolate: false",
-            "verify:",
-            "### Done Criteria",
-        ] {
-            assert!(setup.contains(expected), "setup prompt missing `{expected}`");
+        let setup = prompt::build_setup_prompt(dir.path(), "sample");
+        for expected in ["only `runtree.yaml`", "runtree start PAIRS",
+            "Omit `presets` and `defaultPreset` unless explicitly requested"] {
+            assert!(setup.contains(expected), "missing {expected}");
         }
-        assert!(
-            !setup.contains("{{{{"),
-            "setup prompt leaked unescaped quadrupled braces"
-        );
 
         let debug = prompt::build_debug_prompt(
             "my-app",
@@ -1422,35 +1373,40 @@ environments:
         let yaml = r#"
 version: 1
 project: v5demo
-envFiles: [.env]
-env:
-  APP_URL: "{{ services.web.url }}"
-  ROOT_SHARED: "from_root"
 services:
   web:
-    command: "echo web"
-    beforeStart: [init]
-    route: true
-    env:
-      REDIS_DB: "{{ worktree.slot % 16 }}"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo web"
+        beforeStart: [init]
+        route: true
+        env:
+          APP_URL: "{{ services.web.url }}"
+          ROOT_SHARED: "from_local"
+          REDIS_DB: "{{ worktree.slot % 16 }}"
+      staging:
+        envFiles: [.env]
+        confirm: true
+        beforeStart: []
+        command: "echo web"
+        route: true
+        env:
+          ROOT_SHARED: "from_root"
+          APP_URL: "{{ services.web.url }}"
+          REDIS_DB: "{{ worktree.slot % 16 }}"
 tasks:
   init:
     envFrom: web
     shell: node --input-type=module
     interpolate: false
     command: "console.log(process.env.DATABASE_URL)"
-environments:
+presets:
   local:
-    default: true
-    env:
-      ROOT_SHARED: "from_local"
-    services: [web]
+    web: local
   staging:
-    confirm: true
-    serviceOverrides:
-      web:
-        beforeStart: []
-    services: [web]
+    web: staging
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -1479,12 +1435,12 @@ environments:
         )
         .unwrap();
         let web = &local.services[0];
-        // Precedence: env_cfg.env > root env > .env
+        // The selected environment explicitly overrides the loaded file.
         assert_eq!(web.env.get("SHARED_FROM_DOTENV").unwrap(), "from_dotenv");
         assert_eq!(web.env.get("ROOT_SHARED").unwrap(), "from_local");
         assert_eq!(
             web.env.get("APP_URL").unwrap(),
-            "http://feat-slot-17.v5demo.localhost:1356"
+            &format!("http://{}.feat-slot-17.v5demo.localhost:1356", local.deployment_id)
         );
         // Modulo 16 wraps slot 17 -> 1!
         assert_eq!(web.env.get("REDIS_DB").unwrap(), "1");
@@ -1499,7 +1455,7 @@ environments:
             local.env_warnings
         );
 
-        // Staging clears beforeStart: [] cleanly AND still inherits root APP_URL + ROOT_SHARED!
+        // Staging declares its own variables and startup tasks.
         let staging = resolver::resolve_deployment(
             &cfg,
             &wt,
@@ -1558,17 +1514,22 @@ version: 1
 project: detectdemo
 services:
   postgres:
-    command: "echo pg"
-    scope: shared
-    detect: { port: 55432, process: "/postgres|docker/i", matchCwd: false }
-    ready: { tcp: "127.0.0.1:55432" }
+    environments:
+      local:
+        command: "echo pg"
+        scope: shared
+        reuseExternal: { port: 55432, process: "/postgres|docker/i", matchCwd: false }
+        ready: { tcp: "127.0.0.1:55432" }
   worker:
-    command: "echo worker"
-    detect: { process: "celery", matchCwd: false }
-environments:
+    environments:
+      local:
+        command: "echo worker"
+        reuseExternal: { process: "celery", matchCwd: false }
+presets:
   local:
-    default: true
-    services: [postgres, worker]
+    postgres: local
+    worker: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -1683,53 +1644,82 @@ environments:
         let yaml = r#"
 version: 1
 project: v6demo
-envFiles: [.env]
-env:
-  APP_SECRET: "${APP_SECRET:-fallback_secret}"
 services:
   postgres:
-    command: "echo pg"
-    scope: shared
-    detect: { port: 5432, matchCwd: false }
-    ready:
-      tcp: "127.0.0.1:5432"
-      dir: apps/server
-      envFrom: server
-      command: "echo checking {{ env.SERVER_ONLY_VAR }}"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo pg"
+        scope: shared
+        reuseExternal: { port: 5432, matchCwd: false }
+        ready:
+          tcp: "127.0.0.1:5432"
+          dir: apps/server
+          envFrom: server
+          command: "echo checking {{ env.SERVER_ONLY_VAR }}"
+        env:
+          APP_SECRET: "${APP_SECRET:-fallback_secret}"
   redis:
-    command: "echo redis"
-    scope: shared
-    detect: { port: 6379, matchCwd: false }
-    ready:
-      tcp: "127.0.0.1:6379"
-      tcpSend: "PING\r\n"
-      tcpExpect: "+PONG"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo redis"
+        scope: shared
+        reuseExternal: { port: 6379, matchCwd: false }
+        ready:
+          tcp: "127.0.0.1:6379"
+          tcpSend: "PING\r\n"
+          tcpExpect: "+PONG"
+        env:
+          APP_SECRET: "${APP_SECRET:-fallback_secret}"
   server:
-    dir: apps/server
-    command: "echo server"
-    dependsOn: [postgres, redis]
-    afterReady: [seed]
-    route: true
-    env:
-      SERVER_ONLY_VAR: "hello_from_server"
+    environments:
+      local:
+        envFiles: [.env]
+        dir: apps/server
+        command: "echo server"
+        dependsOn: [postgres, redis]
+        afterReady: [seed]
+        route: true
+        env:
+          APP_SECRET: "${APP_SECRET:-fallback_secret}"
+          SERVER_ONLY_VAR: "hello_from_server"
+      staging-req-file:
+        confirm: true
+        envFiles: [.env, {"path": ".env.staging", "required": true}]
+        afterReady: []
+        dir: apps/server
+        command: "echo server"
+
+        route: true
+        env:
+          APP_SECRET: "${APP_SECRET:-fallback_secret}"
+          SERVER_ONLY_VAR: "hello_from_server"
+      staging-req-var:
+        envFiles: [.env]
+        confirm: true
+        dir: apps/server
+        command: "echo server"
+
+        afterReady: [seed]
+        route: true
+        env:
+          APP_SECRET: "${APP_SECRET:-fallback_secret}"
+          DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
+          SERVER_ONLY_VAR: "hello_from_server"
 tasks:
   seed:
     command: "echo seed"
-environments:
+presets:
   local:
-    default: true
-    services: [postgres, redis, server]
+    postgres: local
+    redis: local
+    server: local
   staging-req-file:
-    confirm: true
-    envFiles: [{ path: ".env.staging", required: true }]
-    serviceOverrides:
-      server: { afterReady: [] }
-    services: [server]
+    server: staging-req-file
   staging-req-var:
-    confirm: true
-    env:
-      DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
-    services: [server]
+    server: staging-req-var
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -1809,9 +1799,12 @@ environments:
         .unwrap_err();
         assert_eq!(err_file.code, "REQUIRED_ENV_FILE_MISSING");
         let details = err_file.details.unwrap();
-        assert_eq!(details["scope"], "environments.staging-req-file.envFiles");
-        assert_eq!(details["searchedPaths"].as_array().unwrap().len(), 1);
-        assert!(!details.contains_key("service"));
+        assert_eq!(
+            details["scope"],
+            "services.server.environments.staging-req-file.envFiles"
+        );
+        assert_eq!(details["searchedPaths"].as_array().unwrap().len(), 2);
+        assert_eq!(details["service"], "server");
 
         // Creating `.env.staging` allows `staging-req-file` to resolve and clears `afterReady: []`
         fs::write(dir.path().join(".env.staging"), "STAGING_MARKER=1\n").unwrap();
@@ -1835,9 +1828,16 @@ environments:
         )
         .unwrap_err();
         assert_eq!(err_var.code, "REQUIRED_ENV_MISSING");
-        assert!(err_var.message.contains("Set STAGING_DB_URL in .env.staging"));
+        assert!(
+            err_var
+                .message
+                .contains("Set STAGING_DB_URL in .env.staging")
+        );
         let details = err_var.details.unwrap();
-        assert_eq!(details["scope"], "environments.staging-req-var");
+        assert_eq!(
+            details["scope"],
+            "services.server.environments.staging-req-var"
+        );
         assert_eq!(details["variable"], "STAGING_DB_URL");
     }
 
@@ -1937,27 +1937,31 @@ version: 1
 project: linkoverride
 services:
   server:
-    command: "echo server"
-    route: true
-    links:
-      db: "postgresql://127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
-      docs: "{{ url }}/docs"
-environments:
-  local:
-    default: true
-    services: [server]
-  staging-clear-all:
-    services: [server]
-    serviceOverrides:
-      server:
-        links: {}
-  staging-drop-one:
-    services: [server]
-    serviceOverrides:
-      server:
+    environments:
+      local:
+        command: "echo server"
+        route: true
         links:
-          db: null
+          db: "postgresql://127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
+          docs: "{{ url }}/docs"
+      staging-clear-all:
+        links: {}
+        command: "echo server"
+        route: true
+      staging-drop-one:
+        command: "echo server"
+        route: true
+        links:
           extra: "https://staging.example.com/status"
+          docs: "{{ url }}/docs"
+presets:
+  local:
+    server: local
+  staging-clear-all:
+    server: staging-clear-all
+  staging-drop-one:
+    server: staging-drop-one
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -2034,23 +2038,69 @@ environments:
         let yaml = r#"
 version: 1
 project: v8core
-envFiles: [.env]
 services:
   server:
-    command: "echo server"
-    env:
-      DATABASE_URL: "postgresql://127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
-    ready:
-      interpolate: false
-      command: "node -e 'console.log(`$${process.env.DATABASE_URL}`)'"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo server"
+        env:
+          REDIS_URL: "redis://127.0.0.1:6379/0"
+          DATABASE_URL: "postgresql://127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
+        ready:
+          interpolate: false
+          command: "node -e 'console.log(`$${process.env.DATABASE_URL}`)'"
+      staging-shadowed:
+        confirm: true
+        envFiles: [.env, {"path": ".env.staging", "required": true}]
+        command: "echo server"
+        env:
+          DATABASE_URL: "postgresql://127.0.0.1:5432/{{ project }}_{{ worktree.dbSlug }}"
+        ready:
+          interpolate: false
+          command: "node -e 'console.log(`$${process.env.DATABASE_URL}`)'"
+      staging-clean:
+        confirm: true
+        envFiles: [.env, {"path": ".env.staging", "required": true}]
+        command: "echo server"
+        env:
+          DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
+        ready:
+          interpolate: false
+          command: "node -e 'console.log(`$${process.env.DATABASE_URL}`)'"
   client:
-    command: "echo client"
-    envExclude:
-      - DATABASE_URL
-      - POSTGRES_*
-      - REDIS_URL
-    env:
-      CLIENT_ONLY: "1"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo client"
+        envExclude:
+          - DATABASE_URL
+          - POSTGRES_*
+          - REDIS_URL
+        env:
+          CLIENT_ONLY: "1"
+      staging-shadowed:
+        confirm: true
+        envFiles: [.env, {"path": ".env.staging", "required": true}]
+        command: "echo client"
+        envExclude:
+          - DATABASE_URL
+          - POSTGRES_*
+          - REDIS_URL
+        env:
+          DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
+          CLIENT_ONLY: "1"
+      staging-clean:
+        confirm: true
+        envFiles: [.env, {"path": ".env.staging", "required": true}]
+        command: "echo client"
+        envExclude:
+          - DATABASE_URL
+          - POSTGRES_*
+          - REDIS_URL
+        env:
+          DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
+          CLIENT_ONLY: "1"
 tasks:
   bad-escape:
     interpolate: false
@@ -2068,28 +2118,17 @@ verify:
     json:
       data.id: { "$exists": true, "$nonEmpty": true }
       data.error: { "$ne": "fatal" }
-environments:
+presets:
   local:
-    default: true
-    env:
-      REDIS_URL: "redis://127.0.0.1:6379/0"
-    services: [server, client]
+    server: local
+    client: local
   staging-shadowed:
-    confirm: true
-    envFiles: [{ path: ".env.staging", required: true }]
-    env:
-      DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
-    services: [server, client]
+    server: staging-shadowed
+    client: staging-shadowed
   staging-clean:
-    confirm: true
-    envFiles: [{ path: ".env.staging", required: true }]
-    env:
-      DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
-    serviceOverrides:
-      server:
-        env:
-          DATABASE_URL: "${STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}"
-    services: [server, client]
+    server: staging-clean
+    client: staging-clean
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -2159,18 +2198,17 @@ environments:
             },
         )
         .unwrap();
-        assert_eq!(stg_shadowed.missing_required_env_files, vec![".env.staging"]);
-        assert_eq!(stg_shadowed.missing_required_env_vars, vec!["STAGING_DB_URL"]);
-        assert!(
-            stg_shadowed
-                .env_warnings
-                .iter()
-                .any(|w| w.contains("shadowed by `services.server.env.DATABASE_URL`")),
-            "expected shadowing warning, got: {:?}",
-            stg_shadowed.env_warnings
+        assert_eq!(
+            stg_shadowed.missing_required_env_files,
+            vec![".env.staging"]
         );
+        assert_eq!(
+            stg_shadowed.missing_required_env_vars,
+            vec!["STAGING_DB_URL"]
+        );
+        assert!(stg_shadowed.env_warnings.is_empty());
 
-        // 5. Once `serviceOverrides.server.env.DATABASE_URL` is explicit, shadowing warning disappears!
+        // The second environment has an independent DATABASE_URL definition.
         let stg_clean = resolver::resolve_deployment(
             &cfg,
             &wt,
@@ -2219,12 +2257,14 @@ version: 1
 project: heylio
 services:
   web:
-    command: echo web
-    route: true
-environments:
+    environments:
+      local:
+        command: echo web
+        route: true
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#,
         )
         .unwrap();
@@ -2256,68 +2296,11 @@ environments:
         .unwrap();
         assert_eq!(
             dep.services[0].route.as_ref().unwrap().url,
-            "http://feat-sandbox.heylio.localhost:1356",
+            format!("http://{}.feat-sandbox.heylio.localhost:1356", dep.deployment_id),
             "sandboxed linked worktree must keep its own non-colliding hostname"
         );
     }
 
-    #[test]
-    fn scaffolder_detects_top_level_frontend_backend_lockfiles_and_env_copy_hooks() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join(".env"), "ROOT_VAR=1\n").unwrap();
-        let fe = dir.path().join("frontend");
-        let be = dir.path().join("backend");
-        fs::create_dir_all(&fe).unwrap();
-        fs::create_dir_all(&be).unwrap();
-        fs::write(
-            fe.join("package.json"),
-            r#"{"name":"frontend","scripts":{"dev":"vite"},"dependencies":{"react":"^19"}}"#,
-        )
-        .unwrap();
-        fs::write(fe.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-        fs::write(fe.join(".env.local"), "VITE_API=http://localhost:8000\n").unwrap();
-        fs::write(be.join("pyproject.toml"), "[project]\nname = 'backend'\n").unwrap();
-        fs::write(be.join("uv.lock"), "version = 1\n").unwrap();
-        fs::write(be.join(".env"), "DATABASE_URL=postgresql://localhost/app\n").unwrap();
-
-        let (cfg, _summary) = scaffolder::detect_starter_config(dir.path(), "HeyLio");
-        assert!(cfg.services.contains_key("frontend"));
-        assert!(!cfg.services.contains_key("backend"));
-        assert_eq!(cfg.services["frontend"].command, "pnpm run dev");
-        assert!(cfg.worktree.copy.contains(&".env".to_string()));
-        assert!(cfg.worktree.copy.contains(&"frontend/.env.local".to_string()));
-        assert!(cfg.worktree.copy.contains(&"backend/.env".to_string()));
-        assert!(
-            cfg.worktree.post_create.contains(
-                &runtree_protocol::PostCreateHook::Command(
-                    "cd frontend && pnpm install --frozen-lockfile".to_string()
-                )
-            ),
-            "postCreate={:?}",
-            cfg.worktree.post_create
-        );
-        assert!(
-            cfg.worktree.post_create.contains(
-                &runtree_protocol::PostCreateHook::Command(
-                    "cd backend && uv sync --frozen".to_string()
-                )
-            ),
-            "postCreate={:?}",
-            cfg.worktree.post_create
-        );
-        assert!(
-            cfg.worktree.symlink.is_empty(),
-            "scaffolder must never auto-populate worktree.symlink"
-        );
-
-        let setup_prompt = prompt::build_setup_prompt(dir.path(), "HeyLio");
-        assert!(
-            setup_prompt.contains("Detected lockfiles:"),
-            "expected lockfile hint in setup prompt"
-        );
-        assert!(setup_prompt.contains("backend/.env"));
-        assert!(setup_prompt.contains("worktree.postCreate"));
-    }
 
     #[test]
     fn worktreeinclude_fallback_copies_only_gitignored_matches_and_respects_negation() {
@@ -2415,17 +2398,19 @@ open:
     TablePlus: DBeaver
 services:
   api:
-    command: "/opt/homebrew/bin/node /Users/alice/dev/server.js"
-    links:
-      db:
-        app: TablePlus
-        url: "postgresql://postgres:pw@127.0.0.1:5432/app"
-      cache:
-        url: "redis://127.0.0.1:6379/0"
-environments:
+    environments:
+      local:
+        command: "/opt/homebrew/bin/node /Users/alice/dev/server.js"
+        links:
+          db:
+            app: TablePlus
+            url: "postgresql://postgres:pw@127.0.0.1:5432/app"
+          cache:
+            url: "redis://127.0.0.1:6379/0"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let raw_val: serde_json::Value = serde_yaml_ng::from_str(non_portable_yaml).unwrap();
         let warns = config::lint_committed_config_portability(&raw_val);
@@ -2457,11 +2442,13 @@ routing:
   port: 1356
 services:
   api:
-    command: "node server.js"
-environments:
+    environments:
+      local:
+        command: "node server.js"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let clean_val: serde_json::Value = serde_yaml_ng::from_str(clean_yaml).unwrap();
         assert!(config::lint_committed_config_portability(&clean_val).is_empty());
@@ -2531,19 +2518,29 @@ environments:
         let yaml = r#"
 version: 1
 project: tpldemo
-envFiles: [.env]
 services:
+  root:
+    environments:
+      local:
+        envFiles: [.env]
+        exports: {name: sample}
   api:
-    dir: apps/api
-    envFiles: [.env]
-    command: "echo api"
-environments:
+    environments:
+      local:
+        dir: apps/api
+        envFiles: [.env]
+        command: "echo api"
+      staging:
+        dir: apps/api
+        envFiles: [{"path": ".env.staging", "required": true}, .env]
+        command: "echo api"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+    root: local
   staging:
-    envFiles: [{ path: ".env.staging", required: true }]
-    services: [api]
+    api: staging
+defaultPreset: local
 "#;
         let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let pairs = worktrees::find_missing_env_template_pairs(&cfg, dir.path());
@@ -2612,22 +2609,28 @@ environments:
         let yaml = r#"
 version: 1
 project: onboardapp
-envFiles: [.env]
 services:
   db:
-    command: "echo db"
-    scope: shared
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo db"
+        scope: shared
   web:
-    command: "echo web"
-    dependsOn: [db]
-    route: true
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo web"
+        dependsOn: [db]
+        route: true
 worktree:
   copy: [".env"]
   postCreate: ["echo install"]
-environments:
+presets:
   local:
-    default: true
-    services: [db, web]
+    db: local
+    web: local
+defaultPreset: local
 "#;
         fs::write(&cfg_path, yaml).unwrap();
         let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
@@ -2716,14 +2719,16 @@ environments:
         let escape_yaml = r#"
 version: 1
 project: confine
-envFiles: ["../outside.env"]
 services:
   web:
-    command: "echo web"
-environments:
+    environments:
+      local:
+        envFiles: ["../outside.env"]
+        command: "echo web"
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#;
         let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(escape_yaml).unwrap();
         let wt = WorktreeInfo {
@@ -2752,14 +2757,16 @@ environments:
         let sym_yaml = r#"
 version: 1
 project: confine
-envFiles: [".env"]
 services:
   web:
-    command: "echo web"
-environments:
+    environments:
+      local:
+        envFiles: [".env"]
+        command: "echo web"
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#;
         let sym_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(sym_yaml).unwrap();
         let sym_err = resolver::resolve_deployment(
@@ -2888,25 +2895,30 @@ routing:
   host: local.condens.io
 services:
   backend:
-    command: "npm start"
-    route:
-      portVar: PORT
+    environments:
+      staging:
+        command: "npm start"
+        route:
+          portVar: PORT
   webapp:
-    command: "vite"
-    dependsOn: [backend]
-    route:
-      path: /app
-    env:
-      SELF_ORIGIN: "{{ origin }}"
-      SELF_WS: "{{ wsOrigin }}"
-      SELF_URL: "{{ url }}"
-      BACKEND_ORIGIN: "{{ services.backend.origin }}"
-      BACKEND_WS: "{{ services.backend.wsOrigin }}"
-      BACKEND_INTERNAL: "{{ services.backend.internalUrl }}"
-environments:
+    environments:
+      staging:
+        command: "vite"
+        dependsOn: [backend]
+        route:
+          path: /app
+        env:
+          SELF_ORIGIN: "{{ origin }}"
+          SELF_WS: "{{ wsOrigin }}"
+          SELF_URL: "{{ url }}"
+          BACKEND_ORIGIN: "{{ services.backend.origin }}"
+          BACKEND_WS: "{{ services.backend.wsOrigin }}"
+          BACKEND_INTERNAL: "{{ services.backend.internalUrl }}"
+presets:
   staging:
-    default: true
-    services: [backend, webapp]
+    backend: staging
+    webapp: staging
+defaultPreset: staging
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -2978,14 +2990,17 @@ routing:
   enabled: false
 services:
   api:
-    command: "node app.js"
-    route:
-      mode: direct
-      protocol: https
-      host: api.local.test
-environments:
+    environments:
+      local:
+        command: "node app.js"
+        route:
+          mode: direct
+          protocol: https
+          host: api.local.test
+presets:
   local:
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let per_svc_cfg: RuntreeConfig = serde_yaml_ng::from_str(per_svc_yaml).unwrap();
         per_svc_cfg.validate().unwrap();
@@ -3039,32 +3054,39 @@ routing:
   mode: direct
   https: true
   host: local.example.io
-envFiles: [.env.base]
 services:
   backend:
-    command: "node backend.js"
-    route: true
+    environments:
+      local:
+        envFiles: [.env.base]
+        command: "node backend.js"
+        route: true
   webapp:
-    command: "npm run dev"
-    dependsOn: [backend]
-    route:
-      path: /app
-    envJson:
-      FULL_MAP:
-        eu: "{{ services.backend.origin }}"
-        ws: "{{ services.backend.wsOrigin }}"
-        retries: 3
-    envJsonPatch:
-      REGIONS:
-        eu: "{{ services.backend.origin }}"
-        legacy: null
-        nested:
-          override: "new"
-      BRAND_NEW_JSON:
-        onlyKey: "{{ origin }}"
-environments:
+    environments:
+      local:
+        envFiles: [.env.base]
+        command: "npm run dev"
+        dependsOn: [backend]
+        route:
+          path: /app
+        envJson:
+          FULL_MAP:
+            eu: "{{ services.backend.origin }}"
+            ws: "{{ services.backend.wsOrigin }}"
+            retries: 3
+        envJsonPatch:
+          REGIONS:
+            eu: "{{ services.backend.origin }}"
+            legacy: null
+            nested:
+              override: "new"
+          BRAND_NEW_JSON:
+            onlyKey: "{{ origin }}"
+presets:
   local:
-    services: [backend, webapp]
+    backend: local
+    webapp: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let wt = WorktreeInfo {
@@ -3136,7 +3158,7 @@ environments:
         let details = err.details.unwrap();
         assert_eq!(details["service"], "webapp");
         assert_eq!(details["variable"], "REGIONS");
-        assert_eq!(details["scope"], "services.webapp");
+        assert_eq!(details["scope"], "services.webapp.environments.local");
     }
 
     #[test]
@@ -3152,13 +3174,16 @@ routing:
   enabled: false
 services:
   webapp:
-    command: "npm run dev -- --port {{ ports.https }}"
-    ports: [https]
-    links:
-      app: "https://local.example.io:{{ ports.https }}/app"
-environments:
+    environments:
+      local:
+        command: "npm run dev -- --port {{ ports.https }}"
+        ports: [https]
+        links:
+          app: "https://local.example.io:{{ ports.https }}/app"
+presets:
   local:
-    services: [webapp]
+    webapp: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let repo_root = dir.path().to_string_lossy().to_string();
@@ -3193,7 +3218,7 @@ environments:
             repo_root: repo_root.clone(),
             worktree_slug: "main".into(),
             worktree_path: repo_root.clone(),
-            env_name: "local".into(),
+            env_name: "webapp=local".into(),
             service_id: "webapp".into(),
             scope: ServiceScope::Worktree,
             name: "runner".into(),
@@ -3218,7 +3243,7 @@ environments:
         let (route_ports, named_map) = resolver::extract_live_allocated_ports(
             &cfg,
             &repo_root,
-            "main",
+            &wt_a.path,
             "local",
             std::slice::from_ref(&pane),
             &[],
@@ -3240,7 +3265,7 @@ environments:
             git_sandbox_restricted: false,
         };
         let filter = detector::StatusSnapshotFilter {
-            worktree_slug: Some("main".into()),
+            worktree_path: Some(repo_root.clone()),
             env_name: Some("local".into()),
             ..Default::default()
         };
@@ -3265,32 +3290,10 @@ environments:
     }
 
     #[test]
-    fn manifest_discovery_and_config_driven_skill_preserve_custom_sections() {
+    fn config_driven_skill_preserves_custom_sections() {
         use runtree_protocol::RuntreeConfig;
 
         let dir = TempDir::new().unwrap();
-        // No root package.json; non-conventional dirs `webapp/`, `functions/`, `backend/`, plus non-runnable `shared_stuff_orig/`
-        for (name, pkg) in [
-            ("webapp", r#"{"name":"webapp","scripts":{"dev":"vite"}}"#),
-            ("functions", r#"{"name":"functions","scripts":{"start":"node index.js"}}"#),
-            ("backend", r#"{"name":"backend","scripts":{"start":"node server.js"}}"#),
-            ("shared_stuff_orig", r#"{"name":"shared-lib","scripts":{"test":"jest"}}"#),
-        ] {
-            let sub = dir.path().join(name);
-            fs::create_dir_all(&sub).unwrap();
-            fs::write(sub.join("package.json"), pkg).unwrap();
-        }
-
-        fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
-        let (starter, _summary) = scaffolder::detect_starter_config(dir.path(), "condens");
-        assert!(starter.services.contains_key("webapp"));
-        assert!(starter.services.contains_key("functions"));
-        assert!(starter.services.contains_key("backend"));
-        assert!(
-            !starter.services.contains_key("shared_stuff_orig"),
-            "library dir without dev/start script must not be scaffolded as service"
-        );
-
         // Config-driven skill omits Docker/proxy boilerplate on a direct-mode non-Docker config
         let direct_yaml = r#"
 version: 1
@@ -3307,14 +3310,16 @@ prerequisites:
     hint: "Install trusted local cert"
 services:
   webapp:
-    dir: webapp
-    command: "npm run dev"
-    route:
-      path: /app
-environments:
+    environments:
+      staging:
+        dir: webapp
+        command: "npm run dev"
+        route:
+          path: /app
+presets:
   staging:
-    default: true
-    services: [webapp]
+    webapp: staging
+defaultPreset: staging
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(direct_yaml).unwrap();
         let skill_md = skill::render_agent_skill(&cfg);
@@ -3364,9 +3369,14 @@ environments:
 version: 1
 project: warm
 services:
-  app: { command: "echo app" }
-environments:
-  local: { services: [app] }
+  app:
+    environments:
+      local:
+        command: "echo app"
+presets:
+  local:
+    app: local
+defaultPreset: local
 worktree:
   autoHydrate: false
   clone: [web/node_modules]
@@ -3504,11 +3514,13 @@ worktree:
       outputs: [backend/alias]
 services:
   api:
-    command: "echo ok"
-environments:
+    environments:
+      local:
+        command: "echo ok"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -3694,30 +3706,40 @@ version: 1
 project: healthdemo
 services:
   api:
-    command: npm start
-    route: true
-    ready:
-      http: "{{ internalUrl }}/health"
-      bodyContains: ok
-      timeout: 15s
-    health: true
-  worker:
-    command: node worker.js
-    health:
-      command: "echo ok"
-      interval: 5s
-      timeout: 1s
-      failures: 2
-      action: restart
-environments:
-  local:
-    default: true
-    services: [api, worker]
-  staging:
-    services: [api]
-    serviceOverrides:
-      api:
+    environments:
+      local:
+        command: npm start
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          bodyContains: ok
+          timeout: 15s
+        health: true
+      staging:
         health: false
+        command: npm start
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          bodyContains: ok
+          timeout: 15s
+  worker:
+    environments:
+      local:
+        command: node worker.js
+        health:
+          command: "echo ok"
+          interval: 5s
+          timeout: 1s
+          failures: 2
+          action: restart
+presets:
+  local:
+    api: local
+    worker: local
+  staging:
+    api: staging
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -3781,7 +3803,7 @@ environments:
             repo_root: "/tmp/healthdemo".into(),
             worktree_slug: "main".into(),
             worktree_path: "/tmp/healthdemo".into(),
-            env_name: "local".into(),
+            env_name: resolved_local.env_name.clone(),
             service_id: "api".into(),
             scope: ServiceScope::Worktree,
             name: "runner".into(),
@@ -3876,21 +3898,23 @@ environments:
         let yaml = r#"
 version: 1
 project: envcmddemo
-envFiles: [.env]
 services:
   api:
-    command: npm start
-    route: true
-    env:
-      EXPLICIT_WIN: "from_yaml"
-      SHARED_KEY: "from_yaml_override"
-    envJsonPatch:
-      BACKEND_URLS:
-        eu: "{{ origin }}"
-environments:
+    environments:
+      local:
+        envFiles: [.env]
+        command: npm start
+        route: true
+        env:
+          EXPLICIT_WIN: "from_yaml"
+          SHARED_KEY: "from_yaml_override"
+        envJsonPatch:
+          BACKEND_URLS:
+            eu: "{{ origin }}"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -3909,7 +3933,7 @@ environments:
         let mut root_vals = parsed_json.clone();
         root_vals.insert("SHARED_KEY".into(), "from_env_command".into());
         root_vals.insert("CMD_ONLY".into(), "from_secret_mgr".into());
-        cmd_values.insert(resolver::ENV_CMD_SCOPE_ROOT.to_string(), root_vals);
+        cmd_values.insert(resolver::env_cmd_scope_service("api"), root_vals);
 
         let resolved = resolver::resolve_deployment(
             &cfg,
@@ -3931,7 +3955,7 @@ environments:
         // `envJsonPatch` patched ONLY `eu` while preserving `us` fetched from `envCommand`!
         let patched_urls: serde_json::Value =
             serde_json::from_str(api_env.get("BACKEND_URLS").unwrap()).unwrap();
-        assert_eq!(patched_urls["eu"], "http://envcmddemo.localhost:1356");
+        assert_eq!(patched_urls["eu"], format!("http://{}.envcmddemo.localhost:1356", resolved.deployment_id));
         assert_eq!(patched_urls["us"], "https://us.example");
 
         // Secret redaction scrubs values fetched via envCommand
@@ -3951,12 +3975,14 @@ routing:
   tld: localhost
 services:
   web:
-    command: npm run dev
-    route: true
-environments:
+    environments:
+      local:
+        command: npm run dev
+        route: true
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(proxy_yaml).unwrap();
         cfg.validate().unwrap();
@@ -3980,7 +4006,7 @@ environments:
         )
         .unwrap();
         let route = resolved.services[0].route.as_ref().unwrap();
-        assert_eq!(route.hostname, "feat-a.my-app.localhost");
+        assert_eq!(route.hostname, format!("{}.feat-a.my-app.localhost", resolved.deployment_id));
         assert_eq!(route.cookie_domain.as_deref(), Some("my-app.localhost"));
 
         let ops = skill::render_operating_instructions(&cfg);
@@ -3997,12 +4023,14 @@ routing:
   https: true
 services:
   web:
-    command: npm run dev
-    route: true
-environments:
+    environments:
+      local:
+        command: npm run dev
+        route: true
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#;
         let dcfg: RuntreeConfig = serde_yaml_ng::from_str(direct_yaml).unwrap();
         dcfg.validate().unwrap();
@@ -4028,33 +4056,52 @@ environments:
         let yaml = r#"
 version: 1
 project: execdemo
-env:
-  ROOT_SHARED: "root_val"
 services:
   api:
-    dir: apps/api
-    command: python3 -m http.server
-    route: true
-    envExclude: [EXCLUDED_SECRET, HOST_DROP_*]
-    env:
-      SERVICE_ONLY: "api_val"
-      OVERRIDE_ME: "from_svc"
-    envJsonPatch:
-      REGIONS:
-        eu: "{{ origin }}"
+    environments:
+      local:
+        dir: apps/api
+        command: python3 -m http.server
+        route: true
+        envExclude: [EXCLUDED_SECRET, HOST_DROP_*]
+        env:
+          ENV_VAR: "local_val"
+          ROOT_SHARED: "root_val"
+          SERVICE_ONLY: "api_val"
+          OVERRIDE_ME: "from_svc"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{ origin }}"
+      staging:
+        confirm: true
+        dir: apps/api
+        command: python3 -m http.server
+        route: true
+        envExclude: [EXCLUDED_SECRET, HOST_DROP_*]
+        env:
+          ENV_VAR: "local_val"
+          ROOT_SHARED: "root_val"
+          SERVICE_ONLY: "api_val"
+          OVERRIDE_ME: "from_svc"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{ origin }}"
   web:
-    dir: apps/web
-    command: npm run dev
-environments:
+    environments:
+      local:
+        dir: apps/web
+        command: npm run dev
+        env:
+          ROOT_SHARED: "root_val"
+          EXCLUDED_SECRET: "should_not_reach_api"
+          ENV_VAR: "local_val"
+presets:
   local:
-    default: true
-    env:
-      ENV_VAR: "local_val"
-      EXCLUDED_SECRET: "should_not_reach_api"
-    services: [api, web]
+    api: local
+    web: local
   staging:
-    confirm: true
-    services: [api]
+    api: staging
+defaultPreset: local
 "#;
         let cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         cfg.validate().unwrap();
@@ -4074,7 +4121,7 @@ environments:
         live_ports.insert("api".into(), 4321u16);
         let mut cmd_vals = BTreeMap::new();
         cmd_vals.insert(
-            resolver::ENV_CMD_SCOPE_ROOT.to_string(),
+            resolver::env_cmd_scope_service("api"),
             BTreeMap::from([(
                 "REGIONS".to_string(),
                 r#"{"eu":"https://old","us":"https://us"}"#.to_string(),
@@ -4116,7 +4163,7 @@ environments:
         let reg: serde_json::Value =
             serde_json::from_str(exec_api.env.get("REGIONS").unwrap()).unwrap();
         assert_eq!(reg["us"], "https://us");
-        assert_eq!(reg["eu"], "http://execdemo.localhost:1356");
+        assert_eq!(reg["eu"], format!("http://{}.execdemo.localhost:1356", resolved.deployment_id));
         assert!(!exec_api.confirm);
 
         // 2. Deployment-level exec (no -s) runs at worktree root with deployment env & RUNTREE_*
@@ -4133,8 +4180,8 @@ environments:
         assert!(exec_root.service_id.is_none());
         assert_eq!(exec_root.cwd, "/tmp/execdemo");
         assert_eq!(exec_root.shell.as_deref(), Some("sh"));
-        assert_eq!(exec_root.env.get("ROOT_SHARED").unwrap(), "root_val");
-        assert_eq!(exec_root.env.get("ENV_VAR").unwrap(), "local_val");
+        assert!(!exec_root.env.contains_key("ROOT_SHARED"));
+        assert!(!exec_root.env.contains_key("ENV_VAR"));
         assert_eq!(exec_root.env.get("RUNTREE_PORT_API").unwrap(), "4321");
         assert!(!exec_root.env.contains_key("SERVICE_ONLY"));
 

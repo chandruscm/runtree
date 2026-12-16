@@ -139,40 +139,53 @@
       "type": "object"
     },
     "EnvironmentConfig": {
-      "description": "Deployment topology (e.g. `local`, `staging`, `production`).",
+      "additionalProperties": false,
+      "description": "One complete environment: a managed command, endpoint or configuration provider.",
       "properties": {
-        "color": {
-          "description": "6-hex-digit color exposed via `{{ env.color }}`.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "afterReady": {
+          "default": [],
+          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service starts and passes its `ready` probe (e.g. `seed`, warmup, or webhook setup), before dependent services start and before `verify:` runs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "beforeStart": {
+          "default": [],
+          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "description": "Command executed in this service's runner PTY pane.",
+          "type": "string"
         },
         "confirm": {
           "default": false,
-          "description": "When true (recommended for staging/production), requires confirmation or `--yes` (exit code 4 otherwise).",
+          "description": "Include this selection in the run's protected-environment confirmation.",
           "type": "boolean"
         },
-        "default": {
-          "description": "Marks this environment as default when `--env` is omitted (also omits env prefix from routed URLs).",
-          "type": [
-            "boolean",
-            "null"
-          ]
+        "dependsOn": {
+          "default": [],
+          "description": "Selected services that must start (and pass `ready`) first. This never adds services to a run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
-        "description": {
-          "description": "Short description shown in interactive pickers and agent skill docs.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "dir": {
+          "default": ".",
+          "description": "Working directory relative to the worktree root (or repo root for `scope: shared`).",
+          "type": "string"
         },
         "env": {
           "additionalProperties": {
             "type": "string"
           },
           "default": {},
-          "description": "Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).",
+          "description": "Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).",
           "type": "object"
         },
         "envCommand": {
@@ -184,11 +197,18 @@
               "type": "null"
             }
           ],
-          "description": "Optional dynamic environment command evaluated for this environment after `envFiles` (cached strictly in daemon RAM)."
+          "description": "Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM."
+        },
+        "envExclude": {
+          "description": "Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "envFiles": {
           "default": [],
-          "description": "Environment-wide `.env` files loaded in order (later files override earlier ones; use `{ path: \".env.staging\", required: true }` to fail fast if absent).",
+          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
@@ -196,48 +216,160 @@
         },
         "envJson": {
           "additionalProperties": true,
-          "description": "Environment-wide structured JSON variables (interpolated and serialized as compact JSON).",
+          "description": "Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).",
           "type": "object"
         },
         "envJsonPatch": {
           "additionalProperties": true,
-          "description": "Environment-wide RFC 7396 JSON merge patches applied onto existing JSON-encoded variables.",
+          "description": "RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.",
           "type": "object"
+        },
+        "envPassthrough": {
+          "description": "Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exports": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.",
+          "type": "object"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceHealthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`)."
+        },
+        "inheritEnv": {
+          "default": false,
+          "description": "When `true`, forwards the full invoking client shell environment into this service before applying `.env` / `env:` overrides.",
+          "type": "boolean"
+        },
+        "layout": {
+          "$ref": "#/$defs/SplitLayout",
+          "default": "horizontal",
+          "description": "Split direction between the runner PTY pane and secondary debug shell pane(s)."
         },
         "links": {
           "additionalProperties": {
             "$ref": "#/$defs/LinkTarget"
           },
           "default": {},
-          "description": "Environment-level links opened via `runtree open <id>`.",
+          "description": "Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.",
           "type": "object"
         },
-        "serviceOverrides": {
+        "maxRestarts": {
+          "default": 5,
+          "description": "Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ports": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServicePortsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`."
+        },
+        "prerequisites": {
           "additionalProperties": {
-            "$ref": "#/$defs/ServiceOverrideConfig"
+            "$ref": "#/$defs/PrerequisiteCheckConfig"
           },
-          "default": {},
-          "description": "Per-service command/env/route/ready/link overrides for this environment.",
+          "description": "Machine checks included by `doctor --services` when this environment is selected.",
           "type": "object"
         },
-        "services": {
-          "description": "Ordered subset of service IDs enabled in this environment.",
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadyCheckConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional readiness probe."
+        },
+        "restart": {
+          "$ref": "#/$defs/RestartPolicy",
+          "default": "never",
+          "description": "Crash auto-restart policy (`never`, `on-failure`, or `always`)."
+        },
+        "reuseExternal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DetectRuleConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opt in to using a matching, externally owned process instead of running command."
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceRouteConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable built-in collision-free HTTP/WS/TLS routing for this service."
+        },
+        "scope": {
+          "$ref": "#/$defs/ServiceScope",
+          "default": "worktree",
+          "description": "`worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment."
+        },
+        "splits": {
+          "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/SplitConfig"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "stopSignal": {
+          "$ref": "#/$defs/StopSignal",
+          "default": "SIGINT",
+          "description": "Graceful signal sent when stopping this service."
+        },
+        "stopTimeout": {
+          "default": "5s",
+          "description": "Grace period before escalating to SIGTERM and SIGKILL.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "verify": {
           "additionalProperties": {
             "$ref": "#/$defs/VerifyCheckConfig"
           },
-          "description": "Optional environment-specific post-start `verify:` smoke checks (merged on top of root `verify:`).",
+          "description": "Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.",
           "type": "object"
         }
       },
-      "required": [
-        "services"
-      ],
       "type": "object"
     },
     "HealthAction": {
@@ -411,7 +543,7 @@
           ]
         },
         "environments": {
-          "description": "Optional list of environment names where this check applies (empty = all environments).",
+          "description": "Run if any selected service uses one of these environment names (empty = always).",
           "items": {
             "type": "string"
           },
@@ -742,205 +874,19 @@
       "type": "object"
     },
     "ServiceConfig": {
-      "description": "Service definition managed inside its own built-in PTY workspace.",
+      "additionalProperties": false,
+      "description": "A service has no runtime defaults shared between environments.",
       "properties": {
-        "afterReady": {
-          "default": [],
-          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service starts and passes its `ready` probe (e.g. `seed`, warmup, or webhook setup), before dependent services start and before `verify:` runs.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "beforeStart": {
-          "default": [],
-          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "command": {
-          "description": "Command executed in this service's runner PTY pane.",
-          "type": "string"
-        },
-        "dependsOn": {
-          "default": [],
-          "description": "Service IDs that must start (and pass `ready`) first. Disabled dependencies in an environment are pruned automatically.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "detect": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DetectRuleConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional external process detection hints."
-        },
-        "dir": {
-          "default": ".",
-          "description": "Working directory relative to the worktree root (or repo root for `scope: shared`).",
-          "type": "string"
-        },
-        "env": {
+        "environments": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/EnvironmentConfig"
           },
-          "default": {},
-          "description": "Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).",
+          "description": "Complete, independent definitions. Select an environment explicitly, even when there is only one.",
           "type": "object"
-        },
-        "envCommand": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EnvCommandConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM."
-        },
-        "envExclude": {
-          "description": "Optional env var names or trailing-wildcard prefixes (e.g. `API_TOKEN`, `PRIVATE_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "envFiles": {
-          "default": [],
-          "description": "Optional `.env` files loaded for this service (plain path string or `{ path, required: true }`).",
-          "items": {
-            "$ref": "#/$defs/EnvFileEntry"
-          },
-          "type": "array"
-        },
-        "envJson": {
-          "additionalProperties": true,
-          "description": "Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).",
-          "type": "object"
-        },
-        "envJsonPatch": {
-          "additionalProperties": true,
-          "description": "RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.",
-          "type": "object"
-        },
-        "envPassthrough": {
-          "description": "Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "health": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServiceHealthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`)."
-        },
-        "inheritEnv": {
-          "default": false,
-          "description": "When `true`, forwards the full invoking client shell environment into this service before applying `.env` / `env:` overrides.",
-          "type": "boolean"
-        },
-        "layout": {
-          "$ref": "#/$defs/SplitLayout",
-          "default": "horizontal",
-          "description": "Split direction between the runner PTY pane and secondary debug shell pane(s)."
-        },
-        "links": {
-          "additionalProperties": {
-            "$ref": "#/$defs/LinkTarget"
-          },
-          "default": {},
-          "description": "Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.",
-          "type": "object"
-        },
-        "maxRestarts": {
-          "default": 5,
-          "description": "Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "ports": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServicePortsConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`."
-        },
-        "ready": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ReadyCheckConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional readiness probe."
-        },
-        "restart": {
-          "$ref": "#/$defs/RestartPolicy",
-          "default": "never",
-          "description": "Crash auto-restart policy (`never`, `on-failure`, or `always`)."
-        },
-        "route": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServiceRouteConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Enable built-in collision-free HTTP/WS/TLS routing for this service."
-        },
-        "scope": {
-          "$ref": "#/$defs/ServiceScope",
-          "default": "worktree",
-          "description": "`worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per repository and environment. External reuse requires `detect`."
-        },
-        "splits": {
-          "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
-          "items": {
-            "$ref": "#/$defs/SplitConfig"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "stopSignal": {
-          "$ref": "#/$defs/StopSignal",
-          "default": "SIGINT",
-          "description": "Graceful signal sent when stopping this service."
-        },
-        "stopTimeout": {
-          "default": "5s",
-          "description": "Grace period before escalating to SIGTERM and SIGKILL.",
-          "type": "string"
         }
       },
       "required": [
-        "command"
+        "environments"
       ],
       "type": "object"
     },
@@ -1082,145 +1028,6 @@
           "default": "5s",
           "description": "Per-probe timeout before counting a failure (minimum `\"200ms\"`, default `\"5s\"`).",
           "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "ServiceOverrideConfig": {
-      "description": "Per-environment overrides applied on top of a base service definition.",
-      "properties": {
-        "afterReady": {
-          "description": "Override `afterReady` tasks for this environment (set `[]` to clear base post-ready tasks, e.g. skip local seeding in staging).",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "beforeStart": {
-          "description": "Override `beforeStart` tasks for this environment (set `[]` to clear base tasks, e.g. skip local migrations in staging).",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "command": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "envCommand": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EnvCommandConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "envFiles": {
-          "items": {
-            "$ref": "#/$defs/EnvFileEntry"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "envJson": {
-          "additionalProperties": true,
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "envJsonPatch": {
-          "additionalProperties": true,
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "health": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServiceHealthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "links": {
-          "additionalProperties": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/LinkTarget"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "description": "Override or clear service links for this environment: `{}` clears all inherited base links; `{ db: null }` removes a single inherited link; `{ db: \"https://...\" }` overrides or adds a link.",
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "maxRestarts": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "ready": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ReadyCheckConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "restart": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RestartPolicy"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "route": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ServiceRouteConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
         }
       },
       "type": "object"
@@ -1436,7 +1243,7 @@
       "description": "Accepts either a single string or a list of strings in YAML/JSON."
     },
     "TaskConfig": {
-      "description": "One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.beforeStart`.",
+      "description": "One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.",
       "properties": {
         "command": {
           "description": "One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.",
@@ -1703,56 +1510,15 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
+  "additionalProperties": false,
+  "description": "Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
   "properties": {
-    "env": {
-      "additionalProperties": {
-        "type": "string"
-      },
-      "description": "Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).",
-      "type": "object"
-    },
-    "envCommand": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/EnvCommandConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Optional global dynamic environment command (e.g. Doppler, 1Password, AWS Secrets Manager) evaluated after `envFiles` and cached strictly in daemon RAM."
-    },
-    "envFiles": {
-      "description": "Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).",
-      "items": {
-        "$ref": "#/$defs/EnvFileEntry"
-      },
-      "type": "array"
-    },
-    "envJson": {
-      "additionalProperties": true,
-      "description": "Global structured JSON environment variables (interpolated and serialized as compact JSON).",
-      "type": "object"
-    },
-    "envJsonPatch": {
-      "additionalProperties": true,
-      "description": "Global RFC 7396 JSON merge patches applied onto existing JSON-encoded variables from global `envFiles`.",
-      "type": "object"
-    },
-    "envPassthrough": {
-      "description": "Env var names forwarded from the invoking client's shell to all services (in addition to `PATH`).",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
-    "environments": {
-      "additionalProperties": {
-        "$ref": "#/$defs/EnvironmentConfig"
-      },
-      "description": "Map of environment name (e.g. `local`, `staging`, `production`) -> environment topology.",
-      "type": "object"
+    "defaultPreset": {
+      "description": "Preset used by `runtree start` with no selections or named preset.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "notes": {
       "description": "Optional project-specific onboarding/operating notes surfaced by `runtree prompt operate`, `runtree prompt onboard`, and optional `SKILL.md`.",
@@ -1777,6 +1543,17 @@
         "$ref": "#/$defs/PrerequisiteCheckConfig"
       },
       "description": "Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.",
+      "type": "object"
+    },
+    "presets": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "default": {},
+      "description": "Complete service-to-environment selections. Include every required provider.",
       "type": "object"
     },
     "project": {
@@ -1840,8 +1617,7 @@
   "required": [
     "version",
     "project",
-    "services",
-    "environments"
+    "services"
   ],
   "title": "RuntreeConfig",
   "type": "object"

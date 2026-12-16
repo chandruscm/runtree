@@ -747,9 +747,9 @@ pub struct DetectRuleConfig {
 /// A service has no runtime defaults shared between environments.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServiceDefinition {
+pub struct ServiceConfig {
     /// Complete, independent definitions. Select an environment explicitly, even when there is only one.
-    pub environments: BTreeMap<String, ServiceEnvironment>,
+    pub environments: BTreeMap<String, EnvironmentConfig>,
 }
 
 pub type Selections = BTreeMap<String, String>;
@@ -757,7 +757,7 @@ pub type Selections = BTreeMap<String, String>;
 /// One complete environment: a managed command, endpoint or configuration provider.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServiceEnvironment {
+pub struct EnvironmentConfig {
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -858,128 +858,7 @@ pub struct ServiceEnvironment {
     pub max_restarts: u32,
 }
 
-/// Service definition managed inside its own built-in PTY workspace.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceConfig {
-    /// Working directory relative to the worktree root (or repo root for `scope: shared`).
-    #[serde(default = "default_dot")]
-    pub dir: String,
-    /// Command executed in this service's runner PTY pane.
-    pub command: String,
-    /// `worktree` starts an isolated instance per worktree; `shared` starts one ref-counted instance per repository and environment. External reuse requires `detect`.
-    #[serde(default)]
-    pub scope: ServiceScope,
-    /// Split direction between the runner PTY pane and secondary debug shell pane(s).
-    #[serde(default)]
-    pub layout: SplitLayout,
-    /// Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub splits: Option<Vec<SplitConfig>>,
-    /// Service IDs that must start (and pass `ready`) first. Disabled dependencies in an environment are pruned automatically.
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
-    #[serde(default)]
-    pub before_start: Vec<String>,
-    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service starts and passes its `ready` probe (e.g. `seed`, warmup, or webhook setup), before dependent services start and before `verify:` runs.
-    #[serde(default)]
-    pub after_ready: Vec<String>,
-    /// Enable built-in collision-free HTTP/WS/TLS routing for this service.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<ServiceRouteConfig>,
-    /// Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).
-    /// Exposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ports: Option<ServicePortsConfig>,
-    /// Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json: BTreeMap<String, Value>,
-    /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json_patch: BTreeMap<String, Value>,
-    /// Optional `.env` files loaded for this service (plain path string or `{ path, required: true }`).
-    #[serde(default)]
-    pub env_files: Vec<EnvFileEntry>,
-    /// Optional dynamic environment command (Doppler, 1Password, AWS Secrets Manager, Vault) evaluated after `envFiles` and cached strictly in daemon RAM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    /// Optional env var names or trailing-wildcard prefixes (e.g. `API_TOKEN`, `PRIVATE_*`) excluded from inherited root/environment/`.env` variables for this service (explicit `services.<id>.env` and `serviceOverrides.<id>.env` still apply).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_exclude: Vec<String>,
-    /// Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_passthrough: Vec<String>,
-    /// When `true`, forwards the full invoking client shell environment into this service before applying `.env` / `env:` overrides.
-    #[serde(default)]
-    pub inherit_env: bool,
-    /// Optional readiness probe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready: Option<ReadyCheckConfig>,
-    /// Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health: Option<ServiceHealthConfig>,
-    /// Optional external process detection hints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detect: Option<DetectRuleConfig>,
-    /// Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.
-    #[serde(default)]
-    pub links: BTreeMap<String, LinkTarget>,
-    /// Graceful signal sent when stopping this service.
-    #[serde(default)]
-    pub stop_signal: StopSignal,
-    /// Grace period before escalating to SIGTERM and SIGKILL.
-    #[serde(default = "default_stop_timeout")]
-    pub stop_timeout: String,
-    /// Crash auto-restart policy (`never`, `on-failure`, or `always`).
-    #[serde(default)]
-    pub restart: RestartPolicy,
-    /// Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).
-    #[serde(default = "default_max_restarts")]
-    pub max_restarts: u32,
-}
-
-/// Per-environment overrides applied on top of a base service definition.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceOverrideConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_json: Option<BTreeMap<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_json_patch: Option<BTreeMap<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_files: Option<Vec<EnvFileEntry>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<ServiceRouteConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready: Option<ReadyCheckConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health: Option<ServiceHealthConfig>,
-    /// Override or clear service links for this environment: `{}` clears all inherited base links; `{ db: null }` removes a single inherited link; `{ db: "https://..." }` overrides or adds a link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub links: Option<BTreeMap<String, Option<LinkTarget>>>,
-    /// Override `beforeStart` tasks for this environment (set `[]` to clear base tasks, e.g. skip local migrations in staging).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_start: Option<Vec<String>>,
-    /// Override `afterReady` tasks for this environment (set `[]` to clear base post-ready tasks, e.g. skip local seeding in staging).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_ready: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart: Option<RestartPolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_restarts: Option<u32>,
-}
-
-/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.beforeStart`.
+/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
@@ -1025,50 +904,6 @@ pub struct TaskConfig {
     /// Override whether this task requires confirmation (defaults to the target environment `confirm` setting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<bool>,
-}
-
-/// Deployment topology (e.g. `local`, `staging`, `production`).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentConfig {
-    /// Marks this environment as default when `--env` is omitted (also omits env prefix from routed URLs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<bool>,
-    /// Short description shown in interactive pickers and agent skill docs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// 6-hex-digit color exposed via `{{ env.color }}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    /// Ordered subset of service IDs enabled in this environment.
-    pub services: Vec<String>,
-    /// Environment-wide `.env` files loaded in order (later files override earlier ones; use `{ path: ".env.staging", required: true }` to fail fast if absent).
-    #[serde(default)]
-    pub env_files: Vec<EnvFileEntry>,
-    /// Optional dynamic environment command evaluated for this environment after `envFiles` (cached strictly in daemon RAM).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    /// Environment-wide variables (supports `{{ worktree.slug }}`, `{{ services.<id>.url }}`, `${VAR:-fallback}`).
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Environment-wide structured JSON variables (interpolated and serialized as compact JSON).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json: BTreeMap<String, Value>,
-    /// Environment-wide RFC 7396 JSON merge patches applied onto existing JSON-encoded variables.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json_patch: BTreeMap<String, Value>,
-    /// Environment-level links opened via `runtree open <id>`.
-    #[serde(default)]
-    pub links: BTreeMap<String, LinkTarget>,
-    /// Per-service command/env/route/ready/link overrides for this environment.
-    #[serde(default)]
-    pub service_overrides: BTreeMap<String, ServiceOverrideConfig>,
-    /// Optional environment-specific post-start `verify:` smoke checks (merged on top of root `verify:`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub verify: BTreeMap<String, VerifyCheckConfig>,
-    /// When true (recommended for staging/production), requires confirmation or `--yes` (exit code 4 otherwise).
-    #[serde(default)]
-    pub confirm: bool,
 }
 
 /// Optional HTTP/HTTPS intercepting proxy configuration (e.g. Proxyman, Charles, mitmproxy).
@@ -1133,7 +968,7 @@ pub struct PrerequisiteCheckConfig {
     /// When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).
     #[serde(default)]
     pub expect_loopback: bool,
-    /// Optional list of environment names where this check applies (empty = all environments).
+    /// Run if any selected service uses one of these environment names (empty = always).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
     /// Optional service ID — skip this check when that service is already running externally (e.g. skip VPN/AWS check when an external tunnel is reused).
@@ -1350,14 +1185,14 @@ impl Default for WorktreeHooksConfig {
 ///
 /// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
-/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ env.name }}`, `{{ env.color }}`,
+/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,
 /// `{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
 /// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,
 /// `{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,
 /// `{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,
 /// `${VAR:-fallback}`, and `${VAR:?message}`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntreeConfig {
     /// Schema version (must be `1`).
     pub version: u32,
@@ -1381,24 +1216,6 @@ pub struct RuntreeConfig {
     /// Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prerequisites: BTreeMap<String, PrerequisiteCheckConfig>,
-    /// Global `.env` files loaded for every environment (lowest precedence; plain path string or `{ path, required: true }`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_files: Vec<EnvFileEntry>,
-    /// Optional global dynamic environment command (e.g. Doppler, 1Password, AWS Secrets Manager) evaluated after `envFiles` and cached strictly in daemon RAM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_command: Option<EnvCommandConfig>,
-    /// Global environment variables shared across all environments (overridden by `environments.<env>.env` and `services.<id>.env`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    /// Global structured JSON environment variables (interpolated and serialized as compact JSON).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json: BTreeMap<String, Value>,
-    /// Global RFC 7396 JSON merge patches applied onto existing JSON-encoded variables from global `envFiles`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_json_patch: BTreeMap<String, Value>,
-    /// Env var names forwarded from the invoking client's shell to all services (in addition to `PATH`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_passthrough: Vec<String>,
     /// Map of service ID -> service configuration.
     pub services: BTreeMap<String, ServiceConfig>,
     /// Optional map of one-shot task ID -> task configuration (e.g. `migrate`, `seed`).
@@ -1407,11 +1224,19 @@ pub struct RuntreeConfig {
     /// Optional post-start smoke checks run after all services become ready (and via `runtree verify`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verify: BTreeMap<String, VerifyCheckConfig>,
-    /// Map of environment name (e.g. `local`, `staging`, `production`) -> environment topology.
-    pub environments: BTreeMap<String, EnvironmentConfig>,
+    /// Complete service-to-environment selections. Include every required provider.
+    #[serde(default)]
+    pub presets: BTreeMap<String, Selections>,
+    /// Preset used by `runtree start` with no selections or named preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
 }
 
 impl RuntreeConfig {
+    pub fn environments(&self) -> impl Iterator<Item = &EnvironmentConfig> {
+        self.services.values().flat_map(|s| s.environments.values())
+    }
+
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
         if self.open.as_ref().is_some_and(|p| p.trusted_schemes.iter().any(|s| !is_trustable_uri_scheme(s))) {
@@ -1501,19 +1326,33 @@ impl RuntreeConfig {
                 ExitCode::InvalidArgs,
             ));
         }
-        if self.environments.is_empty() {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                "Configuration must define at least one environment",
-                ExitCode::InvalidArgs,
-            ));
+        let invalid = |msg: String| {
+            RuntreeError::new("CONFIG_INVALID", msg, ExitCode::InvalidArgs).with_hint(
+                "Run `runtree docs --section composition` for the service environment format.",
+            )
+        };
+        if let Some(name) = &self.default_preset
+            && !self.presets.contains_key(name)
+        {
+            return Err(invalid(format!(
+                "defaultPreset refers to unknown preset `{name}`"
+            )));
         }
-        validate_env_keys(&self.env, "env")?;
-        validate_json_env_keys(&self.env_json, "envJson")?;
-        validate_json_env_keys(&self.env_json_patch, "envJsonPatch")?;
-        validate_env_files(&self.env_files, "envFiles")?;
-        if let Some(ref ec) = self.env_command {
-            validate_env_command(ec, "envCommand")?;
+        for (name, preset) in &self.presets {
+            if !is_valid_identifier(name) || preset.is_empty() {
+                return Err(invalid(format!("Invalid or empty preset `{name}`")));
+            }
+            for (id, env) in preset {
+                if !self
+                    .services
+                    .get(id)
+                    .is_some_and(|s| s.environments.contains_key(env))
+                {
+                    return Err(invalid(format!(
+                        "presets.{name} selects unknown `{id}={env}`"
+                    )));
+                }
+            }
         }
         parse_duration_ms(&self.worktree.setup_timeout)?;
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
@@ -1574,17 +1413,7 @@ impl RuntreeConfig {
                 }
             }
         }
-        for key in &self.env_passthrough {
-            if !is_valid_env_key(key) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid env key \"{key}\" in envPassthrough"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-        }
-
-        for (svc_id, svc) in &self.services {
+        for (svc_id, definition) in &self.services {
             if !is_valid_identifier(svc_id) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -1592,145 +1421,209 @@ impl RuntreeConfig {
                     ExitCode::InvalidArgs,
                 ));
             }
-            if svc.command.trim().is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Service \"{svc_id}\" command cannot be empty"),
-                    ExitCode::InvalidArgs,
-                ));
+            if definition.environments.is_empty() {
+                return Err(invalid(format!(
+                    "services.{svc_id} needs at least one environment"
+                )));
             }
-            validate_env_keys(&svc.env, &format!("services.{svc_id}.env"))?;
-            validate_json_env_keys(&svc.env_json, &format!("services.{svc_id}.envJson"))?;
-            validate_json_env_keys(
-                &svc.env_json_patch,
-                &format!("services.{svc_id}.envJsonPatch"),
-            )?;
-            validate_env_files(&svc.env_files, &format!("services.{svc_id}.envFiles"))?;
-            if let Some(ref ec) = svc.env_command {
-                validate_env_command(ec, &format!("services.{svc_id}.envCommand"))?;
-            }
-            for key in &svc.env_passthrough {
-                if !is_valid_env_key(key) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Invalid env key \"{key}\" in services.{svc_id}.envPassthrough"),
-                        ExitCode::InvalidArgs,
-                    ));
+            for (name, svc) in &definition.environments {
+                let path = format!("services.{svc_id}.environments.{name}");
+                let managed = !svc.command.trim().is_empty();
+                if !is_valid_identifier(name)
+                    || managed && svc.url.is_some()
+                    || !managed && svc.url.is_none() && svc.exports.is_empty()
+                {
+                    return Err(invalid(format!(
+                        "{path}: specify one command, an endpoint url, or configuration exports"
+                    )));
                 }
-            }
-            parse_duration_ms(&svc.stop_timeout)?;
-            if let Some(ready) = &svc.ready {
-                validate_ready_check(ready, &self.services, &format!("services.{svc_id}.ready"))?;
-            }
-            if let Some(health) = &svc.health {
-                validate_health_check(
-                    health,
-                    svc.ready.is_some(),
-                    &self.services,
-                    &format!("services.{svc_id}.health"),
-                )?;
-            }
-            if let Some(route) = &svc.route {
-                validate_route_config(
-                    route,
-                    self.routing.mode,
-                    &format!("services.{svc_id}.route"),
-                )?;
-            }
-            if let Some(ports_cfg) = &svc.ports {
-                match ports_cfg {
-                    ServicePortsConfig::List(names) => {
-                        for name in names {
-                            if !is_valid_identifier(name) {
+                if !managed
+                    && (svc.route.is_some()
+                        || svc.splits.is_some()
+                        || svc.detect.is_some()
+                        || svc.health.is_some()
+                        || svc.restart != RestartPolicy::Never
+                        || svc.ports.is_some()
+                        || svc.scope == ServiceScope::Shared
+                        || !svc.before_start.is_empty()
+                        || !svc.after_ready.is_empty())
+                {
+                    return Err(invalid(format!(
+                        "{path}: process settings require a command"
+                    )));
+                }
+                if let Some(url) = &svc.url
+                    && !url::Url::parse(url).is_ok_and(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.host().is_some()
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                    })
+                {
+                    return Err(invalid(format!(
+                        "{path}.url must be an HTTP(S) endpoint without embedded credentials"
+                    )));
+                }
+                if let Some(rule) = &svc.detect
+                    && (rule.port == Some(0)
+                        || rule.port.is_none()
+                            && rule.process.as_ref().is_none_or(|p| p.trim().is_empty()))
+                {
+                    return Err(invalid(format!(
+                        "{path}.reuseExternal needs a valid port or process"
+                    )));
+                }
+                if svc.exports.keys().any(|key| !is_valid_identifier(key)) {
+                    return Err(invalid(format!("{path}.exports contains an invalid name")));
+                }
+                for (id, check) in &svc.verify {
+                    validate_verify_check(
+                        id,
+                        check,
+                        &self.services,
+                        &format!("{path}.verify.{id}"),
+                    )?;
+                }
+                for (id, check) in &svc.prerequisites {
+                    validate_prerequisite_check(
+                        id,
+                        check,
+                        &self.services,
+                        &format!("{path}.prerequisites.{id}"),
+                    )?;
+                }
+                validate_env_keys(&svc.env, &format!("{path}.env"))?;
+                validate_json_env_keys(&svc.env_json, &format!("{path}.envJson"))?;
+                validate_json_env_keys(&svc.env_json_patch, &format!("{path}.envJsonPatch"))?;
+                validate_env_files(&svc.env_files, &format!("{path}.envFiles"))?;
+                if let Some(ref ec) = svc.env_command {
+                    validate_env_command(ec, &format!("{path}.envCommand"))?;
+                }
+                for key in &svc.env_passthrough {
+                    if !is_valid_env_key(key) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("Invalid env key \"{key}\" in {path}.envPassthrough"),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
+                }
+                parse_duration_ms(&svc.stop_timeout)?;
+                if let Some(ready) = &svc.ready {
+                    validate_ready_check(ready, &self.services, &format!("{path}.ready"))?;
+                }
+                if let Some(health) = &svc.health {
+                    validate_health_check(
+                        health,
+                        svc.ready.is_some(),
+                        &self.services,
+                        &format!("{path}.health"),
+                    )?;
+                }
+                if let Some(route) = &svc.route {
+                    validate_route_config(route, self.routing.mode, &format!("{path}.route"))?;
+                }
+                if let Some(ports_cfg) = &svc.ports {
+                    match ports_cfg {
+                        ServicePortsConfig::List(names) => {
+                            for name in names {
+                                if !is_valid_identifier(name) {
+                                    return Err(RuntreeError::new(
+                                        "CONFIG_INVALID",
+                                        format!("Invalid port name \"{name}\" in {path}.ports"),
+                                        ExitCode::InvalidArgs,
+                                    ));
+                                }
+                            }
+                        }
+                        ServicePortsConfig::Map(map) => {
+                            for (name, spec) in map {
+                                if !is_valid_identifier(name) {
+                                    return Err(RuntreeError::new(
+                                        "CONFIG_INVALID",
+                                        format!("Invalid port name \"{name}\" in {path}.ports"),
+                                        ExitCode::InvalidArgs,
+                                    ));
+                                }
+                                match spec {
+                                    PortSpec::Fixed(0) => {
+                                        return Err(RuntreeError::new(
+                                            "CONFIG_INVALID",
+                                            format!(
+                                                "Port \"{name}\" in {path}.ports must be >= 1 or \"auto\""
+                                            ),
+                                            ExitCode::InvalidArgs,
+                                        ));
+                                    }
+                                    PortSpec::Fixed(_) => {}
+                                    PortSpec::Auto(s) if s.trim().eq_ignore_ascii_case("auto") => {}
+                                    PortSpec::Auto(other) => {
+                                        return Err(RuntreeError::new(
+                                            "CONFIG_INVALID",
+                                            format!(
+                                                "Invalid port spec \"{other}\" for {path}.ports.{name}: expected \"auto\" or a port number"
+                                            ),
+                                            ExitCode::InvalidArgs,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(splits) = &svc.splits {
+                    if splits.is_empty() {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.splits cannot be empty when specified"),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
+                    for split in splits {
+                        if let Some(sz) = split.size {
+                            if !(10..=90).contains(&sz) {
                                 return Err(RuntreeError::new(
                                     "CONFIG_INVALID",
-                                    format!("Invalid port name \"{name}\" in services.{svc_id}.ports"),
+                                    format!(
+                                        "{path}.splits.\"{}\" size must be between 10 and 90",
+                                        split.name
+                                    ),
                                     ExitCode::InvalidArgs,
                                 ));
                             }
                         }
                     }
-                    ServicePortsConfig::Map(map) => {
-                        for (name, spec) in map {
-                            if !is_valid_identifier(name) {
-                                return Err(RuntreeError::new(
-                                    "CONFIG_INVALID",
-                                    format!("Invalid port name \"{name}\" in services.{svc_id}.ports"),
-                                    ExitCode::InvalidArgs,
-                                ));
-                            }
-                            match spec {
-                                PortSpec::Fixed(0) => {
-                                    return Err(RuntreeError::new(
-                                        "CONFIG_INVALID",
-                                        format!("Port \"{name}\" in services.{svc_id}.ports must be >= 1 or \"auto\""),
-                                        ExitCode::InvalidArgs,
-                                    ));
-                                }
-                                PortSpec::Fixed(_) => {}
-                                PortSpec::Auto(s) if s.trim().eq_ignore_ascii_case("auto") => {}
-                                PortSpec::Auto(other) => {
-                                    return Err(RuntreeError::new(
-                                        "CONFIG_INVALID",
-                                        format!(
-                                            "Invalid port spec \"{other}\" for services.{svc_id}.ports.{name}: expected \"auto\" or a port number"
-                                        ),
-                                        ExitCode::InvalidArgs,
-                                    ));
-                                }
-                            }
-                        }
+                }
+                for dep in &svc.depends_on {
+                    if !self.services.contains_key(dep) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
+                            ExitCode::InvalidArgs,
+                        ));
                     }
                 }
-            }
-            if let Some(splits) = &svc.splits {
-                if splits.is_empty() {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("services.{svc_id}.splits cannot be empty when specified"),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-                for split in splits {
-                    if let Some(sz) = split.size {
-                        if !(10..=90).contains(&sz) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "services.{svc_id}.splits.\"{}\" size must be between 10 and 90",
-                                    split.name
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
+                for task_id in &svc.before_start {
+                    if !self.tasks.contains_key(task_id) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
+                            ),
+                            ExitCode::InvalidArgs,
+                        ));
                     }
                 }
-            }
-            for dep in &svc.depends_on {
-                if !self.services.contains_key(dep) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for task_id in &svc.before_start {
-                if !self.tasks.contains_key(task_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for task_id in &svc.after_ready {
-                if !self.tasks.contains_key(task_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
+                for task_id in &svc.after_ready {
+                    if !self.tasks.contains_key(task_id) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""
+                            ),
+                            ExitCode::InvalidArgs,
+                        ));
+                    }
                 }
             }
         }
@@ -1814,148 +1707,8 @@ impl RuntreeConfig {
                 prereq_id,
                 prereq,
                 &self.services,
-                &self.environments,
                 &format!("prerequisites.{prereq_id}"),
             )?;
-        }
-
-        for (env_name, env_cfg) in &self.environments {
-            if !is_valid_identifier(env_name) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid environment name \"{env_name}\""),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            if env_cfg.services.is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Environment \"{env_name}\" must list at least one service"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            validate_env_keys(&env_cfg.env, &format!("environments.{env_name}.env"))?;
-            validate_json_env_keys(&env_cfg.env_json, &format!("environments.{env_name}.envJson"))?;
-            validate_json_env_keys(
-                &env_cfg.env_json_patch,
-                &format!("environments.{env_name}.envJsonPatch"),
-            )?;
-            validate_env_files(&env_cfg.env_files, &format!("environments.{env_name}.envFiles"))?;
-            if let Some(ref ec) = env_cfg.env_command {
-                validate_env_command(ec, &format!("environments.{env_name}.envCommand"))?;
-            }
-            for svc_id in &env_cfg.services {
-                if !self.services.contains_key(svc_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("Environment \"{env_name}\" references unknown service \"{svc_id}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            for (svc_id, ov) in &env_cfg.service_overrides {
-                if !self.services.contains_key(svc_id) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!(
-                            "Environment \"{env_name}\" serviceOverrides references unknown service \"{svc_id}\""
-                        ),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-                if let Some(env_map) = &ov.env {
-                    validate_env_keys(
-                        env_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.env"),
-                    )?;
-                }
-                if let Some(env_json_map) = &ov.env_json {
-                    validate_json_env_keys(
-                        env_json_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJson"),
-                    )?;
-                }
-                if let Some(env_json_patch_map) = &ov.env_json_patch {
-                    validate_json_env_keys(
-                        env_json_patch_map,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envJsonPatch"),
-                    )?;
-                }
-                if let Some(ov_files) = &ov.env_files {
-                    validate_env_files(
-                        ov_files,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envFiles"),
-                    )?;
-                }
-                if let Some(ref ec) = ov.env_command {
-                    validate_env_command(
-                        ec,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.envCommand"),
-                    )?;
-                }
-                if let Some(ready) = &ov.ready {
-                    validate_ready_check(
-                        ready,
-                        &self.services,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.ready"),
-                    )?;
-                }
-                if let Some(health) = &ov.health {
-                    let has_ready = ov.ready.is_some()
-                        || self
-                            .services
-                            .get(svc_id)
-                            .map(|s| s.ready.is_some())
-                            .unwrap_or(false);
-                    validate_health_check(
-                        health,
-                        has_ready,
-                        &self.services,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.health"),
-                    )?;
-                }
-                if let Some(route) = &ov.route {
-                    validate_route_config(
-                        route,
-                        self.routing.mode,
-                        &format!("environments.{env_name}.serviceOverrides.{svc_id}.route"),
-                    )?;
-                }
-                if let Some(before) = &ov.before_start {
-                    for task_id in before {
-                        if !self.tasks.contains_key(task_id) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "Environment \"{env_name}\" override for \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
-                    }
-                }
-                if let Some(after) = &ov.after_ready {
-                    for task_id in after {
-                        if !self.tasks.contains_key(task_id) {
-                            return Err(RuntreeError::new(
-                                "CONFIG_INVALID",
-                                format!(
-                                    "Environment \"{env_name}\" override for \"{svc_id}\" afterReady references unknown task \"{task_id}\""
-                                ),
-                                ExitCode::InvalidArgs,
-                            ));
-                        }
-                    }
-                }
-            }
-            for (check_id, check) in &env_cfg.verify {
-                validate_verify_check(
-                    check_id,
-                    check,
-                    &self.services,
-                    &format!("environments.{env_name}.verify.{check_id}"),
-                )?;
-            }
         }
 
         Ok(())
@@ -1996,7 +1749,6 @@ fn validate_prerequisite_check(
     prereq_id: &str,
     prereq: &PrerequisiteCheckConfig,
     services: &BTreeMap<String, ServiceConfig>,
-    environments: &BTreeMap<String, EnvironmentConfig>,
     path: &str,
 ) -> RuntreeResult<()> {
     if !is_valid_identifier(prereq_id) {
@@ -2056,7 +1808,10 @@ fn validate_prerequisite_check(
         }
     }
     for env_name in &prereq.environments {
-        if !environments.contains_key(env_name) {
+        if !services
+            .values()
+            .any(|s| s.environments.contains_key(env_name))
+        {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
                 format!("{path}.environments references unknown environment \"{env_name}\""),

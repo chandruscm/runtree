@@ -1114,7 +1114,9 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
 
     let mut results = Vec::with_capacity(resolved.verify.len());
     for chk in &resolved.verify {
-        results.push(run_single_verify_check(chk, resolved, default_hostname).await);
+        let mut result = run_single_verify_check(chk, resolved, default_hostname).await;
+        result.error = result.error.map(|s| resolved.sensitive.hide(&s));
+        results.push(result);
     }
     results
 }

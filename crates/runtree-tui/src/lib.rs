@@ -87,8 +87,8 @@ mod tests {
             project: "demo".into(),
             repo_root: "/tmp/demo".into(),
             config_path: "/tmp/demo/runtree.yaml".into(),
-            default_env: "local".into(),
-            available_envs: vec!["local".into(), "staging".into()],
+            default_preset: Some("local".into()),
+            available_presets: vec!["local".into(), "staging".into()],
             daemon_running: true,
             daemon_pid: Some(999),
             proxy_listening: true,
@@ -98,9 +98,11 @@ mod tests {
                 config_path: Some("/tmp/demo/runtree.yaml".into()),
                 config_error: None,
                 project: Some("demo".into()),
-                default_env: Some("local".into()),
-                available_envs: vec!["local".into(), "staging".into()],
+                default_preset: Some("local".into()),
+                available_presets: vec!["local".into(), "staging".into()],
                 deployments: vec![DeploymentStatus {
+                    selections: Default::default(),
+                    preset: None,
                     worktree_slug: "main".into(),
                     worktree_path: "/tmp/demo".into(),
                     branch: Some("main".into()),
@@ -114,6 +116,8 @@ mod tests {
                     missing_required_env_files: vec![],
                     missing_required_env_vars: vec![],
                     services: vec![ServiceRuntimeStatus {
+                        environment: "local".into(),
+                        ownership: "managed".into(),
                         id: "api".into(),
                         scope: ServiceScope::Worktree,
                         layout: SplitLayout::Horizontal,
@@ -216,11 +220,12 @@ mod tests {
         let mut workspace = snapshot.clone();
         let mut unconfigured = workspace.worktrees[0].clone();
         unconfigured.worktree.slug = "caller".into();
+        unconfigured.worktree.path = "caller".into();
         unconfigured.config_path = None;
         unconfigured.deployments.clear();
         unconfigured.has_active_deployments = false;
         let mut idle = unconfigured.clone();
-        idle.worktree.slug = "idle".into();
+        idle.worktree.path = "idle".into();
         idle.config_path = Some("/tmp/idle/runtree.yaml".into());
         workspace.worktrees.insert(0, idle);
         workspace.worktrees.insert(0, unconfigured);

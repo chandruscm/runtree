@@ -125,6 +125,489 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn renamed_exports_remain_private_in_json_commands_and_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        root.join(".env.keys"),
+        "PRIVATE_KEY=canary-export-value\nHIDDEN=do-not-export\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: privacy
+services:
+  material:
+    environments:
+      dev:
+        envFiles: [.env.keys]
+        exports: {alias: "{{ env.PRIVATE_KEY }}"}
+  app:
+    environments:
+      local:
+        command: 'echo "{{ services.material.exports.alias }}" && sleep 30'
+        env: {RENAMED: "{{ services.material.exports.alias }}"}
+        envJson: {PUBLIC: {field: "{{ env.RENAMED }}"}}
+        links: {test: "https://example.test/{{ env.RENAMED }}"}
+tasks:
+  show:
+    envFrom: app
+    command: 'echo "{{ services.material.exports.alias }}"; exit 1'
+presets: {dev: {app: local, material: dev}}
+defaultPreset: dev
+"#,
+    )
+    .unwrap();
+    let private = |args: &[&str], code| {
+        let payload = cli_json(root, &state, args, code);
+        assert!(
+            !payload.to_string().contains("canary-export-value"),
+            "{args:?}"
+        );
+        payload
+    };
+    for args in [
+        &["start", "--dry-run"][..],
+        &["start", "--dry-run", "--compact"],
+        &["exec", "-s", "app", "--dry-run", "--", "printenv", "PUBLIC"],
+        &["exec", "-s", "app", "--", "printenv", "RENAMED"],
+        &["run", "show", "--dry-run"],
+        &["env", "app"],
+        &["start"],
+        &["status"],
+        &["logs", "app"],
+        &["url"],
+        &["open", "--list"],
+    ] {
+        private(args, 0);
+    }
+    let env = cli_json(root, &state, &["env", "app", "--reveal"], 0);
+    assert_eq!(env["variables"]["RENAMED"], "canary-export-value");
+    assert!(env["variables"].get("HIDDEN").is_none());
+    private(&["run", "show"], 7);
+}
+
+#[test]
+fn endpoint_queries_encoded_links_and_env_file_errors_protect_classified_values() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: privacy
+services:
+  material:
+    environments:
+      dev:
+        url: "https://example.test/api?access_token=hidden%2Bquery"
+        env: {PRIVATE_KEY: "hidden+key"}
+        exports: {alias: "{{ env.PRIVATE_KEY }}"}
+  app:
+    environments:
+      dev:
+        command: sleep 30
+        links:
+          inspect:
+            url: https://example.test
+            query: {display: "{{ services.material.exports.alias }}"}
+presets: {dev: {app: dev, material: dev}}
+defaultPreset: dev
+"#;
+    let private = |args: &[&str], code| {
+        let payload = cli_json(root, &state, args, code);
+        assert!(
+            !payload.to_string().contains("hidden"),
+            "{args:?} {payload}"
+        );
+        assert!(
+            payload.to_string().contains("***REDACTED***"),
+            "{args:?} {payload}"
+        );
+    };
+    fs::write(root.join("runtree.yaml"), config).unwrap();
+    private(&["start", "--dry-run"], 0);
+    private(&["start", "--dry-run", "--compact"], 0);
+    private(&["start"], 0);
+    private(&["status"], 0);
+    private(&["url", "inspect"], 0);
+    private(&["open", "--list"], 0);
+    let required = config.replace(
+        "        links:",
+        r#"        envFiles: [{path: ".env.{{ services.material.exports.alias }}", required: true}]
+        links:"#,
+    );
+    fs::write(root.join("runtree.yaml"), required).unwrap();
+    private(&["start", "--dry-run"], 2);
+    private(&["restart", "app"], 2);
+}
+
+#[test]
+fn incomplete_selections_report_all_required_providers_before_side_effects() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: explicit
+services:
+  app:
+    environments:
+      dev:
+        command: touch started
+        envCommand: touch fetched
+        dependsOn: [cache]
+        envFiles: [".env.{{ services.api.environment }}"]
+        env: {REGION: "{{ services.settings.exports.region }}"}
+        ready: {command: "true", envFrom: probe}
+        beforeStart: [setup]
+        verify:
+          check: {command: "echo {{ services.verify.environment }}"}
+  cache: &one {environments: {local: {command: sleep 10}}}
+  api: {environments: {dev: {command: sleep 10}, remote: {url: https://example.test}}}
+  settings: {environments: {local: {exports: {region: local}}}}
+  probe: *one
+  verify: *one
+  task: *one
+  other: {environments: {dev: {command: sleep 10, dependsOn: [cache]}}}
+tasks:
+  setup: {command: touch setup, envFrom: task}
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["start", "app=dev", "other=dev"][..],
+        &[
+            "start",
+            "--dry-run",
+            "--allow-missing-env",
+            "other=dev",
+            "app=dev",
+        ],
+    ] {
+        let err = cli_json(root, &state, args, 2);
+        assert_eq!(err["error"]["code"], "INCOMPLETE_SELECTION", "{err}");
+        let missing = &err["error"]["details"]["missing"];
+        assert_eq!(missing.as_object().unwrap().len(), 6);
+        assert_eq!(
+            missing["cache"]["requiredBy"],
+            serde_json::json!(["app=dev", "other=dev"])
+        );
+        assert_eq!(
+            missing["api"]["available"],
+            serde_json::json!(["dev", "remote"])
+        );
+        for id in ["probe", "verify", "task", "settings"] {
+            assert_eq!(missing[id]["requiredBy"][0], "app=dev");
+        }
+    }
+    for marker in ["started", "fetched", "setup"] {
+        assert!(!root.join(marker).exists());
+    }
+    assert_eq!(
+        cli_json(root, &state, &["daemon", "status"], 0)["running"],
+        false
+    );
+}
+
+#[test]
+fn validate_all_project_presets() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let path = root.join("runtree.yaml");
+    let config = r#"
+version: 1
+project: presets
+services:
+  app:
+    environments:
+      dev: {command: sleep 30}
+      remote: {url: https://example.test}
+  db:
+    environments:
+      test:
+        envFiles: [{path: .env.test, required: true}]
+        exports: {connection: "${URL:?Required}"}
+presets:
+  ui: {app: remote}
+  full: {app: dev, db: test}
+defaultPreset: ui
+"#;
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    fs::write(&path, config).unwrap();
+    let changed = config.replace("command: sleep 30", "command: sleep 30, dependsOn: [db]");
+    fs::write(&path, changed.replace("app: dev, db: test", "app: dev")).unwrap();
+    let err = run(&["start", "--dry-run"], 2);
+    assert_eq!(err["error"]["code"], "INCOMPLETE_PRESET");
+    assert_eq!(err["error"]["details"]["preset"], "full");
+    assert_eq!(
+        err["error"]["details"]["missing"]["db"]["requiredBy"][0],
+        "app=dev"
+    );
+    fs::write(&path, &changed).unwrap();
+    let ui = run(&["start", "--dry-run"], 0);
+    assert_eq!(ui["selections"], serde_json::json!({"app": "remote"}));
+}
+
+#[test]
+fn concurrent_combinations_keep_distinct_runners_and_exact_shared_owners() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: combos
+services:
+  app:
+    environments:
+      local:
+        command: sleep 40
+        dependsOn: [cache]
+        env: {SOURCE: "{{ services.api.origin }}", LABEL: "{{ services.data.exports.name }}"}
+  cache:
+    environments:
+      local: {scope: shared, command: sleep 40}
+  data:
+    environments:
+      test: {exports: {name: sample}}
+  api:
+    environments:
+      stage:
+        url: "https://stage.example.test/api"
+        envCommand: 'echo "CHECK_PATH=ok"'
+        links: {check: "{{ origin }}/{{ env.CHECK_PATH }}"}
+        prerequisites: {session: {command: "true"}}
+      prod: {url: "https://prod.example.test", confirm: true}
+presets:
+  ui: {app: local, api: stage, cache: local, data: test}
+defaultPreset: ui
+"#;
+    fs::write(repo.join("runtree.yaml"), config).unwrap();
+    let run = |args: &[&str], exit| cli_json(repo, &state, args, exit);
+    let doctor = run(&["doctor", "--services", "--select", "api=stage"], 0);
+    assert_eq!(doctor["checks"]["prerequisites"][0]["id"], "api.session");
+    let other = run(&["doctor", "--services", "--select", "api=prod"], 0);
+    assert!(
+        other["checks"]["prerequisites"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for args in [
+        &["start", "-p", "ui", "api=prod"][..],
+        &["start", "-p", "ui", "--select", "api=stage"],
+        &["doctor", "-p", "ui", "--select", "api=stage"],
+        &["start", "app=local", "--select", "app=local"],
+        &["--select", "api=prod", "start", "--select", "api=stage"],
+        &["-p", "ui", "start", "-p", "ui"],
+        &["--id", "one", "stop", "--id", "two"],
+        &["--select", "api=stage", "stop", "--all"],
+    ] {
+        assert_eq!(run(args, 2)["error"]["code"], "SELECTION_CONFLICT");
+    }
+    let combined = run(
+        &[
+            "--select",
+            "api=prod",
+            "start",
+            "--select",
+            "data=test",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(
+        combined["selections"],
+        serde_json::json!({"api":"prod","data":"test"})
+    );
+    assert_eq!(combined["confirmRequired"], true);
+    for arg in ["cache", "app=", "=local", "cache=local=other"] {
+        assert_eq!(
+            run(&["start", arg], 2)["error"]["code"],
+            "INVALID_SELECTION"
+        );
+    }
+    let prod = |args: &[&str], code| {
+        let mut start = vec!["start", "app=local", "api=prod", "cache=local", "data=test"];
+        start.extend_from_slice(args);
+        run(&start, code)
+    };
+    assert_eq!(prod(&[], 4)["error"]["details"]["protected"][0], "api=prod");
+    let first = run(&["start", "--compact"], 0);
+    let second = prod(&["-y", "--compact"], 0);
+    let a = first["id"].as_str().unwrap();
+    let b = second["id"].as_str().unwrap();
+    assert_ne!(a, b);
+    let services = &second["services"];
+    assert_ne!(first["services"]["app"]["pid"], services["app"]["pid"]);
+    assert_eq!(first["services"]["cache"]["pid"], services["cache"]["pid"]);
+    assert_eq!(services["cache"]["ownership"], "shared");
+    assert_eq!(services["api"]["ownership"], "remote");
+    assert_eq!(services["data"]["ownership"], "configuration");
+    let same = run(
+        &[
+            "start",
+            "api=prod",
+            "app=local",
+            "data=test",
+            "cache=local",
+            "--compact",
+            "--no-external-reuse",
+            "-y",
+        ],
+        0,
+    );
+    assert_eq!(same["id"], b);
+    assert_eq!(same["services"]["app"]["pid"], services["app"]["pid"]);
+    assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 2);
+    assert_eq!(run(&["stop"], 5)["error"]["code"], "AMBIGUOUS_RUN");
+    assert_eq!(
+        run(&["env", "app", "--id", b], 0)["variables"]["SOURCE"],
+        "https://prod.example.test"
+    );
+    assert_eq!(
+        run(&["restart", "api", "--id", b, "-y"], 5)["error"]["code"],
+        "SERVICE_NOT_MANAGED"
+    );
+    run(&["stop", "--id", a], 0);
+    assert_eq!(
+        run(&["status", "--id", b, "--compact"], 0)["deployments"][0]["services"]["cache"]["pid"],
+        services["cache"]["pid"]
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        config.replace("sleep 40", "sleep 30"),
+    )
+    .unwrap();
+    assert_eq!(
+        prod(&["--dry-run"], 5)["error"]["code"],
+        "SERVICE_CONFIG_CHANGED"
+    );
+    assert_eq!(prod(&["-y"], 5)["error"]["code"], "SERVICE_CONFIG_CHANGED");
+    let changed = config
+        .replace(
+            "cache: local, data: test",
+            "cache: local, data: test, extra: local",
+        )
+        .replace("dependsOn: [cache]", "dependsOn: [cache, extra]")
+        .replace(
+            "  cache:\n",
+            "  extra:\n    environments: {local: {command: sleep 40}}\n  cache:\n",
+        );
+    fs::write(repo.join("runtree.yaml"), changed).unwrap();
+    let recorded = run(&["status", "--id", b, "--compact"], 0);
+    assert_eq!(recorded["deployments"][0]["id"], b);
+    assert_eq!(
+        recorded["deployments"][0]["selections"],
+        second["selections"]
+    );
+    assert_eq!(
+        run(&["restart", "--id", b, "-y"], 5)["error"]["code"],
+        "RUN_CONFIG_CHANGED"
+    );
+    let old_pane = run(&["logs", "app", "--id", b], 0)["paneId"].clone();
+    assert!(old_pane.is_string());
+    fs::write(repo.join("runtree.yaml"), "invalid: [").unwrap();
+    assert_eq!(run(&["logs", "app", "--id", b], 0)["paneId"], old_pane);
+    assert_eq!(
+        run(&["status", "--id", b, "--compact"], 0)["deployments"][0]["services"]["app"]["pid"],
+        services["app"]["pid"]
+    );
+    run(&["stop", "app", "--id", b], 0);
+    assert_eq!(
+        run(&["status", "--id", b, "--compact"], 0)["deployments"][0]["services"]["cache"]["pid"],
+        services["cache"]["pid"]
+    );
+    run(&["stop", "--id", b], 0);
+    assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
+    fs::write(repo.join("runtree.yaml"), config).unwrap();
+    let remote = run(&["start", "api=stage"], 0);
+    let url = run(&["url", "api", "--id", remote["id"].as_str().unwrap()], 0);
+    assert_eq!(url["origin"], "https://stage.example.test");
+    assert_eq!(url["url"], "https://stage.example.test/api");
+    assert_eq!(
+        run(&["url", "check"], 0)["url"],
+        "https://stage.example.test/ok"
+    );
+    assert_eq!(
+        run(&["status", "--active", "--compact"], 0)["deployments"][0]["id"],
+        remote["id"]
+    );
+    run(&["stop", "--all"], 0);
+    assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 0);
+}
+
+#[test]
+fn shared_proxy_route_is_stable_across_consumers_and_rejects_rebinding() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: shared
+routing: {port: PROXY_PORT}
+services:
+  server:
+    environments:
+      dev:
+        scope: shared
+        command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
+        route: {subdomain: api}
+        ready: {http: "{{ internalUrl }}", timeout: 5s}
+        env: {LABEL: stable}
+  app:
+    environments:
+      dev:
+        command: sleep 40
+        env: {API: "{{ services.server.origin }}"}
+presets: {full: {app: dev, server: dev}}
+defaultPreset: full
+"#
+    .replace("PROXY_PORT", &free_port().to_string());
+    let path = repo.join("runtree.yaml");
+    fs::write(&path, &config).unwrap();
+    let run = |args: &[&str], exit| cli_json(repo, &state, args, exit);
+    let single = run(&["start", "server=dev", "--compact"], 0);
+    let full = run(&["start", "--compact"], 0);
+    assert!(
+        single["services"]["server"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://dev.api.shared.localhost:")
+    );
+    assert_eq!(
+        single["services"]["server"]["pid"],
+        full["services"]["server"]["pid"]
+    );
+    assert_eq!(
+        single["services"]["server"]["url"],
+        full["services"]["server"]["url"]
+    );
+    fs::write(&path, config.replace("LABEL: stable", "LABEL: changed")).unwrap();
+    let id = single["id"].as_str().unwrap();
+    assert_eq!(
+        run(&["restart", "server", "--id", id], 5)["error"]["code"],
+        "SERVICE_CONFIG_CHANGED"
+    );
+    assert_eq!(
+        run(&["status", "--id", id, "--compact"], 0)["deployments"][0]["services"]["server"]["pid"],
+        full["services"]["server"]["pid"]
+    );
+    run(&["stop", "--all"], 0);
+}
+
+#[test]
 fn external_endpoints_drive_readiness_consumers_and_live_views() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
@@ -147,38 +630,80 @@ version: 1
 project: external
 services:
   upstream:
-    command: "exit 1"
-    detect: {{ port: {port}, matchCwd: false }}
-    route: {{ mode: direct }}
-    ready: {{ http: "{{{{ internalUrl }}}}", timeout: 2s }}
+    environments:
+      local:
+        command: "exit 1"
+        reuseExternal: {{ port: {port}, matchCwd: false }}
+        route: {{ mode: direct }}
+        ready: {{ http: "{{{{ internalUrl }}}}", timeout: 2s }}
   queue:
-    command: "exit 1"
-    detect: {{ port: {tcp}, matchCwd: false }}
-    ports: [rpc]
-    ready: {{ tcp: "127.0.0.1:{{{{ ports.rpc }}}}", timeout: 2s }}
+    environments:
+      local:
+        command: "exit 1"
+        reuseExternal: {{ port: {tcp}, matchCwd: false }}
+        ports: [rpc]
+        ready: {{ tcp: "127.0.0.1:{{{{ ports.rpc }}}}", timeout: 2s }}
   worker:
-    dependsOn: [upstream, queue]
-    env: {{ ENDPOINT: "{{{{ services.upstream.internalUrl }}}}", RPC: "{{{{ services.queue.ports.rpc }}}}" }}
-    command: 'test "$RUNTREE_PORT_UPSTREAM" = {port} && test "$RPC" = {tcp} && sleep 30'
-environments: {{ local: {{ services: [upstream, queue, worker] }} }}
-"#);
+    environments:
+      local:
+        dependsOn: [upstream, queue]
+        env: {{ ENDPOINT: "{{{{ services.upstream.internalUrl }}}}", RPC: "{{{{ services.queue.ports.rpc }}}}" }}
+        command: 'test "$RUNTREE_PORT_UPSTREAM" = {port} && test "$RPC" = {tcp} && sleep 30'
+presets:
+  local:
+    upstream: local
+    queue: local
+    worker: local
+defaultPreset: local
+"#
+    );
     let config = repo.path().join("runtree.yaml");
     fs::write(&config, &yaml).unwrap();
     let run = |args: &[&str]| cli_json(repo.path(), &state, args, 0);
-    let start = run(&["start", "worker"]);
-    assert_eq!(start["services"][0]["action"], "reused");
-    assert_eq!(start["services"][0]["allocatedPort"], port);
-    assert_eq!(start["services"][1]["allocatedPorts"]["rpc"], tcp);
-    assert_eq!(run(&["env", "worker"])["variables"]["ENDPOINT"], format!("http://127.0.0.1:{port}"));
-    assert_eq!(run(&["start", "--dry-run"])["services"][0]["route"]["url"], start["services"][0]["url"]);
+    let start = run(&["start", "worker=local", "upstream=local", "queue=local"]);
+    let upstream = &start["services"]["upstream"];
+    assert_eq!(upstream["action"], "reused");
+    assert_eq!(upstream["port"], port);
+    assert_eq!(start["services"]["queue"]["ports"]["rpc"], tcp);
+    assert_eq!(
+        run(&["env", "worker"])["variables"]["ENDPOINT"],
+        format!("http://127.0.0.1:{port}")
+    );
+    assert_eq!(
+        run(&["start", "--dry-run"])["services"]["upstream"]["route"]["url"],
+        upstream["url"]
+    );
     let status = run(&["status"]);
     assert!(!status.to_string().contains("private-argv-marker"));
-    assert_eq!(status["worktrees"][0]["deployments"][0]["services"][0]["url"], start["services"][0]["url"]);
-    for unsupported in [yaml.replace("mode: direct", "mode: proxy"), yaml.replace("[rpc]", "[rpc, metrics]")] {
+    assert_eq!(
+        status["worktrees"][0]["deployments"][0]["services"]["upstream"]["url"],
+        upstream["url"]
+    );
+    for unsupported in [
+        yaml.replace("mode: direct", "mode: proxy"),
+        yaml.replace("[rpc]", "[rpc, metrics]"),
+    ] {
         fs::write(&config, unsupported).unwrap();
         let err = cli_json(repo.path(), &state, &["start", "--no-wait"], 5);
         assert_eq!(err["error"]["code"], "EXTERNAL_ENDPOINT_CONFLICT");
     }
+    run(&["stop", "--force"]);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    fs::write(&config, &yaml).unwrap();
+    let explicit = run(&[
+        "start",
+        "upstream=local",
+        "--dry-run",
+        "--no-external-reuse",
+    ]);
+    fs::write(
+        state.join("config.yaml"),
+        "runtime: {allowExternalReuse: false}",
+    )
+    .unwrap();
+    let personal = run(&["start", "upstream=local", "--dry-run"]);
+    assert_eq!(personal["services"]["upstream"]["ownership"], "managed");
+    assert_eq!(explicit["services"]["upstream"]["ownership"], "managed");
 }
 
 #[test]
@@ -194,13 +719,37 @@ version: 1
 project: redaction
 worktree:
   postCreate: ['echo --token "private-value" > marker && {end}']
-services: {{ worker: {{ command: "API_KEY=private-value sleep 30" }} }}
-environments: {{ local: {{ services: [worker] }} }}
-"#)).unwrap();
-        let hook = cli_json(repo.path(), &state, &["wt", "setup", "--only", "postCreate"], code);
+services:
+  worker:
+    environments:
+      local:
+        command: "API_KEY=private-value sleep 30"
+presets:
+  local:
+    worker: local
+defaultPreset: local
+"#
+            ),
+        )
+        .unwrap();
+        let hook = cli_json(
+            repo.path(),
+            &state,
+            &["wt", "setup", "--only", "postCreate"],
+            code,
+        );
         assert!(!hook.to_string().contains("private-value"), "{hook}");
-        assert!(fs::read_to_string(repo.path().join("marker")).unwrap().contains("private-value"));
-        let dry = cli_json(repo.path(), &state, &["start", "--dry-run", "--no-setup"], 0);
+        assert!(
+            fs::read_to_string(repo.path().join("marker"))
+                .unwrap()
+                .contains("private-value")
+        );
+        let dry = cli_json(
+            repo.path(),
+            &state,
+            &["start", "--dry-run", "--no-setup"],
+            0,
+        );
         assert!(!dry.to_string().contains("private-value"));
     }
 }
@@ -216,28 +765,165 @@ fn deleted_shared_only_owner_releases_its_reference() {
     fs::write(repo.join("runtree.yaml"), r#"
 version: 1
 project: orphan
-services: { cache: { command: "sleep 30", scope: shared } }
-environments: { local: { services: [cache] } }
-"#).unwrap();
+services:
+  cache:
+    environments:
+      local: { command: "sleep 30", scope: shared }
+presets:
+  local:
+    cache: local
+defaultPreset: local
+"#,
+    )
+    .unwrap();
     run_git(&repo, &["add", "."]);
-    run_git(&repo, &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "-m", "fixture"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=dev@example.com",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
     run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
-    let start = Command::new(runtree_bin()).current_dir(&repo)
-        .arg("--state-dir").arg(&state).args(["start", "--json"])
-        .env("RUNTREE_DAEMON_WATCHDOG_MS", "100").env("RUNTREE_DAEMON_RECONCILE_MS", "100")
-        .output().unwrap();
+    let start = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["start", "--json"])
+        .env("RUNTREE_DAEMON_WATCHDOG_MS", "100")
+        .env("RUNTREE_DAEMON_RECONCILE_MS", "100")
+        .output()
+        .unwrap();
     assert!(start.status.success(), "{start:?}");
-    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"][0].clone();
-    let reused = run(&["start", "-w", "linked"]);
+    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"]["cache"].clone();
+    let linked = cli_json(&repo, &state, &["start", "-w", "linked"], 0);
+    let reused = &linked["services"]["cache"];
     assert_eq!(reused["action"], "reused");
+    let gc = cli_json(
+        &repo,
+        &state,
+        &["wt", "gc", "--stale", "0s", "--dry-run"],
+        0,
+    );
+    assert_eq!(gc["staleSkipped"][0]["reason"], "active-services");
+    assert_eq!(gc["staleSkipped"][0]["activePanes"], 0);
+    run_git(&repo, &["switch", "-c", "renamed"]);
+    let same = cli_json(&repo, &state, &["start"], 0);
+    assert_eq!(
+        same["id"],
+        serde_json::from_slice::<Value>(&start.stdout).unwrap()["id"]
+    );
+    assert_eq!(same["services"]["cache"]["pid"], reused["pid"]);
     fs::remove_dir_all(tmp.path().join("linked")).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while fs::read_to_string(state.join("state.json")).unwrap().contains("linked@local") {
-        assert!(std::time::Instant::now() < deadline, "deleted owner retained");
+    while fs::read_to_string(state.join("state.json"))
+        .unwrap()
+        .contains(linked["id"].as_str().unwrap())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "deleted owner retained"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(run(&["start"])["pid"], reused["pid"]);
     assert_eq!(run(&["stop"])["action"], "stopped");
+}
+
+#[test]
+fn empty_interpolated_commands_and_duplicate_checks_fail_before_launch() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: validation
+services:
+  app:
+    environments:
+      dev:
+        command: "{{ env.APP_RUNNER }}"
+        envCommand: 'echo "APP_RUNNER=sleep 30"'
+        verify: {health: {command: "true"}}
+presets: {dev: {app: dev}}
+defaultPreset: dev
+"#;
+    for (yaml, code) in [
+        (config.replace("sleep 30", ""), "EMPTY_SERVICE_COMMAND"),
+        (
+            format!("{config}\nverify: {{app.health: {{command: 'false'}}}}\n"),
+            "DUPLICATE_VERIFY_CHECK",
+        ),
+    ] {
+        fs::write(root.join("runtree.yaml"), yaml).unwrap();
+        for args in [&["start", "--dry-run"][..], &["start"], &["restart", "app"]] {
+            assert_eq!(cli_json(root, &state, args, 2)["error"]["code"], code);
+        }
+    }
+    fs::write(root.join("runtree.yaml"), config).unwrap();
+    let result = cli_json(root, &state, &["start"], 0);
+    assert_eq!(result["services"]["app"]["action"], "started");
+    assert_eq!(
+        cli_json(root, &state, &["start"], 0)["services"]["app"]["action"],
+        "reused"
+    );
+}
+
+#[test]
+fn targeted_restart_rolls_back_new_claims_and_records_scope_changes() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: restart
+services:
+  cache:
+    environments:
+      dev: {command: sleep 40, scope: shared}
+  app:
+    environments:
+      dev:
+        command: sleep 40
+        dependsOn: [cache]
+        ready: {command: "test -f ok", timeout: 500ms}
+presets: {full: {app: dev, cache: dev}}
+defaultPreset: full
+"#;
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    let panes = || run(&["daemon", "status"], 0)["daemon"]["paneCount"].clone();
+    fs::write(repo.join("runtree.yaml"), config).unwrap();
+    let failed = || {
+        let err = run(&["restart", "-p", "full", "cache", "app"], 6);
+        assert_eq!(err["error"]["code"], "SERVICE_READY_TIMEOUT");
+    };
+    failed();
+    assert_eq!(panes(), 0);
+    let first = run(&["start", "cache=dev"], 0);
+    let shared_panes = panes();
+    failed();
+    assert_eq!(panes(), shared_panes);
+    let stopped = run(&["stop", "--id", first["id"].as_str().unwrap()], 0);
+    assert_eq!(stopped["services"]["cache"]["action"], "stopped");
+    assert_eq!(panes(), 0);
+
+    fs::write(repo.join("ok"), "").unwrap();
+    let full = run(&["start"], 0);
+    let id = full["id"].as_str().unwrap();
+    run(&["stop", "--id", id, "cache"], 0);
+    let changed = config.replace("scope: shared", "scope: worktree");
+    fs::write(repo.join("runtree.yaml"), changed).unwrap();
+    run(&["restart", "--id", id, "cache"], 0);
+    assert!(panes().as_u64().unwrap() > shared_panes.as_u64().unwrap());
+    run(&["stop", "--id", id], 0);
+    assert_eq!(panes(), 0);
 }
 
 #[test]
@@ -255,24 +941,29 @@ version: 1
 project: restart
 services:
   server:
-    scope: shared
-    command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
-    route: { mode: direct }
-    ports: [extra]
-    ready: { http: "{{ internalUrl }}", timeout: 5s }
-environments: { local: { services: [server] } }
+    environments:
+      local:
+        scope: shared
+        command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
+        route: { mode: direct }
+        ports: [extra]
+        ready: { http: "{{ internalUrl }}", timeout: 5s }
+presets:
+  local:
+    server: local
+defaultPreset: local
 "#;
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "fixture"]);
     run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
-    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"][0].clone();
+    let run = |args: &[&str]| cli_json(&repo, &state, args, 0)["services"]["server"].clone();
     let before = run(&["start"]);
     let after = run(&["restart", "server", "-w", "linked"]);
     assert_ne!(before["pid"], after["pid"]);
-    assert!(before["allocatedPort"].is_number() && before["allocatedPorts"]["extra"].is_number());
-    assert_eq!(before["allocatedPort"], after["allocatedPort"]);
-    assert_eq!(before["allocatedPorts"], after["allocatedPorts"]);
+    assert!(before["port"].is_number() && before["ports"]["extra"].is_number());
+    assert_eq!(before["port"], after["port"]);
+    assert_eq!(before["ports"], after["ports"]);
     assert_eq!(run(&["stop"])["action"], "kept-shared");
     assert_eq!(run(&["start", "-w", "linked"])["pid"], after["pid"]);
     fs::write(repo.join("runtree.yaml"), yaml.replace("ports: [extra]", "ports: [changed]")).unwrap();
@@ -291,9 +982,17 @@ fn forced_stop_checks_protocol_before_touching_shared_state() {
     fs::write(repo.path().join("runtree.yaml"), r#"
 version: 1
 project: compatibility
-services: { cache: { command: "sleep 30", scope: shared } }
-environments: { local: { services: [cache] } }
-"#).unwrap();
+services:
+  cache:
+    environments:
+      local: { command: "sleep 30", scope: shared }
+presets:
+  local:
+    cache: local
+defaultPreset: local
+"#,
+    )
+    .unwrap();
     let ledger = state.join("state.json");
     let original = r#"{"sharedOwners":{}}"#;
     fs::write(&ledger, original).unwrap();
@@ -306,7 +1005,7 @@ environments: { local: { services: [cache] } }
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["method"], "ping");
             let pong = serde_json::json!({"kind":"response","ok":true,"id":req["id"],
-                "result":{"type":"pong","data":{"protocolVersion":1,"pid":1,"version":"old",
+                "result":{"type":"pong","data":{"protocolVersion":3,"pid":1,"version":"old",
                   "socketPath":"","startedAt":"","paneCount":0,"routeCount":0,
                   "proxyListening":false,"proxyHttps":false}}});
             writeln!(socket, "{pong}").unwrap();
@@ -333,13 +1032,23 @@ fn legacy_forced_stops_cannot_obtain_an_ownership_snapshot() {
     fs::write(repo.path().join("runtree.yaml"), r#"
 version: 1
 project: compatibility
-services: { cache: { command: "sleep 30", scope: shared } }
-environments: { local: { services: [cache] } }
-"#).unwrap();
-    let start = || cli_json(repo.path(), &state, &["start"], 0)["services"][0]["pid"].clone();
+services:
+  cache:
+    environments:
+      local: { command: "sleep 30", scope: shared }
+presets:
+  local:
+    cache: local
+defaultPreset: local
+"#,
+    )
+    .unwrap();
+    let start = || cli_json(repo.path(), &state, &["start"], 0)["services"]["cache"]["pid"].clone();
     let pid = start();
     let mut socket = UnixStream::connect(state.join("daemon.sock")).unwrap();
-    socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
     let mut reader = BufReader::new(socket.try_clone().unwrap());
     // Both unversioned and v2 clients require listPanes to succeed before
     // releasing shared references, even when they skip the operation lock.
@@ -365,18 +1074,35 @@ fn identical_display_ids_do_not_share_processes_or_stops() {
     fs::write(repo.path().join("runtree.yaml"), r#"
 version: 1
 project: collision
-services: { worker: { command: "sleep 30" } }
-environments:
-  api.local: { services: [worker] }
-  api-local: { services: [worker] }
-"#).unwrap();
+services:
+  worker:
+    environments:
+      api.local:
+        command: "sleep 30"
+      api-local:
+        command: "sleep 30"
+presets:
+  api.local:
+    worker: api.local
+  api-local:
+    worker: api-local
+defaultPreset: api.local
+"#,
+    )
+    .unwrap();
     let run = |args: &[&str]| cli_json(repo.path(), &state, args, 0);
-    let a = run(&["start", "-e", "api.local"]);
-    let b = run(&["start", "-e", "api-local"]);
-    assert_eq!(a["deploymentId"], b["deploymentId"]);
-    assert_ne!(a["services"][0]["pid"], b["services"][0]["pid"]);
-    run(&["stop", "-e", "api.local"]);
-    assert_eq!(run(&["start", "-e", "api-local"])["services"][0]["pid"], b["services"][0]["pid"]);
+    let a = run(&["start", "-p", "api.local"]);
+    let b = run(&["start", "-p", "api-local"]);
+    assert_ne!(a["id"], b["id"]);
+    assert_ne!(
+        a["services"]["worker"]["pid"],
+        b["services"]["worker"]["pid"]
+    );
+    run(&["stop", "-p", "api.local"]);
+    assert_eq!(
+        run(&["start", "-p", "api-local"])["services"]["worker"]["pid"],
+        b["services"]["worker"]["pid"]
+    );
 }
 
 #[test]
@@ -384,22 +1110,36 @@ fn persistent_daemon_does_not_supply_an_earlier_callers_environment() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.path().join("runtree.yaml"), r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        r#"
 version: 1
 project: isolation
-envCommand: 'echo "OBSERVED=${CALLER_MARKER:-absent}"'
 services:
-  bootstrap: { command: "sleep 30" }
+  bootstrap:
+    environments:
+      local:
+        envCommand: 'echo "OBSERVED=${CALLER_MARKER:-absent}"'
+        command: "sleep 30"
   worker:
-    command: 'test -z "$CALLER_MARKER" && test "$OBSERVED" = absent && touch ok && sleep 30'
-    ready: { command: "test -f ok", timeout: 3s }
-environments: { local: { services: [bootstrap, worker] } }
-"#).unwrap();
+    environments:
+      local:
+        envCommand: 'echo "OBSERVED=${CALLER_MARKER:-absent}"'
+        command: 'test -z "$CALLER_MARKER" && test "$OBSERVED" = absent && touch ok && sleep 30'
+        ready: { command: "test -f ok", timeout: 3s }
+presets:
+  local:
+    bootstrap: local
+    worker: local
+defaultPreset: local
+"#,
+    )
+    .unwrap();
     for (value, args) in [
-        (Some("first"), vec!["start", "bootstrap"]),
+        (Some("first"), vec!["start", "bootstrap=local"]),
         (Some("next"), vec!["env", "worker", "--reveal"]),
         (None, vec!["env", "worker", "--reveal", "--refresh-env"]),
-        (None, vec!["start", "worker"]),
+        (None, vec!["start", "worker=local"]),
     ] {
         let mut cmd = Command::new(runtree_bin());
         cmd.current_dir(repo.path()).arg("--state-dir").arg(&state).arg("--json")
@@ -429,35 +1169,63 @@ version: 1
 project: duplicate
 routing: {{ port: {port}, https: false }}
 services:
-  worker: {{ command: "sleep 30" }}
-  http: {{ command: "sleep 30", route: true }}
-environments:
-  local: {{ services: [worker, http] }}
-"#)).unwrap();
+  worker:
+    environments:
+      local:
+        command: "sleep 30"
+  http:
+    environments:
+      local: {{ command: "sleep 30", route: true }}
+presets:
+  local:
+    worker: local
+    http: local
+defaultPreset: local
+"#
+            ),
+        )
+        .unwrap();
     };
     configure(&a, port);
     configure(&b, port);
     let first = cli_json(&a, &state, &["start"], 0);
-    let second = cli_json(&b, &state, &["start", "worker"], 0);
-    assert!(first["deploymentId"].is_string());
-    assert_eq!(first["deploymentId"], second["deploymentId"]);
-    assert_ne!(first["services"][0]["pid"], second["services"][0]["pid"]);
+    let second = cli_json(&b, &state, &["start", "worker=local"], 0);
+    assert!(first["id"].is_string());
+    assert_ne!(first["id"], second["id"]);
+    assert_ne!(
+        first["services"]["worker"]["pid"],
+        second["services"]["worker"]["pid"]
+    );
     cli_json(&b, &state, &["restart", "worker"], 0);
-    let doctor = || cli_json(&b, &state, &["doctor"], 1)["checks"]["routingProxy"]["errorCode"].clone();
-    assert_eq!(doctor(), "ROUTE_IN_USE");
-    let collision = cli_json(&b, &state, &["start", "http"], 5);
-    assert_eq!(collision["error"]["code"], "ROUTE_IN_USE");
+    let healthy = cli_json(&b, &state, &["doctor"], 0);
+    assert_eq!(healthy["healthy"], true);
+    let concurrent = cli_json(&b, &state, &["start"], 0);
+    assert_ne!(first["id"], concurrent["id"]);
+    for run in [&first, &concurrent] {
+        let url = run["services"]["http"]["url"].as_str().unwrap();
+        assert!(url.contains(&format!("{}.duplicate.localhost", run["id"].as_str().unwrap())));
+    }
+    cli_json(&b, &state, &["stop", "--id", concurrent["id"].as_str().unwrap()], 0);
+    let doctor =
+        || cli_json(&b, &state, &["doctor"], 1)["checks"]["routingProxy"]["errorCode"].clone();
     let path = b.join("runtree.yaml");
-    fs::write(&path, fs::read_to_string(&path).unwrap().replace("https: false", "https: true")).unwrap();
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("https: false", "https: true"),
+    )
+    .unwrap();
     assert_eq!(doctor(), "PROXY_CONFIG_CONFLICT");
     configure(&b, free_port());
     assert_eq!(doctor(), "PROXY_CONFIG_CONFLICT");
-    let incompatible = cli_json(&b, &state, &["start", "http"], 5);
+    let incompatible = cli_json(&b, &state, &["start", "http=local"], 5);
     assert_eq!(incompatible["error"]["code"], "PROXY_CONFIG_CONFLICT");
     cli_json(&b, &state, &["stop", "--all"], 0);
     let again = cli_json(&a, &state, &["start"], 0);
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
-    for (old, live) in first["services"].as_array().unwrap().iter().zip(again["services"].as_array().unwrap()) {
+    for (id, old) in first["services"].as_object().unwrap() {
+        let live = &again["services"][id];
         assert_eq!(live["action"], "reused");
         assert_eq!(live["pid"], old["pid"]);
     }
@@ -483,30 +1251,64 @@ worktree:
   postCreate: ["touch prepared"]
 services:
   api:
-    command: "echo $SOURCE && sleep 60"
-    ready: { command: "test -f prepared" }
-environments:
-  dev: { services: [api] }
+    environments:
+      dev:
+        command: "echo $SOURCE && sleep 60"
+        ready: { command: "test -f prepared" }
+presets:
+  dev:
+    api: dev
+defaultPreset: dev
 "#;
     fs::write(app.join("runtree.yaml"), config).unwrap();
-    fs::write(app.join("runtree.local.yaml"), "env: { SOURCE: linked }").unwrap();
-    fs::write(repo.join("runtree.local.yaml"), "env: { SOURCE: main }").unwrap();
+    fs::write(
+        app.join("runtree.local.yaml"),
+        "services: { api: { environments: { dev: { env: { SOURCE: linked } } } } }",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.local.yaml"),
+        "services: { api: { environments: { dev: { env: { SOURCE: main } } } } }",
+    )
+    .unwrap();
     let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
     assert_eq!(run(&["start"], 3)["error"]["code"], "CONFIG_NOT_FOUND");
     run(&["wt", "setup", "-w", "feat/app"], 0);
     assert!(app.join("prepared").is_file());
     assert!(!repo.join("prepared").exists());
     let start = run(&["start", "-w", "feat-app", "--compact"], 0);
-    assert_eq!(start["env"], "dev");
+    assert_eq!(start["preset"], "dev");
     assert_eq!(start["services"]["api"]["action"], "started");
-    let exec = run(&["exec", "-w", "feat/app", "-s", "api", "--", "printenv", "SOURCE"], 0);
+    let exec = run(
+        &[
+            "exec", "-w", "feat/app", "-s", "api", "--", "printenv", "SOURCE",
+        ],
+        0,
+    );
     assert_eq!(exec["stdout"], "linked");
-    fs::write(repo.join("runtree.yaml"), config.replace("api", "worker")).unwrap();
-    assert_eq!(run(&["env", "api", "-w", "feat/app"], 0)["variables"]["SOURCE"], "linked");
-    let explicit = run(&["env", "worker", "-w", "feat/app", "--config", "runtree.yaml"], 0);
-    assert_eq!(explicit["variables"]["SOURCE"], "linked");
+    fs::write(repo.join("runtree.yaml"), config.replace("services:\n", "services:\n  worker:\n    environments:\n      dev:\n        command: echo\n        env: { SOURCE: explicit }\n")
+        .replace("    api: dev", "    worker: dev")).unwrap();
+    assert_eq!(
+        run(&["env", "api", "-w", "feat/app"], 0)["variables"]["SOURCE"],
+        "linked"
+    );
+    let explicit = run(
+        &[
+            "env",
+            "worker",
+            "-w",
+            "feat/app",
+            "--config",
+            "runtree.yaml",
+        ],
+        0,
+    );
+    assert_eq!(explicit["variables"]["SOURCE"], "explicit");
     fs::write(repo.join("runtree.yaml"), "invalid: [").unwrap();
-    assert_eq!(run(&["restart", "api", "-w", "feat/app"], 0)["services"][0]["action"], "restarted");
+    assert_eq!(
+        run(&["restart", "api", "-w", "feat/app"], 0)["services"]["api"]["action"],
+        "restarted"
+    );
     let logs = run(&["logs", "api", "-w", "feat/app"], 0);
     assert!(logs["content"].as_str().unwrap().contains("linked"));
     run(&["stop", "-w", "feat/app"], 0);
@@ -532,24 +1334,37 @@ fn repository_workspace_discovers_distinct_linked_configs_from_unconfigured_main
 version: 1
 project: {branch}
 services:
-  {svc}: {{ command: "sleep 60" }}
-environments:
-  {env}: {{ services: [{svc}] }}
-"#)).unwrap();
+  {svc}:
+    environments:
+      {env}:
+        command: "sleep 60"
+presets:
+  {env}:
+    {svc}: {env}
+defaultPreset: {env}
+"#
+            ),
+        )
+        .unwrap();
         fs::write(path.join("runtree.local.yaml"), format!(
-            "services:\n  {svc}:\n    links: {{ app: 'https://{branch}.example.test' }}\n"
+            "services:\n  {svc}:\n    environments:\n      {env}:\n        links: {{ app: 'https://{branch}.example.test' }}\n"
         )).unwrap();
     }
     let cold = run(&[], 0);
     let groups = cold["worktrees"].as_array().unwrap();
     assert_eq!(groups.len(), 3);
     assert_eq!(groups[0]["configError"]["code"], "CONFIG_NOT_FOUND");
-    assert_eq!(groups[1]["availableEnvs"][0], "local");
-    assert_eq!(groups[2]["deployments"][0]["services"][0]["links"][0]["url"], "https://beta.example.test");
+    assert_eq!(groups[1]["availablePresets"][0], "local");
+    assert_eq!(
+        groups[2]["deployments"][0]["services"]["api"]["links"][0]["url"],
+        "https://beta.example.test"
+    );
+    let empty = run(&["status", "--compact", "--active"], 0);
+    assert_eq!(empty["deployments"], serde_json::json!([]));
     run(&["start", "-w", "beta"], 0);
     let one = run(&["status", "--compact", "--active"], 0);
-    assert_eq!(one["project"], "beta");
-    assert!(one["services"]["api"]["pid"].is_number());
+    assert_eq!(one["deployments"][0]["project"], "beta");
+    assert!(one["deployments"][0]["services"]["api"]["pid"].is_number());
     assert_eq!(run(&[], 0)["project"], "beta");
     run(&["start", "-w", "alpha"], 0);
     run_git(&repo, &["worktree", "add", "-b", "broken", "../broken"]);
@@ -563,7 +1378,10 @@ environments:
     let beta = tmp.path().join("beta/runtree.yml");
     let saved = fs::read(&beta).unwrap();
     fs::remove_file(&beta).unwrap();
-    assert_eq!(run(&["stop", "--all"], 5)["error"]["code"], "DEPLOYMENT_CONFIG_MISSING");
+    let active = run(&["status", "--active"], 0);
+    assert_eq!(active["activeDeploymentCount"], 2);
+    run(&["stop", "--all"], 0);
+    assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
     fs::write(beta, saved).unwrap();
     run(&["stop", "--all"], 0);
     assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
@@ -596,23 +1414,42 @@ worktree:
       outputs: [api/deps]
 services:
   api:
-    dir: api
-    command: sleep 10
-    envFiles: [{path: .env, required: true}]
-    env: { LABEL: "${BUILD_LABEL:?required}" }
+    environments:
+      local:
+        dir: api
+        command: sleep 10
+        envFiles: [{path: .env, required: true}]
+        env: { LABEL: "${BUILD_LABEL:?required}" }
+      both:
+        dir: api
+        command: sleep 10
+        envFiles: [{path: .env, required: true}]
+        env: { LABEL: "${BUILD_LABEL:?required}" }
   ui:
-    dir: ui
-    command: sleep 10
-    envFiles: [{path: .env, required: true}]
-environments:
-  local: { services: [api] }
-  both: { services: [api, ui] }
-"#).unwrap();
+    environments:
+      both:
+        dir: ui
+        command: sleep 10
+        envFiles: [{path: .env, required: true}]
+presets:
+  local:
+    api: local
+  both:
+    api: both
+    ui: both
+defaultPreset: local
+"#,
+    )
+    .unwrap();
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "fixture"]);
     run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
     let linked = tmp.path().join("linked");
-    fs::write(repo.join("api/.env"), "BUILD_LABEL=from-main\nAPI_SECRET=hidden-preview\n").unwrap();
+    fs::write(
+        repo.join("api/.env"),
+        "BUILD_LABEL=from-main\nAPI_SECRET=hidden-preview\n",
+    )
+    .unwrap();
     fs::create_dir(repo.join("api/deps")).unwrap();
     let run = |args: &[&str], code| cli_json(&linked, &state, args, code);
     let plan = || run(&["wt", "setup", "--dry-run"], 0);
@@ -624,19 +1461,28 @@ environments:
     let dry = run(&["start", "--dry-run"], 0);
     assert_eq!(dry["validation"]["status"], "deferred");
     assert_eq!(dry["validation"]["pendingEnvFiles"][0], "api/.env");
-    assert_eq!(dry["services"][0]["env"]["LABEL"], "from-main");
+    assert_eq!(dry["services"]["api"]["env"]["LABEL"], "from-main");
     assert!(!dry.to_string().contains("hidden-preview"));
     let hook = &dry["worktreeSetup"]["postCreatePlan"][0];
     assert_eq!(hook["action"], "run");
     assert_eq!(hook["reason"], "untracked-existing-directory");
     assert_eq!(hook["inputs"][0], "api/lock");
-    let both = run(&["start", "-e", "both", "--dry-run"], 2);
+    let both = run(&["start", "-p", "both", "--dry-run"], 2);
     assert_eq!(both["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
-    assert_eq!(both["error"]["details"]["validation"]["unverifiedEnvFiles"][0], "ui/.env");
-    let tolerant = run(&["start", "-e", "both", "--dry-run", "--allow-missing-env"], 0);
+    assert_eq!(
+        both["error"]["details"]["validation"]["unverifiedEnvFiles"][0],
+        "ui/.env"
+    );
+    let tolerant = run(
+        &["start", "-p", "both", "--dry-run", "--allow-missing-env"],
+        0,
+    );
     assert_eq!(tolerant["validation"]["status"], "unverified");
     let skipped = run(&["start", "--dry-run", "--no-setup"], 2);
-    assert_eq!(skipped["error"]["details"]["validation"]["status"], "missing");
+    assert_eq!(
+        skipped["error"]["details"]["validation"]["status"],
+        "missing"
+    );
     assert!(!linked.join("api/.env").exists() && !linked.join("installed").exists());
     run(&["wt", "setup"], 0);
     assert!(linked.join("installed").exists());
@@ -664,29 +1510,51 @@ version: 1
 project: reuse
 services:
   external:
-    scope: shared
-    command: "exit 1"
-    detect: {{ port: {port}, matchCwd: false }}
-    ready: {{ command: "test -f allowed", timeout: 250ms }}
+    environments:
+      local:
+        scope: shared
+        command: "exit 1"
+        reuseExternal: {{ port: {port}, matchCwd: false }}
+        ready: {{ command: "test -f allowed", timeout: 250ms }}
   managed:
-    command: "echo upstream=http://localhost:9123 && sleep 30"
-    route: {{ mode: direct }}
-    ready: {{ command: "test -f allowed", timeout: 250ms }}
-environments:
-  local: {{ services: [external, managed] }}
-"#)).unwrap();
+    environments:
+      local:
+        command: "echo upstream=http://localhost:9123 && sleep 30"
+        route: {{ mode: direct }}
+        ready: {{ command: "test -f allowed", timeout: 250ms }}
+presets:
+  local:
+    external: local
+    managed: local
+defaultPreset: local
+"#
+        ),
+    )
+    .unwrap();
     let run = |args: &[&str], code| cli_json(repo.path(), &state, args, code);
-    assert_eq!(run(&["start", "external"], 6)["error"]["code"], "SERVICE_READY_TIMEOUT");
-    assert_eq!(run(&["start", "external", "--no-wait"], 0)["services"][0]["action"], "reused");
-    let first = run(&["start", "managed", "--no-wait"], 0);
-    let failed = run(&["start", "managed"], 6);
+    assert_eq!(
+        run(&["start", "external=local"], 6)["error"]["code"],
+        "SERVICE_READY_TIMEOUT"
+    );
+    assert_eq!(
+        run(&["start", "external=local", "--no-wait"], 0)["services"]["external"]["action"],
+        "reused"
+    );
+    let first = run(&["start", "managed=local", "--no-wait"], 0);
+    let failed = run(&["start", "managed=local"], 6);
     assert_eq!(failed["error"]["code"], "SERVICE_READY_TIMEOUT");
     assert_eq!(failed["error"]["details"]["portsMentionedInLogs"][0], 9123);
     assert!(failed["error"]["details"]["listeningPorts"].is_null());
     fs::write(repo.path().join("allowed"), "").unwrap();
-    let again = run(&["start", "managed"], 0);
-    assert_eq!(again["services"][0]["pid"], first["services"][0]["pid"]);
-    assert_eq!(run(&["stop", "external"], 0)["services"][0]["action"], "kept-external");
+    let again = run(&["start", "managed=local"], 0);
+    assert_eq!(
+        again["services"]["managed"]["pid"],
+        first["services"]["managed"]["pid"]
+    );
+    assert_eq!(
+        run(&["stop", "external"], 0)["services"]["external"]["action"],
+        "kept-external"
+    );
 }
 
 #[test]
@@ -704,21 +1572,42 @@ fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
 version: 1
 project: isolation
 routing: { enabled: false }
-envCommand: "cat local.vars"
 services:
   helper:
-    scope: shared
-    command: "sleep 60"
+    environments:
+      local:
+        scope: shared
+        command: "sleep 60"
+      other:
+        scope: shared
+        command: "sleep 60"
   api:
-    dir: api
-    dependsOn: [helper]
-    envFiles: [{path: .env.base, required: true}]
-    env: { LABEL: "${ISOLATION_REQUIRED:?supply a label}" }
-    command: "echo isolated-runner && sleep 60"
-environments:
-  local: { services: [helper, api] }
-  other: { services: [helper, api] }
-"#).unwrap();
+    environments:
+      local:
+        dir: api
+        envCommand: "cat ../local.vars"
+        dependsOn: [helper]
+        envFiles: [{path: .env.base, required: true}]
+        env: { LABEL: "${ISOLATION_REQUIRED:?supply a label}" }
+        command: "echo isolated-runner && sleep 60"
+      other:
+        dir: api
+        envCommand: "cat ../local.vars"
+        dependsOn: [helper]
+        envFiles: [{path: .env.base, required: true}]
+        env: { LABEL: "${ISOLATION_REQUIRED:?supply a label}" }
+        command: "echo isolated-runner && sleep 60"
+presets:
+  local:
+    helper: local
+    api: local
+  other:
+    helper: other
+    api: other
+defaultPreset: local
+"#,
+    )
+    .unwrap();
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "fixture"]);
     run_git(&repo, &["worktree", "add", "-b", "cold", "../cold"]);
@@ -727,52 +1616,86 @@ environments:
     fs::write(tmp.path().join("cold/local.vars"), "SOURCE_LABEL=cold\n").unwrap();
     fs::write(&file, "ISOLATION_REQUIRED=one\n").unwrap();
     let run = |args: &[&str], exit| cli_json(&repo, &state, args, exit);
-    let preview = run(&["start", "api", "-e", "other", "--dry-run"], 0);
-    assert_eq!(preview["services"][0]["id"], "helper");
-    assert_eq!(preview["services"][1]["id"], "api");
-    assert_eq!(run(&["start", "unknown", "--dry-run"], 3)["error"]["code"], "SERVICE_NOT_FOUND");
-    let started = run(&["start", "api", "-e", "other"], 0);
-    let pid = started["services"][1]["pid"].as_u64().unwrap();
-    let reuse = run(&["start", "api", "-e", "other", "--dry-run"], 0);
-    assert_eq!(reuse["services"][1]["wouldReuse"]["pid"], pid);
-    let again = run(&["start", "-e", "other"], 0);
-    assert!(again["services"].as_array().unwrap().iter().all(|s| s["action"] == "reused"));
+    let preview = run(&["start", "-p", "other", "--dry-run"], 0);
+    assert_eq!(
+        preview["startupOrder"],
+        serde_json::json!(["helper", "api"])
+    );
+    assert_eq!(
+        run(&["start", "unknown=local", "--dry-run"], 3)["error"]["code"],
+        "SERVICE_NOT_FOUND"
+    );
+    let started = run(&["start", "-p", "other"], 0);
+    let pid = started["services"]["api"]["pid"].as_u64().unwrap();
+    let reuse = run(&["start", "-p", "other", "--dry-run"], 0);
+    assert_eq!(reuse["services"]["api"]["wouldReuse"]["pid"], pid);
+    let again = run(&["start", "-p", "other"], 0);
+    assert!(
+        again["services"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|s| s["action"] == "reused")
+    );
     let cold = run(&["status", "-w", "cold", "--compact"], 0);
-    assert_eq!(cold["missingRequiredEnvFiles"][0], ".env.base");
-    assert_eq!(cold["missingRequiredEnvVars"][0], "ISOLATION_REQUIRED");
+    assert_eq!(
+        cold["deployments"][0]["missingRequiredEnvFiles"][0],
+        ".env.base"
+    );
+    assert_eq!(
+        cold["deployments"][0]["missingRequiredEnvVars"][0],
+        "ISOLATION_REQUIRED"
+    );
     assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 1);
     let sibling_file = tmp.path().join("cold/api/.env.base");
     assert!(!sibling_file.exists());
     fs::write(&sibling_file, "ISOLATION_REQUIRED=two\n").unwrap();
-    let sibling_env = run(&["env", "api", "-w", "cold", "-e", "other", "--reveal"], 0);
+    let sibling_env = run(&["env", "api", "-w", "cold", "-p", "other", "--reveal"], 0);
     assert_eq!(sibling_env["variables"]["SOURCE_LABEL"], "cold");
-    let shared = run(&["start", "helper", "-w", "cold", "-e", "other"], 0);
-    assert_eq!(shared["services"][0]["action"], "reused");
+    let shared = run(&["start", "helper=other", "-w", "cold"], 0);
+    assert_eq!(shared["services"]["helper"]["action"], "reused");
     fs::remove_file(sibling_file).unwrap();
     assert_eq!(run(&["status", "--active"], 0)["activeDeploymentCount"], 2);
     fs::remove_file(&file).unwrap();
     for args in [
-        &["start", "-e", "other", "--dry-run"][..],
-        &["start", "-e", "other"],
-        &["restart", "-e", "other"],
+        &["start", "-p", "other", "--dry-run"][..],
+        &["start", "-p", "other"],
+        &["restart", "-p", "other"],
     ] {
         let error = &run(args, 2)["error"];
         assert_eq!(error["code"], "REQUIRED_ENV_FILE_MISSING");
         let details = &error["details"];
         assert_eq!(details["service"], "api");
-        assert_eq!(details["env"], "other");
-        assert_eq!(details["worktree"], started["worktreeSlug"]);
+        assert_eq!(details["env"], "api=other,helper=other");
+        assert_eq!(details["worktree"], started["worktree"]);
         assert_eq!(details["phase"], "resolve");
-        assert_eq!(details["scope"], "services.api.envFiles");
+        assert_eq!(details["scope"], "services.api.environments.other.envFiles");
         let root = repo.canonicalize().unwrap();
-        assert_eq!(details["resolvedPath"], root.join("api/.env.base").to_str().unwrap());
-        assert_eq!(details["searchedPaths"][1], root.join(".env.base").to_str().unwrap());
+        assert_eq!(
+            details["resolvedPath"],
+            root.join("api/.env.base").to_str().unwrap()
+        );
+        assert_eq!(
+            details["searchedPaths"][1],
+            root.join(".env.base").to_str().unwrap()
+        );
     }
-    let live = run(&["status", "-w", "current", "-e", "other", "--compact"], 0);
-    assert_eq!(live["services"]["api"]["pid"], pid, "failed restart must preserve the runner");
-    let logs = run(&["logs", "api", "-e", "other"], 0);
-    assert!(logs["content"].as_str().unwrap().contains("isolated-runner"));
-    assert_eq!(run(&["stop", "api", "-e", "other"], 0)["services"][0]["action"], "stopped");
+    let live = run(&["status", "-w", "current", "-p", "other", "--compact"], 0);
+    assert_eq!(
+        live["deployments"][0]["services"]["api"]["pid"], pid,
+        "failed restart must preserve the runner"
+    );
+    let logs = run(&["logs", "api", "-p", "other"], 0);
+    assert!(
+        logs["content"]
+            .as_str()
+            .unwrap()
+            .contains("isolated-runner")
+    );
+    assert_eq!(
+        run(&["stop", "api", "-p", "other"], 0)["services"]["api"]["action"],
+        "stopped"
+    );
     run(&["stop", "--all"], 0);
     assert_eq!(run(&["daemon", "status"], 0)["daemon"]["paneCount"], 0);
 }
@@ -783,33 +1706,50 @@ fn resolution_errors_preserve_scope_without_echoing_secret_commands() {
     let repo = tmp.path();
     let state = repo.join("state");
     run_git(repo, &["init", "-b", "main"]);
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: context
-envFiles: [{path: .env.base, required: true}]
 services:
-  app: { command: "sleep 30" }
-environments:
+  app:
+    environments:
+      local:
+        envFiles: [{path: .env.base, required: true}]
+        command: "sleep 30"
+        env:
+          KEY: "${MISSING_CONTEXT_VAR:?supply this variable}"
+      remote:
+        envFiles: [{path: .env.base, required: true}]
+        envCommand: {"command": "echo sensitive-stdout-123; exit 9", "hint": "Refresh your session"}
+        command: "sleep 30"
+presets:
   local:
-    services: [app]
-    serviceOverrides:
-      app:
-        env: { KEY: "${MISSING_CONTEXT_VAR:?supply this variable}" }
+    app: local
   remote:
-    services: [app]
-    serviceOverrides:
-      app:
-        envCommand:
-          command: "echo sensitive-stdout-123; exit 9"
-          hint: "Refresh your session"
-"#).unwrap();
-    let dry = |env| cli_json(repo, &state, &["start", "--dry-run", "-e", env], 2);
+    app: remote
+defaultPreset: local
+"#,
+    )
+    .unwrap();
+    let dry = |env| cli_json(repo, &state, &["start", "--dry-run", "-p", env], 2);
     let root = dry("local");
-    assert_eq!(root["error"]["details"]["scope"], "envFiles");
+    assert_eq!(
+        root["error"]["details"]["scope"],
+        "services.app.environments.local.envFiles"
+    );
     fs::write(repo.join(".env.base"), "EXAMPLE=ok").unwrap();
     let local = dry("local");
-    assert_eq!(local["error"]["details"]["scope"], "environments.local.serviceOverrides.app");
-    assert!(local["error"]["message"].as_str().unwrap().contains("supply this variable"));
+    assert_eq!(
+        local["error"]["details"]["scope"],
+        "services.app.environments.local"
+    );
+    assert!(
+        local["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("supply this variable")
+    );
     let remote = dry("remote");
     assert_eq!(remote["error"]["code"], "ENV_COMMAND_FAILED");
     assert_eq!(remote["error"]["hint"], "Refresh your session");
@@ -833,29 +1773,58 @@ fn live_route_overrides_match_runner_env_exec_and_shell() {
 version: 1
 project: routeenv
 routing: {{ mode: direct, host: example.test }}
-envFiles: [.env]
 services:
   app:
-    command: 'echo "$PORT:$HOST" > observed && sleep 60'
-    route: true
-    ready: {{ command: "test -s observed", timeout: 5s }}
+    environments:
+      local:
+        envFiles: [.env]
+        command: 'echo "$PORT:$HOST" > observed && sleep 60'
+        route: true
+        ready: {{ command: "test -s observed", timeout: 5s }}
   custom:
-    command: 'echo "$WEB_PORT:$WEB_HOST" > custom && sleep 60'
-    route: {{ portVar: WEB_PORT, hostVar: WEB_HOST, appPort: {fixed} }}
-    ready: {{ command: "test -s custom", timeout: 5s }}
-environments:
-  local: {{ services: [app, custom] }}
-"#)).unwrap();
+    environments:
+      local:
+        envFiles: [.env]
+        command: 'echo "$WEB_PORT:$WEB_HOST" > custom && sleep 60'
+        route: {{ portVar: WEB_PORT, hostVar: WEB_HOST, appPort: {fixed} }}
+        ready: {{ command: "test -s custom", timeout: 5s }}
+presets:
+  local:
+    app: local
+    custom: local
+defaultPreset: local
+"#
+        ),
+    )
+    .unwrap();
     let run = |args: &[&str]| cli_json(repo, &state, args, 0);
     assert_eq!(run(&["env", "app"])["variables"]["PORT"], "3100");
     let dry = run(&["start", "--dry-run"]);
-    assert_eq!(dry["services"][0]["route"]["url"], "http://example.test:<app-port>");
-    assert_eq!(dry["services"][1]["route"]["url"], format!("http://example.test:{fixed}"));
-    assert_eq!(cli_json(repo, &state, &["url", "app"], 3)["error"]["code"], "SERVICE_NOT_RUNNING");
+    assert_eq!(
+        dry["services"]["app"]["route"]["url"],
+        "http://example.test:<app-port>"
+    );
+    assert_eq!(
+        dry["services"]["custom"]["route"]["url"],
+        format!("http://example.test:{fixed}")
+    );
+    assert_eq!(
+        cli_json(repo, &state, &["url", "app"], 3)["error"]["code"],
+        "SERVICE_NOT_RUNNING"
+    );
     let started = run(&["start"]);
-    let port = started["services"][0]["allocatedPort"].as_u64().unwrap().to_string();
-    assert_eq!(run(&["start", "--dry-run"])["services"][0]["route"]["url"], format!("http://example.test:{port}"));
-    assert_eq!(fs::read_to_string(repo.join("observed")).unwrap().trim(), format!("{port}:keep-me"));
+    let port = started["services"]["app"]["port"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        run(&["start", "--dry-run"])["services"]["app"]["route"]["url"],
+        format!("http://example.test:{port}")
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("observed")).unwrap().trim(),
+        format!("{port}:keep-me")
+    );
     let app = run(&["env", "app"]);
     assert_eq!(app["variables"]["PORT"], port);
     assert_eq!(app["variables"]["HOST"], "keep-me");
@@ -904,21 +1873,28 @@ worktree:
   postCreate: ["touch prepared"]
 services:
   app:
-    command: "sleep 60"
-    route: true
-    beforeStart: [sync]
+    environments:
+      local:
+        verify: {"check": {"command": "test ! -f broken"}}
+        command: "sleep 60"
+        route: true
+        beforeStart: [sync]
+      other:
+        command: "sleep 60"
+        route: true
+        beforeStart: [sync]
 tasks:
   sync:
     command: |
       if test -f fail; then echo broken-task >&2; exit 23; fi
       test -f prepared || exit 1
       printf 'verbose-task-output%12000d' 1
-environments:
+presets:
   local:
-    services: [app]
-    verify:
-      check: { command: "test ! -f broken" }
-  other: { services: [app] }
+    app: local
+  other:
+    app: other
+defaultPreset: local
 "#,
     )
     .unwrap();
@@ -930,7 +1906,7 @@ environments:
     let start = run(&["start", "--compact"], 0);
     assert_eq!(start["ok"], true);
     assert_eq!(start["worktree"], "linked");
-    assert_eq!(start["env"], "local");
+    assert_eq!(start["preset"], "local");
     assert_eq!(start["setup"]["status"], "hydrated");
     assert_eq!(start["services"]["app"]["action"], "started");
     assert_eq!(start["verify"]["status"], "passed");
@@ -946,7 +1922,7 @@ environments:
     for key in ["origin", "port", "url", "pid"] {
         let value = &start["services"]["app"][key];
         assert!(!value.is_null(), "{key}: {start}");
-        assert_eq!(value, &status["services"]["app"][key]);
+        assert_eq!(value, &status["deployments"][0]["services"]["app"][key]);
         assert_eq!(value, &again["services"]["app"][key]);
     }
     let hot = run(&["restart", "app", "--compact"], 0);
@@ -954,20 +1930,20 @@ environments:
     assert_eq!(hot["verify"]["status"], "skipped");
     let full = run(&["restart"], 0);
     assert!(full["tasksRan"][0]["output"].as_str().unwrap().len() > 10_000);
-    assert_eq!(full["verifyResults"][0]["id"], "check");
+    assert_eq!(full["verifyResults"][0]["id"], "app.check");
     let compact = run(&["restart", "--compact"], 0);
     assert_eq!(compact["verify"]["status"], "passed");
     assert_eq!(compact["tasks"]["sync"]["exitCode"], 0);
     assert!(!compact.to_string().contains("verbose-task-output"));
     fs::write(linked.join("broken"), "").unwrap();
     let verify = run(&["start", "--compact"], 6);
-    assert_eq!(verify["error"]["details"]["checks"][0]["id"], "check");
+    assert_eq!(verify["error"]["details"]["checks"][0]["id"], "app.check");
     fs::write(linked.join("fail"), "").unwrap();
     let failed = run(&["restart", "--compact"], 7);
     assert_eq!(failed["error"]["code"], "TASK_FAILED");
     assert_eq!(failed["error"]["details"]["processExitCode"], 23);
     assert_eq!(failed["error"]["details"]["output"], "broken-task");
-    let other = run(&["start", "-e", "other", "--compact", "--no-tasks"], 0);
+    let other = run(&["start", "-p", "other", "--compact", "--no-tasks"], 0);
     assert_eq!(other["verify"]["status"], "not-configured");
 }
 
@@ -1001,26 +1977,38 @@ routing:
   port: {proxy_port}
 services:
   api:
-    command: "sleep 30"
-    route:
-      subdomain: api
-    env:
-      MY_TOKEN: "tok_abc123456"
+    environments:
+      local:
+        envFiles: [".env", ".env.optional.missing"]
+        command: "sleep 30"
+        route:
+          subdomain: api
+        env:
+          MY_TOKEN: "tok_abc123456"
+      staging:
+        confirm: true
+        command: "sleep 30"
+        route:
+          subdomain: api
+        env:
+          MY_TOKEN: "tok_abc123456"
   web:
-    dir: apps/web
-    command: "pnpm run dev"
-    route: true
+    environments:
+      local:
+        envFiles: [".env", ".env.optional.missing"]
+        dir: apps/web
+        command: "pnpm run dev"
+        route: true
 tasks:
   migrate:
     command: "echo MIGRATE_OK"
-environments:
+presets:
   local:
-    default: true
-    envFiles: [.env, .env.optional.missing]
-    services: [api, web]
+    api: local
+    web: local
   staging:
-    confirm: true
-    services: [api]
+    api: staging
+defaultPreset: local
 "#
         ),
     )
@@ -1103,7 +2091,7 @@ environments:
     // 4. dry-run via `up` alias -> exit 0, secrets redacted cleanly (empty & _EXPIRES_IN preserved),
     // package.json script flag injection previewed, and missingEnvFiles surfaced!
     let dry_out = Command::new(runtree_bin())
-        .args(["up", "-e", "local", "--dry-run", "--json"])
+        .args(["up", "-p", "local", "--dry-run", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1114,14 +2102,12 @@ environments:
     assert!(!dry_txt.contains("my_super_secret_123"));
     assert!(!dry_txt.contains("tok_abc123456"));
     let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
-    assert_eq!(dry_json["missingEnvFiles"], serde_json::json!([".env.optional.missing"]));
-    let web_svc = dry_json["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "web")
-        .unwrap();
+    let web_svc = &dry_json["services"]["web"];
     assert_eq!(web_svc["frameworkDetected"], "vite");
+    assert_eq!(
+        web_svc["missingEnvFiles"],
+        serde_json::json!([".env.optional.missing"])
+    );
     assert!(
         web_svc["effectiveCommand"]
             .as_str()
@@ -1147,7 +2133,7 @@ environments:
 
     // 5. staging confirm guard -> exit 4
     let stg_out = Command::new(runtree_bin())
-        .args(["start", "--env", "staging", "--json"])
+        .args(["start", "--preset", "staging", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1186,11 +2172,9 @@ environments:
     assert_eq!(init_dry.status.code(), Some(0));
     let init_dry_txt = String::from_utf8_lossy(&init_dry.stdout);
     let preview: Value = serde_json::from_str(&init_dry_txt).unwrap();
-    assert_eq!(preview["detected"]["packageManager"], "pnpm");
-    assert_eq!(preview["discovery"]["candidateDirs"][0], "apps/client");
-    assert_eq!(preview["discovery"]["envFiles"][0], "apps/client/.env");
-    assert_eq!(preview["discovery"]["lockfiles"][0], "pnpm-lock.yaml");
-    assert_eq!(preview["discovery"]["cloneCandidates"][0], "apps/client/node_modules");
+    assert_eq!(preview["editableTemplate"], true);
+    assert_eq!(preview["services"], serde_json::json!(["app"]));
+    assert!(preview.get("discovery").is_none());
     assert!(!init_dry_txt.contains("never-emit-this"));
     assert!(init_dry_txt.contains("runtree.jsonc"));
     assert!(init_dry_txt.contains(".agents/skills/runtree/SKILL.md"));
@@ -1204,7 +2188,10 @@ environments:
         .output()
         .unwrap();
     assert!(init_default.status.success());
-    assert!(fresh.join("runtree.yaml").is_file());
+    let starter = fs::read_to_string(fresh.join("runtree.yaml")).unwrap();
+    for key in ["presets:", "defaultPreset:", "pnpm", "envFiles:", "worktree:"] {
+        assert!(!starter.contains(key), "{starter}");
+    }
     assert!(
         !fresh.join(".gitignore").exists(),
         "default init must NOT modify or create .gitignore"
@@ -1296,54 +2283,65 @@ routing:
   port: {proxy_port}
 services:
   db:
-    command: "python3 srv.py {shared_port}"
-    scope: shared
-    ready:
-      tcp: "127.0.0.1:{shared_port}"
-      timeout: 15s
-    detect:
-      port: {shared_port}
-      matchCwd: false
+    environments:
+      local:
+        command: "python3 srv.py {shared_port}"
+        scope: shared
+        ready:
+          tcp: "127.0.0.1:{shared_port}"
+          timeout: 15s
+        reuseExternal:
+          port: {shared_port}
+          matchCwd: false
   web:
-    command: "python3 srv.py"
-    dependsOn: [db]
-    beforeStart: [prep]
-    route: true
-    ready:
-      http: "{{{{ url }}}}/"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 srv.py"
+        dependsOn: [db]
+        beforeStart: [prep]
+        route: true
+        ready:
+          http: "{{{{ url }}}}/"
+          timeout: 15s
   crasher:
-    command: "sh crash.sh"
-    ready:
-      tcp: "127.0.0.1:65432"
-      timeout: 30s
+    environments:
+      broken:
+        command: "sh crash.sh"
+        ready:
+          tcp: "127.0.0.1:65432"
+          timeout: 30s
   cmdready:
-    command: "sh -c 'sleep 0.3 && touch .cmd_ready_ok && sleep 30'"
-    ready:
-      command: "test -f .cmd_ready_ok"
-      timeout: 10s
-      interval: 150ms
+    environments:
+      cmdprobe:
+        command: "sh -c 'sleep 0.3 && touch .cmd_ready_ok && sleep 30'"
+        ready:
+          command: "test -f .cmd_ready_ok"
+          timeout: 10s
+          interval: 150ms
   wrongport:
-    command: "python3 srv.py {wrong_port}"
-    route:
-      subdomain: wp
-    ready:
-      http: "{{{{ url }}}}/"
-      timeout: 2s
-      interval: 200ms
+    environments:
+      badport:
+        command: "python3 srv.py {wrong_port}"
+        route:
+          subdomain: wp
+        ready:
+          http: "{{{{ url }}}}/"
+          timeout: 2s
+          interval: 200ms
 tasks:
   prep:
     command: "echo PREP_DONE > .prep_ran"
-environments:
+presets:
   local:
-    default: true
-    services: [db, web]
+    db: local
+    web: local
   broken:
-    services: [crasher]
+    crasher: broken
   cmdprobe:
-    services: [cmdready]
+    cmdready: cmdprobe
   badport:
-    services: [wrongport]
+    wrongport: badport
+defaultPreset: local
 "#
         ),
     )
@@ -1368,9 +2366,9 @@ environments:
     let sock = tmp.path().join("daemon.sock");
     let _daemon_guard = DaemonGuard::for_socket(&sock);
 
-    // 1. Start `web` in `main` (service-targeted start transitively includes `db`!)
+    // 1. Start the same selection as the local preset, in reverse order.
     let s1 = Command::new(runtree_bin())
-        .args(["start", "web", "-w", "main", "-e", "local", "--json"])
+        .args(["start", "web=local", "db=local", "-w", "main", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1385,7 +2383,7 @@ environments:
 
     // 1b. Restart only `web` using uniform positional service syntax (`runtree restart web -w main`)
     let rs_web = Command::new(runtree_bin())
-        .args(["restart", "web", "-w", "main", "-e", "local", "--json"])
+        .args(["restart", "web", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1396,12 +2394,12 @@ environments:
         String::from_utf8_lossy(&rs_web.stdout)
     );
     let rs_json: Value = serde_json::from_slice(&rs_web.stdout).unwrap();
-    assert_eq!(rs_json["services"].as_array().unwrap().len(), 1);
-    assert_eq!(rs_json["services"][0]["serviceId"], "web");
+    assert_eq!(rs_json["services"].as_object().unwrap().len(), 1);
+    assert!(rs_json["services"]["web"].is_object());
 
     // 2. Start `feat-a` in `local` simultaneously (reuses shared `db`!)
     let s2 = Command::new(runtree_bin())
-        .args(["start", "-w", "feat-a", "-e", "local", "--json"])
+        .args(["start", "-w", "feat-a", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1413,12 +2411,7 @@ environments:
         String::from_utf8_lossy(&s2.stderr)
     );
     let s2_json: Value = serde_json::from_slice(&s2.stdout).unwrap();
-    let db_action = s2_json["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["serviceId"] == "db")
-        .unwrap();
+    let db_action = &s2_json["services"]["db"];
     assert_eq!(db_action["action"], "reused");
 
     // 3. Verify `status --routes --json` and `daemon routes --json` list BOTH worktree hostnames!
@@ -1447,8 +2440,8 @@ environments:
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
     for (host, expected_body) in [
-        ("e2eapp.localhost", "slug=main"),
-        ("feat-a.e2eapp.localhost", "slug=feat-a"),
+        (format!("{}.e2eapp.localhost", rs_json["id"].as_str().unwrap()), "slug=main"),
+        (format!("{}.feat-a.e2eapp.localhost", s2_json["id"].as_str().unwrap()), "slug=feat-a"),
     ] {
         let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
         let req = format!("GET / HTTP/1.1\r\nHost: {host}:{proxy_port}\r\nConnection: close\r\n\r\n");
@@ -1471,7 +2464,7 @@ environments:
     // 4. Test fail-fast SERVICE_EXITED (exit code 7, < 5s instead of 30s timeout, secrets scrubbed!)
     let crash_start = std::time::Instant::now();
     let crash_out = Command::new(runtree_bin())
-        .args(["start", "-w", "main", "-e", "broken", "--json"])
+        .args(["start", "-w", "main", "-p", "broken", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1495,7 +2488,7 @@ environments:
 
     // 4b. Test `ready: { command: "test -f .cmd_ready_ok" }` exec probe
     let cmd_ready_out = Command::new(runtree_bin())
-        .args(["start", "-w", "main", "-e", "cmdprobe", "--json"])
+        .args(["start", "-w", "main", "-p", "cmdprobe", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1506,14 +2499,14 @@ environments:
         String::from_utf8_lossy(&cmd_ready_out.stdout)
     );
     let _ = Command::new(runtree_bin())
-        .args(["stop", "-w", "main", "-e", "cmdprobe", "--json"])
+        .args(["stop", "-w", "main", "-p", "cmdprobe", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output();
 
     // 4c. Test wrong-port timeout diagnostic (`exit 6` + `details.listeningPorts` + hint naming wrong_port!)
     let wp_out = Command::new(runtree_bin())
-        .args(["start", "-w", "main", "-e", "badport", "--json"])
+        .args(["start", "-w", "main", "-p", "badport", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1537,31 +2530,26 @@ environments:
             .any(|v| v.as_u64() == Some(wrong_port as u64))
     );
     let _ = Command::new(runtree_bin())
-        .args(["stop", "-w", "main", "-e", "badport", "--json"])
+        .args(["stop", "-w", "main", "-p", "badport", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output();
 
     // 5. Stop feat-a -> shared `db` must be kept-shared while main still uses it!
     let stop_feat = Command::new(runtree_bin())
-        .args(["stop", "-w", "feat-a", "-e", "local", "--json"])
+        .args(["stop", "-w", "feat-a", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
         .unwrap();
     assert!(stop_feat.status.success());
     let stop_feat_json: Value = serde_json::from_slice(&stop_feat.stdout).unwrap();
-    let db_stop_action = stop_feat_json["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["serviceId"] == "db")
-        .unwrap();
+    let db_stop_action = &stop_feat_json["services"]["db"];
     assert_eq!(db_stop_action["action"], "kept-shared");
 
     // 6. Stop main -> shared `db` now cleanly stops!
     let stop_main = Command::new(runtree_bin())
-        .args(["stop", "-w", "main", "-e", "local", "--json"])
+        .args(["stop", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1627,26 +2615,31 @@ routing:
   port: {proxy_port}
 services:
   backend:
-    command: "python3 srv.py backend"
-    route:
-      paths: ["/api", "/socket.io"]
-    ready:
-      http: "{{{{ url }}}}/api/health"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 srv.py backend"
+        route:
+          paths: ["/api", "/socket.io"]
+        ready:
+          http: "{{{{ url }}}}/api/health"
+          timeout: 15s
   frontend:
-    command: "python3 srv.py frontend"
-    dependsOn: [backend]
-    route: true
-    env:
-      API_INTERNAL: "{{{{ services.backend.internalUrl }}}}"
-      API_PORT: "{{{{ services.backend.port }}}}"
-    ready:
-      http: "{{{{ url }}}}/"
-      timeout: 15s
-environments:
+    environments:
+      local:
+        command: "python3 srv.py frontend"
+        dependsOn: [backend]
+        route: true
+        env:
+          API_INTERNAL: "{{{{ services.backend.internalUrl }}}}"
+          API_PORT: "{{{{ services.backend.port }}}}"
+        ready:
+          http: "{{{{ url }}}}/"
+          timeout: 15s
+presets:
   local:
-    default: true
-    services: [backend, frontend]
+    backend: local
+    frontend: local
+defaultPreset: local
 "#
         ),
     )
@@ -1659,7 +2652,7 @@ environments:
     let _daemon_guard = DaemonGuard::for_socket(&sock);
 
     let start_out = Command::new(runtree_bin())
-        .args(["start", "-w", "main", "-e", "local", "--json"])
+        .args(["start", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1671,22 +2664,15 @@ environments:
         String::from_utf8_lossy(&start_out.stderr)
     );
     let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
-    let backend_port = start_json["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["serviceId"] == "backend")
-        .unwrap()["allocatedPort"]
-        .as_u64()
-        .unwrap();
+    let backend_port = start_json["services"]["backend"]["port"].as_u64().unwrap();
 
-    // Hit `/` and `/api/health` on the SAME hostname!
+    let id = start_json["id"].as_str().unwrap();
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
     let fetch = |path: &str| -> String {
         let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: zeroapp.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {id}.zeroapp.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
@@ -1751,7 +2737,7 @@ environments:
 
     // Clean stop + daemon shutdown
     let stop_out = Command::new(runtree_bin())
-        .args(["stop", "-w", "main", "-e", "local", "--json"])
+        .args(["stop", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1817,25 +2803,30 @@ routing:
   port: {proxy_port}
 services:
   api:
-    command: "python3 srv.py api"
-    route:
-      paths: ["/api"]
-    ready:
-      http: "{{{{ url }}}}/api/health"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 srv.py api"
+        route:
+          paths: ["/api"]
+        ready:
+          http: "{{{{ url }}}}/api/health"
+          timeout: 15s
   web:
-    command: "python3 srv.py web"
-    dependsOn: [api]
-    route: true
-    env:
-      PUBLIC_APP_URL: "{{{{ url }}}}"
-    ready:
-      http: "{{{{ url }}}}/"
-      timeout: 15s
-environments:
+    environments:
+      local:
+        command: "python3 srv.py web"
+        dependsOn: [api]
+        route: true
+        env:
+          PUBLIC_APP_URL: "{{{{ url }}}}"
+        ready:
+          http: "{{{{ url }}}}/"
+          timeout: 15s
+presets:
   local:
-    default: true
-    services: [api, web]
+    api: local
+    web: local
+defaultPreset: local
 "#
         ),
     )
@@ -1999,20 +2990,25 @@ worktree:
     - "echo REMOVE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
 services:
   pgmock:
-    command: "python3 tcp_db.py {{{{ ports.db }}}}"
-    ports: [db]
-    ready:
-      tcp: "127.0.0.1:{{{{ ports.db }}}}"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 tcp_db.py {{{{ ports.db }}}}"
+        ports: [db]
+        ready:
+          tcp: "127.0.0.1:{{{{ ports.db }}}}"
+          timeout: 15s
   worker:
-    command: "sh -c 'echo WORKER_DB=$DATABASE_URL && sleep 30'"
-    dependsOn: [pgmock]
-    env:
-      DATABASE_URL: "postgresql://pg:pg@127.0.0.1:{{{{ services.pgmock.ports.db }}}}/{{{{ project }}}}_{{{{ worktree.dbSlug }}}}"
-environments:
+    environments:
+      local:
+        command: "sh -c 'echo WORKER_DB=$DATABASE_URL && sleep 30'"
+        dependsOn: [pgmock]
+        env:
+          DATABASE_URL: "postgresql://pg:pg@127.0.0.1:{{{{ services.pgmock.ports.db }}}}/{{{{ project }}}}_{{{{ worktree.dbSlug }}}}"
+presets:
   local:
-    default: true
-    services: [pgmock, worker]
+    pgmock: local
+    worker: local
+defaultPreset: local
 "#,
             hook_log.display(),
             hook_log.display()
@@ -2047,7 +3043,7 @@ environments:
     use std::io::BufRead as _;
     use std::process::Stdio;
     let mut raw_fg = Command::new(runtree_bin())
-        .args(["start", "--foreground", "-w", "feat-auth-db", "-e", "local"])
+        .args(["start", "--foreground", "-w", "feat-auth-db", "-p", "local"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &home)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -2072,7 +3068,15 @@ environments:
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let env_out = Command::new(runtree_bin())
-            .args(["env", "worker", "-w", "feat-auth-db", "-e", "local", "--json"])
+            .args([
+                "env",
+                "worker",
+                "-w",
+                "feat-auth-db",
+                "-p",
+                "local",
+                "--json",
+            ])
             .current_dir(&repo)
             .env("RUNTREE_HOME", &home)
             .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -2220,15 +3224,25 @@ prerequisites:
   gated: {{ file: absent, skipIfReused: shared }}
 services:
   shared:
-    scope: shared
-    command: python3 -m http.server {port} --bind 127.0.0.1
-    detect: {{ port: {port}, matchCwd: false }}
-    ready: {{ tcp: "127.0.0.1:{port}" }}
-  web: {{ command: "sleep 30", route: true }}
-environments:
-  local: {{ default: true, services: [shared] }}
-  other: {{ services: [web] }}
-"#)).unwrap();
+    environments:
+      local:
+        scope: shared
+        command: python3 -m http.server {port} --bind 127.0.0.1
+        reuseExternal: {{ port: {port}, matchCwd: false }}
+        ready: {{ tcp: "127.0.0.1:{port}" }}
+  web:
+    environments:
+      other: {{ command: "sleep 30", route: true }}
+presets:
+  local:
+    shared: local
+  other:
+    web: other
+defaultPreset: local
+"#
+        ),
+    )
+    .unwrap();
     cli_json(repo.path(), &state, &["start"], 0);
     let doc = cli_json(repo.path(), &state, &["doctor", "--services"], 1);
     assert_eq!(doc["checks"]["routingProxy"]["checked"], false);
@@ -2263,15 +3277,23 @@ routing:
   enabled: false
 services:
   good:
-    command: "sh -c 'sleep 10'"
+    environments:
+      local:
+        command: "sh -c 'sleep 10'"
   broken:
-    command: "pnpm dev"
+    environments:
+      local:
+        command: "pnpm dev"
   missing:
-    command: "definitely-not-installed-bin-9999 serve"
-environments:
+    environments:
+      local:
+        command: "definitely-not-installed-bin-9999 serve"
+presets:
   local:
-    default: true
-    services: [good, broken, missing]
+    good: local
+    broken: local
+    missing: local
+defaultPreset: local
 "#,
     )
     .unwrap();
@@ -2345,20 +3367,28 @@ routing:
   enabled: false
 services:
   keeper:
-    command: "sh -c 'echo KEEPER_UP && sleep 30'"
+    environments:
+      local:
+        command: "sh -c 'echo KEEPER_UP && sleep 30'"
   runner:
-    command: "runtree-e2e-custom-bin"
+    environments:
+      local:
+        command: "runtree-e2e-custom-bin"
   crasher:
-    command: "sh -c 'echo Error: MODULE_NOT_FOUND >&2; exit 1'"
-    restart: on-failure
-    maxRestarts: 5
-    ready:
-      tcp: "127.0.0.1:1"
-      timeout: 15s
-environments:
+    environments:
+      local:
+        command: "sh -c 'echo Error: MODULE_NOT_FOUND >&2; exit 1'"
+        restart: on-failure
+        maxRestarts: 5
+        ready:
+          tcp: "127.0.0.1:1"
+          timeout: 15s
+presets:
   local:
-    default: true
-    services: [keeper, runner, crasher]
+    keeper: local
+    runner: local
+    crasher: local
+defaultPreset: local
 "#,
     )
     .unwrap();
@@ -2369,7 +3399,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "keeper",
+            "keeper=local",
             "--json",
         ])
         .current_dir(&repo)
@@ -2397,7 +3427,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "runner",
+            "runner=local",
             "--env-passthrough",
             "MY_CUSTOM_FLAG",
             "--json",
@@ -2434,7 +3464,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "crasher",
+            "crasher=local",
             "--json",
         ])
         .current_dir(&repo)
@@ -2462,14 +3492,13 @@ environments:
         "expected doctor --services hint, got: {crash_json}"
     );
 
-    // 4. Stop running services first, leaving ONLY `crasher`'s exited pane, then run `runtree stop --all --json`
-    //    and verify `stop --all` cleans up the exited pane (`cleanedPanes >= 1`, action == "cleaned")!
+    // The failed start rolls back its own panes. Stop both independent live runs.
+    cli_json(&repo, &state_dir, &["stop", "keeper"], 0);
     let stop_live = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "stop",
-            "keeper",
             "runner",
             "--json",
         ])
@@ -2492,17 +3521,11 @@ environments:
     assert!(stop_all.status.success());
     let stop_all_json: Value = serde_json::from_slice(&stop_all.stdout).unwrap();
     let stopped_list = stop_all_json["stopped"].as_array().unwrap();
+    assert!(stopped_list.is_empty(), "{stop_all_json}");
     assert_eq!(
-        stopped_list.len(),
-        1,
-        "stop --all should find and clean deployment with leftover dead panes: {stop_all_json}"
+        cli_json(&repo, &state_dir, &["daemon", "status"], 0)["daemon"]["paneCount"],
+        0
     );
-    assert!(
-        stopped_list[0]["cleanedPanes"].as_u64().unwrap() >= 1,
-        "expected cleanedPanes >= 1: {stop_all_json}"
-    );
-    assert_eq!(stopped_list[0]["services"][0]["serviceId"], "crasher");
-    assert_eq!(stopped_list[0]["services"][0]["action"], "cleaned");
 
     // 5. Clean daemon shutdown inside `--state-dir`
     let daemon_stop = Command::new(runtree_bin())
@@ -2591,15 +3614,17 @@ routing:
   port: {proxy_port}
 services:
   app:
-    command: "python3 app.py"
-    beforeStart: [file-setup]
-    route: true
-    ready:
-      http: "{{{{ internalUrl }}}}/api/health"
-      json:
-        status: "ok"
-        info.database.status: "up"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 app.py"
+        beforeStart: [file-setup]
+        route: true
+        ready:
+          http: "{{{{ internalUrl }}}}/api/health"
+          json:
+            status: "ok"
+            info.database.status: "up"
+          timeout: 15s
 tasks:
   file-setup:
     envFrom: app
@@ -2613,10 +3638,10 @@ verify:
     http: "{{{{ services.app.url }}}}/"
     status: 200
     bodyNotContains: "Something went wrong"
-environments:
+presets:
   local:
-    default: true
-    services: [app]
+    app: local
+defaultPreset: local
 "#
         ),
     )
@@ -2809,9 +3834,6 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
             r#"
 version: 1
 project: v5e2e
-envFiles: [.env]
-env:
-  APP_URL: "{{{{ services.web.url }}}}"
 routing:
   enabled: true
   https: false
@@ -2819,16 +3841,23 @@ routing:
   port: 1356
 services:
   infra:
-    command: "sh -c 'echo RAN_OWN_CMD > \"{marker}\" && sleep 20'"
-    scope: shared
-    detect:
-      port: {ext_port}
-      matchCwd: false
+    environments:
+      local:
+        envFiles: [.env]
+        command: "sh -c 'echo RAN_OWN_CMD > \"{marker}\" && sleep 20'"
+        scope: shared
+        reuseExternal:
+          port: {ext_port}
+          matchCwd: false
   web:
-    command: "sh -c 'sleep 20'"
-    route: true
-    env:
-      REDIS_DB: "{{{{ worktree.slot % 16 }}}}"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "sh -c 'sleep 20'"
+        route: true
+        env:
+          APP_URL: "{{{{ url }}}}"
+          REDIS_DB: "{{{{ worktree.slot % 16 }}}}"
 tasks:
   inline-py:
     envFrom: web
@@ -2838,10 +3867,11 @@ tasks:
       import os
       db = os.environ.get("SCRATCH_DB", "missing")
       print("INLINE_PY_OK db=" + db + " literal=${{keep}} quotes='a'\"b\"")
-environments:
+presets:
   local:
-    default: true
-    services: [infra, web]
+    infra: local
+    web: local
+defaultPreset: local
 "#,
             marker = marker.display(),
             ext_port = ext_port,
@@ -2876,12 +3906,7 @@ environments:
         "compact dry-run should lift shared RUNTREE_* vars once at top-level: {dry_v}"
     );
     assert!(!dry_v.to_string().contains("private-marker"));
-    let web_svc = dry_v["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "web")
-        .unwrap();
+    let web_svc = &dry_v["services"]["web"];
     assert_eq!(web_svc["envCompact"], true);
     assert!(web_svc["env"]["APP_URL"].is_string());
     assert!(
@@ -2896,12 +3921,7 @@ environments:
         web_svc["envTotalCount"].as_u64().unwrap() > web_svc["env"].as_object().unwrap().len() as u64
     );
 
-    let infra_svc = dry_v["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "infra")
-        .unwrap();
+    let infra_svc = &dry_v["services"]["infra"];
     assert_eq!(
         infra_svc["wouldReuse"]["origin"], "external",
         "dry-run should flag externally listening service as wouldReuse: {infra_svc}"
@@ -2910,6 +3930,8 @@ environments:
     // 4. `runtree run inline-py --set SCRATCH_DB=throwaway_db --json` runs inline python3 with ZERO extra files!
     let run_out = Command::new(runtree_bin())
         .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
             "run",
             "inline-py",
             "--set",
@@ -2931,14 +3953,14 @@ environments:
         "INLINE_PY_OK db=throwaway_db literal=${keep} quotes='a'\"b\""
     );
 
-    // 5. `runtree start infra --no-reuse --json` executes the configured command instead of reusing external listener!
+    // 5. Explicitly start infra's own command instead of reusing the listener.
     let start_no_reuse = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "infra",
-            "--no-reuse",
+            "infra=local",
+            "--no-external-reuse",
             "--json",
         ])
         .current_dir(&repo)
@@ -2946,16 +3968,16 @@ environments:
         .unwrap();
     assert!(
         start_no_reuse.status.success(),
-        "start --no-reuse failed: stdout={} stderr={}",
+        "start --no-external-reuse failed: stdout={} stderr={}",
         String::from_utf8_lossy(&start_no_reuse.stdout),
         String::from_utf8_lossy(&start_no_reuse.stderr)
     );
     let start_v: Value = serde_json::from_slice(&start_no_reuse.stdout).unwrap();
-    assert_eq!(start_v["services"][0]["action"], "started");
+    assert_eq!(start_v["services"]["infra"]["action"], "started");
     std::thread::sleep(std::time::Duration::from_millis(250));
     assert!(
         marker.is_file(),
-        "--no-reuse should have executed infra's own command"
+        "--no-external-reuse should have executed infra's own command"
     );
 
     drop(ext_listener);
@@ -3073,29 +4095,60 @@ routing:
   port: {proxy_port}
 services:
   cache:
-    command: "python3 mock_resp.py"
-    scope: shared
-    detect: {{ port: {resp_port}, matchCwd: false }}
-    ready:
-      tcp: "127.0.0.1:{resp_port}"
-      tcpSend: "PING\r\n"
-      tcpExpect: "+PONG"
-      dir: apps/server
-      envFrom: server
-      command: "python3 probe_helper.py"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 mock_resp.py"
+        scope: shared
+        reuseExternal: {{ port: {resp_port}, matchCwd: false }}
+        ready:
+          tcp: "127.0.0.1:{resp_port}"
+          tcpSend: "PING\r\n"
+          tcpExpect: "+PONG"
+          dir: apps/server
+          envFrom: server
+          command: "python3 probe_helper.py"
+          timeout: 15s
   server:
-    dir: apps/server
-    command: "python3 api.py"
-    dependsOn: [cache]
-    afterReady: [seed]
-    route: true
-    env:
-      SERVER_PROBE_TOKEN: "tok_v6"
-    ready:
-      http: "{{{{ internalUrl }}}}/health"
-      json: {{ status: "ok" }}
-      timeout: 15s
+    environments:
+      local:
+        dir: apps/server
+        command: "python3 api.py"
+        dependsOn: [cache]
+        afterReady: [seed]
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+      qa:
+        envFiles: [".env.qa"]
+        dir: apps/server
+        command: "python3 api.py"
+
+        afterReady: [seed]
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+      staging:
+        confirm: true
+        envFiles: [{{"path": ".env.staging", "required": true}}]
+        afterReady: []
+        dir: apps/server
+        command: "python3 api.py"
+
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
 tasks:
   seed:
     envFrom: server
@@ -3113,19 +4166,15 @@ verify:
     http: "{{{{ services.server.url }}}}/seeded"
     status: 200
     json: {{ seeded: true }}
-environments:
+presets:
   local:
-    default: true
-    services: [cache, server]
+    cache: local
+    server: local
   qa:
-    envFiles: [.env.qa]
-    services: [server]
+    server: qa
   staging:
-    confirm: true
-    envFiles: [{{ path: ".env.staging", required: true }}]
-    serviceOverrides:
-      server: {{ afterReady: [] }}
-    services: [server]
+    server: staging
+defaultPreset: local
 "#
     );
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
@@ -3168,14 +4217,14 @@ environments:
         "expected staging required env message in unconfiguredEnvs: {doc_v}"
     );
 
-    // 4. `doctor -e staging --json` fails unhealthy and puts staging under `envErrorsByEnv`,
-    //    and `start -e staging --dry-run --json` fails fast (`exit 2`)!
+    // 4. `doctor -p staging --json` reports staging under `envErrorsByEnv`,
+    //    and `start -p staging --dry-run --json` exits with code 2.
     let doc_stg = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "doctor",
-            "-e",
+            "-p",
             "staging",
             "--json",
         ])
@@ -3198,7 +4247,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "staging",
             "--dry-run",
             "--json",
@@ -3210,7 +4259,7 @@ environments:
     let dry_stg_v: Value = serde_json::from_slice(&dry_stg.stdout).unwrap();
     assert_eq!(dry_stg_v["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
 
-    // 5. Live `runtree start -e local --json`:
+    // 5. Live `runtree start -p local --json`:
     //    - `cache` passes `tcpSend: "PING\r\n"` / `tcpExpect: "+PONG"` + `ready.dir: apps/server` + `ready.envFrom: server`!
     //    - `server` passes `ready.http` + `json`, then automatically runs `afterReady: [seed]`!
     //    - `verify.check-seeded` passes because `afterReady` ran BEFORE `verify:`!
@@ -3219,7 +4268,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "local",
             "--json",
         ])
@@ -3268,7 +4317,13 @@ environments:
 fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     // 1. Compact schema introspection: `--props` and `--field`
     let props_out = Command::new(runtree_bin())
-        .args(["docs", "--schema", "ServiceConfig", "--props", "--compact"])
+        .args([
+            "docs",
+            "--schema",
+            "EnvironmentConfig",
+            "--props",
+            "--compact",
+        ])
         .output()
         .unwrap();
     assert!(props_out.status.success());
@@ -3279,24 +4334,36 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
         props_raw.len()
     );
     let props_v: Value = serde_json::from_str(&props_raw).unwrap();
-    assert_eq!(props_v["definition"], "ServiceConfig");
-    assert!(props_v.get("$defs").is_none(), "--props must omit recursive $defs");
+    assert_eq!(props_v["definition"], "EnvironmentConfig");
+    assert!(
+        props_v.get("$defs").is_none(),
+        "--props must omit recursive $defs"
+    );
     assert!(props_v["properties"].get("ready").is_some());
     assert!(props_v["properties"].get("health").is_some());
     assert!(props_v["properties"].get("envCommand").is_some());
 
     let fields = Command::new(runtree_bin())
-        .args(["docs", "--schema", "service", "--fields-only", "--json", "--compact"])
-        .output().unwrap();
+        .args([
+            "docs",
+            "--schema",
+            "environment",
+            "--fields-only",
+            "--json",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
     assert!(fields.status.success());
     assert!(fields.stdout.len() < props_raw.len());
     let raw = String::from_utf8_lossy(&fields.stdout);
     assert!(!raw.contains("\"description\":") && !raw.contains("$defs"));
     let summary: Value = serde_json::from_slice(&fields.stdout).unwrap();
     assert_eq!(summary["ok"], true);
-    assert_eq!(summary["definition"], "ServiceConfig");
+    assert_eq!(summary["definition"], "EnvironmentConfig");
     let props = &summary["fields"];
-    assert_eq!(props["command"], serde_json::json!({"type": "string", "required": true}));
+    assert_eq!(props["command"]["type"], "string");
+    assert_eq!(props["exports"]["type"], "map<string>");
     assert_eq!(props["scope"]["default"], "worktree");
     assert_eq!(props["inheritEnv"]["default"], false);
     assert_eq!(props["env"]["type"], "map<string>");
@@ -3314,7 +4381,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
         .args([
             "docs",
             "--schema",
-            "ServiceConfig",
+            "EnvironmentConfig",
             "--field",
             "ready",
             "--compact",
@@ -3347,7 +4414,14 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
 
     // Missing field returns FIELD_NOT_FOUND with available fields hint
     let bad_field = Command::new(runtree_bin())
-        .args(["docs", "--schema", "ServiceConfig", "--field", "nope", "--json"])
+        .args([
+            "docs",
+            "--schema",
+            "EnvironmentConfig",
+            "--field",
+            "nope",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(!bad_field.status.success());
@@ -3407,30 +4481,49 @@ routing:
   port: {proxy_port}
 services:
   client-filter:
-    command: "pnpm --filter ./apps/client run dev"
-    route: true
+    environments:
+      filter-dry:
+        command: "pnpm --filter ./apps/client run dev"
+        route: true
   server:
-    command: "python3 server.py"
-    route:
-      paths: ["/api"]
-      link: false
-    ready:
-      http: "{{{{ internalUrl }}}}/health"
-      timeout: 15s
+    environments:
+      local:
+        command: "python3 server.py"
+        route:
+          paths: ["/api"]
+          link: false
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          timeout: 15s
+      filter-dry:
+        command: "python3 server.py"
+        route:
+          paths: ["/api"]
+          link: false
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          timeout: 15s
+      slow-start:
+        beforeStart: ["slow-prep"]
+        command: "python3 server.py"
+        route:
+          paths: ["/api"]
+          link: false
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          timeout: 15s
 tasks:
   slow-prep:
     command: "sleep 1.2"
-environments:
+presets:
   local:
-    default: true
-    services: [server]
+    server: local
   filter-dry:
-    services: [client-filter, server]
+    client-filter: filter-dry
+    server: filter-dry
   slow-start:
-    services: [server]
-    serviceOverrides:
-      server:
-        beforeStart: [slow-prep]
+    server: slow-start
+defaultPreset: local
 "#
     );
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
@@ -3444,7 +4537,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "filter-dry",
             "--dry-run",
             "--compact",
@@ -3453,10 +4546,14 @@ environments:
         .current_dir(&repo)
         .output()
         .unwrap();
-    assert!(dry_out.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry_out.stdout));
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stdout)
+    );
     let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
-    let svcs = dry_v["services"].as_array().unwrap();
-    let cf = svcs.iter().find(|s| s["id"] == "client-filter").unwrap();
+    let svcs = &dry_v["services"];
+    let cf = &svcs["client-filter"];
     assert_eq!(cf["frameworkDetected"], "vite");
     assert!(
         cf["effectiveCommand"]
@@ -3465,13 +4562,12 @@ environments:
             .contains("--strictPort"),
         "expected injected flags in effectiveCommand: {cf}"
     );
-    let srv = svcs.iter().find(|s| s["id"] == "server").unwrap();
+    let srv = &svcs["server"];
     assert!(
-        srv["runtimeNotes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().unwrap_or("").contains("No known dev-server CLI detected")),
+        srv["runtimeNotes"].as_array().unwrap().iter().any(|n| n
+            .as_str()
+            .unwrap_or("")
+            .contains("No known dev-server CLI detected")),
         "expected flag-injection warning note on python3 server: {srv}"
     );
 
@@ -3481,7 +4577,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "local",
             "--json",
         ])
@@ -3521,14 +4617,14 @@ environments:
         "expected last <=3 lines containing LINE_12, got: {tail_lines:?}"
     );
 
-    // 2c. Asymmetric hybrid op lock: launch slow `start -e slow-start` in background, immediately call `stop -e slow-start`
+    // 2c. Start the slow preset in the background and immediately call `stop -p slow-start`.
     //     -> `stop` fails fast with exit 5 (`DEPLOYMENT_BUSY`, holdingOp="start"), while `start` completes cleanly!
     let slow_start_child = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "slow-start",
             "--json",
         ])
@@ -3547,7 +4643,7 @@ environments:
                 "--state-dir",
                 state_dir.to_str().unwrap(),
                 "stop",
-                "-e",
+                "-p",
                 "slow-start",
                 "--json",
             ])
@@ -3662,22 +4758,45 @@ routing:
   enabled: true
   tld: localhost
   port: {proxy_port}
-envFiles: [.env]
 services:
   api:
-    command: "python3 api.py"
-    route: true
-    env:
-      DATABASE_URL: "postgresql://127.0.0.1:5432/v8_{{{{ worktree.dbSlug }}}}"
-    ready:
-      http: "{{{{ internalUrl }}}}/health"
-      json: {{ status: "ok" }}
-      timeout: 15s
+    environments:
+      local:
+        envFiles: [.env]
+        command: "python3 api.py"
+        route: true
+        env:
+          DATABASE_URL: "postgresql://127.0.0.1:5432/v8_{{{{ worktree.dbSlug }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+      staging:
+        confirm: true
+        envFiles: [.env, {{"path": ".env.staging", "required": true}}]
+        command: "python3 api.py"
+        route: true
+        env:
+          DATABASE_URL: "${{STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
   web:
-    command: "python3 -c 'import time; time.sleep(60)'"
-    envExclude:
-      - DATABASE_URL
-      - POSTGRES_*
+    environments:
+      local:
+        envFiles: [.env]
+        command: "python3 -c 'import time; time.sleep(60)'"
+        envExclude:
+          - DATABASE_URL
+          - POSTGRES_*
+      staging:
+        confirm: true
+        envFiles: [.env, {{"path": ".env.staging", "required": true}}]
+        command: "python3 -c 'import time; time.sleep(60)'"
+        envExclude:
+          - DATABASE_URL
+          - POSTGRES_*
 tasks:
   bad-double-dollar:
     interpolate: false
@@ -3692,29 +4811,27 @@ verify:
     json:
       workspaceId: {{ "$exists": true, "$nonEmpty": true }}
       echo: {{ "$contains": "v8e2e", "$ne": "wrong" }}
-environments:
+presets:
   local:
-    default: true
-    services: [api, web]
+    api: local
+    web: local
   staging:
-    confirm: true
-    envFiles: [{{ path: ".env.staging", required: true }}]
-    env:
-      DATABASE_URL: "${{STAGING_DB_URL:?Set STAGING_DB_URL in .env.staging}}"
-    services: [api, web]
+    api: staging
+    web: staging
+defaultPreset: local
 "#
     );
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    // 2. `doctor -e staging --json` fails unhealthy AND reports `"ok": false` (never contradictory `"ok": true`!)
+    // 2. `doctor -p staging --json` exits unsuccessfully and reports `"ok": false`.
     let doc_stg = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "doctor",
-            "-e",
+            "-p",
             "staging",
             "--json",
         ])
@@ -3753,13 +4870,13 @@ environments:
     );
     assert_eq!(doc_local_v["checks"]["services"][0]["status"], "ok");
 
-    // 4. `start -e staging --allow-missing-env` WITHOUT `--dry-run` is rejected with exit 2!
+    // 4. `start -p staging --allow-missing-env` requires `--dry-run`.
     let bad_flag = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "staging",
             "--allow-missing-env",
             "--json",
@@ -3769,14 +4886,14 @@ environments:
         .unwrap();
     assert_eq!(bad_flag.status.code(), Some(2));
 
-    // 5. `start -e staging --dry-run --allow-missing-env --compact --json` succeeds (exit 0) WITHOUT `.env.staging`,
+    // 5. `start -p staging --dry-run --allow-missing-env --compact --json` succeeds without `.env.staging`,
     //    reports missingRequiredEnvFiles/Vars, shadowing warning, `web` envExclude, and `--yes` in `nextActions`!
     let dry_stg = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "staging",
             "--dry-run",
             "--allow-missing-env",
@@ -3792,16 +4909,15 @@ environments:
         String::from_utf8_lossy(&dry_stg.stdout)
     );
     let dry_stg_v: Value = serde_json::from_slice(&dry_stg.stdout).unwrap();
-    assert_eq!(dry_stg_v["missingRequiredEnvFiles"], serde_json::json!([".env.staging"]));
-    assert_eq!(dry_stg_v["missingRequiredEnvVars"], serde_json::json!(["STAGING_DB_URL"]));
-    assert!(
-        dry_stg_v["envWarnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("shadowed by `services.api.env.DATABASE_URL`")),
-        "expected shadowing warning: {dry_stg_v}"
+    assert_eq!(
+        dry_stg_v["missingRequiredEnvFiles"],
+        serde_json::json!([".env.staging"])
     );
+    assert_eq!(
+        dry_stg_v["missingRequiredEnvVars"],
+        serde_json::json!(["STAGING_DB_URL"])
+    );
+    assert_eq!(dry_stg_v["envWarnings"], serde_json::json!([]));
     assert!(
         dry_stg_v["nextActions"][0]
             .as_str()
@@ -3809,24 +4925,19 @@ environments:
             .contains("--yes"),
         "confirm:true dry-run nextActions should include --yes: {dry_stg_v}"
     );
-    let web_svc = dry_stg_v["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "web")
-        .unwrap();
+    let web_svc = &dry_stg_v["services"]["web"];
     assert!(
         web_svc["env"].get("DATABASE_URL").is_none(),
         "envExclude must strip DATABASE_URL from web: {web_svc}"
     );
 
-    // 6. Live `start -e local --json`: executes `verify.post-workspace` (POST + JSON body + `$exists`/`$nonEmpty`/`$contains`/`$ne`)!
+    // 6. Live `start -p local --json`: executes `verify.post-workspace` (POST + JSON body + `$exists`/`$nonEmpty`/`$contains`/`$ne`).
     let start_ok = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "local",
             "--json",
         ])
@@ -4021,15 +5132,17 @@ routing:
   enabled: false
 services:
   chatty:
-    command: "python3 chatty.py"
-    ready:
-      command: "echo tick >> '{}' && test -f '{}'"
-      interval: 400ms
-      timeout: 15s
-environments:
+    environments:
+      local:
+        command: "python3 chatty.py"
+        ready:
+          command: "echo tick >> '{}' && test -f '{}'"
+          interval: 400ms
+          timeout: 15s
+presets:
   local:
-    default: true
-    services: [chatty]
+    chatty: local
+defaultPreset: local
 "#,
             probe_count_file.display(),
             ready_marker.display()
@@ -4045,7 +5158,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "start",
-            "-e",
+            "-p",
             "local",
             "--json",
         ])
@@ -4110,7 +5223,6 @@ version: 1
 project: hydapp
 routing:
   enabled: false
-envFiles: [.env, backend/.env]
 worktree:
   copy:
     - .env
@@ -4119,11 +5231,14 @@ worktree:
     - "echo PIN=$COREPACK_ENABLE_AUTO_PIN MAIN={{ worktree.mainPath }} SLUG={{ worktree.slug }} > hydrated.marker"
 services:
   app:
-    command: "sh -c 'echo HYD_BOOT MAIN_VAL=$MAIN_FLAG BACKEND=$BACKEND_FLAG && sleep 30'"
-environments:
+    environments:
+      local:
+        envFiles: [.env, backend/.env]
+        command: "sh -c 'echo HYD_BOOT MAIN_VAL=$MAIN_FLAG BACKEND=$BACKEND_FLAG && sleep 30'"
+presets:
   local:
-    default: true
-    services: [app]
+    app: local
+defaultPreset: local
 "#,
     )
     .unwrap();
@@ -4385,11 +5500,13 @@ worktree:
     - "echo POST_REMOVE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
 services:
   worker:
-    command: "sh -c 'echo WORKER_RUNNING && sleep 30'"
-environments:
+    environments:
+      local:
+        command: "sh -c 'echo WORKER_RUNNING && sleep 30'"
+presets:
   local:
-    default: true
-    services: [worker]
+    worker: local
+defaultPreset: local
 "#,
             post_remove_log.display()
         ),
@@ -4510,15 +5627,17 @@ routing:
   port: {proxy_port}
 services:
   api:
-    command: "echo api"
-    links:
-      db:
-        app: TablePlus
-        url: "postgresql://postgres:pw@127.0.0.1:5432/app"
-environments:
+    environments:
+      local:
+        command: "echo api"
+        links:
+          db:
+            app: TablePlus
+            url: "postgresql://postgres:pw@127.0.0.1:5432/app"
+presets:
   local:
-    default: true
-    services: [api]
+    api: local
+defaultPreset: local
 "#
     );
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
@@ -4588,11 +5707,15 @@ services:
         .unwrap();
     assert!(dry1.status.success());
     let dry1_json: Value = serde_json::from_slice(&dry1.stdout).unwrap();
-    let svcs = dry1_json["services"].as_array().unwrap();
+    let svcs = dry1_json["services"].as_object().unwrap();
     assert_eq!(svcs.len(), 1);
-    assert_eq!(svcs[0]["id"], "api");
-    let ca_env = svcs[0]["env"]["NODE_EXTRA_CA_CERTS"].as_str().unwrap_or("");
-    assert!(!ca_env.is_empty() && !ca_env.starts_with("~/"), "ca_env={ca_env}");
+    let ca_env = svcs["api"]["env"]["NODE_EXTRA_CA_CERTS"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !ca_env.is_empty() && !ca_env.starts_with("~/"),
+        "ca_env={ca_env}"
+    );
 
     // 3. `runtree open db --json` honors `open.apps.TablePlus: none` -> exits 0 with `printOnly: true`!
     let open_out = Command::new(runtree_bin())
@@ -4631,7 +5754,7 @@ services:
     assert!(dry2.status.success());
     let dry2_json: Value = serde_json::from_slice(&dry2.stdout).unwrap();
     assert!(
-        dry2_json["services"][0]["env"]["HTTP_PROXY"].is_null(),
+        dry2_json["services"]["api"]["env"]["HTTP_PROXY"].is_null(),
         "runtree.local.yaml must override global proxy.enabled: {dry2_json}"
     );
 }
@@ -4677,18 +5800,20 @@ project: freshclone
 routing:
   enabled: true
   port: {proxy_port}
-envFiles: [.env]
 services:
   app:
-    command: "echo app"
+    environments:
+      local:
+        envFiles: [.env]
+        command: "echo app"
 worktree:
   copy: [".env"]
   postCreate:
     - "echo BOOTSTRAPPED > bootstrap.marker"
-environments:
+presets:
   local:
-    default: true
-    services: [app]
+    app: local
+defaultPreset: local
 "#
         ),
     )
@@ -4836,12 +5961,14 @@ routing:
   enabled: false
 services:
   web:
-    command: "echo ok"
-environments:
+    environments:
+      staging:
+        confirm: true
+        command: "echo ok"
+presets:
   staging:
-    default: true
-    confirm: true
-    services: [web]
+    web: staging
+defaultPreset: staging
 "#,
     )
     .unwrap();
@@ -4951,11 +6078,13 @@ worktree:
       inputs: ["prisma/schema.prisma"]
 services:
   app:
-    command: "sh -c 'echo APP_READY && sleep 30'"
-environments:
+    environments:
+      local:
+        command: "sh -c 'echo APP_READY && sleep 30'"
+presets:
   local:
-    default: true
-    services: [app]
+    app: local
+defaultPreset: local
 "#,
         hook_log.display()
     );
@@ -5110,11 +6239,13 @@ worktree:
       injectFlags: false
 services:
   app:
-    command: "echo ok"
-environments:
+    environments:
+      local:
+        command: "echo ok"
+presets:
   local:
-    default: true
-    services: [app]
+    app: local
+defaultPreset: local
 "#;
     fs::write(repo.join("runtree.yaml"), opt_out_yaml).unwrap();
     let abort_out = Command::new(runtree_bin())
@@ -5429,68 +6560,87 @@ prerequisites:
     command: "definitely-missing-tunnel-cli-xyz --version"
     skipIfReused: tunnel
     hint: "Start your SSH tunnel or install tunnel CLI"
-env:
-  TUNNEL_PORT: "{tunnel_port}"
-  CERT_FILE: "{cert_file}"
-  KEY_FILE: "{key_file}"
 tasks:
   sync:
     command: "./scripts/sync_shared.sh"
 services:
   tunnel:
-    scope: shared
-    command: "python3 -c 'import time; time.sleep(60)'"
-    detect:
-      port: {tunnel_port}
-      matchCwd: false
-    ready:
-      tcp: "127.0.0.1:{tunnel_port}"
+    environments:
+      staging:
+        scope: shared
+        command: "python3 -c 'import time; time.sleep(60)'"
+        reuseExternal:
+          port: {tunnel_port}
+          matchCwd: false
+        ready:
+          tcp: "127.0.0.1:{tunnel_port}"
+        env:
+          KEY_FILE: "{key_file}"
+          CERT_FILE: "{cert_file}"
+          TUNNEL_PORT: "{tunnel_port}"
   backend:
-    dir: backend
-    command: "python3 server.py"
-    dependsOn: [tunnel]
-    beforeStart: [sync]
-    route:
-      portVar: PORT
-    ready:
-      http: "{{{{ origin }}}}/health"
-      bodyContains: "backend server is healthy"
-      timeout: 15s
+    environments:
+      staging:
+        dir: backend
+        command: "python3 server.py"
+        dependsOn: [tunnel]
+        beforeStart: [sync]
+        route:
+          portVar: PORT
+        ready:
+          http: "{{{{ origin }}}}/health"
+          bodyContains: "backend server is healthy"
+          timeout: 15s
+        env:
+          KEY_FILE: "{key_file}"
+          CERT_FILE: "{cert_file}"
+          TUNNEL_PORT: "{tunnel_port}"
   functions:
-    dir: functions
-    command: "python3 server.py"
-    dependsOn: [backend]
-    envFiles: [.env.base]
-    route:
-      portVar: PORT
-    env:
-      CONDENS_APP_URL: "{{{{ services.webapp.url }}}}"
-      BACKEND_WS_ORIGIN: "{{{{ services.backend.wsOrigin }}}}"
-    envJson:
-      CONDENS_FUNCTIONS_SERVER_URLS:
-        eu: "{{{{ origin }}}}"
-        us: "https://functions-staging-us.condens.io"
-    envJsonPatch:
-      CONDENS_BACKEND_SERVER_URLS:
-        eu: "{{{{ services.backend.origin }}}}"
-    ready:
-      http: "{{{{ origin }}}}/health"
-      bodyContains: "functions server is healthy"
-      timeout: 15s
+    environments:
+      staging:
+        dir: functions
+        command: "python3 server.py"
+        dependsOn: [backend]
+        envFiles: [.env.base]
+        route:
+          portVar: PORT
+        env:
+          KEY_FILE: "{key_file}"
+          CERT_FILE: "{cert_file}"
+          TUNNEL_PORT: "{tunnel_port}"
+          CONDENS_APP_URL: "{{{{ services.webapp.url }}}}"
+          BACKEND_WS_ORIGIN: "{{{{ services.backend.wsOrigin }}}}"
+        envJson:
+          CONDENS_FUNCTIONS_SERVER_URLS:
+            eu: "{{{{ origin }}}}"
+            us: "https://functions-staging-us.condens.io"
+        envJsonPatch:
+          CONDENS_BACKEND_SERVER_URLS:
+            eu: "{{{{ services.backend.origin }}}}"
+        ready:
+          http: "{{{{ origin }}}}/health"
+          bodyContains: "functions server is healthy"
+          timeout: 15s
   webapp:
-    dir: webapp
-    command: "python3 server.py"
-    dependsOn: [functions]
-    route:
-      path: /app
-    envJson:
-      VUE_APP_BACKEND_SERVER_URLS:
-        eu: "{{{{ services.backend.origin }}}}"
-        us: "https://backend-staging-us.condens.io"
-    ready:
-      http: "{{{{ url }}}}"
-      bodyContains: "/src/main.app.js"
-      timeout: 15s
+    environments:
+      staging:
+        dir: webapp
+        command: "python3 server.py"
+        dependsOn: [functions]
+        route:
+          path: /app
+        envJson:
+          VUE_APP_BACKEND_SERVER_URLS:
+            eu: "{{{{ services.backend.origin }}}}"
+            us: "https://backend-staging-us.condens.io"
+        ready:
+          http: "{{{{ url }}}}"
+          bodyContains: "/src/main.app.js"
+          timeout: 15s
+        env:
+          KEY_FILE: "{key_file}"
+          CERT_FILE: "{cert_file}"
+          TUNNEL_PORT: "{tunnel_port}"
 verify:
   webapp-entry:
     http: "{{{{ services.webapp.origin }}}}/src/main.app.js"
@@ -5500,10 +6650,13 @@ verify:
     json:
       hasProxyCa: false
       backendUrls.us: "https://backend-staging-us.condens.io"
-environments:
+presets:
   staging:
-    default: true
-    services: [tunnel, backend, functions, webapp]
+    tunnel: staging
+    backend: staging
+    functions: staging
+    webapp: staging
+defaultPreset: staging
 "#,
         cert_file = cert_abs.display(),
         key_file = key_abs.display()
@@ -5669,15 +6822,7 @@ environments:
     let start_b_v: Value = serde_json::from_slice(&start_b.stdout).unwrap();
 
     // Extract allocated ports & URLs from start results: all 6 app ports must be distinct, tunnel reused externally
-    let get_svc = |v: &Value, id: &str| -> Value {
-        v["services"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["serviceId"] == id)
-            .unwrap()
-            .clone()
-    };
+    let get_svc = |v: &Value, id: &str| v["services"][id].clone();
     let tunnel_a = get_svc(&start_a_v, "tunnel");
     let tunnel_b = get_svc(&start_b_v, "tunnel");
     assert_eq!(tunnel_a["action"], "reused");
@@ -5685,12 +6830,12 @@ environments:
     assert_eq!(tunnel_b["action"], "reused");
     assert_eq!(tunnel_b["origin"], "external");
 
-    let backend_a_port = get_svc(&start_a_v, "backend")["allocatedPort"].as_u64().unwrap();
-    let functions_a_port = get_svc(&start_a_v, "functions")["allocatedPort"].as_u64().unwrap();
-    let webapp_a_port = get_svc(&start_a_v, "webapp")["allocatedPort"].as_u64().unwrap();
-    let backend_b_port = get_svc(&start_b_v, "backend")["allocatedPort"].as_u64().unwrap();
-    let functions_b_port = get_svc(&start_b_v, "functions")["allocatedPort"].as_u64().unwrap();
-    let webapp_b_port = get_svc(&start_b_v, "webapp")["allocatedPort"].as_u64().unwrap();
+    let backend_a_port = get_svc(&start_a_v, "backend")["port"].as_u64().unwrap();
+    let functions_a_port = get_svc(&start_a_v, "functions")["port"].as_u64().unwrap();
+    let webapp_a_port = get_svc(&start_a_v, "webapp")["port"].as_u64().unwrap();
+    let backend_b_port = get_svc(&start_b_v, "backend")["port"].as_u64().unwrap();
+    let functions_b_port = get_svc(&start_b_v, "functions")["port"].as_u64().unwrap();
+    let webapp_b_port = get_svc(&start_b_v, "webapp")["port"].as_u64().unwrap();
 
     let all_ports: std::collections::HashSet<u64> = [
         backend_a_port,
@@ -5758,10 +6903,24 @@ environments:
         .unwrap();
     assert!(status_compact.status.success());
     let status_v: Value = serde_json::from_slice(&status_compact.stdout).unwrap();
-    assert_eq!(status_v["services"]["webapp"]["port"], webapp_a_port);
-    assert_eq!(status_v["services"]["webapp"]["url"], webapp_a_url);
-    assert_eq!(status_v["services"]["tunnel"]["state"], "external");
-    assert!(status_v["services"]["webapp"].get("panes").is_none(), "compact status must omit pane blobs");
+    assert_eq!(
+        status_v["deployments"][0]["services"]["webapp"]["port"],
+        webapp_a_port
+    );
+    assert_eq!(
+        status_v["deployments"][0]["services"]["webapp"]["url"],
+        webapp_a_url
+    );
+    assert_eq!(
+        status_v["deployments"][0]["services"]["tunnel"]["state"],
+        "external"
+    );
+    assert!(
+        status_v["deployments"][0]["services"]["webapp"]
+            .get("panes")
+            .is_none(),
+        "compact status must omit pane blobs"
+    );
 
     let status_active = Command::new(runtree_bin())
         .args([
@@ -5849,7 +7008,7 @@ environments:
         .unwrap();
     assert!(start_idem.status.success());
     let idem_v: Value = serde_json::from_slice(&start_idem.stdout).unwrap();
-    assert_eq!(get_svc(&idem_v, "webapp")["allocatedPort"], webapp_a_port);
+    assert_eq!(get_svc(&idem_v, "webapp")["port"], webapp_a_port);
 
     let restart_a = Command::new(runtree_bin())
         .args([
@@ -5898,14 +7057,12 @@ environments:
         .unwrap();
     assert!(stop_b.status.success());
     let stop_b_v: Value = serde_json::from_slice(&stop_b.stdout).unwrap();
-    let stop_tunnel = stop_b_v["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["serviceId"] == "tunnel")
-        .unwrap();
+    let stop_tunnel = &stop_b_v["services"]["tunnel"];
     assert_eq!(stop_tunnel["action"], "kept-external");
-    assert!(TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok(), "external tunnel must survive stop");
+    assert!(
+        TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok(),
+        "external tunnel must survive stop"
+    );
 
     // `main` still passes verify after `wt-b` stopped!
     let ver_a_after = Command::new(runtree_bin())
@@ -6014,11 +7171,13 @@ fn e2e_roadmap_cow_clone_parity_skip_disk_and_stale_gc() {
 project: cowdemo
 services:
   web:
-    command: sleep 5
-environments:
+    environments:
+      local:
+        command: sleep 5
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 worktree:
   clone:
     - backend/node_modules
@@ -6275,37 +7434,39 @@ project: rmdemo
 routing:
   port: {proxy_port}
   shareCookies: true
-envCommand:
-  shell: python3
-  format: json
-  ttl: 10m
-  timeout: 10s
-  command: |
-    {}
 services:
   web:
-    command: python3 server.py
-    route: true
-    envJsonPatch:
-      REGIONAL_URLS:
-        eu: "{{{{ origin }}}}"
-    ready:
-      http: "{{{{ internalUrl }}}}/health"
-      timeout: 15s
-    health:
-      http: "{{{{ internalUrl }}}}/health"
-      interval: 1s
-      timeout: 1s
-      failures: 2
-      action: restart
-    restart: never
-    maxRestarts: 3
-environments:
+    environments:
+      local:
+        envCommand:
+          shell: python3
+          format: json
+          ttl: 10m
+          timeout: 10s
+          command: |
+            {}
+        command: python3 server.py
+        route: true
+        envJsonPatch:
+          REGIONAL_URLS:
+            eu: "{{{{ origin }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          timeout: 15s
+        health:
+          http: "{{{{ internalUrl }}}}/health"
+          interval: 1s
+          timeout: 1s
+          failures: 2
+          action: restart
+        restart: never
+        maxRestarts: 3
+presets:
   local:
-    default: true
-    services: [web]
+    web: local
+defaultPreset: local
 "#,
-            env_cmd_script.replace('\n', "\n    ")
+            env_cmd_script.replace('\n', "\n            ")
         ),
     )
     .unwrap();
@@ -6366,7 +7527,9 @@ environments:
     let reg_urls: Value =
         serde_json::from_str(env_v["variables"]["REGIONAL_URLS"].as_str().unwrap()).unwrap();
     assert_eq!(reg_urls["us"], "https://us.example");
-    assert_eq!(reg_urls["eu"], format!("http://rmdemo.localhost:{proxy_port}"));
+    let started: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    let id = started["id"].as_str().unwrap();
+    assert_eq!(reg_urls["eu"], format!("http://{id}.rmdemo.localhost:{proxy_port}"));
 
     // Redacted `runtree env web --json` scrubs API_SECRET
     let env_redacted = Command::new(runtree_bin())
@@ -6413,7 +7576,7 @@ environments:
     stream
         .write_all(
             format!(
-                "GET /login HTTP/1.1\r\nHost: rmdemo.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
+                "GET /login HTTP/1.1\r\nHost: {id}.rmdemo.localhost:{proxy_port}\r\nConnection: close\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -6451,8 +7614,8 @@ environments:
             .output()
             .unwrap();
         let v: Value = serde_json::from_slice(&st.stdout).unwrap();
-        if v["services"]["web"]["health"] == "healthy" {
-            pid1 = v["services"]["web"]["pid"].as_u64();
+        if v["deployments"][0]["services"]["web"]["health"] == "healthy" {
+            pid1 = v["deployments"][0]["services"]["web"]["pid"].as_u64();
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -6479,7 +7642,7 @@ environments:
             .output()
             .unwrap();
         let v: Value = serde_json::from_slice(&st.stdout).unwrap();
-        let web = &v["services"]["web"];
+        let web = &v["deployments"][0]["services"]["web"];
         last_web = web.clone();
         if web["restartCount"].as_u64().unwrap_or(0) >= 1
             && web["pid"].as_u64() != Some(pid1)
@@ -6569,38 +7732,57 @@ Server(("127.0.0.1", port), H).serve_forever()
 project: execapp
 routing:
   port: {proxy_port}
-envCommand:
-  format: json
-  ttl: 10m
-  command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
-env:
-  ROOT_ENV_VAR: "root_hello"
 services:
   api:
-    dir: apps/api
-    command: python3 server.py
-    route: true
-    envExclude: [BLOCKED_VAR]
-    env:
-      SERVICE_TAG: "api-svc"
-      PORT: "3100"
-      HOST: "configured-host"
-    envJsonPatch:
-      REGIONS:
-        eu: "{{{{ origin }}}}"
-    ready:
-      http: "{{{{ internalUrl }}}}/"
-      timeout: 15s
-environments:
+    environments:
+      local:
+        envCommand:
+          format: json
+          ttl: 10m
+          command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
+        dir: apps/api
+        command: python3 server.py
+        route: true
+        envExclude: [BLOCKED_VAR]
+        env:
+          ROOT_ENV_VAR: "root_hello"
+          ENV_SCOPE_VAR: "local-only"
+          SERVICE_TAG: "api-svc"
+          PORT: "3100"
+          HOST: "configured-host"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{{{ origin }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/"
+          timeout: 15s
+      staging:
+        envCommand:
+          format: json
+          ttl: 10m
+          command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
+        confirm: true
+        dir: apps/api
+        command: python3 server.py
+        route: true
+        envExclude: [BLOCKED_VAR]
+        env:
+          ROOT_ENV_VAR: "root_hello"
+          SERVICE_TAG: "api-svc"
+          PORT: "3100"
+          HOST: "configured-host"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{{{ origin }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/"
+          timeout: 15s
+presets:
   local:
-    default: true
-    env:
-      ENV_SCOPE_VAR: "local-only"
-      BLOCKED_VAR: "must-not-leak-to-api"
-    services: [api]
+    api: local
   staging:
-    confirm: true
-    services: [api]
+    api: staging
+defaultPreset: local
 "#
         ),
     )
@@ -6621,7 +7803,7 @@ environments:
         String::from_utf8_lossy(&start.stdout)
     );
     let start_v: Value = serde_json::from_slice(&start.stdout).unwrap();
-    let live_port = start_v["services"][0]["allocatedPort"].as_u64().unwrap();
+    let live_port = start_v["services"]["api"]["port"].as_u64().unwrap();
     let vars = cli_json(&repo, &state_dir, &["env", "api"], 0);
     assert_eq!(vars["variables"]["PORT"], live_port.to_string());
     assert_eq!(vars["variables"]["HOST"], "127.0.0.1");
@@ -6667,7 +7849,7 @@ environments:
     assert_eq!(pass_v["regions"]["us"], "https://us.example");
     assert_eq!(
         pass_v["regions"]["eu"],
-        format!("http://execapp.localhost:{proxy_port}")
+        format!("http://{}.execapp.localhost:{proxy_port}", start_v["id"].as_str().unwrap())
     );
     assert_eq!(pass_v["cli"], "yes123");
     assert!(pass_v["blocked"].is_null(), "envExclude must strip both inherited & host BLOCKED_VAR");
@@ -6711,7 +7893,7 @@ environments:
     assert!(root_shell.status.success());
     assert_eq!(
         String::from_utf8_lossy(&root_shell.stdout),
-        format!("exec-repo|local-only|{live_port}")
+        format!("exec-repo||{live_port}")
     );
 
     // 4. Explicit `--json` captures & scrubs stdout/stderr separately, and returns exit 7 EXEC_FAILED on failure
@@ -6770,7 +7952,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "exec",
-            "-e",
+            "-p",
             "staging",
             "-s",
             "api",
@@ -6789,7 +7971,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "exec",
-            "-e",
+            "-p",
             "staging",
             "-s",
             "api",
@@ -6814,7 +7996,7 @@ environments:
             "--state-dir",
             state_dir.to_str().unwrap(),
             "exec",
-            "-e",
+            "-p",
             "staging",
             "-s",
             "api",

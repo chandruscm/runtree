@@ -1,10 +1,11 @@
 mod attach_raw;
 mod output;
 mod prompts;
+mod target;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,15 +30,16 @@ use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_with_pre
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{
-    build_debug_prompt, build_onboard_prompt_with_runtime, build_operate_prompt, build_setup_prompt, scan_repo_hints,
+    build_debug_prompt, build_onboard_prompt_with_runtime, build_operate_prompt,
+    build_setup_prompt,
 };
 use runtree_core::resolver::{
-    EnvFilePreview, ResolveOptions, apply_route_environment, contains_unallocated_port, extract_live_allocated_ports, get_default_env_name,
-    resolve_deployment, resolve_exec_target,
-    resolve_deployment_with_preview, resolve_task_with_overrides,
+    EnvFilePreview, ResolveOptions, contains_unallocated_port, extract_live_allocated_ports,
+    get_default_env_name, resolve_deployment, resolve_deployment_with_preview, resolve_exec_target,
+    resolve_task_with_overrides,
 };
 use runtree_core::scaffolder::{
-    ConfigFormat, starter_from_hints, ensure_gitignore_entries, serialize_starter_config,
+    ConfigFormat, ensure_gitignore_entries, serialize_starter_config, starter_config,
 };
 use runtree_core::skill::{
     FileDiffSummary, agents_md_path, check_skill_sync, skill_file_path, write_agent_docs,
@@ -55,24 +57,28 @@ use runtree_core::worktrees::{
     remove_worktree, resolve_worktree, run_post_remove_hooks,
 };
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
+use runtree_daemon::live::resolve_service_context;
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, execute_adhoc_captured, execute_adhoc_passthrough, execute_task,
-    expand_services_with_deps, resolve_env_commands_for_config,
-    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments, stop_deployment,
+    StartOptions, StopOptions, check_managed_reuse, execute_adhoc_captured,
+    execute_adhoc_passthrough, execute_task, resolve_env_commands_for_config,
+    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments,
+    stop_deployment, stop_selection,
 };
 use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
-    DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode,
-    RpcPushEvent, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin,
-    ServiceScope, ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
-    parse_age_duration_secs, parse_duration_ms, redact_env_map, scrub_text,
+    DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode, RpcPushEvent,
+    RunRecord, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope,
+    ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
+    parse_age_duration_secs, parse_duration_ms, scrub_text,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
 use crate::attach_raw::attach_pane_raw;
-use crate::output::{lifecycle_json, print_error, print_json_ok, print_json_status, should_emit_json};
+use crate::output::{
+    lifecycle_json, print_error, print_json_ok, print_json_status, should_emit_json,
+};
 
 const MAX_STREAM_LINE_BUF_BYTES: usize = 64 * 1024;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -87,12 +93,12 @@ Usage: runtree [OPTIONS] [COMMAND]
 Getting Started:
   runtree prompt setup --copy    Configure this repository with an AI coding agent
   runtree init                   Set up a new project or onboard this machine
-  runtree init --dry-run --json  Discover services, env files and lockfiles
+  runtree init --dry-run --json  Preview the editable starter and planned files
   runtree prompt onboard         Get instructions for an already-configured project
   runtree                        Open the interactive workspace across Git worktrees
 
 Core Workflow:
-  start [SERVICES...]    Start stack or service(s) with deps (--compact) [alias: up]
+  start [SVC=ENV...]     Start a preset or explicit selections (-p) [alias: up]
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
   restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
   verify                 Run post-start `verify:` smoke checks against the active stack
@@ -122,7 +128,9 @@ System & Agents:
 
 Global Options:
   -w, --worktree <WT>    Target worktree slug, branch, path, or \"current\"
-  -e, --env <ENV>        Target environment (e.g. local, staging, production)
+  -p, --preset <NAME>    Select a named preset
+      --id <ID>          Target a run from status
+      --select <SVC=ENV> Select a service environment (repeatable)
       --json             Emit machine-readable JSON output
   -q, --quiet            Suppress non-essential human output
       --config <PATH>    Explicit path to runtree.yaml / runtree.jsonc / runtree.json
@@ -132,11 +140,13 @@ Global Options:
 
 Examples:
   runtree                               Open the full-screen 60fps TUI (or run init if unconfigured)
-  runtree start                         Start current worktree in default environment
-  runtree start api -w feat-auth        Start `api` (+ its deps) in worktree `feat-auth`
+  runtree start                         Start the default preset
+  runtree start -p ui                   Start a complete preset
+  runtree start api=local db=testing    Start a custom combination
   runtree restart api                   Restart `api` in current worktree
   runtree logs api -f                   Follow live logs for `api`
-  runtree open                          Pick and open a service URL or TablePlus link
+  runtree stop --id 6d2fb7a84c15        Stop one run listed in status
+  runtree open                          Pick and open a service URL or native app link
 ";
 
 #[derive(Parser, Debug)]
@@ -151,9 +161,8 @@ struct Cli {
     #[arg(short = 'w', long = "worktree", global = true)]
     worktree: Option<String>,
 
-    /// Target environment (e.g. local, staging, production)
-    #[arg(short = 'e', long = "env", global = true)]
-    env_name: Option<String>,
+    #[command(flatten)]
+    selectors: Selectors,
 
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
@@ -175,12 +184,51 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Args, Debug)]
+struct Selectors {
+    /// One named collection of service environments
+    #[arg(short = 'p', long)]
+    preset: Vec<String>,
+    /// Exact running combination from `runtree status`
+    #[arg(long)]
+    id: Vec<String>,
+    /// Explicit service=environment selection (repeatable; exclusive with -p and --id)
+    #[arg(long, value_delimiter = ',')]
+    select: Vec<String>,
+}
+
+impl Cli {
+    // Clap's global arguments replace earlier occurrences across a subcommand
+    // boundary. Collect selectors at each level so no choice is silently lost.
+    fn with_selectors() -> clap::Command {
+        fn add(cmd: clap::Command) -> clap::Command {
+            Selectors::augment_args(cmd).mut_subcommands(add)
+        }
+        Self::command().mut_subcommands(add)
+    }
+
+    fn parse_command() -> Self {
+        let matches = Self::with_selectors().get_matches();
+        let mut cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        let mut current = &matches;
+        while let Some((_, sub)) = current.subcommand() {
+            let args = Selectors::from_arg_matches(sub).unwrap_or_else(|e| e.exit());
+            cli.selectors.preset.extend(args.preset);
+            cli.selectors.id.extend(args.id);
+            cli.selectors.select.extend(args.select);
+            current = sub;
+        }
+        cli
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Start a worktree deployment or specific service(s) in the background PTY daemon
+    /// Start the default preset, a named preset, or a complete explicit selection
     #[command(alias = "up")]
     Start {
-        /// Optional specific service ID(s) to start (their `dependsOn` are included automatically)
+        /// Explicit service=environment pairs, including all providers (exclusive with -p)
+        #[arg(value_name = "SERVICE=ENV")]
         services: Vec<String>,
         /// Preview resolved routes, commands, and redacted env vars without starting (exit 0; never requires --yes)
         #[arg(long)]
@@ -191,8 +239,8 @@ enum Commands {
         /// Summarize successful JSON results without task logs; with --dry-run, deduplicate RUNTREE_* vars
         #[arg(long)]
         compact: bool,
-        /// Do not reuse existing/external running services — force starting configured commands
-        #[arg(long)]
+        /// Ignore reuseExternal rules; compatible managed services are always reused
+        #[arg(long = "no-external-reuse")]
         no_reuse: bool,
         /// Confirm protected/remote environments (`confirm: true`)
         #[arg(short = 'y', long)]
@@ -443,7 +491,7 @@ enum Commands {
         action: WtCommands,
     },
 
-    /// Verify git, daemon, proxy port, config, duplicate links, SKILL.md sync, and optional service binaries (pass `-e/--env <ENV>` to check a specific environment)
+    /// Verify git, daemon, proxy port, config, duplicate links, SKILL.md sync, and optional service binaries (pass `-p <PRESET>` to check a specific environment)
     Doctor {
         /// Preflight-check every enabled service's executable in PATH and probe runtime shims (`--version`)
         #[arg(long)]
@@ -489,7 +537,7 @@ enum Commands {
         /// Extract a single field from the definition (with only that field's referenced `$defs`)
         #[arg(long, value_name = "FIELD")]
         field: Option<String>,
-        /// Optional schema definition name (e.g. `ServiceConfig`, `ServiceRouteObject`) or `list`
+        /// Optional schema definition name (e.g. `EnvironmentConfig`, `ServiceRouteObject`) or `list`
         #[arg(value_name = "DEF")]
         def: Option<String>,
     },
@@ -586,7 +634,7 @@ enum TlsCommands {
 }
 
 fn main() -> StdExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_command();
     if let Some(ref dir) = cli.state_dir {
         // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
         unsafe {
@@ -640,10 +688,9 @@ fn resolve_schema_alias(raw: &str) -> &str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "worktree" | "worktreeconfig" | "worktrees" => "WorktreeHooksConfig",
         "routing" | "routingconfig" => "RoutingGlobalConfig",
-        "detect" | "detectconfig" => "DetectRuleConfig",
+        "reuseexternal" | "detect" | "detectconfig" => "DetectRuleConfig",
         "route" | "routeconfig" => "ServiceRouteConfig",
         "service" | "services" => "ServiceConfig",
-        "serviceoverride" | "override" => "ServiceOverrideConfig",
         "task" | "tasks" => "TaskConfig",
         "env" | "envconfig" | "environment" | "environments" => "EnvironmentConfig",
         "ready" | "readyconfig" | "readycheck" => "ReadyCheckConfig",
@@ -1102,33 +1149,6 @@ fn is_tty_interactive(json_flag: bool) -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal() && !should_emit_json(json_flag)
 }
 
-/// Reads currently active proxy routes AND runner panes from the daemon (if running) so commands like
-/// `runtree open`, `runtree url`, `runtree env`, `runtree run`, `runtree shell`, and `runtree verify`
-/// all share one live port resolution path via `runtree_core::resolver::extract_live_allocated_ports`.
-async fn live_allocated_ports(
-    repo_root: &str,
-    wt: &WorktreeInfo,
-    env_name: &str,
-    config: &RuntreeConfig,
-) -> RuntreeResult<(BTreeMap<String, u16>, BTreeMap<(String, String), u16>, BTreeSet<String>)> {
-    let (panes, routes) = match DaemonClient::try_connect().await? {
-        Some(mut client) => (client.list_panes().await?, client.list_routes().await?),
-        None => (vec![], vec![]),
-    };
-    let (allocated_ports, allocated_named_ports) =
-        extract_live_allocated_ports(config, repo_root, &wt.slug, env_name, &panes, &routes);
-    let managed = allocated_ports.keys().cloned().collect();
-    let mut inputs = ResolveOptions {
-        allocated_ports, allocated_named_ports, allow_missing_required_env: true, ..Default::default()
-    };
-    if config.services.values().any(|s| s.detect.is_some()) {
-        let initial = resolve_deployment(config, wt, env_name, repo_root, &inputs)?;
-        let observed = RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&initial);
-        RuntimeSnapshot::external_ports(&initial, &observed, &mut inputs, |_| true)?;
-    }
-    Ok((inputs.allocated_ports, inputs.allocated_named_ports, managed))
-}
-
 async fn eval_env_commands_cli(
     config: &RuntreeConfig,
     repo_root: &str,
@@ -1148,47 +1168,6 @@ async fn eval_env_commands_cli(
         daemon_opt.as_mut(),
     )
     .await
-}
-
-/// The service view used by env, shell and exec. Only apply final overrides for
-/// daemon-owned routes. Fixed config ports and external listeners alone do not
-/// imply a managed runner. Tasks and probes retain their own envFrom semantics.
-async fn resolve_service_context(
-    config: &RuntreeConfig,
-    repo_root: &str,
-    wt: &WorktreeInfo,
-    env: &str,
-    refresh: bool,
-    configured: bool,
-) -> RuntreeResult<ResolvedDeployment> {
-    let (allocated_ports, allocated_named_ports, managed) =
-        live_allocated_ports(repo_root, wt, env, config).await?;
-    let (env_command_values, missing_env_commands) =
-        eval_env_commands_cli(config, repo_root, wt, env, refresh, false).await?;
-    let inputs = ResolveOptions {
-        allocated_ports,
-        allocated_named_ports,
-        env_command_values,
-        missing_env_commands,
-        ..Default::default()
-    };
-    let mut resolved = resolve_deployment(config, wt, env, repo_root, &inputs)?;
-    if !configured {
-        for svc in resolved.services.iter_mut().filter(|s| managed.contains(&s.id)) {
-            if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id)) {
-                apply_route_environment(
-                    &mut svc.env,
-                    port,
-                    route.mode,
-                    &route.hostname,
-                    route.bind_host.as_deref(),
-                    route.port_var.as_deref(),
-                    route.host_var.as_deref(),
-                );
-            }
-        }
-    }
-    Ok(resolved)
 }
 
 fn pick_service_interactively(
@@ -1211,7 +1190,7 @@ fn pick_service_interactively(
                 s.route
                     .as_ref()
                     .map(|r| r.url.clone())
-                    .unwrap_or_else(|| s.command.clone())
+                    .unwrap_or_else(|| resolved.sensitive.scrub(&s.command))
             })
             .collect();
         let options: Vec<prompts::SelectOption<'_>> = resolved
@@ -1230,7 +1209,16 @@ fn pick_service_interactively(
     Ok(resolved.services.first().map(|s| s.id.clone()))
 }
 
-async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
+fn selector_arg(value: &str) -> String {
+    if value.contains('=') {
+        format!("--select {value}")
+    } else {
+        format!("-p {value}")
+    }
+}
+
+async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
+    let selector = target::resolve(&mut cli).await?;
     if let Some(Commands::Exec {
         service,
         configured,
@@ -1247,7 +1235,7 @@ async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
         return handle_exec_cmd(
             cli.config.as_deref(),
             cli.worktree.as_deref(),
-            cli.env_name.as_deref(),
+            selector.as_deref(),
             cli.json,
             cli.quiet,
             service.as_deref(),
@@ -1263,7 +1251,9 @@ async fn run_cli(cli: Cli) -> RuntreeResult<i32> {
         )
         .await;
     }
-    run_cli_semantic(cli).await.map(ExitCode::as_i32)
+    run_cli_semantic(cli, selector.as_deref())
+        .await
+        .map(ExitCode::as_i32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,10 +1347,10 @@ async fn handle_exec_cmd(
                     "env": env,
                     "service": resolved_exec.service_id,
                     "cwd": resolved_exec.cwd,
-                    "command": runtree_protocol::scrub_argv(&resolved_exec.command),
+                    "command": resolved_exec.sensitive.argv(&resolved_exec.command),
                     "shell": resolved_exec.shell,
                     "confirmRequired": resolved_exec.confirm,
-                    "variables": redact_env_map(&resolved_exec.env, false),
+                    "variables": resolved_exec.sensitive.env(&resolved_exec.env, false),
                 }),
                 &[],
             );
@@ -1378,7 +1368,10 @@ async fn handle_exec_cmd(
             println!(
                 "Dry run exec ({scope_label}) in {} ({env}){shell_note}: `{}`",
                 resolved_exec.cwd,
-                resolved_exec.command.join(" ")
+                resolved_exec
+                    .sensitive
+                    .argv(&resolved_exec.command)
+                    .join(" ")
             );
         }
         return Ok(ExitCode::Ok.as_i32());
@@ -1393,8 +1386,8 @@ async fn handle_exec_cmd(
             ExitCode::ConfirmationRequired,
         )
         .with_hint(format!(
-            "Re-run with `runtree exec -w {} -e {env} --yes ...`.",
-            wt.slug
+            "Re-run with `runtree exec -w {} {} --yes ...`.",
+            wt.slug, selector_arg(&env)
         )));
     }
 
@@ -1422,12 +1415,11 @@ async fn handle_exec_cmd(
     }
 }
 
-async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
+async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCode> {
     let cwd = std::env::current_dir()
         .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
 
     let g_wt = cli.worktree.as_deref();
-    let g_env = cli.env_name.as_deref();
     let g_json = cli.json;
     let g_quiet = cli.quiet;
     let g_cfg = cli.config.as_deref();
@@ -1437,13 +1429,24 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             run_daemon_server(VERSION.to_string()).await?;
             return Ok(ExitCode::Ok);
         }
-        Some(Commands::Docs { fields_only: true, section, field, def, .. })
-            if section.is_some() || field.is_some() || def.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("list")) =>
+        Some(Commands::Docs {
+            fields_only: true,
+            section,
+            field,
+            def,
+            ..
+        }) if section.is_some()
+            || field.is_some()
+            || def
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("list")) =>
         {
             return Err(RuntreeError::new(
-                "INVALID_ARGS", "`--fields-only` expects a schema definition, not a section, list or single field.",
+                "INVALID_ARGS",
+                "`--fields-only` expects a schema definition, not a section, list or single field.",
                 ExitCode::InvalidArgs,
-            ).with_hint("Run `runtree docs --schema ServiceConfig --fields-only --json`."));
+            )
+            .with_hint("Run `runtree docs --schema EnvironmentConfig --fields-only --json`."));
         }
         Some(Commands::Docs {
             section: Some(sec), ..
@@ -1518,7 +1521,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             return Ok(ExitCode::Ok);
         }
         Some(Commands::Completion { shell }) => {
-            let mut cmd = Cli::command();
+            let mut cmd = Cli::with_selectors();
             generate(shell, &mut cmd, "runtree", &mut io::stdout());
             return Ok(ExitCode::Ok);
         }
@@ -1541,7 +1544,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 return handle_status_cmd(
                     &ctx,
                     g_cfg,
-                    g_wt.map(|_| wt.slug.as_str()),
+                    g_wt.map(|_| wt.path.as_str()),
                     g_env,
                     false,
                     false,
@@ -1570,7 +1573,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 ctx,
                 g_cfg.map(Path::to_path_buf),
                 TuiLaunchOptions {
-                    initial_worktree_slug: g_wt.map(|_| wt.slug),
+                    initial_worktree_path: g_wt.map(|_| wt.path),
                     initial_env_name: g_env.map(str::to_string),
                     initial_service_id: None,
                 },
@@ -1629,7 +1632,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             handle_doctor_cmd(&ctx, g_cfg, &wt, g_env, services, g_json).await
         }
         Some(Commands::Start {
-            services,
+            mut services,
             dry_run,
             allow_missing_env,
             compact,
@@ -1655,17 +1658,20 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 ));
             }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let env = g_env
-                .map(str::to_string)
-                .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            services.extend(cli.selectors.select);
+            let catalog = runtree_core::composition::catalog(&loaded.config);
+            let request = match g_env {
+                Some(name) => runtree_core::composition::Request::Preset(name.to_owned()),
+                None if services.is_empty() => catalog.default_request(),
+                None => runtree_core::composition::Request::explicit(
+                    services.iter().map(String::as_str),
+                )?,
+            };
+            let plan = catalog.compose(&request)?;
+            let env = plan.key();
 
             // Check protected environment confirmation BEFORE running lazy worktree hydration
-            let env_requires_confirm = loaded
-                .config
-                .environments
-                .get(&env)
-                .map(|e| e.confirm)
-                .unwrap_or(false);
+            let env_requires_confirm = !plan.protected.is_empty();
             if !dry_run && env_requires_confirm && !yes {
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
@@ -1674,8 +1680,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     ),
                     ExitCode::ConfirmationRequired,
                 )
+                .with_detail("protected", json!(plan.protected))
                 .with_hint(format!(
-                    "Re-run with `runtree start -w {} -e {env} --yes`.",
+                    "Re-run with `runtree start -w {} --select {env} --yes`.",
                     wt.slug
                 )));
             }
@@ -1720,19 +1727,22 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             };
 
             // Use one daemon sample for reuse decisions and live port interpolation.
-            let (d_panes, d_routes) = if dry_run && !no_reuse {
-                match DaemonClient::try_connect().await {
-                    Ok(Some(mut c)) => (
-                        c.list_panes().await.unwrap_or_default(),
-                        c.list_routes().await.unwrap_or_default(),
-                    ),
-                    _ => (vec![], vec![]),
-                }
+            let mut preview_client = if dry_run {
+                DaemonClient::try_connect().await?
             } else {
-                (vec![], vec![])
+                None
+            };
+            let (d_panes, d_routes) = match &mut preview_client {
+                Some(c) => (c.list_panes().await?, c.list_routes().await?),
+                None => (vec![], vec![]),
             };
             let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
-                &loaded.config, &ctx.repo_root, &wt.slug, &env, &d_panes, &d_routes,
+                &loaded.config,
+                &ctx.repo_root,
+                &wt.path,
+                &env,
+                &d_panes,
+                &d_routes,
             );
             let mut preview = EnvFilePreview {
                 setup: wt_setup_result.as_ref(),
@@ -1787,25 +1797,51 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             })?;
 
             if dry_run {
-                let selected = expand_services_with_deps(&resolved, &services)?;
                 // Lightweight non-spawning detection so dry-run flags services that would be reused
-                let existing_dep = (!no_reuse).then(|| {
+                let existing_dep =
                     RuntimeSnapshot::capture(&loaded.config, &ctx.repo_root, &d_panes, &d_routes)
-                        .evaluate(&resolved)
-                });
-                let resolved = if let Some(dep) = existing_dep.as_ref()
-                    .filter(|d| d.services.iter().any(|s| s.origin == ServiceOrigin::External)) {
-                    RuntimeSnapshot::external_ports(&resolved, dep, &mut inputs,
-                        |id| services.is_empty() || selected.contains(id))?;
-                    resolve_deployment_with_preview(&loaded.config, &wt, &env, &ctx.repo_root, &inputs, Some(&mut preview))?
-                } else { resolved };
+                        .evaluate(&resolved);
+                let resolved = if !no_reuse
+                    && existing_dep
+                        .services
+                        .iter()
+                        .any(|s| s.origin == ServiceOrigin::External)
+                {
+                    RuntimeSnapshot::external_ports(&resolved, &existing_dep, &mut inputs, |_| {
+                        true
+                    })?;
+                    resolve_deployment_with_preview(
+                        &loaded.config,
+                        &wt,
+                        &env,
+                        &ctx.repo_root,
+                        &inputs,
+                        Some(&mut preview),
+                    )?
+                } else {
+                    resolved
+                };
+                if let Some(client) = &mut preview_client {
+                    check_managed_reuse(client, &resolved, &existing_dep, &env_passthrough).await?;
+                }
+                let reusable = |id: &str| {
+                    existing_dep.services.iter().find(|st| {
+                        st.id == id
+                            && (!no_reuse || st.origin == ServiceOrigin::Runtree)
+                            && matches!(
+                                st.state,
+                                ServiceState::Running
+                                    | ServiceState::Unhealthy
+                                    | ServiceState::External
+                            )
+                    })
+                };
 
                 let mut detect_warnings = resolved.detect_warnings.clone();
                 let runtree_env_count = resolved.runtree_env.len();
                 let redacted_services: Vec<serde_json::Value> = resolved
                     .services
                     .iter()
-                    .filter(|s| services.is_empty() || selected.contains(&s.id))
                     .map(|s| {
                         let (eff_cmd, fw_detected, injected_flags) = preview_dry_run_command(s);
                         let mut svc_runtime_notes = s.runtime_notes.clone();
@@ -1825,65 +1861,62 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                                 .filter(|(k, _)| s.explicit_env_keys.contains(*k))
                                 .map(|(k, v)| (k.clone(), v.clone()))
                                 .collect();
-                            redact_env_map(&filtered, false)
+                            resolved.sensitive.env(&filtered, false)
                         } else {
-                            redact_env_map(&s.env, false)
+                            resolved.sensitive.env(&s.env, false)
                         };
-                        let would_reuse = if !no_reuse {
-                            existing_dep
-                                .as_ref()
-                                .and_then(|d| d.services.iter().find(|st| st.id == s.id))
-                                .filter(|st| {
-                                    matches!(
-                                        st.state,
-                                        ServiceState::Running | ServiceState::External
-                                    )
-                                })
-                                .map(|st| {
-                                    if st.origin == ServiceOrigin::External && st.port.is_none() {
-                                        let expected_port = s
-                                            .detect
-                                            .as_ref()
-                                            .and_then(|d| d.port)
-                                            .or_else(|| {
-                                                s.ready
-                                                    .as_ref()
-                                                    .and_then(|r| r.tcp.as_deref())
-                                                    .and_then(runtree_core::process_probe::parse_tcp_port)
-                                            });
-                                        if let Some(ep) = expected_port {
-                                            detect_warnings.push(format!(
-                                                "Service \"{}\" matched external PID {:?} which is not listening on declared port {ep}.",
-                                                s.id, st.pid
-                                            ));
-                                        }
-                                    }
-                                    let note = if st.origin == ServiceOrigin::External {
-                                        format!(
-                                            "External process detected (PID {:?}, port {:?}); configured command will NOT be executed during start (pass --no-reuse to force).",
-                                            st.pid, st.port
-                                        )
-                                    } else {
-                                        "Already running in runtree; will be reused.".to_string()
-                                    };
-                                    json!({
-                                        "origin": st.origin,
-                                        "state": st.state,
-                                        "pid": st.pid,
-                                        "port": st.port,
-                                        "note": note,
-                                    })
-                                })
+                        let would_reuse = reusable(&s.id).map(|st| {
+                            if st.origin == ServiceOrigin::External && st.port.is_none() {
+                                let expected_port = s.detect.as_ref().and_then(|d| d.port).or_else(|| {
+                                    s.ready
+                                        .as_ref()
+                                        .and_then(|r| r.tcp.as_deref())
+                                        .and_then(runtree_core::process_probe::parse_tcp_port)
+                                });
+                                if let Some(ep) = expected_port {
+                                    detect_warnings.push(format!(
+                                        "Service \"{}\" matched external PID {:?} which is not listening on declared port {ep}.",
+                                        s.id, st.pid
+                                    ));
+                                }
+                            }
+                            let note = if st.origin == ServiceOrigin::External {
+                                format!(
+                                    "External process detected (PID {:?}, port {:?}); configured command will NOT be executed during start (pass --no-external-reuse to force).",
+                                    st.pid, st.port
+                                )
+                            } else {
+                                "Already running in runtree; will be reused.".to_string()
+                            };
+                            json!({
+                                "origin": st.origin,
+                                "state": st.state,
+                                "pid": st.pid,
+                                "port": st.port,
+                                "note": note,
+                            })
+                        });
+                        let ownership = if s.endpoint.is_some() {
+                            "remote"
+                        } else if !s.managed {
+                            "configuration"
+                        } else if would_reuse.as_ref().is_some_and(|r| r["origin"] == "external") {
+                            "external"
                         } else {
-                            None
+                            ServiceOrigin::Runtree.ownership(s.scope)
                         };
                         if compact {
                             let mut obj = serde_json::Map::new();
                             obj.insert("id".into(), json!(s.id));
+                            obj.insert("environment".into(), json!(s.environment));
+                            obj.insert("ownership".into(), json!(ownership));
+                            if let Some(url) = &s.endpoint {
+                                obj.insert("url".into(), json!(resolved.sensitive.scrub(url)));
+                            }
                             obj.insert("dir".into(), json!(s.dir));
-                            obj.insert("command".into(), json!(scrub_text(&s.command)));
+                            obj.insert("command".into(), json!(resolved.sensitive.scrub(&s.command)));
                             if eff_cmd != s.command {
-                                obj.insert("effectiveCommand".into(), json!(scrub_text(&eff_cmd)));
+                                obj.insert("effectiveCommand".into(), json!(resolved.sensitive.scrub(&eff_cmd)));
                             }
                             if let Some(fw) = fw_detected {
                                 obj.insert("frameworkDetected".into(), json!(fw));
@@ -1924,10 +1957,13 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         } else {
                             json!({
                                 "id": s.id,
+                                "environment": s.environment,
+                                "ownership": ownership,
+                                "url": s.endpoint.as_ref().map(|url| resolved.sensitive.scrub(url)),
                                 "dir": s.dir,
                                 "cwd": s.cwd,
-                                "command": scrub_text(&s.command),
-                                "effectiveCommand": scrub_text(&eff_cmd),
+                                "command": resolved.sensitive.scrub(&s.command),
+                                "effectiveCommand": resolved.sensitive.scrub(&eff_cmd),
                                 "frameworkDetected": fw_detected,
                                 "injectedFlags": injected_flags,
                                 "scope": s.scope,
@@ -1945,7 +1981,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                                 "env": env_for_output,
                                 "runtimeNotes": svc_runtime_notes,
                                 "missingEnvFiles": s.missing_env_files,
-                                "links": s.links,
+                                "links": resolved.sensitive.links(&s.links),
                             })
                         }
                     })
@@ -1955,7 +1991,11 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     let mut payload = json!({
                         "dryRun": true,
                         "compact": compact,
-                        "deploymentId": resolved.deployment_id,
+                        "id": resolved.deployment_id,
+                        "startupOrder": plan.startup_order,
+                        "preset": plan.preset,
+                        "selections": plan.selections,
+                        "protected": plan.protected,
                         "worktree": resolved.worktree.slug,
                         "env": resolved.env_name,
                         "confirmRequired": resolved.confirm,
@@ -1988,7 +2028,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                             "shell": v.shell,
                             "timeoutMs": v.timeout_ms,
                         })).collect::<Vec<_>>(),
-                        "links": resolved.links,
+                        "links": resolved.sensitive.links(&resolved.links),
                     });
                     if allow_missing_env
                         || !resolved.missing_required_env_files.is_empty()
@@ -2016,7 +2056,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         if let Some(map) = payload.as_object_mut() {
                             map.insert(
                                 "runtreeEnv".into(),
-                                json!(redact_env_map(&resolved.runtree_env, false)),
+                                json!(resolved.sensitive.env(&resolved.runtree_env, false)),
                             );
                         }
                     }
@@ -2032,11 +2072,19 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         payload["validation"] = validation;
                     }
                     let next_start = if resolved.confirm {
-                        format!("runtree start -w {} -e {} --yes", wt.slug, env)
+                        format!("runtree start -w {} --select {} --yes", wt.slug, env)
                     } else {
-                        format!("runtree start -w {} -e {}", wt.slug, env)
+                        format!("runtree start -w {} --select {}", wt.slug, env)
                     };
-                    print_json_ok(payload, &[next_start]);
+                    resolved.sensitive.hide_json(&mut payload["verify"]);
+                    for row in payload["services"].as_array_mut().into_iter().flatten() {
+                        for field in ["runtimeNotes", "injectedFlags"] {
+                            if let Some(value) = row.get_mut(field) {
+                                resolved.sensitive.hide_json(value);
+                            }
+                        }
+                    }
+                    print_json_ok(output::deployment_json(payload), &[next_start]);
                 } else if !g_quiet {
                     println!(
                         "Dry run for {} ({}) [deployment: {}]",
@@ -2101,9 +2149,6 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         );
                     }
                     for s in &resolved.services {
-                        if !services.is_empty() && !selected.contains(&s.id) {
-                            continue;
-                        }
                         let (eff_cmd, fw_detected, _) = preview_dry_run_command(s);
                         let mut svc_runtime_notes = s.runtime_notes.clone();
                         if let Some(ref r) = s.route {
@@ -2125,36 +2170,31 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                                 }
                             })
                             .unwrap_or_default();
-                        println!("  - {} ({:?}): `{}`{}", s.id, s.scope, eff_cmd, url_part);
+                        println!(
+                            "  - {} ({:?}): `{}`{}",
+                            s.id,
+                            s.scope,
+                            resolved.sensitive.scrub(&eff_cmd),
+                            url_part
+                        );
                         if !s.before_start.is_empty() {
                             println!("      beforeStart: [{}]", s.before_start.join(", "));
                         }
                         if !s.after_ready.is_empty() {
                             println!("      afterReady:  [{}]", s.after_ready.join(", "));
                         }
-                        if !no_reuse {
-                            if let Some(st) = existing_dep
-                                .as_ref()
-                                .and_then(|d| d.services.iter().find(|st| st.id == s.id))
-                                .filter(|st| {
-                                    matches!(
-                                        st.state,
-                                        ServiceState::Running | ServiceState::External
-                                    )
-                                })
-                            {
-                                if st.origin == ServiceOrigin::External {
-                                    println!(
-                                        "      wouldReuse: external PID {:?} (configured command will NOT run; pass --no-reuse to force)",
-                                        st.pid
-                                    );
-                                } else {
-                                    println!("      wouldReuse: already running in runtree");
-                                }
+                        if let Some(st) = reusable(&s.id) {
+                            if st.origin == ServiceOrigin::External {
+                                println!(
+                                    "      wouldReuse: external PID {:?} (configured command will NOT run; pass --no-external-reuse to force)",
+                                    st.pid
+                                );
+                            } else {
+                                println!("      wouldReuse: already running in runtree");
                             }
                         }
                         for note in &svc_runtime_notes {
-                            println!("      note: {note}");
+                            println!("      note: {}", resolved.sensitive.scrub(&note));
                         }
                         if !s.missing_env_files.is_empty() {
                             println!("      missing envFiles: {}", s.missing_env_files.join(", "));
@@ -2190,7 +2230,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     ),
                     ExitCode::ConfirmationRequired,
                 )
-                .with_hint(format!("Re-run with `runtree start -w {} -e {env} --yes`.", wt.slug)));
+                .with_hint(format!("Re-run with `runtree start -w {} --select {env} --yes`.", wt.slug)));
             }
 
             let res = match start_deployment(
@@ -2205,7 +2245,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     run_verify: !no_wait && !no_verify,
                     no_reuse,
                     proxy_override: if proxy { Some(true) } else { None },
-                    services: services.clone(),
+                    preset: plan.preset.clone(),
                     env_passthrough: env_passthrough.clone(),
                     show_progress: !should_emit_json(g_json) && !g_quiet,
                     refresh_env,
@@ -2252,7 +2292,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     &loaded.config_path,
                     &wt,
                     &env,
-                    &services,
+                    &[],
                     &res,
                     g_quiet,
                 )
@@ -2264,18 +2304,24 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 format!("runtree status -w {} --compact --json", wt.slug),
             ];
             for link in res.links.iter().take(3) {
-                next_actions.push(format!("runtree open {}", link.id));
+                next_actions.push(format!(
+                    "runtree open {} --id {}",
+                    link.id, res.deployment_id
+                ));
             }
 
             if should_emit_json(g_json) {
-                let val = lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
+                let mut val =
+                    lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
+                val["preset"] = json!(plan.preset);
                 print_json_ok(val, &next_actions);
             } else if !g_quiet {
                 println!(
-                    "Started {} ({}) — {} service(s):",
+                    "Started {} ({}) — {} service(s) [id: {}]",
                     res.worktree_slug,
                     res.env_name,
-                    res.services.len()
+                    res.services.len(),
+                    res.deployment_id
                 );
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
@@ -2357,9 +2403,12 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 show_progress: !should_emit_json(g_json) && !g_quiet,
             };
             if all {
-                let list = stop_all_deployments(&ctx, g_cfg, &opts).await?;
+                let list = stop_all_deployments(&ctx, None, &opts).await?;
                 if should_emit_json(g_json) {
-                    print_json_ok(json!({ "stopped": list }), &[]);
+                    print_json_ok(
+                        json!({ "stopped": list.iter().map(output::stop_json).collect::<Vec<_>>() }),
+                        &[],
+                    );
                 } else if !g_quiet {
                     let stopped_deps = list
                         .iter()
@@ -2383,15 +2432,17 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 }
                 return Ok(ExitCode::Ok);
             }
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let env = g_env
-                .map(str::to_string)
-                .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let res =
-                stop_deployment(&ctx, &loaded.config, &loaded.config_path, &wt, &env, &opts)
-                    .await?;
+            let res = if let Some(key) = g_env.filter(|key| key.contains('=')) {
+                stop_selection(&ctx, &wt, key, None, &opts).await?
+            } else {
+                let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
+                let env = g_env
+                    .map(str::to_string)
+                    .unwrap_or_else(|| get_default_env_name(&loaded.config));
+                stop_deployment(&ctx, &loaded.config, &loaded.config_path, &wt, &env, &opts).await?
+            };
             if should_emit_json(g_json) {
-                print_json_ok(serde_json::to_value(&res).unwrap(), &[]);
+                print_json_ok(output::stop_json(&res), &[]);
             } else if !g_quiet {
                 if res.services.is_empty() {
                     println!(
@@ -2426,12 +2477,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let env_confirm = loaded
-                .config
-                .environments
-                .get(&env)
-                .map(|e| e.confirm)
-                .unwrap_or(false);
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            let env_confirm = !plan.protected.is_empty();
             if env_confirm && !yes {
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
@@ -2441,8 +2488,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     ExitCode::ConfirmationRequired,
                 )
                 .with_hint(format!(
-                    "Re-run with `runtree restart -w {} -e {env} --yes`.",
-                    wt.slug
+                    "Re-run with `runtree restart -w {} {} --yes`.",
+                    wt.slug, selector_arg(&env)
                 )));
             }
             let wt_setup_result = if services.is_empty() && loaded.config.worktree.auto_hydrate {
@@ -2476,7 +2523,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             )
             .await?;
             if should_emit_json(g_json) {
-                let val = lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
+                let mut val =
+                    lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
+                val["preset"] = json!(plan.preset);
                 print_json_ok(val, &[]);
             } else if !g_quiet {
                 println!("Restarted {} ({})", res.worktree_slug, res.env_name);
@@ -2520,24 +2569,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports, _) =
-                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
-            let (env_cmd_values, missing_env_cmds) =
-                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, false, false)
+            let resolved =
+                resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
                     .await?;
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    env_command_values: env_cmd_values,
-                    missing_env_commands: missing_env_cmds,
-                    ..Default::default()
-                },
-            )?;
 
             if resolved.verify.is_empty() {
                 if should_emit_json(g_json) {
@@ -2657,24 +2691,15 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports, _) =
-                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
-            let (env_cmd_values, missing_env_cmds) =
-                eval_env_commands_cli(&loaded.config, &ctx.repo_root, &wt, &env, refresh_env, false)
-                    .await?;
-            let resolved_dep = resolve_deployment(
+            let resolved_dep = resolve_service_context(
                 &loaded.config,
+                &ctx.repo_root,
                 &wt,
                 &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    env_command_values: env_cmd_values,
-                    missing_env_commands: missing_env_cmds,
-                    ..Default::default()
-                },
-            )?;
+                refresh_env,
+                true,
+            )
+            .await?;
 
             let task_id = match task {
                 Some(t) => t,
@@ -2727,33 +2752,50 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 }
             };
 
-            let resolved_task =
-                resolve_task_with_overrides(&loaded.config, &resolved_dep, &task_id, &env_overrides)?;
+            let resolved_task = resolve_task_with_overrides(
+                &loaded.config,
+                &resolved_dep,
+                &task_id,
+                &env_overrides,
+            )?;
 
             if dry_run {
                 if should_emit_json(g_json) {
                     let next_run = if resolved_task.confirm {
-                        format!("runtree run {} -w {} -e {} --yes", task_id, wt.slug, env)
+                        format!(
+                            "runtree run {} -w {} {} --yes",
+                            task_id,
+                            wt.slug,
+                            selector_arg(&env)
+                        )
                     } else {
-                        format!("runtree run {} -w {} -e {}", task_id, wt.slug, env)
+                        format!(
+                            "runtree run {} -w {} {}",
+                            task_id,
+                            wt.slug,
+                            selector_arg(&env)
+                        )
                     };
                     print_json_ok(
                         json!({
                             "dryRun": true,
                             "task": resolved_task.id,
                             "cwd": resolved_task.cwd,
-                            "command": scrub_text(&resolved_task.command),
+                            "command": resolved_task.sensitive.scrub(&resolved_task.command),
                             "shell": resolved_task.shell,
                             "file": resolved_task.file,
                             "confirmRequired": resolved_task.confirm,
-                            "env": redact_env_map(&resolved_task.env, false),
+                            "env": resolved_task.sensitive.env(&resolved_task.env, false),
                         }),
                         &[next_run],
                     );
                 } else if !g_quiet {
                     println!(
                         "Dry run task `{}` in {} ({}): `{}`",
-                        resolved_task.id, resolved_task.cwd, env, scrub_text(&resolved_task.command)
+                        resolved_task.id,
+                        resolved_task.cwd,
+                        env,
+                        resolved_task.sensitive.scrub(&resolved_task.command)
                     );
                 }
                 return Ok(ExitCode::Ok);
@@ -2788,7 +2830,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             handle_status_cmd(
                 &ctx,
                 g_cfg,
-                g_wt.map(|_| wt.slug.as_str()),
+                g_wt.map(|_| wt.path.as_str()),
                 g_env,
                 routes,
                 compact,
@@ -2805,12 +2847,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             grep,
             pane,
         }) => {
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let env = g_env
-                .map(str::to_string)
-                .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
             let Some(svc_id) = pick_observed_service(
-                &ctx, &loaded.config, &wt, &env,
+                &run,
                 "Select service to view logs:",
                 service.as_deref(),
                 g_json,
@@ -2819,10 +2858,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                 return Ok(ExitCode::Ok);
             };
             handle_logs_cmd(
-                &ctx,
-                &loaded.config,
-                &wt,
-                &env,
+                &run,
                 &svc_id,
                 pane.as_deref(),
                 lines,
@@ -2834,12 +2870,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             .await
         }
         Some(Commands::Attach { service, pane, raw }) => {
-            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
-            let env = g_env
-                .map(str::to_string)
-                .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
             let Some(svc_id) = pick_observed_service(
-                &ctx, &loaded.config, &wt, &env,
+                &run,
                 "Select service to attach:",
                 service.as_deref(),
                 g_json,
@@ -2847,24 +2880,16 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             else {
                 return Ok(ExitCode::Ok);
             };
+            let pane_id = find_target_pane_id(&run, &svc_id, pane.as_deref()).await?;
             if raw {
-                let pane_id = find_target_pane_id(
-                    &ctx,
-                    &loaded.config,
-                    &wt,
-                    &env,
-                    &svc_id,
-                    pane.as_deref(),
-                )
-                .await?;
                 attach_pane_raw(&pane_id).await?;
             } else {
                 run_tui(
                     ctx,
                     g_cfg.map(Path::to_path_buf),
                     TuiLaunchOptions {
-                        initial_worktree_slug: Some(wt.slug),
-                        initial_env_name: Some(env),
+                        initial_worktree_path: Some(wt.path),
+                        initial_env_name: Some(run.key.env_name),
                         initial_service_id: Some(svc_id),
                     },
                 )
@@ -2923,27 +2948,20 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports, _) =
-                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    ..Default::default()
-                },
-            )?;
+            let resolved =
+                resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
+                    .await?;
 
             if list || (target.is_none() && !is_tty_interactive(g_json)) {
                 if should_emit_json(g_json) {
-                    print_json_ok(json!({ "links": resolved.links }), &[]);
+                    print_json_ok(
+                        json!({ "links": resolved.sensitive.links(&resolved.links) }),
+                        &[],
+                    );
                 } else if resolved.links.is_empty() {
                     println!("No links configured for {} ({}).", wt.slug, env);
                 } else {
-                    for l in &resolved.links {
+                    for l in resolved.sensitive.links(&resolved.links) {
                         let app_tag = l
                             .app
                             .as_deref()
@@ -2963,7 +2981,8 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                         return Ok(ExitCode::Ok);
                     }
                     let hints: Vec<String> = resolved
-                        .links
+                        .sensitive
+                        .links(&resolved.links)
                         .iter()
                         .map(|l| match &l.app {
                             Some(a) => format!("[{a}] {}", l.url),
@@ -3012,10 +3031,14 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     ),
                     ExitCode::NotFound,
                 )
-                .with_detail("link", json!(link))
-                .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug)));
+                .with_detail("link", json!(link.id))
+                .with_hint(format!("Run `runtree start -w {} {}` first.", wt.slug, selector_arg(&env))));
             }
-            let outcome = open_link_with_preferences(&link.url, link.app.as_deref(), loaded.config.open.as_ref())?;
+            let outcome = open_link_with_preferences(
+                &link.url,
+                link.app.as_deref(),
+                loaded.config.open.as_ref(),
+            )?;
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
                 OpenOutcome::HeadlessFallback => (true, None, false, false),
@@ -3028,6 +3051,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     (false, Some(reason.clone()), false, c)
                 }
             };
+            let link = &resolved.sensitive.links(std::slice::from_ref(link))[0];
             if should_emit_json(g_json) {
                 print_json_ok(
                     json!({
@@ -3083,19 +3107,9 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let (live_route_ports, live_named_ports, _) =
-                live_allocated_ports(&ctx.repo_root, &wt, &env, &loaded.config).await?;
-            let resolved = resolve_deployment(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allocated_ports: live_route_ports,
-                    allocated_named_ports: live_named_ports,
-                    ..Default::default()
-                },
-            )?;
+            let resolved =
+                resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
+                    .await?;
 
             // Collect unified lookup table: links + routed services (including `route.link: false`)
             let mut entries: BTreeMap<String, (String, Option<String>, Option<String>)> =
@@ -3108,13 +3122,13 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     );
                 }
             }
-            for l in &resolved.links {
+            for l in resolved.sensitive.links(&resolved.links) {
                 let svc_origin = l.service_id.as_deref().and_then(|sid| {
                     resolved
                         .services
                         .iter()
                         .find(|s| s.id == sid)
-                        .and_then(|s| s.route.as_ref().map(|r| r.origin.clone()))
+                        .and_then(runtree_protocol::ResolvedService::origin_url)
                 });
                 entries.insert(
                     l.id.clone(),
@@ -3147,7 +3161,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     )
                     .with_detail("target", json!(target_id))
                     .with_detail("urlTemplate", json!(url))
-                    .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug)));
+                    .with_hint(format!("Run `runtree start -w {} {}` first.", wt.slug, selector_arg(&env))));
                 }
                 if g_json {
                     print_json_ok(
@@ -3228,7 +3242,7 @@ async fn run_cli_semantic(cli: Cli) -> RuntreeResult<ExitCode> {
                     RuntreeError::new("SERVICE_NOT_FOUND", "No services found", ExitCode::NotFound)
                 })?,
             };
-            let env_map = redact_env_map(&svc.env, reveal);
+            let env_map = resolved.sensitive.env(&svc.env, reveal);
             if g_json || format == "json" {
                 print_json_ok(
                     json!({
@@ -3398,6 +3412,8 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
             svc.pid,
         );
         s_obj.insert("state".into(), json!(svc.state));
+        s_obj.insert("environment".into(), json!(svc.environment));
+        s_obj.insert("ownership".into(), json!(svc.ownership));
         s_obj.insert("origin".into(), json!(svc.origin));
         if let Some(health) = svc.health {
             s_obj.insert("health".into(), json!(health));
@@ -3423,6 +3439,9 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         .collect();
     let mut compact = json!({
         "worktree": dep.worktree_slug,
+        "id": dep.deployment_id,
+        "selections": dep.selections,
+        "preset": dep.preset,
         "env": dep.env_name,
         "active": dep.active,
         "runningCount": dep.running_count,
@@ -3467,7 +3486,7 @@ async fn handle_status_cmd(
         &panes,
         &routes,
         &StatusSnapshotFilter {
-            worktree_slug: worktree_filter.map(str::to_string),
+            worktree_path: worktree_filter.map(str::to_string),
             env_name: env_filter.map(str::to_string),
             active_only,
             ..Default::default()
@@ -3489,25 +3508,17 @@ async fn handle_status_cmd(
                 }
                 for dep in &group.deployments {
                     let mut value = build_compact_deployment_json(dep);
-                    if group.project.as_ref() != Some(&snap.project) {
-                        value["project"] = json!(group.project);
-                    }
+                    value["project"] = json!(group.project.as_ref().unwrap_or(&snap.project));
                     flat_deps.push(value);
                 }
             }
-            let mut payload = if flat_deps.len() == 1 {
-                flat_deps.remove(0)
-            } else {
-                json!({
-                    "activeDeploymentCount": snap.active_deployment_count,
-                    "deployments": flat_deps,
-                })
-            };
-            payload["compact"] = json!(true);
-            payload["daemonRunning"] = json!(snap.daemon_running);
-            if payload.get("project").is_none() {
-                payload["project"] = json!(snap.project);
-            }
+            let mut payload = json!({
+                "activeDeploymentCount": snap.active_deployment_count,
+                "deployments": flat_deps,
+                "compact": true,
+                "daemonRunning": snap.daemon_running,
+                "project": snap.project,
+            });
             if !issues.is_empty() {
                 payload["worktreeIssues"] = json!(issues);
             }
@@ -3519,6 +3530,11 @@ async fn handle_status_cmd(
             print_json_ok(payload, &[]);
         } else {
             let mut val = serde_json::to_value(&snap).unwrap();
+            for group in val["worktrees"].as_array_mut().unwrap() {
+                for dep in group["deployments"].as_array_mut().unwrap() {
+                    *dep = output::deployment_json(dep.take());
+                }
+            }
             if let serde_json::Value::Object(ref mut map) = val {
                 map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
             }
@@ -3538,14 +3554,24 @@ async fn handle_status_cmd(
             for dep in &wg.deployments {
                 let status_str = if dep.active { "ACTIVE" } else { "idle" };
                 println!(
-                    "\n{} ({}) [{}] — {}/{} running",
-                    wg.worktree.slug, dep.env_name, status_str, dep.running_count, dep.total_count
+                    "\n{} · {} [{}] — {}/{} running",
+                    wg.worktree.slug,
+                    dep.deployment_id,
+                    status_str,
+                    dep.running_count,
+                    dep.total_count
                 );
                 if !dep.missing_required_env_files.is_empty() {
-                    println!("    missing required envFiles: {}", dep.missing_required_env_files.join(", "));
+                    println!(
+                        "    missing required envFiles: {}",
+                        dep.missing_required_env_files.join(", ")
+                    );
                 }
                 if !dep.missing_required_env_vars.is_empty() {
-                    println!("    unresolved required variables: {}", dep.missing_required_env_vars.join(", "));
+                    println!(
+                        "    unresolved required variables: {}",
+                        dep.missing_required_env_vars.join(", ")
+                    );
                 }
                 for svc in &dep.services {
                     let dot = match svc.state {
@@ -3556,6 +3582,7 @@ async fn handle_status_cmd(
                             "▲"
                         }
                         ServiceState::Running => "●",
+                        ServiceState::Configured => "↗",
                         ServiceState::External => "◆",
                         ServiceState::Unhealthy => "✖",
                         _ => "○",
@@ -3585,8 +3612,13 @@ async fn handle_status_cmd(
                     };
                     let port_s = svc.port.map(|p| format!(":{p}")).unwrap_or_default();
                     println!(
-                        "  {dot} {:<14} {:<9} {:<6} {}{}",
-                        svc.id, state_label, port_s, extra, health_note
+                        "  {dot} {:<20} {:<10} {:<13} {:<6} {}{}",
+                        format!("{}={}", svc.id, svc.environment),
+                        state_label,
+                        svc.ownership,
+                        port_s,
+                        extra,
+                        health_note
                     );
                 }
             }
@@ -3657,10 +3689,7 @@ impl GrepMatcher {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_logs_cmd(
-    ctx: &RepoContext,
-    config: &RuntreeConfig,
-    wt: &WorktreeInfo,
-    env: &str,
+    run: &RunRecord,
     svc_id: &str,
     pane_name: Option<&str>,
     lines: usize,
@@ -3673,7 +3702,7 @@ async fn handle_logs_cmd(
         Some(pat) => Some(GrepMatcher::compile(pat)?),
         None => None,
     };
-    let pane_id = find_target_pane_id(ctx, config, wt, env, svc_id, pane_name).await?;
+    let pane_id = find_target_pane_id(run, svc_id, pane_name).await?;
     let mut client = DaemonClient::connect_or_spawn().await?;
     // `--plain` explicitly requests unescaped human/grep-friendly plain text even when stdout is piped
     // (such as inside coding-agent shells); explicit `--json` still wins if both are supplied.
@@ -3822,10 +3851,7 @@ async fn handle_logs_cmd(
 }
 
 fn pick_observed_service(
-    ctx: &RepoContext,
-    config: &RuntreeConfig,
-    wt: &WorktreeInfo,
-    env: &str,
+    run: &RunRecord,
     prompt: &str,
     explicit: Option<&str>,
     json_flag: bool,
@@ -3833,18 +3859,32 @@ fn pick_observed_service(
     if let Some(id) = explicit {
         return Ok(Some(id.to_string()));
     }
-    let resolved = resolve_deployment(config, wt, env, &ctx.repo_root, &ResolveOptions {
-        allow_missing_required_env: true,
-        ..Default::default()
+    let options: Vec<_> = run
+        .origins
+        .iter()
+        .filter(|(_, origin)| **origin == ServiceOrigin::Runtree)
+        .map(|(id, _)| prompts::SelectOption {
+            value: id,
+            label: id,
+            hint: Some(&run.selections[id]),
+        })
+        .collect();
+    if options.len() > 1 && is_tty_interactive(json_flag) {
+        return prompts::select(prompt, &options)
+            .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError));
+    }
+    let option = options.first().ok_or_else(|| {
+        RuntreeError::new(
+            "PANE_NOT_FOUND",
+            "This run has no managed services",
+            ExitCode::NotFound,
+        )
     })?;
-    pick_service_interactively(&resolved, prompt, None, json_flag)
+    Ok(Some(option.value.to_owned()))
 }
 
 async fn find_target_pane_id(
-    ctx: &RepoContext,
-    config: &RuntreeConfig,
-    wt: &WorktreeInfo,
-    env: &str,
+    run: &RunRecord,
     svc_id: &str,
     pane_name: Option<&str>,
 ) -> RuntreeResult<String> {
@@ -3856,20 +3896,19 @@ async fn find_target_pane_id(
         )
         .with_hint("Run `runtree start` first.")
     })?;
-    let env_cfg = config.environments.get(env).ok_or_else(|| {
-        RuntreeError::new("ENV_NOT_FOUND", format!("Environment \"{env}\" not found"), ExitCode::NotFound)
-    })?;
-    let svc = config.services.get(svc_id)
-        .filter(|_| env_cfg.services.iter().any(|id| id == svc_id))
-        .ok_or_else(|| RuntreeError::new(
+    if !run.selections.contains_key(svc_id) {
+        return Err(RuntreeError::new(
             "SERVICE_NOT_FOUND",
-            format!("Service \"{svc_id}\" not found in {} ({env})", wt.slug),
+            format!("Service \"{svc_id}\" not found in run {}", run.id),
             ExitCode::NotFound,
-        ))?;
-    let deployment = runtree_protocol::DeploymentKey::new(&ctx.repo_root, env, &wt.path, svc.scope);
+        ));
+    }
+    let deployment = run.service_key(svc_id);
     let panes = client.list_panes().await?;
     let mut matching = panes.iter().filter(|p| {
-        p.deployment_key() == deployment && p.service_id == svc_id
+        run.origins.get(svc_id) == Some(&ServiceOrigin::Runtree)
+            && p.deployment_key() == deployment
+            && p.service_id == svc_id
     });
     let pane = match pane_name {
         Some(name) => matching.find(|p| p.name == name),
@@ -3884,7 +3923,7 @@ async fn find_target_pane_id(
             ),
             ExitCode::NotFound,
         )
-        .with_hint(format!("Run `runtree start -w {} -e {env}` first.", wt.slug))
+        .with_hint(format!("Inspect `runtree status --id {}`.", run.id))
     })?;
 
     Ok(pane.pane_id.clone())
@@ -3981,8 +4020,7 @@ async fn handle_init_cmd(
         return Ok(ExitCode::Ok);
     }
 
-    let discovery = scan_repo_hints(&wt_path);
-    let (mut starter_cfg, summary) = starter_from_hints(&wt_path, &ctx.repo_name, &discovery);
+    let mut starter_cfg = starter_config(&ctx.repo_name);
 
     if interactive && format_flag.is_none() && !agents_only && !dry_run {
         if existing_any_cfg.is_some() {
@@ -3993,7 +4031,7 @@ async fn handle_init_cmd(
                     .map(|r| r.state == "ready")
                     .unwrap_or(false);
                 println!(
-                    "Found existing config at {} for \"{}\" ({} service(s), default env: {default_env}).",
+                    "Found existing config at {} for \"{}\" ({} service(s), default preset: {default_env}).",
                     loaded.config_path.display(),
                     loaded.config.project,
                     loaded.config.services.len()
@@ -4137,11 +4175,7 @@ async fn handle_init_cmd(
                 }
             }
         } else {
-            let prompt_hint = if discovery.is_monorepo {
-                "Recommended (monorepo detected) — paste into Antigravity, Claude Code, Codex, or Cursor"
-            } else {
-                "Recommended — paste into Antigravity, Claude Code, Codex, or Cursor"
-            };
+            let prompt_hint = "Recommended — paste into your coding agent";
             let choice = prompts::select(
                 "How would you like to set up runtree?",
                 &[
@@ -4244,7 +4278,7 @@ async fn handle_init_cmd(
         let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
         starter_cfg = loaded.config;
     } else {
-        let (filename, content) = serialize_starter_config(&starter_cfg, format);
+        let (filename, content) = serialize_starter_config(&ctx.repo_name, format);
         let candidate_path = wt_path.join(filename);
         let mut write_cfg = true;
 
@@ -4303,10 +4337,9 @@ async fn handle_init_cmd(
         planned_files.push(agents_md_path(&wt_path).to_string_lossy().to_string());
     }
 
-    let template = summary.template && config_path_to_write.is_some();
+    let template = config_path_to_write.is_some();
     let service_ids: Vec<String> = starter_cfg.services.keys().cloned().collect();
-    let detected_services = if template { vec![] } else { service_ids.clone() };
-    let environments: Vec<String> = starter_cfg.environments.keys().cloned().collect();
+    let presets: Vec<_> = starter_cfg.presets.keys().collect();
 
     if dry_run {
         let next_cmd = format!(
@@ -4323,16 +4356,11 @@ async fn handle_init_cmd(
                     "format": format.as_str(),
                     "includeAgents": include_agents,
                     "plannedFiles": planned_files,
-                    "detectedServices": detected_services,
+                    "services": service_ids,
                     "editableTemplate": template,
-                    "environments": environments,
-                    "detected": {
-                        "project": summary.project,
-                        "packageManager": discovery.package_manager(),
-                        "isMonorepo": discovery.is_monorepo,
-                        "hasDockerCompose": !discovery.compose_files.is_empty(),
-                    },
-                    "discovery": discovery,
+                    "presets": presets,
+                    "defaultPreset": starter_cfg.default_preset,
+                    "project": starter_cfg.project,
                 }),
                 &[next_cmd, "runtree prompt setup --copy".into()],
             );
@@ -4342,9 +4370,11 @@ async fn handle_init_cmd(
                 println!("  • {f}");
             }
             if template {
-                println!("Editable template: replace services.app.command before starting.");
+                println!(
+                    "Editable template: replace services.app.environments.local.command before starting."
+                );
             } else {
-                println!("Starter services: {}", detected_services.join(", "));
+                println!("Starter services: {}", service_ids.join(", "));
             }
         }
         return Ok(ExitCode::Ok);
@@ -4389,14 +4419,19 @@ async fn handle_init_cmd(
         agent_changes = docs.changes;
     }
 
-    let default_env = get_default_env_name(&starter_cfg);
     let next_actions = if template {
         vec!["runtree prompt setup".to_string()]
-    } else { vec![
-        format!("runtree start -e {default_env}"),
-        "runtree status".to_string(),
-        "runtree doctor".to_string(),
-    ] };
+    } else {
+        vec![
+            starter_cfg
+                .default_preset
+                .as_ref()
+                .map(|name| format!("runtree start -p {name}"))
+                .unwrap_or_else(|| "runtree docs --section composition".to_string()),
+            "runtree status".to_string(),
+            "runtree doctor".to_string(),
+        ]
+    };
 
     if json_mode {
         print_json_ok(
@@ -4407,14 +4442,10 @@ async fn handle_init_cmd(
                 "changes": agent_changes,
                 "services": service_ids,
                 "editableTemplate": template,
-                "environments": environments,
+                "presets": presets,
+                "defaultPreset": starter_cfg.default_preset,
                 "includeAgents": include_agents,
-                "detected": {
-                    "project": summary.project,
-                    "packageManager": discovery.package_manager(),
-                    "isMonorepo": discovery.is_monorepo,
-                    "hasDockerCompose": !discovery.compose_files.is_empty(),
-                }
+                "project": starter_cfg.project,
             }),
             &next_actions,
         );
@@ -4439,7 +4470,9 @@ async fn handle_init_cmd(
         } else {
             println!("Initialized runtree:");
             if template {
-                println!("Editable template: replace services.app.command before starting.");
+                println!(
+                    "Editable template: replace services.app.environments.local.command before starting."
+                );
             }
             for f in &written_files {
                 println!("  ✓ {f}");
@@ -4521,7 +4554,7 @@ async fn handle_prompt_cmd(
                 &panes,
                 &routes,
                 &StatusSnapshotFilter {
-                    worktree_slug: Some(wt.slug.clone()),
+                    worktree_path: Some(wt.path.clone()),
                     env_name: Some(env.clone()),
                     ..Default::default()
                 },
@@ -4529,15 +4562,8 @@ async fn handle_prompt_cmd(
             let status_json = serde_json::to_string_pretty(&snap.status).unwrap_or_default();
 
             let recent_logs = if let Some(svc_id) = service {
-                if let Ok(pid) = find_target_pane_id(
-                    ctx,
-                    &loaded.config,
-                    wt,
-                    &env,
-                    svc_id,
-                    None,
-                )
-                .await
+                if let Ok(run) = target::pane_run(ctx, wt, explicit_cfg, Some(&env)).await
+                    && let Ok(pid) = find_target_pane_id(&run, svc_id, None).await
                 {
                     if let Ok(mut c) = DaemonClient::connect_or_spawn().await {
                         c.read_logs(&pid, 60, true)
@@ -4628,9 +4654,32 @@ async fn evaluate_prerequisites(
     let mut results = Vec::new();
     let wt_path_str = wt_path.to_string_lossy().to_string();
 
-    for (id, prereq) in &config.prerequisites {
+    let plan = runtree_core::composition::catalog(config)
+        .resolve(target_env)
+        .ok();
+    let mut checks: Vec<_> = config
+        .prerequisites
+        .iter()
+        .map(|(id, check)| (id.clone(), check))
+        .collect();
+    if let Some(plan) = &plan {
+        for id in plan.selections.keys() {
+            let environment = plan.environment(&config.services, id);
+            checks.extend(
+                environment
+                    .prerequisites
+                    .iter()
+                    .map(|(name, check)| (format!("{id}.{name}"), check)),
+            );
+        }
+    }
+    for (id, prereq) in checks {
         if !prereq.environments.is_empty()
-            && !prereq.environments.iter().any(|e| e == target_env)
+            && !plan.as_ref().is_some_and(|p| {
+                p.selections
+                    .values()
+                    .any(|e| prereq.environments.contains(e))
+            })
         {
             continue;
         }
@@ -4822,21 +4871,49 @@ async fn handle_doctor_cmd(
             let mut unconfigured_by_env: BTreeMap<String, serde_json::Value> = BTreeMap::new();
             let mut target_resolved: Option<ResolvedDeployment> = None;
 
-            for env_key in loaded.config.environments.keys() {
+            let mut profiles: BTreeSet<_> = loaded.config.presets.keys().collect();
+            if !target_env.is_empty() {
+                profiles.insert(&target_env);
+            }
+            for env_key in profiles {
                 let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
-                    &loaded.config, &ctx.repo_root, &target_wt.slug, env_key,
-                    panes.as_deref().unwrap_or_default(), &routes,
+                    &loaded.config,
+                    &ctx.repo_root,
+                    &target_wt.path,
+                    env_key,
+                    panes.as_deref().unwrap_or_default(),
+                    &routes,
                 );
-                let mut inputs = ResolveOptions { allocated_ports, allocated_named_ports, ..Default::default() };
-                let resolution = resolve_deployment(&loaded.config, target_wt, env_key, &ctx.repo_root, &inputs)
-                    .and_then(|dep| {
-                        if env_key == &target_env && panes.is_some() && dep.services.iter().any(|s| s.detect.is_some()) {
-                            let observed = runtime.as_ref().expect("loaded config").evaluate(&dep);
-                            RuntimeSnapshot::external_ports(&dep, &observed, &mut inputs, |_| true)?;
-                            return resolve_deployment(&loaded.config, target_wt, env_key, &ctx.repo_root, &inputs);
-                        }
-                        Ok(dep)
-                    });
+                let mut inputs = ResolveOptions {
+                    allocated_ports,
+                    allocated_named_ports,
+                    ..Default::default()
+                };
+                let resolution =
+                    resolve_deployment(&loaded.config, target_wt, env_key, &ctx.repo_root, &inputs)
+                        .and_then(|dep| {
+                            if env_key == &target_env
+                                && panes.is_some()
+                                && dep.services.iter().any(|s| s.detect.is_some())
+                            {
+                                let observed =
+                                    runtime.as_ref().expect("loaded config").evaluate(&dep);
+                                RuntimeSnapshot::external_ports(
+                                    &dep,
+                                    &observed,
+                                    &mut inputs,
+                                    |_| true,
+                                )?;
+                                return resolve_deployment(
+                                    &loaded.config,
+                                    target_wt,
+                                    env_key,
+                                    &ctx.repo_root,
+                                    &inputs,
+                                );
+                            }
+                            Ok(dep)
+                        });
                 match resolution {
                     Ok(dep) => {
                         let mut missing_set: std::collections::BTreeSet<String> =
@@ -4910,6 +4987,7 @@ async fn handle_doctor_cmd(
                         .map(|dep| {
                             dep.services
                                 .iter()
+                                .filter(|svc| svc.managed)
                                 .map(|svc| {
                                     check_service_binary_preflight_with_external(
                                         &svc.id,
@@ -4928,7 +5006,13 @@ async fn handle_doctor_cmd(
                 None
             };
 
-            let prereq_results = if check_services && !loaded.config.prerequisites.is_empty() {
+            let prereq_results = if check_services
+                && (!loaded.config.prerequisites.is_empty()
+                    || loaded
+                        .config
+                        .environments()
+                        .any(|e| !e.prerequisites.is_empty()))
+            {
                 Some(
                     evaluate_prerequisites(
                         &loaded.config,
@@ -4967,57 +5051,59 @@ async fn handle_doctor_cmd(
                 }
                 dep.services.iter().find_map(|svc| {
                     let route = svc.route.as_ref().filter(|r| r.mode == RouteMode::Proxy)?;
-                    let key = runtree_protocol::DeploymentKey::new(&ctx.repo_root, &target_env, &target_wt.path, svc.scope);
-                    check_route_admission(&routes, panes.as_deref().unwrap_or_default(), &key,
-                        &svc.id, &route.hostname, &route.paths).err()
+                    let key = dep.service_key(svc);
+                    check_route_admission(
+                        &routes,
+                        panes.as_deref().unwrap_or_default(),
+                        &key,
+                        &svc.id,
+                        &route.hostname,
+                        &route.paths,
+                    )
+                    .err()
                 })
             });
 
-            let (port_status, port_available, port_conflict, perm_denied, bind_err) =
-                if !loaded.config.routing.enabled {
-                    ("disabled", true, false, false, None)
-                } else if !uses_proxy_mode && target.is_some_and(|d| d.services.iter().any(|s| s.route.is_some())) {
-                    ("direct_mode", true, false, false, None)
-                } else if !uses_proxy_mode {
-                    ("not_applicable", true, false, false, None)
-                } else if let Some(err) = &admission_error {
-                    ("conflict", false, true, false, Some(err.message.clone()))
-                } else if proxy_already_ours {
-                    ("owned_by_runtree", true, false, false, None)
-                } else {
-                    match TcpListener::bind((bind_ip.as_str(), port)) {
-                        Ok(_) => ("available", true, false, false, None),
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
-                            "permission_denied",
-                            false,
-                            false,
-                            true,
-                            Some(e.to_string()),
-                        ),
-                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                            if daemon_permission_denied.is_some() {
-                                (
-                                    "unverified_in_use",
-                                    false,
-                                    false,
-                                    true,
-                                    Some(format!(
-                                        "Port {port} is in use while the daemon socket is blocked by sandbox permissions — likely owned by the host runtree daemon; re-run unsandboxed to confirm"
-                                    )),
-                                )
-                            } else {
-                                (
-                                    "port_in_use",
-                                    false,
-                                    true,
-                                    false,
-                                    Some(e.to_string()),
-                                )
-                            }
-                        }
-                        Err(e) => ("bind_error", false, true, false, Some(e.to_string())),
+            let (port_status, port_available, port_conflict, perm_denied, bind_err) = if !loaded
+                .config
+                .routing
+                .enabled
+            {
+                ("disabled", true, false, false, None)
+            } else if !uses_proxy_mode
+                && target.is_some_and(|d| d.services.iter().any(|s| s.route.is_some()))
+            {
+                ("direct_mode", true, false, false, None)
+            } else if !uses_proxy_mode {
+                ("not_applicable", true, false, false, None)
+            } else if let Some(err) = &admission_error {
+                ("conflict", false, true, false, Some(err.message.clone()))
+            } else if proxy_already_ours {
+                ("owned_by_runtree", true, false, false, None)
+            } else {
+                match TcpListener::bind((bind_ip.as_str(), port)) {
+                    Ok(_) => ("available", true, false, false, None),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        ("permission_denied", false, false, true, Some(e.to_string()))
                     }
-                };
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        if daemon_permission_denied.is_some() {
+                            (
+                                "unverified_in_use",
+                                false,
+                                false,
+                                true,
+                                Some(format!(
+                                    "Port {port} is in use while the daemon socket is blocked by sandbox permissions — likely owned by the host runtree daemon; re-run unsandboxed to confirm"
+                                )),
+                            )
+                        } else {
+                            ("port_in_use", false, true, false, Some(e.to_string()))
+                        }
+                    }
+                    Err(e) => ("bind_error", false, true, false, Some(e.to_string())),
+                }
+            };
 
             // Check OS wildcard `*.localhost` resolution only when proxy mode with `tld: localhost` is active.
             let (dns_ok, dns_note) = if uses_proxy_mode
@@ -5520,7 +5606,7 @@ async fn handle_doctor_cmd(
                 .and_then(|v| v.as_str())
                 .unwrap_or("missing required remote env");
             println!(
-                "  i unconfigured env ({env_k}): {msg} (expected locally; check with `runtree doctor -e {env_k}`)"
+                "  i unconfigured env ({env_k}): {msg} (expected locally; check with `runtree doctor -p {env_k}`)"
             );
         }
         if let Some(sk) = skill_sync {
@@ -5874,24 +5960,15 @@ async fn handle_wt_cmd(
             require_unrestricted_git("rm")?;
             let target = resolve_worktree(ctx, Some(&worktree))?;
             let loaded_cfg = load_config(Path::new(&target.path), &repo_root, explicit_cfg).ok();
-            if let Some(ref loaded) = loaded_cfg {
-                for env_name in loaded.config.environments.keys() {
-                    let _ = stop_deployment(
-                        ctx,
-                        &loaded.config,
-                        &loaded.config_path,
-                        &target,
-                        env_name,
-                        &StopOptions {
-                            include_shared: false,
-                            force,
-                            services: vec![],
-                            show_progress: false,
-                        },
-                    )
-                    .await;
-                }
-            }
+            stop_all_deployments(
+                ctx,
+                Some(&target.path),
+                &StopOptions {
+                    force,
+                    ..Default::default()
+                },
+            )
+            .await?;
             let pre_remove_ran =
                 remove_worktree(ctx, loaded_cfg.as_ref().map(|l| &l.config), &target, force)?;
             if should_emit_json(json_flag) {
@@ -5975,13 +6052,15 @@ async fn handle_wt_cmd(
             }
 
             // 3. Live daemon panes belonging to deleted worktree directories
-            let mut daemon_client = DaemonClient::try_connect().await.ok().flatten();
-            let all_panes = match daemon_client.as_mut() {
+            let mut daemon_client = DaemonClient::try_connect().await?;
+            let (all_panes, runs) = match daemon_client.as_mut() {
                 Some(c) => {
-                    if !dry_run { c.ensure_compatible().await?; }
-                    c.list_panes().await?
+                    if !dry_run {
+                        c.ensure_compatible().await?;
+                    }
+                    (c.list_panes().await?, c.ping().await?.runs)
                 }
-                None => vec![],
+                None => (vec![], vec![]),
             };
             for pane in &all_panes {
                 if pane.repo_root == ctx.repo_root
@@ -6009,11 +6088,20 @@ async fn handle_wt_cmd(
             let mut cleaned_reports: Vec<serde_json::Value> = Vec::new();
             let show_progress = !should_emit_json(json_flag) && !quiet;
 
+            let shared_lock =
+                runtree_protocol::DeploymentKey::shared_operation_lock(&ctx.repo_root);
             for orphan in orphans.values() {
                 if dry_run {
                     let would_run_post_remove = loaded_cfg
                         .as_ref()
-                        .map(|l| l.config.worktree.post_remove.iter().map(|s| scrub_text(s)).collect::<Vec<_>>())
+                        .map(|l| {
+                            l.config
+                                .worktree
+                                .post_remove
+                                .iter()
+                                .map(|s| scrub_text(s))
+                                .collect::<Vec<_>>()
+                        })
                         .unwrap_or_default();
                     cleaned_reports.push(json!({
                         "slug": orphan.slug,
@@ -6027,13 +6115,8 @@ async fn handle_wt_cmd(
                 }
 
                 let mut stopped_panes = 0usize;
-                let shared_keys: BTreeSet<_> = all_panes.iter()
-                    .filter(|p| p.repo_root == ctx.repo_root && p.scope == ServiceScope::Shared)
-                    .map(|p| p.deployment_key().lock_key()).collect();
                 if let Some(ref mut client) = daemon_client {
-                    for key in &shared_keys {
-                        client.acquire_op_lock(key, "gc", 0).await?;
-                    }
+                    client.acquire_op_lock(&shared_lock, "gc", 0).await?;
                     for pid in &orphan.orphan_pane_ids {
                         if client.close_pane(pid).await.is_ok() {
                             stopped_panes += 1;
@@ -6042,9 +6125,9 @@ async fn handle_wt_cmd(
                 }
 
                 let mut stopped_shared_services: Vec<String> = Vec::new();
-                {
-                    let affected = release_all_shared_owners_for_worktree(&ctx.repo_root, &orphan.slug,
-                        (!orphan.path.is_empty()).then_some(orphan.path.as_str()))?;
+                if !orphan.path.is_empty() {
+                    let affected =
+                        release_all_shared_owners_for_worktree(&ctx.repo_root, &orphan.path)?;
                     for (env_name, service_id, remaining) in affected {
                         if remaining.is_empty() {
                             if let Some(ref mut client) = daemon_client {
@@ -6070,7 +6153,7 @@ async fn handle_wt_cmd(
                 }
 
                 if let Some(ref mut client) = daemon_client {
-                    for key in &shared_keys { client.release_op_lock(key).await?; }
+                    client.release_op_lock(&shared_lock).await?;
                 }
                 let post_remove_ran = if let Some(ref loaded) = loaded_cfg {
                     run_post_remove_hooks(
@@ -6136,11 +6219,15 @@ async fn handle_wt_cmd(
                         .filter(|p| {
                             p.repo_root == ctx.repo_root
                                 && p.scope != ServiceScope::Shared
-                                && p.worktree_slug == wt.slug
+                                && p.worktree_path == wt.path
                         })
                         .map(|p| p.pane_id.clone())
                         .collect();
-                    if !active_panes.is_empty() && !force {
+                    let has_run = runs.iter().any(|run| {
+                        run.key.repo_root == ctx.repo_root
+                            && run.key.worktree_path.as_ref() == Some(&wt.path)
+                    });
+                    if (has_run || !active_panes.is_empty()) && !force {
                         stale_skipped.push(json!({
                             "slug": wt.slug,
                             "path": wt.path,
@@ -6192,12 +6279,27 @@ async fn handle_wt_cmd(
                         continue;
                     }
 
-                    if !active_panes.is_empty() {
-                        if let Some(ref mut client) = daemon_client {
-                            for pid in &active_panes {
-                                let _ = client.close_pane(pid).await;
+                    if force
+                        && (has_run || !active_panes.is_empty())
+                        && let Some(client) = daemon_client.as_mut()
+                    {
+                        client.acquire_op_lock(&shared_lock, "gc", 0).await?;
+                        stop_all_deployments(
+                            ctx,
+                            Some(&wt.path),
+                            &StopOptions {
+                                force,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        // A manually opened pane can outlive its run record.
+                        for pane in client.list_panes().await? {
+                            if active_panes.contains(&pane.pane_id) {
+                                client.close_pane(&pane.pane_id).await?;
                             }
                         }
+                        client.release_op_lock(&shared_lock).await?;
                     }
 
                     match remove_worktree(

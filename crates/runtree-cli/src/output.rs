@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
 use runtree_core::worktrees::WorktreeHydrateResult;
-use runtree_daemon::orchestrator::StartDeploymentResult;
+use runtree_daemon::orchestrator::{StartDeploymentResult, StopDeploymentResult};
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError};
 
 pub fn should_emit_json(json_flag: bool) -> bool {
@@ -61,6 +61,41 @@ pub fn compact_service_fields(
     fields
 }
 
+// Project full runtime records at the CLI boundary. Keep ordered vectors and
+// internal field names in the daemon, but let clients address services by ID.
+pub fn deployment_json(mut deployment: Value) -> Value {
+    let fields = deployment.as_object_mut().unwrap();
+    for (from, to) in [
+        ("deploymentId", "id"),
+        ("worktreeSlug", "worktree"),
+        ("envName", "env"),
+    ] {
+        if let Some(value) = fields.remove(from) {
+            fields.insert(to.into(), value);
+        }
+    }
+    let mut services = Map::new();
+    for mut row in std::mem::take(fields["services"].as_array_mut().unwrap()) {
+        let svc = row.as_object_mut().unwrap();
+        let id = svc
+            .remove("serviceId")
+            .or_else(|| svc.remove("id"))
+            .unwrap();
+        for (from, to) in [("allocatedPort", "port"), ("allocatedPorts", "ports")] {
+            if let Some(value) = svc.remove(from) {
+                svc.insert(to.into(), value);
+            }
+        }
+        services.insert(id.as_str().unwrap().into(), row);
+    }
+    fields.insert("services".into(), services.into());
+    deployment
+}
+
+pub fn stop_json(result: &StopDeploymentResult) -> Value {
+    deployment_json(json!(result))
+}
+
 /// Project successful starts and restarts without serializing large task output
 /// in compact mode. Errors always use the full diagnostic envelope below.
 pub fn lifecycle_json(
@@ -69,12 +104,25 @@ pub fn lifecycle_json(
     config: &RuntreeConfig,
     compact: bool,
 ) -> Value {
+    let plan = runtree_core::composition::catalog(config)
+        .resolve(&result.env_name)
+        .expect("successful start has a validated composition");
     if !compact {
         let mut payload = json!(result);
+        payload["selections"] = json!(plan.selections);
+        for (row, svc) in payload["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&result.services)
+        {
+            row["environment"] = json!(plan.selections[&svc.service_id]);
+            row["ownership"] = json!(svc.origin.map(|o| o.ownership(svc.scope)));
+        }
         if let Some(setup) = setup {
             payload["worktreeSetup"] = json!(setup);
         }
-        return payload;
+        return deployment_json(payload);
     }
 
     let mut services = Map::new();
@@ -88,6 +136,14 @@ pub fn lifecycle_json(
         );
         entry.insert("action".into(), json!(svc.action));
         entry.insert("origin".into(), json!(svc.origin));
+        entry.insert(
+            "environment".into(),
+            json!(plan.selections[&svc.service_id]),
+        );
+        entry.insert(
+            "ownership".into(),
+            json!(svc.origin.map(|o| o.ownership(svc.scope))),
+        );
         services.insert(svc.service_id.clone(), Value::Object(entry));
     }
     let mut tasks = Map::new();
@@ -100,10 +156,10 @@ pub fn lifecycle_json(
     let verify = if !result.verify_results.is_empty() {
         json!({ "status": "passed", "passed": result.verify_results.len(), "failed": 0 })
     } else if !config.verify.is_empty()
-        || config
-            .environments
-            .get(&result.env_name)
-            .is_some_and(|env| !env.verify.is_empty())
+        || plan
+            .selections
+            .keys()
+            .any(|id| !plan.environment(&config.services, id).verify.is_empty())
     {
         json!({ "status": "skipped" })
     } else {
@@ -111,6 +167,8 @@ pub fn lifecycle_json(
     };
     let mut payload = json!({
         "compact": true,
+        "id": result.deployment_id,
+        "selections": plan.selections,
         "worktree": result.worktree_slug,
         "env": result.env_name,
         "services": services,
