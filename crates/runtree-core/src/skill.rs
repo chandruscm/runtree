@@ -129,13 +129,19 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
             "port": config.routing.effective_port(),
         },
         "services": config.services.iter().map(|(id, s)| (id, serde_json::json!({
-            "environments": s.environments.iter().map(|(name, e)| (name, serde_json::json!({
-                "scope": e.scope, "hasRoute": e.route.is_some(), "hasPorts": e.ports.is_some(),
-                "hasDetect": e.detect.is_some(), "dependsOn": e.depends_on, "confirm": e.confirm,
-                "verify": e.verify.keys().collect::<Vec<_>>(),
-                "prerequisites": e.prerequisites.iter().map(|(id, p)| (id, &p.description, &p.hint)).collect::<Vec<_>>(),
-                "exports": e.exports.keys().collect::<Vec<_>>(), "remote": e.url.is_some(),
-            }))).collect::<std::collections::BTreeMap<_,_>>(),
+            "environments": s.environments.iter().map(|(name, e)| {
+                let mut entry = serde_json::json!({
+                    "scope": e.scope, "hasRoute": e.route.is_some(), "hasPorts": e.ports.is_some(),
+                    "hasDetect": e.detect.is_some(), "dependsOn": e.depends_on, "confirm": e.confirm,
+                    "verify": e.verify.keys().collect::<Vec<_>>(),
+                    "prerequisites": e.prerequisites.iter().map(|(id, p)| (id, &p.description, &p.hint)).collect::<Vec<_>>(),
+                    "exports": e.exports.keys().collect::<Vec<_>>(), "remote": e.url.is_some(),
+                });
+                if !e.compatible_with.is_empty() {
+                    entry["compatibleWith"] = serde_json::json!(e.compatible_with);
+                }
+                (name, entry)
+            }).collect::<std::collections::BTreeMap<_,_>>(),
         }))).collect::<std::collections::BTreeMap<_, _>>(),
         "tasks": config.tasks.keys().collect::<Vec<_>>(),
         "prerequisites": config.prerequisites.keys().collect::<Vec<_>>(),
@@ -313,9 +319,42 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
             format!("- {}", names.join(", "))
         })
         .collect::<Vec<_>>();
+    let compatibility_lines: Vec<String> = config
+        .services
+        .iter()
+        .flat_map(|(id, svc)| {
+            svc.environments.iter().filter_map(move |(name, env)| {
+                if env.compatible_with.is_empty() {
+                    return None;
+                }
+                let rules = env
+                    .compatible_with
+                    .iter()
+                    .map(|(target, rule)| {
+                        let allowed: std::collections::BTreeSet<String> =
+                            rule.to_vec().into_iter().collect();
+                        format!(
+                            "`{target}={}`",
+                            allowed.into_iter().collect::<Vec<_>>().join("|")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(format!("- `{id}={name}` allows {rules} when selected"))
+            })
+        })
+        .collect();
+    let compat_block = if compatibility_lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n### Compatibility rules\n\n{}",
+            compatibility_lines.join("\n")
+        )
+    };
     let doctor = doctor_command(config);
     sections.push(format!(
-        "## Services and environments\n\n{}\n\nUse `runtree start -i` or list every `service=environment` pair explicitly, including required providers. For doctor, repeat `--select` for each pair. References read selected values and `dependsOn` orders startup; neither adds services. Inspect run IDs with `runtree status --active --compact --json`. Never rewrite application `.env` files to switch environments.",
+        "## Services and environments\n\n{}\n\nUse `runtree start -i` or list every `service=environment` pair explicitly, including required providers. For doctor, repeat `--select` for each pair. References read selected values and `dependsOn` orders startup; neither adds services. Inspect run IDs with `runtree status --active --compact --json`. Never rewrite application `.env` files to switch environments.{compat_block}",
         service_list.join("\n")
     ));
     if !env_list.is_empty() {

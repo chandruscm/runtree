@@ -422,6 +422,105 @@ mod tests {
     }
 
     #[test]
+    fn validates_compatible_with_and_structured_exports() {
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "db": {
+                    "environments": {
+                        "staging": {
+                            "exports": {
+                                "urls": { "eu": "https://eu.example.test", "us": "https://us.example.test" },
+                                "retries": 3,
+                                "tls": true
+                            },
+                            "compatibleWith": { "api": ["staging", "local"] }
+                        },
+                        "testing": {
+                            "exports": { "host": "127.0.0.1" },
+                            "compatibleWith": { "api": "testing" }
+                        }
+                    }
+                },
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://api-staging.example.test" },
+                        "testing": { "url": "https://api-testing.example.test" },
+                        "local": { "command": "echo ok", "dependsOn": ["db"] }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok(), "unexpected error: {:?}", valid.validate());
+
+        // Self-reference rejected
+        let self_ref: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "api": ["staging"] } }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(self_ref.validate().is_err());
+
+        // Unknown service rejected
+        let unknown_svc: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "missing": ["local"] } }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(unknown_svc.validate().is_err());
+
+        // Empty list rejected
+        let empty_list: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "db": [] } }
+                    }
+                },
+                "db": { "environments": { "local": { "exports": { "host": "127.0.0.1" } } } }
+            }
+        }))
+        .unwrap();
+        assert!(empty_list.validate().is_err());
+
+        // Unknown environment on target service rejected with available list hint
+        let unknown_env: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "db": ["prod"] } }
+                    }
+                },
+                "db": { "environments": { "staging": { "exports": { "host": "127.0.0.1" } } } }
+            }
+        }))
+        .unwrap();
+        let err = unknown_env.validate().unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.hint.unwrap_or_default().contains("staging"));
+    }
+
+    #[test]
     fn redacts_secrets_through_structured_exports() {
         let mut sensitive = SensitiveValues::default();
         let mut exports = BTreeMap::new();

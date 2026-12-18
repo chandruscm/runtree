@@ -4606,6 +4606,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     let props = &summary["fields"];
     assert_eq!(props["command"]["type"], "string");
     assert_eq!(props["exports"]["type"], "map<any>");
+    assert_eq!(props["compatibleWith"]["type"], "map<StringOrVec>");
     assert_eq!(props["scope"]["default"], "worktree");
     assert_eq!(props["inheritEnv"]["default"], false);
     assert_eq!(props["env"]["type"], "map<string>");
@@ -8205,4 +8206,219 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_all.status.success());
+}
+
+#[test]
+fn compatible_with_enforces_selection_rules_and_repairs_across_commands() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("compat-repo");
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: compat-cli
+services:
+  backend:
+    environments:
+      local:
+        command: sleep 30
+        dependsOn: [db]
+      staging:
+        url: https://backend-staging.example.test
+        compatibleWith: { functions: [local, staging] }
+      testing:
+        url: https://backend-testing.example.test
+        compatibleWith: { functions: [local, testing] }
+  db:
+    environments:
+      staging:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [local, staging]
+          functions: [local, staging]
+      testing:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [local, testing]
+          functions: [local, testing]
+  functions:
+    environments:
+      local:
+        command: sleep 30
+        dependsOn: [db]
+      staging: { url: https://fn-staging.example.test }
+      testing: { url: https://fn-testing.example.test }
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "compat"]);
+
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+
+    // 1. Incompatible combinations fail across explain, doctor, start --dry-run, and start
+    for cmd in [
+        &["explain", "backend=staging", "functions=testing"][..],
+        &["start", "backend=staging", "functions=testing", "--dry-run"],
+        &["start", "backend=staging", "functions=testing"],
+        &["start", "backend=local", "functions=staging", "db=testing", "--dry-run"],
+        &["doctor", "--services", "--select", "backend=staging", "--select", "functions=testing"],
+    ] {
+        let out = run(cmd, 2);
+        assert_eq!(out["error"]["code"], "INCOMPATIBLE_SELECTION", "cmd={cmd:?}");
+        assert!(
+            !out["error"]["details"]["conflicts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !out["error"]["details"]["suggestions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. Valid selection succeeds in explain and start
+    let plan = run(&["explain", "backend=staging", "functions=staging"], 0);
+    assert_eq!(
+        plan["services"]["backend"]["compatibleWith"]["functions"],
+        serde_json::json!(["local", "staging"])
+    );
+
+    let started = run(
+        &["start", "backend=staging", "functions=staging", "--compact"],
+        0,
+    );
+    assert_eq!(started["id"], plan["id"]);
+
+    // 3. Interactive `start -i` opened on an incompatible selection repairs it in a real PTY
+    let pty_script = r#"
+import fcntl, os, pty, select, struct, sys, termios, time
+bin_path, state_dir, repo_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(repo_dir)
+    os.environ.pop("RUNTREE_DAEMON_SOCKET", None)
+    os.execv(bin_path, [
+        bin_path, "--state-dir", state_dir, "start", "-i",
+        "backend=staging", "functions=testing", "--dry-run", "--json"
+    ])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+buf = b""
+def drain(timeout=0.35):
+    global buf
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+            except OSError:
+                break
+drain(0.6)
+# Move to row 3 (`functions`: Down x3), cycle Left from `testing` -> `staging`, then Enter
+for seq in [b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[D", b"\r"]:
+    os.write(fd, seq)
+    drain(0.15)
+drain(1.5)
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+sys.stdout.buffer.write(buf)
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+    let pty_out = Command::new("python3")
+        .args([
+            "-c",
+            pty_script,
+            runtree_bin(),
+            state.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pty_out.status.success(),
+        "PTY interactive repair failed: {}",
+        String::from_utf8_lossy(&pty_out.stdout)
+    );
+    let pty_text = String::from_utf8_lossy(&pty_out.stdout).replace("\r\n", "\n");
+    assert!(
+        pty_text.contains("incompatible"),
+        "expected Composer PTY output to show conflict indicator: {pty_text:?}"
+    );
+    let json_start = pty_text
+        .rfind("{\n  \"confirmRequired\"")
+        .or_else(|| pty_text.rfind("{\n  \""))
+        .unwrap_or_else(|| panic!("no JSON object found in PTY output: {pty_text:?}"));
+    let repaired: Value = serde_json::from_str(pty_text[json_start..].trim()).unwrap();
+    assert_eq!(repaired["ok"], true);
+    assert_eq!(repaired["id"], plan["id"]);
+    assert_eq!(repaired["selections"]["backend"], "staging");
+    assert_eq!(repaired["selections"]["functions"], "staging");
+
+    // 4. Pressing Esc in `start -i` cancels cleanly with exit 0 and no JSON output
+    let esc_script = r#"
+import os, pty, select, sys, time
+bin_path, state_dir, repo_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(repo_dir)
+    os.environ.pop("RUNTREE_DAEMON_SOCKET", None)
+    os.execv(bin_path, [
+        bin_path, "--state-dir", state_dir, "start", "-i",
+        "backend=staging", "functions=testing", "--dry-run", "--json"
+    ])
+buf = b""
+end = time.time() + 0.5
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk: break
+            buf += chunk
+        except OSError:
+            break
+os.write(fd, b"\x1b")
+end = time.time() + 1.0
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk: break
+            buf += chunk
+        except OSError:
+            break
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+sys.stdout.buffer.write(buf)
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+    let esc_out = Command::new("python3")
+        .args([
+            "-c",
+            esc_script,
+            runtree_bin(),
+            state.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(esc_out.status.success());
+    assert!(!String::from_utf8_lossy(&esc_out.stdout).contains("\"dryRun\""));
+
+    run(&["stop", "--all"], 0);
 }

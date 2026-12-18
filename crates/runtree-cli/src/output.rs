@@ -179,6 +179,32 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
             println!("{service} tasks require: {}", names(&s.task_requires));
         }
     }
+    let compat_rows: Vec<(String, String)> = plan
+        .services
+        .iter()
+        .filter(|(_, s)| !s.compatible_with.is_empty())
+        .map(|(service, s)| {
+            let env = &plan.selections[service];
+            let rules = s
+                .compatible_with
+                .iter()
+                .map(|(target, allowed)| format!("{target}: {}", allowed.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            (format!("{service}={env}"), rules)
+        })
+        .collect();
+    if !compat_rows.is_empty() {
+        println!("Compatibility:");
+        let width = compat_rows
+            .iter()
+            .map(|(lhs, _)| lhs.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (lhs, rules) in compat_rows {
+            println!("  {lhs:<width$}  → {rules}");
+        }
+    }
     if !plan.protected.is_empty() {
         println!("Confirmation required: {}", plan.protected.join(", "));
     }

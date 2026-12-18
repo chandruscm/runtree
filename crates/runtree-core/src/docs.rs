@@ -39,13 +39,21 @@ services:
         url: https://api.staging.example.test/v1
         exports:
           urls: { eu: "{{ origin }}", us: https://api-us.staging.example.test }
+        compatibleWith: { db: staging }
+  db:
+    environments:
+      local:
+        exports: { host: "127.0.0.1" }
+      staging:
+        exports: { host: "127.0.0.1" }
+        compatibleWith: { api: [local, staging] }
 ```
 
 For repeated YAML fields, anchor an existing environment (`local: &app`) and merge it into another (`test: { <<: *app, env: { MODE: test } }`). Explicit keys win regardless of position; in `<<: [*first, *second]` the first mapping wins ties. Merges are shallow: `env` replaces the whole map unless you also merge within it. Anchors are local to one YAML document and expand before validation. Each resulting environment stands alone; JSON/JSONC have no merge syntax.
 
+- **Compatibility rules (`compatibleWith`):** Declare allowed peer environments right on an environment (`compatibleWith: { db: [local, staging] }` or `compatibleWith: { db: prod }`). Rules validate selected services symmetrically and **never add unselected services**. Invalid selections fail offline (`exit 2`, `INCOMPATIBLE_SELECTION`) with single-service repair suggestions, and `runtree start -i` / TUI Start highlight conflicts and show compatible vs. incompatible options live while editing.
 - **Structured exports (`exports`):** Export strings, numbers, booleans, arrays, or nested objects (`exports: { urls: { eu: "{{ origin }}", us: "https://..." } }`). Read whole maps (`{{ services.api.exports.urls }}`) or nested fields (`{{ services.api.exports.urls.eu }}`). String `env:` serializes objects/arrays as compact JSON; standalone references inside `envJson:` / `envJsonPatch:` / `verify.body` embed the native JSON value without double-encoding.
-
-- Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, and `taskRequires` describes hook requirements.
+- Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, `taskRequires` describes hook requirements, and `compatibleWith` lists peer environment rules.
 - Run `runtree doctor --services --select web=local,api=staging --compact --json`, then `runtree start web=local api=staging --dry-run --compact --json`. Launch with `runtree start web=local api=staging --compact --json`. Check the returned URLs and verification results. Validate one representative selection for basic setup; exhaustive combination testing is separate.
 - Only if requested, add a shared preset such as `presets: { ui: { web: local, api: staging } }`. Then `runtree start -p ui` is equivalent to the explicit selection. Never combine the two. Bare `runtree start` and `runtree explain` require a user-chosen `defaultPreset`.
 - Select each service exactly once, even if it has just one environment. Include all required providers in each preset and explicit run. `runtree start web=local` reports that `api` is missing; choose `api=local` or `api=staging`. Nothing is added automatically.
@@ -237,7 +245,7 @@ Add `--compact --json` to `start` or `restart` to summarize successful runs: `se
 
 | Command | Purpose |
 |---|---|
-| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, ordering and confirmation requirements offline |
+| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, compatibility rules, ordering and confirmation requirements offline |
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
 | `runtree prompt setup --copy` | Copy setup instructions for a coding agent. Use `runtree prompt onboard` for an existing configuration. |
 | `runtree init --dry-run --json` | Preview planned files. The starter is an editable example; replace its command before use. |
@@ -345,13 +353,27 @@ mod tests {
         for (section, selection) in [
             (COMPOSITION_SECTION, "web=local,api=staging"),
             (COMPOSITION_SECTION, "web=local,api=local"),
+            (COMPOSITION_SECTION, "web=local,api=staging,db=staging"),
             (RECIPES_SECTION, "worker=local,settings=testing"),
         ] {
             let yaml = section.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
             let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            cfg.validate().unwrap();
             assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
             crate::composition::catalog(&cfg).resolve(selection).unwrap();
         }
+        let comp_yaml = COMPOSITION_SECTION
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(comp_yaml).unwrap();
+        let err = crate::composition::catalog(&cfg)
+            .resolve("web=local,api=staging,db=local")
+            .unwrap_err();
+        assert_eq!(err.code, "INCOMPATIBLE_SELECTION");
     }
 }
 

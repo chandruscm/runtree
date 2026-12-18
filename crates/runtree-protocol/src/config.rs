@@ -519,7 +519,7 @@ impl EnvCommandConfig {
 }
 
 /// Accepts either a single string or a list of strings in YAML/JSON.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum StringOrVec {
     Single(String),
@@ -790,6 +790,10 @@ pub struct EnvironmentConfig {
     /// Selected services that must start (and pass `ready`) first. This never adds services to a run.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).
+    /// Validates selected services only; never adds unselected services.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compatible_with: BTreeMap<String, StringOrVec>,
     /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
     #[serde(default)]
     pub before_start: Vec<String>,
@@ -1590,6 +1594,43 @@ impl RuntreeConfig {
                             format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
                             ExitCode::InvalidArgs,
                         ));
+                    }
+                }
+                for (target_svc, allowed_rule) in &svc.compatible_with {
+                    if target_svc == svc_id {
+                        return Err(invalid(format!(
+                            "{path}.compatibleWith cannot reference itself (\"{svc_id}\")"
+                        )));
+                    }
+                    let Some(target_def) = self.services.get(target_svc) else {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.compatibleWith references unknown service \"{target_svc}\""),
+                            ExitCode::InvalidArgs,
+                        ));
+                    };
+                    let allowed_envs = allowed_rule.to_vec();
+                    if allowed_envs.is_empty() {
+                        return Err(invalid(format!(
+                            "{path}.compatibleWith.{target_svc} must specify at least one environment"
+                        )));
+                    }
+                    for allowed_env in &allowed_envs {
+                        if !target_def.environments.contains_key(allowed_env) {
+                            let available: Vec<_> =
+                                target_def.environments.keys().cloned().collect();
+                            return Err(RuntreeError::new(
+                                "CONFIG_INVALID",
+                                format!(
+                                    "{path}.compatibleWith.{target_svc} references unknown environment \"{allowed_env}\""
+                                ),
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_hint(format!(
+                                "Available environments for {target_svc}: {}",
+                                available.join(", ")
+                            )));
+                        }
                     }
                 }
                 for task_id in &svc.before_start {

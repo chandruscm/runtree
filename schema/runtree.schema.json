@@ -162,6 +162,13 @@
           "description": "Command executed in this service's runner PTY pane.",
           "type": "string"
         },
+        "compatibleWith": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StringOrVec"
+          },
+          "description": "Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).\nValidates selected services only; never adds unselected services.",
+          "type": "object"
+        },
         "confirm": {
           "default": false,
           "description": "Include this selection in the run's protected-environment confirmation.",

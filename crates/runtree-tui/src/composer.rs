@@ -5,7 +5,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    widgets::{Block, Borders, Clear, List, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use runtree_core::{
     composition::{Composition, Request, catalog},
@@ -13,9 +13,17 @@ use runtree_core::{
 };
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
 use std::{
+    collections::BTreeSet,
     io::{self, IsTerminal},
     path::Path,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowState {
+    Normal,
+    Missing,
+    Conflict,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composer {
@@ -23,6 +31,7 @@ pub struct Composer {
     request: Request,
     cursor: usize,
     rows: Vec<String>,
+    row_states: Vec<RowState>,
     relationships: Vec<String>,
     preview: String,
     message: String,
@@ -54,6 +63,7 @@ impl Composer {
             request,
             cursor: 0,
             rows: vec![],
+            row_states: vec![],
             relationships: vec![],
             preview: String::new(),
             message: String::new(),
@@ -68,11 +78,19 @@ impl Composer {
     }
 
     fn update(&mut self, config: &RuntreeConfig) {
+        let cat = catalog(config);
         let result = self.plan(config);
         let (label, choices) = match &self.request {
             Request::Preset(name) => (name.as_str(), config.presets.get(name)),
             Request::Explicit(map) => ("Custom", Some(map)),
         };
+        let empty = Selections::new();
+        let active_choices = choices.unwrap_or(&empty);
+        let active_conflicts = cat.compatibility_conflicts(active_choices);
+        let conflicting_services: BTreeSet<&str> = active_conflicts
+            .iter()
+            .flat_map(|c| [c.service.as_str(), c.target_service.as_str()])
+            .collect();
         self.preview = match &result {
             Ok(plan) => {
                 format!(
@@ -81,9 +99,33 @@ impl Composer {
                     plan.key().replace(',', " ")
                 )
             }
+            Err(err) if err.code == "INCOMPATIBLE_SELECTION" => {
+                let first_conflict = active_conflicts
+                    .first()
+                    .map(|c| c.describe())
+                    .unwrap_or_else(|| err.message.clone());
+                let extra = active_conflicts.len().saturating_sub(1);
+                let conflict_line = if extra > 0 {
+                    format!("Incompatible: {first_conflict} (+{extra} more)")
+                } else {
+                    format!("Incompatible: {first_conflict}")
+                };
+                let suggestions: Vec<&str> = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("suggestions")?.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                if suggestions.is_empty() {
+                    conflict_line
+                } else {
+                    format!("{conflict_line}\nTry: {}", suggestions.join(", "))
+                }
+            }
             Err(err) => err.message.clone(),
         };
         self.rows = vec![format!("Preset: {label}")];
+        self.row_states = vec![RowState::Normal];
         self.relationships = vec![result.as_ref().map_or_else(
             |_| String::new(),
             |plan| format!("Startup order: {}", plan.startup_order.join(" → ")),
@@ -94,19 +136,24 @@ impl Composer {
             .and_then(|e| e.details.as_ref()?.get("missing")?.as_object());
         for (id, service) in &config.services {
             let mut relationships = vec![];
+            let has_conflict = conflicting_services.contains(id.as_str());
+            let mut row_state = RowState::Normal;
             let label = match choices
                 .and_then(|map| map.get(id))
                 .and_then(|name| service.environments.get(name).map(|env| (name, env)))
             {
                 None => match missing.and_then(|m| m.get(id)?.get("requiredBy")?.as_array()) {
-                    Some(required) => format!(
-                        "—  Required by {}",
-                        required
-                            .iter()
-                            .filter_map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+                    Some(required) => {
+                        row_state = RowState::Missing;
+                        format!(
+                            "—  Required by {}",
+                            required
+                                .iter()
+                                .filter_map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                     None => "—".into(),
                 },
                 Some((name, env)) => {
@@ -114,7 +161,7 @@ impl Composer {
                     let service = match &result {
                         Ok(plan) => &plan.services[id],
                         Err(_) => {
-                            partial = catalog(config).service_plan(env);
+                            partial = cat.service_plan(env);
                             &partial
                         }
                     };
@@ -133,10 +180,57 @@ impl Composer {
                         }
                     }
                     let protected = if env.confirm { " · protected" } else { "" };
-                    format!("{name} · {}{protected}", service.ownership)
+                    let conflict_tag = if has_conflict {
+                        row_state = RowState::Conflict;
+                        " · incompatible"
+                    } else {
+                        ""
+                    };
+                    format!("{name} · {}{protected}{conflict_tag}", service.ownership)
                 }
             };
+            let option_compat = cat.service_option_compatibility(active_choices, id);
+            if option_compat.iter().any(|opt| !opt.conflicts.is_empty()) {
+                let compat_names: Vec<&str> = option_compat
+                    .iter()
+                    .filter(|opt| opt.conflicts.is_empty())
+                    .map(|opt| opt.environment.as_str())
+                    .collect();
+                let incompat_parts: Vec<String> = option_compat
+                    .iter()
+                    .filter(|opt| !opt.conflicts.is_empty())
+                    .map(|opt| {
+                        let peers: BTreeSet<String> = opt
+                            .conflicts
+                            .iter()
+                            .map(|c| {
+                                if c.service == *id {
+                                    format!("{}={}", c.target_service, c.target_environment)
+                                } else {
+                                    format!("{}={}", c.service, c.environment)
+                                }
+                            })
+                            .collect();
+                        format!(
+                            "{} ({})",
+                            opt.environment,
+                            peers.into_iter().collect::<Vec<_>>().join(", ")
+                        )
+                    })
+                    .collect();
+                let compat_line = if compat_names.is_empty() {
+                    format!("Incompatible: {}", incompat_parts.join(", "))
+                } else {
+                    format!(
+                        "Compatible: {} · Incompatible: {}",
+                        compat_names.join(", "),
+                        incompat_parts.join(", ")
+                    )
+                };
+                relationships.push(compat_line);
+            }
             self.rows.push(format!("{id}: {label}"));
+            self.row_states.push(row_state);
             self.relationships.push(relationships.join(" · "));
         }
     }
@@ -225,18 +319,34 @@ impl Composer {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let detail = &self.relationships[self.cursor];
+        let detail_height = if detail.is_empty() || inner.height < 9 {
+            0
+        } else if inner.height >= 12 {
+            3
+        } else {
+            2
+        };
         let [list, relationships, preview, help] = Layout::vertical([
             Constraint::Min(2),
-            Constraint::Length(if detail.is_empty() || inner.height < 9 {
-                0
-            } else {
-                2
-            }),
+            Constraint::Length(detail_height),
             Constraint::Length(3),
             Constraint::Length(2),
         ])
         .areas(inner);
-        let items = List::new(self.rows.clone())
+        let list_items: Vec<ListItem<'_>> = self
+            .rows
+            .iter()
+            .zip(&self.row_states)
+            .map(|(row, state)| {
+                let style = match state {
+                    RowState::Conflict => Style::default().fg(Color::Red),
+                    RowState::Missing => Style::default().fg(Color::Yellow),
+                    RowState::Normal => Style::default(),
+                };
+                ListItem::new(row.as_str()).style(style)
+            })
+            .collect();
+        let items = List::new(list_items)
             .highlight_symbol("▸ ")
             .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
         frame.render_stateful_widget(
@@ -276,11 +386,14 @@ pub fn interactive(
     worktree: &str,
     request: Request,
 ) -> RuntreeResult<Option<Composition>> {
-    // Missing choices are editable. Unknown names have no corresponding row.
+    // Missing or incompatible choices are editable. Unknown names have no corresponding row.
     if let Err(e) = catalog(config).compose(&request)
         && !matches!(
             e.code.as_str(),
-            "SELECTION_REQUIRED" | "INCOMPLETE_SELECTION" | "CYCLIC_DEPENDENCY"
+            "SELECTION_REQUIRED"
+                | "INCOMPLETE_SELECTION"
+                | "INCOMPATIBLE_SELECTION"
+                | "CYCLIC_DEPENDENCY"
         )
     {
         return Err(e);
@@ -378,5 +491,153 @@ mod tests {
             "app=local"
         );
         assert!(matches!(press(&mut editor, KeyCode::Esc), Action::Cancel));
+    }
+
+    #[test]
+    fn highlights_incompatible_selections_and_live_option_compatibility() {
+        let root = Path::new(".");
+        let mut config = runtree_core::scaffolder::starter_config("compat-ui");
+        let base_env = config
+            .services
+            .remove("app")
+            .unwrap()
+            .environments
+            .remove("local")
+            .unwrap();
+        let make_remote = |url: &str, compat: Vec<(&str, Vec<&str>)>| {
+            let mut env = base_env.clone();
+            env.command.clear();
+            env.url = Some(url.into());
+            for (target, allowed) in compat {
+                env.compatible_with.insert(
+                    target.into(),
+                    runtree_protocol::StringOrVec::Multiple(
+                        allowed.into_iter().map(String::from).collect(),
+                    ),
+                );
+            }
+            env
+        };
+        let make_local = |cmd: &str, dep: &str| {
+            let mut env = base_env.clone();
+            env.command = cmd.into();
+            env.depends_on.push(dep.into());
+            env
+        };
+        let make_db = |compat: Vec<(&str, Vec<&str>)>| {
+            let mut env = base_env.clone();
+            env.command.clear();
+            env.exports.insert("host".into(), "127.0.0.1".into());
+            for (target, allowed) in compat {
+                env.compatible_with.insert(
+                    target.into(),
+                    runtree_protocol::StringOrVec::Multiple(
+                        allowed.into_iter().map(String::from).collect(),
+                    ),
+                );
+            }
+            env
+        };
+        config.services.insert(
+            "backend".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("local".into(), make_local("./backend", "db")),
+                    (
+                        "staging".into(),
+                        make_remote(
+                            "https://b-staging.example.test",
+                            vec![("functions", vec!["local", "staging"])],
+                        ),
+                    ),
+                    (
+                        "testing".into(),
+                        make_remote(
+                            "https://b-testing.example.test",
+                            vec![("functions", vec!["local", "testing"])],
+                        ),
+                    ),
+                ]
+                .into(),
+            },
+        );
+        config.services.insert(
+            "db".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    (
+                        "staging".into(),
+                        make_db(vec![
+                            ("backend", vec!["local", "staging"]),
+                            ("functions", vec!["local", "staging"]),
+                        ]),
+                    ),
+                    (
+                        "testing".into(),
+                        make_db(vec![
+                            ("backend", vec!["local", "testing"]),
+                            ("functions", vec!["local", "testing"]),
+                        ]),
+                    ),
+                ]
+                .into(),
+            },
+        );
+        config.services.insert(
+            "functions".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("local".into(), make_local("./functions", "db")),
+                    (
+                        "staging".into(),
+                        make_remote("https://f-staging.example.test", vec![]),
+                    ),
+                    (
+                        "testing".into(),
+                        make_remote("https://f-testing.example.test", vec![]),
+                    ),
+                ]
+                .into(),
+            },
+        );
+        config.validate().unwrap();
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &config, root)
+        };
+
+        // Start from an incompatible selection: backend=staging, functions=testing
+        let initial = Request::explicit(["backend=staging", "functions=testing"]).unwrap();
+        let mut editor = Composer::new(&config, "main", initial);
+        // Service rows in BTreeMap order: 1=backend, 2=db, 3=functions
+        assert_eq!(editor.row_states[1], RowState::Conflict);
+        assert_eq!(editor.row_states[3], RowState::Conflict);
+        assert!(editor.rows[1].contains("incompatible"));
+        assert!(editor.rows[3].contains("incompatible"));
+        assert!(editor.relationships[3].contains("Compatible: local, staging"));
+        assert!(editor.relationships[3].contains("Incompatible: testing (backend=staging)"));
+        assert!(editor.preview.contains("Incompatible:"));
+        assert!(editor.preview.contains("Try:"));
+
+        // Enter & save blocked while incompatible
+        assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
+        press(&mut editor, KeyCode::Char('s'));
+        assert!(editor.save_name.is_none());
+
+        // Switch backend=local + functions=staging (db unselected) and inspect db options
+        let partial = Request::explicit(["backend=local", "functions=staging"]).unwrap();
+        let mut editor2 = Composer::new(&config, "main", partial);
+        assert_eq!(editor2.row_states[2], RowState::Missing);
+        assert!(editor2.relationships[2].contains("Compatible: staging"));
+        assert!(editor2.relationships[2].contains("Incompatible: testing (functions=staging)"));
+
+        // Move to db (row 2) and pick first option (`staging`)
+        press(&mut editor2, KeyCode::Down);
+        press(&mut editor2, KeyCode::Down);
+        press(&mut editor2, KeyCode::Right);
+        assert_eq!(editor2.row_states[2], RowState::Normal);
+        let Action::Start(plan) = press(&mut editor2, KeyCode::Enter) else {
+            panic!("compatible selection did not start");
+        };
+        assert_eq!(plan.key(), "backend=local,db=staging,functions=staging");
     }
 }

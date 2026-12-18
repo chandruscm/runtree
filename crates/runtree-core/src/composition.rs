@@ -71,6 +71,39 @@ pub struct ServicePlan {
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
     pub task_requires: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compatible_with: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityConflict {
+    pub service: String,
+    pub environment: String,
+    pub target_service: String,
+    pub target_environment: String,
+    pub allowed: Vec<String>,
+}
+
+impl CompatibilityConflict {
+    pub fn describe(&self) -> String {
+        let choices = self
+            .allowed
+            .iter()
+            .map(|env| format!("{}={env}", self.target_service))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "{}={} only allows {choices} (got {}={})",
+            self.service, self.environment, self.target_service, self.target_environment
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionCompatibility {
+    pub environment: String,
+    pub conflicts: Vec<CompatibilityConflict>,
 }
 
 /// Resolves an export reference path such as `urls` or `urls.eu`, preferring exact
@@ -314,12 +347,21 @@ impl Catalog<'_> {
             template_fields(&mut fields);
             references(&fields, &mut reads, &mut BTreeSet::new());
         }
+        let compatible_with = env
+            .compatible_with
+            .iter()
+            .map(|(target, rule)| {
+                let allowed: BTreeSet<String> = rule.to_vec().into_iter().collect();
+                (target.clone(), allowed.into_iter().collect())
+            })
+            .collect();
         ServicePlan {
             ownership: origin.ownership(env.scope),
             waits_for: env.depends_on.iter().cloned().collect(),
             reads_from: reads,
             export_inputs: export_refs,
             task_requires,
+            compatible_with,
         }
     }
 
@@ -417,14 +459,148 @@ impl Catalog<'_> {
         if !missing.is_empty() {
             return Err(self.incomplete(selections, &missing));
         }
+        let startup_order = ordered(&services, "startup", |s| &s.waits_for)?;
+        let value_order = ordered(&services, "export", |s| &s.export_inputs)?;
+        let conflicts = self.compatibility_conflicts(selections);
+        if !conflicts.is_empty() {
+            return Err(self.incompatible(selections, &conflicts));
+        }
         Ok(Composition {
             preset,
             selections: selections.clone(),
             protected,
-            startup_order: ordered(&services, "startup", |s| &s.waits_for)?,
-            value_order: ordered(&services, "export", |s| &s.export_inputs)?,
+            startup_order,
+            value_order,
             services,
         })
+    }
+
+    /// Evaluates declared `compatibleWith` rules across all currently selected services.
+    /// Ignores unknown or unselected services so partial selections can be inspected live.
+    pub fn compatibility_conflicts(&self, selections: &Selections) -> Vec<CompatibilityConflict> {
+        let mut conflicts = Vec::new();
+        for (svc_id, env_name) in selections {
+            let Some(env) = self
+                .services
+                .get(svc_id)
+                .and_then(|s| s.environments.get(env_name))
+            else {
+                continue;
+            };
+            for (target_svc, allowed_rule) in &env.compatible_with {
+                let Some(target_env) = selections.get(target_svc) else {
+                    continue;
+                };
+                let allowed: BTreeSet<String> = allowed_rule.to_vec().into_iter().collect();
+                if !allowed.contains(target_env) {
+                    conflicts.push(CompatibilityConflict {
+                        service: svc_id.clone(),
+                        environment: env_name.clone(),
+                        target_service: target_svc.clone(),
+                        target_environment: target_env.clone(),
+                        allowed: allowed.into_iter().collect(),
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Checks each available environment of `service_id` against the other currently selected
+    /// services for interactive compatibility hints in the Composer.
+    pub fn service_option_compatibility(
+        &self,
+        choices: &Selections,
+        service_id: &str,
+    ) -> Vec<OptionCompatibility> {
+        let Some(service) = self.services.get(service_id) else {
+            return vec![];
+        };
+        service
+            .environments
+            .keys()
+            .map(|env_name| {
+                let mut trial = choices.clone();
+                trial.insert(service_id.to_owned(), env_name.clone());
+                let conflicts = self
+                    .compatibility_conflicts(&trial)
+                    .into_iter()
+                    .filter(|c| c.service == service_id || c.target_service == service_id)
+                    .collect();
+                OptionCompatibility {
+                    environment: env_name.clone(),
+                    conflicts,
+                }
+            })
+            .collect()
+    }
+
+    fn is_valid_selection(&self, selections: &Selections) -> bool {
+        if selections.is_empty() {
+            return false;
+        }
+        let mut services = BTreeMap::new();
+        for (id, name) in selections {
+            let Ok(env) = self.environment(id, name) else {
+                return false;
+            };
+            let plan = self.service_plan(env);
+            if plan.required().any(|dep| !selections.contains_key(dep)) {
+                return false;
+            }
+            services.insert(id.clone(), plan);
+        }
+        ordered(&services, "startup", |s| &s.waits_for).is_ok()
+            && ordered(&services, "export", |s| &s.export_inputs).is_ok()
+            && self.compatibility_conflicts(selections).is_empty()
+    }
+
+    fn single_service_repairs(&self, selections: &Selections) -> Vec<String> {
+        let mut suggestions = BTreeSet::new();
+        for (svc_id, current_env) in selections {
+            let Some(service) = self.services.get(svc_id) else {
+                continue;
+            };
+            for alt_env in service.environments.keys() {
+                if alt_env == current_env {
+                    continue;
+                }
+                let mut trial = selections.clone();
+                trial.insert(svc_id.clone(), alt_env.clone());
+                if self.is_valid_selection(&trial) {
+                    suggestions.insert(format!("{svc_id}={alt_env}"));
+                }
+            }
+        }
+        suggestions.into_iter().take(6).collect()
+    }
+
+    fn incompatible(
+        &self,
+        selections: &Selections,
+        conflicts: &[CompatibilityConflict],
+    ) -> RuntreeError {
+        let mut message = String::from("Incompatible selection:");
+        for conflict in conflicts {
+            message.push_str(&format!("\n  {}", conflict.describe()));
+        }
+        let suggestions = self.single_service_repairs(selections);
+        let interactive_cmd = format!(
+            "runtree start -i {}",
+            selection_key(selections).replace(',', " ")
+        );
+        let hint = if suggestions.is_empty() {
+            format!("Adjust the conflicting selections or run `{interactive_cmd}`.")
+        } else {
+            format!(
+                "Compatible single-service changes: {} — or run `{interactive_cmd}`.",
+                suggestions.join(", ")
+            )
+        };
+        invalid("INCOMPATIBLE_SELECTION", message)
+            .with_detail("conflicts", serde_json::json!(conflicts))
+            .with_detail("suggestions", serde_json::json!(suggestions))
+            .with_hint(hint)
     }
 
     fn incomplete(
@@ -690,6 +866,123 @@ db:
                 "SELECTION_CONFLICT"
             );
         }
+    }
+
+    #[test]
+    fn compatible_with_validates_selected_services_and_suggests_repairs() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: compat
+services:
+  webapp:
+    environments:
+      local:
+        command: ./web
+        env:
+          BACKEND: "{{ services.backend.origin }}"
+          FUNCTIONS: "{{ services.functions.origin }}"
+  backend:
+    environments:
+      staging:
+        url: https://backend-staging.example.test
+        compatibleWith: { functions: [staging, local] }
+      testing:
+        url: https://backend-testing.example.test
+        compatibleWith: { functions: [testing, local] }
+      local:
+        command: ./backend
+        dependsOn: [db]
+  functions:
+    environments:
+      staging: { url: https://fn-staging.example.test }
+      testing: { url: https://fn-testing.example.test }
+      local:
+        command: ./functions
+        dependsOn: [db]
+  db:
+    environments:
+      staging:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [staging, local]
+          functions: [staging, local]
+      testing:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [testing, local]
+          functions: [testing, local]
+  payments:
+    environments:
+      test:
+        url: https://pay-test.example.test
+        compatibleWith: { db: [staging, testing] }
+      live:
+        url: https://pay-live.example.test
+        compatibleWith: { db: staging }
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let cat = catalog(&config);
+
+        // Remote-only stack does not pull in db and succeeds when aligned.
+        let ok_remote = cat
+            .resolve("webapp=local,backend=staging,functions=staging")
+            .unwrap();
+        assert_eq!(ok_remote.services["backend"].compatible_with["functions"], vec!["local", "staging"]);
+
+        // Remote mismatch fails with single-service repair suggestions.
+        let remote_err = cat
+            .resolve("webapp=local,backend=staging,functions=testing")
+            .unwrap_err();
+        assert_eq!(remote_err.code, "INCOMPATIBLE_SELECTION");
+        let details = remote_err.details.unwrap();
+        assert_eq!(details["conflicts"][0]["service"], "backend");
+        assert_eq!(details["conflicts"][0]["targetService"], "functions");
+        let suggestions: Vec<String> = serde_json::from_value(details["suggestions"].clone()).unwrap();
+        assert!(suggestions.contains(&"backend=testing".to_string()));
+        assert!(suggestions.contains(&"functions=staging".to_string()));
+
+        // Local backend + db=testing + functions=staging fails via db=testing rule.
+        let mixed_err = cat
+            .resolve("webapp=local,backend=local,functions=staging,db=testing")
+            .unwrap_err();
+        assert_eq!(mixed_err.code, "INCOMPATIBLE_SELECTION");
+        assert!(mixed_err.message.contains("db=testing"));
+        assert!(mixed_err.message.contains("functions=staging"));
+        let mixed_sugs: Vec<String> =
+            serde_json::from_value(mixed_err.details.unwrap()["suggestions"].clone()).unwrap();
+        assert!(mixed_sugs.contains(&"db=staging".to_string()));
+        assert!(mixed_sugs.contains(&"functions=testing".to_string()));
+        assert!(mixed_sugs.contains(&"functions=local".to_string()));
+
+        // Full local against testing DB succeeds.
+        cat.resolve("webapp=local,backend=local,functions=local,db=testing")
+            .unwrap();
+
+        // Asymmetric guardrail: payments=live without db is allowed (never pulls db in),
+        // but payments=live + db=testing is rejected.
+        cat.resolve("payments=live").unwrap();
+        assert_eq!(
+            cat.resolve("payments=live,db=testing").unwrap_err().code,
+            "INCOMPATIBLE_SELECTION"
+        );
+        cat.resolve("payments=test,db=testing").unwrap();
+
+        // Interactive option compatibility hints for partial selection (backend=local, functions=staging, db unselected).
+        let partial: Selections = [
+            ("webapp".into(), "local".into()),
+            ("backend".into(), "local".into()),
+            ("functions".into(), "staging".into()),
+        ]
+        .into();
+        let db_opts = cat.service_option_compatibility(&partial, "db");
+        let staging_opt = db_opts.iter().find(|o| o.environment == "staging").unwrap();
+        let testing_opt = db_opts.iter().find(|o| o.environment == "testing").unwrap();
+        assert!(staging_opt.conflicts.is_empty());
+        assert_eq!(testing_opt.conflicts.len(), 1);
+        assert_eq!(testing_opt.conflicts[0].target_service, "functions");
     }
 
     #[test]
