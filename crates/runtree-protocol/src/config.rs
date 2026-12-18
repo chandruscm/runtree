@@ -796,6 +796,9 @@ pub struct EnvironmentConfig {
     /// Validates selected services only; never adds unselected services.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compatible_with: BTreeMap<String, StringOrVec>,
+    /// Tasks to evaluate after checkout setup and before service environment resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepare: Vec<String>,
     /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
     #[serde(default)]
     pub before_start: Vec<String>,
@@ -903,6 +906,9 @@ impl TaskCheckConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
+    /// Execution and sharing boundary. Repository tasks use the main checkout.
+    #[serde(default)]
+    pub scope: ServiceScope,
     /// Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<TaskCheckConfig>,
@@ -1672,6 +1678,13 @@ impl RuntreeConfig {
                                 available.join(", ")
                             )));
                         }
+                    }
+                }
+                for task_id in &svc.prepare {
+                    let task = self.tasks.get(task_id).ok_or_else(||invalid(format!(
+                        "{svc_id} prepare references unknown task `{task_id}`")))?;
+                    if task.env_from.is_some() || !task.depends_on.is_empty() {
+                        return Err(invalid(format!("tasks.{task_id}: prepare runs before services; move envFrom or dependsOn work to beforeStart")));
                     }
                 }
                 for task_id in &svc.before_start {

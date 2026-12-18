@@ -581,6 +581,12 @@ enum WtCommands {
     },
     /// Bootstrap `main` or hydrate a linked worktree (copy, CoW clone, symlink and postCreate)
     Setup {
+        /// Prepare selected service=environment pairs without starting services
+        #[arg(value_name="SERVICE=ENVIRONMENT")]
+        services: Vec<String>,
+        /// Confirm protected selections
+        #[arg(long)]
+        yes: bool,
         /// Re-copy existing files and re-run postCreate even if already hydrated
         #[arg(short = 'f', long)]
         force: bool,
@@ -1791,6 +1797,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 None
             };
 
+            let preparation = if no_tasks { vec![] } else { plan.preparation(&loaded.config) };
+            let prepared = if !dry_run && !preparation.is_empty() {
+                runtree_daemon::orchestrator::prepare_selection(&ctx,&loaded.config,&wt,&plan).await?
+            } else { vec![] };
             let (env_cmd_values, missing_env_cmds) = if dry_run {
                 eval_env_commands_cli(
                     &loaded.config,
@@ -1824,6 +1834,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 &d_routes,
             );
             let mut preview = EnvFilePreview {
+                preparation_pending: !preparation.is_empty(),
                 setup: wt_setup_result.as_ref(),
                 ..Default::default()
             };
@@ -2047,6 +2058,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "preset": plan.preset,
                         "selections": plan.selections,
                         "protected": plan.protected,
+                        "prepare": preparation_preview(&loaded.config,&preparation),
                         "worktree": resolved.worktree.slug,
                         "confirmRequired": resolved.confirm,
                         "missingEnvFiles": resolved.missing_env_files,
@@ -2152,6 +2164,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     if !preview.unverified.is_empty() {
                         println!("  unverified until setup: {}",
                             preview.unverified.iter().cloned().collect::<Vec<_>>().join(", "));
+                    }
+                    for task in &preparation {
+                        println!("  would evaluate prepare task `{task}`");
                     }
                     if let Some(ref setup) = wt_setup_result {
                         if !setup.would_copy.is_empty()
@@ -2298,7 +2313,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             )
             .await
             {
-                Ok(r) => r,
+                Ok(mut r) => {
+                    r.tasks_ran.splice(0..0,prepared);
+                    r
+                },
                 Err(mut err) => {
                     if wt.is_main
                         && matches!(
@@ -3310,7 +3328,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             Ok(ExitCode::Ok)
         }
         Some(Commands::Wt { action }) => {
-            handle_wt_cmd(&ctx, g_cfg, &wt, action, g_json, g_quiet).await
+            handle_wt_cmd(&ctx, g_cfg, &wt, action, g_env, g_json, g_quiet).await
         }
         Some(Commands::InternalDaemon)
         | Some(Commands::Docs { .. })
@@ -5791,11 +5809,20 @@ async fn handle_doctor_cmd(
     })
 }
 
+fn preparation_preview(config: &RuntreeConfig, ids: &[&str]) -> Vec<serde_json::Value> {
+    ids.iter().map(|&id| {
+        let t = &config.tasks[id];
+        json!({"taskId":id,"scope":t.scope,"status":"planned",
+            "check": t.check.as_ref().map(|_|"unevaluated")})
+    }).collect()
+}
+
 async fn handle_wt_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
     target: &WorktreeInfo,
     action: WtCommands,
+    selector: Option<&str>,
     json_flag: bool,
     quiet: bool,
 ) -> RuntreeResult<ExitCode> {
@@ -5932,12 +5959,25 @@ async fn handle_wt_cmd(
             Ok(ExitCode::Ok)
         }
         WtCommands::Setup {
+            services,
+            yes,
             force,
             from_example,
             only,
             dry_run,
         } => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
+            let catalog = runtree_core::composition::catalog(&loaded.config);
+            let plan = match (selector,services.is_empty()) {
+                (Some(_),false) => return Err(RuntreeError::new("SELECTION_CONFLICT","Specify a single selection",ExitCode::InvalidArgs)),
+                (Some(s),true) => Some(catalog.resolve(s)?),
+                (None,false) => Some(catalog.compose(&target::composition_request(&catalog,None,services,vec![])?)?),
+                _ => None,
+            };
+            if !dry_run && !yes && plan.as_ref().is_some_and(|p| !p.protected.is_empty()) {
+                return Err(RuntreeError::new("CONFIRMATION_REQUIRED","Protected setup requires --yes",ExitCode::ConfirmationRequired)
+                    .with_hint("Review the selection with --dry-run before passing --yes."));
+            }
             let step_filter = match only {
                 Some(ref raw) => Some(HydrateStepFilter::parse(raw).map_err(|msg| {
                     RuntreeError::new("INVALID_ARGS", msg, ExitCode::InvalidArgs)
@@ -5958,9 +5998,25 @@ async fn handle_wt_cmd(
                     from_example,
                 },
             )?;
+            let mut payload = serde_json::to_value(&res).unwrap();
+            if let Some(plan) = &plan && step_filter.is_none() {
+                let ids = plan.preparation(&loaded.config);
+                payload["selections"] = json!(plan.selections);
+                payload["protected"] = json!(plan.protected);
+                payload["prepare"] = if dry_run {
+                    json!(preparation_preview(&loaded.config,&ids))
+                } else {
+                    json!(runtree_daemon::orchestrator::prepare_selection(ctx,&loaded.config,target,plan).await?)
+                };
+                if !should_emit_json(json_flag) && !quiet {
+                    for task in payload["prepare"].as_array().unwrap() {
+                        println!("  task {} {}",task["taskId"],task["status"]);
+                    }
+                }
+            }
             let next_actions = vec![format!("runtree start -w {}", target.slug)];
             if should_emit_json(json_flag) {
-                print_json_ok(serde_json::to_value(&res).unwrap(), &next_actions);
+                print_json_ok(payload, &next_actions);
             } else if !quiet {
                 match res.status.as_str() {
                     "skipped-main" => {

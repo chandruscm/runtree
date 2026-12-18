@@ -290,6 +290,13 @@
           ],
           "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`."
         },
+        "prepare": {
+          "description": "Tasks to evaluate after checkout setup and before service environment resolution.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "prerequisites": {
           "additionalProperties": {
             "$ref": "#/$defs/PrerequisiteCheckConfig"
@@ -1391,6 +1398,11 @@
           "default": true,
           "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
           "type": "boolean"
+        },
+        "scope": {
+          "$ref": "#/$defs/ServiceScope",
+          "default": "run",
+          "description": "Execution and sharing boundary. Repository tasks use the main checkout."
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",

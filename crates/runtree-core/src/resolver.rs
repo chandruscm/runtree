@@ -1007,6 +1007,7 @@ fn ensure_confined_env_file(
 /// paths, not just `.env` basenames (several services can use the same name).
 #[derive(Default)]
 pub struct EnvFilePreview<'a> {
+    pub preparation_pending: bool,
     pub setup: Option<&'a WorktreeHydrateResult>,
     pub pending: BTreeSet<String>,
     pub unverified: BTreeSet<String>,
@@ -1056,7 +1057,7 @@ impl EnvFilePreview<'_> {
         let path = normalize_lexical_path(candidate);
         let rel = path.strip_prefix(worktree).ok();
         let label = sensitive.hide(&rel.unwrap_or(&path).to_string_lossy());
-        let uncertain = self.setup.is_some_and(|plan| {
+        let uncertain = self.preparation_pending || self.setup.is_some_and(|plan| {
             rel.is_some_and(|rel| {
                 !plan.would_run_post_create.is_empty()
                     || plan.would_clone.iter().any(|p| rel.starts_with(p))
@@ -2524,6 +2525,22 @@ pub fn resolve_task_with_overrides(
     task_id: &str,
     env_overrides: &BTreeMap<String, String>,
 ) -> RuntreeResult<ResolvedTask> {
+    resolve_task_context(config, &deployment.repo_root, &deployment.worktree,
+        &deployment.env_name, Some(deployment), task_id, env_overrides)
+}
+
+pub fn resolve_preparation(
+    config: &RuntreeConfig, repo_root: &str, worktree: &WorktreeInfo,
+    selection: &str, task_id: &str,
+) -> RuntreeResult<ResolvedTask> {
+    resolve_task_context(config, repo_root, worktree, selection, None, task_id, &BTreeMap::new())
+}
+
+fn resolve_task_context(
+    config: &RuntreeConfig, repo_root: &str, worktree: &WorktreeInfo,
+    selection: &str, deployment: Option<&ResolvedDeployment>, task_id: &str,
+    env_overrides: &BTreeMap<String, String>,
+) -> RuntreeResult<ResolvedTask> {
     let task_cfg = config.tasks.get(task_id).ok_or_else(|| {
         let available: Vec<String> = config.tasks.keys().cloned().collect();
         RuntreeError::new(
@@ -2538,8 +2555,15 @@ pub fn resolve_task_with_overrides(
         })
     })?;
 
-    let wt_path = Path::new(&deployment.worktree.path);
-    let root_path = Path::new(&deployment.repo_root);
+    let run_id = crate::composition::run_id(repo_root, &worktree.path, selection);
+    let root_path = Path::new(repo_root);
+    let wt_path = if task_cfg.scope == ServiceScope::Repository { root_path } else { Path::new(&worktree.path) };
+    let owner = match task_cfg.scope {
+        ServiceScope::Run => run_id.as_str(),
+        ServiceScope::Worktree => &worktree.path,
+        ServiceScope::Repository => repo_root,
+    };
+    let services = deployment.map_or(&[][..], |d| d.services.as_slice());
     let task_cwd_path = if task_cfg.dir == "." {
         wt_path.to_path_buf()
     } else {
@@ -2548,29 +2572,40 @@ pub fn resolve_task_with_overrides(
     let task_cwd = task_cwd_path.to_string_lossy().to_string();
 
     let mut env_map = if let Some(ref env_from) = task_cfg.env_from {
-        deployment.services.iter().find(|s| &s.id == env_from).ok_or_else(||
+        services.iter().find(|s| &s.id == env_from).ok_or_else(||
             RuntreeError::new("SERVICE_NOT_SELECTED",
                 format!("Task `{task_id}` requires `{env_from}` through envFrom"), ExitCode::InvalidArgs)
                 .with_hint(format!("Choose a run containing `{env_from}` or pass --select {env_from}=<environment>.")))?.env.clone()
     } else {
-        deployment.env.clone()
+        deployment.filter(|_| task_cfg.scope == ServiceScope::Run).map(|d| d.env.clone()).unwrap_or_default()
     };
 
-    let task_db_slug = db_slug(&deployment.worktree.slug);
+    let task_db_slug = db_slug(&worktree.slug);
     let task_slot_str = env_map
         .get("RUNTREE_WORKTREE_SLOT")
         .cloned()
         .unwrap_or_else(|| {
             get_or_assign_worktree_slot(
-                &deployment.repo_root,
-                &deployment.worktree.slug,
-                deployment.worktree.is_main,
+                repo_root, &worktree.slug, worktree.is_main,
             )
             .to_string()
         });
 
+    if task_cfg.env_from.is_none() {
+        env_map.insert("RUNTREE_PROJECT".into(), config.project.clone());
+        env_map.insert("RUNTREE_MAIN_PATH".into(), repo_root.into());
+        if task_cfg.scope != ServiceScope::Repository {
+            env_map.insert("RUNTREE_WORKTREE_PATH".into(), worktree.path.clone());
+            env_map.insert("RUNTREE_WORKTREE_SLUG".into(), worktree.slug.clone());
+            env_map.insert("RUNTREE_WORKTREE_SLOT".into(), task_slot_str.clone());
+            env_map.insert("RUNTREE_WORKTREE_DB_SLUG".into(), task_db_slug.clone());
+        }
+        if task_cfg.scope == ServiceScope::Run {
+            env_map.insert("RUNTREE_RUN_ID".into(), run_id.clone());
+        }
+    }
     let mut service_endpoints = BTreeMap::new();
-    for s in &deployment.services {
+    for s in services {
         let mut ep_ports: BTreeMap<String, String> = BTreeMap::new();
         for (pname, fixed) in &s.named_ports {
             if let Some(p) = s.allocated_ports.get(pname).copied().or(*fixed) {
@@ -2591,21 +2626,21 @@ pub fn resolve_task_with_overrides(
     }
 
     let empty_task_env = BTreeMap::new();
-    let sensitive = std::cell::RefCell::new(deployment.sensitive.clone());
+    let sensitive = std::cell::RefCell::new(deployment.map(|d| d.sensitive.clone()).unwrap_or_default());
     let source = task_cfg
         .env_from
         .as_ref()
         .and_then(|id| service_endpoints.get(id));
     let base_task_tctx = TemplateCtx {
         sensitive: &sensitive,
-        run_id: &deployment.deployment_id,
-        project: &deployment.project,
+        run_id: &run_id,
+        project: &config.project,
         scope: &format!("tasks.{task_id}"),
         service_id: task_cfg.env_from.as_deref(),
-        worktree: &deployment.worktree,
+        worktree,
         worktree_db_slug: &task_db_slug,
         worktree_slot: &task_slot_str,
-        env_name: &deployment.env_name,
+        env_name: selection,
         service_origin: source.and_then(|e| e.origin.as_deref()),
         service_ws_origin: source.and_then(|e| e.ws_origin.as_deref()),
         service_url: source.and_then(|e| e.url.as_deref()),
@@ -2643,8 +2678,8 @@ pub fn resolve_task_with_overrides(
     .map_err(|err| {
         with_resolution_context(
             sensitive.borrow().error(err),
-            &deployment.worktree,
-            &deployment.env_name,
+            worktree,
+            selection,
             None,
             &format!("tasks.{task_id}.envFiles"),
             "resolve",
@@ -2705,6 +2740,8 @@ pub fn resolve_task_with_overrides(
     }
     sensitive.borrow_mut().record_env(&env_map);
     Ok(ResolvedTask {
+        scope: task_cfg.scope,
+        lock_key: format!("task:{:?}:{task_id}:{owner}", task_cfg.scope),
         check,
         sensitive: sensitive.into_inner(),
         id: task_id.to_string(),
@@ -2718,7 +2755,7 @@ pub fn resolve_task_with_overrides(
         depends_on: task_cfg.depends_on.clone(),
         env: env_map,
         timeout_ms,
-        confirm: task_cfg.confirm.unwrap_or_default() || deployment.confirm,
+        confirm: task_cfg.confirm.unwrap_or_default() || deployment.is_some_and(|d| d.confirm),
     })
 }
 

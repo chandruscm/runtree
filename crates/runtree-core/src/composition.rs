@@ -183,6 +183,14 @@ pub fn run_id(repo: &str, path: &str, key: &str) -> String {
 }
 
 impl Composition {
+    pub fn preparation<'a>(&self, config: &'a runtree_protocol::RuntreeConfig) -> Vec<&'a str> {
+        let mut seen = BTreeSet::new();
+        self.startup_order.iter()
+            .flat_map(|id| &config.services[id].environments[&self.selections[id]].prepare)
+            .filter(|id| seen.insert(id.as_str()))
+            .map(String::as_str).collect()
+    }
+
     pub fn key(&self) -> String {
         selection_key(&self.selections)
     }
@@ -492,8 +500,23 @@ impl Catalog<'_> {
         let mut missing = BTreeMap::<String, BTreeSet<String>>::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
-            if env.confirm {
+            if env.confirm || env.prepare.iter().chain(&env.before_start).chain(&env.after_ready)
+                .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true))) {
                 protected.push(format!("{id}={name}"));
+            }
+            for task_id in &env.prepare {
+                let task = &self.tasks[task_id];
+                let mut fields = serde_json::to_value(task).unwrap();
+                template_fields(&mut fields);
+                let mut reads = BTreeSet::new();
+                references(&fields, &mut reads, &mut BTreeSet::new());
+                if task.interpolate && let Some(check) = &task.check {
+                    references(&Value::String(check.expanded().command), &mut reads, &mut BTreeSet::new());
+                }
+                if !reads.is_empty() {
+                    return Err(invalid("INVALID_PREPARATION",format!("tasks.{task_id} requires service values before resolution"))
+                        .with_hint("Use beforeStart to consume service endpoints or exports."));
+                }
             }
             let service = self.service_plan(env);
             for dep in service.required() {

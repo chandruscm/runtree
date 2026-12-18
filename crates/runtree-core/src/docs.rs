@@ -179,6 +179,8 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
+  - `prepare: [install]` on a selected environment evaluates named tasks once per operation after file setup, before service env files and commands, even on reuse. `runtree wt setup app=local` prepares without launch. Preview with `--dry-run`; checks remain unevaluated. No service references, `envFrom` or `dependsOn` during preparation.
+  - Choose `scope: run` (default), `worktree` for checkout-local work, or `repository` for shared work in the main checkout. Concurrent evaluations of one scoped task serialize and recheck under the lock.
   - Optional `check: make -q` or `check: { command: ./inspect, skipOn: [0], runOn: [1], timeout: 10s }` observes current state. Inline checks default to `/bin/sh -c` and the task timeout. Arrays replace defaults. Unmapped codes, signals, timeouts and shell errors (126/127) fail. After a successful command the check must return a skip code; no retry loop. Map ambiguous tool failures explicitly in an inline script.
   - Use `beforeStart` to run a task after dependencies are ready, immediately before launch. `afterReady` runs after this service becomes ready, before dependents start. Reused processes skip both.
   - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips lifecycle tasks and verification.

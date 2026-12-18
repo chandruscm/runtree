@@ -327,8 +327,23 @@ async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
         .with_detail("stderr",task.sensitive.scrub(&String::from_utf8_lossy(&output.stderr)).into()))
 }
 
-/// Evaluate the application check before and once after a successful command.
+pub async fn prepare_selection(
+    ctx: &RepoContext, config: &RuntreeConfig, wt: &WorktreeInfo,
+    plan: &runtree_core::composition::Composition,
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    let mut results = Vec::new();
+    for id in plan.preparation(config) {
+        let task = runtree_core::resolver::resolve_preparation(config,&ctx.repo_root,wt,&plan.key(),id)?;
+        results.push(execute_task(&task).await?);
+    }
+    Ok(results)
+}
+
+/// Hold the same OS lock across check, execution and validation, even across clients.
 pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionResult> {
+    let key = task.lock_key.clone();
+    let _guard = tokio::task::spawn_blocking(move || runtree_core::worktree_state::acquire_worktree_lock(&key))
+        .await.map_err(|e| RuntreeError::new("TASK_LOCK_FAILED",e.to_string(),ExitCode::GeneralError))??;
     let started = std::time::Instant::now();
     if task_satisfied(task).await? {
         return Ok(TaskExecutionResult {
@@ -944,7 +959,8 @@ async fn start_prepared(
 
     let mut actions = Vec::new();
     let mut tasks_ran = Vec::new();
-    let mut completed_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut completed_tasks: BTreeSet<String> = resolved.services.iter()
+        .flat_map(|s|config.services[&s.id].environments[&s.environment].prepare.iter().cloned()).collect();
     let mut batch = LaunchBatch::default();
     let launch: RuntreeResult<()> = async {
         for svc in target_services {
@@ -1212,6 +1228,13 @@ pub async fn restart_service_or_deployment_with_refresh(
     wait_ready: bool,
     refresh_env: bool,
 ) -> RuntreeResult<StartDeploymentResult> {
+    let plan = runtree_core::composition::catalog(config).resolve(env_name)?;
+    for id in services {
+        if !plan.selections.contains_key(id) {
+            return Err(RuntreeError::new("SERVICE_NOT_FOUND",format!("Unknown service `{id}`"),ExitCode::NotFound));
+        }
+    }
+    let prepared = prepare_selection(ctx,config,worktree,&plan).await?;
     let initial = resolve_deployment(
         config,
         worktree,
@@ -1399,7 +1422,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),
             env_name: env_name.to_string(),
-            tasks_ran: vec![],
+            tasks_ran: prepared,
             services: results,
             links: resolved.sensitive.links(&resolved.links),
             verify_results: vec![],
@@ -1438,7 +1461,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
 
-    start_prepared(
+    let mut result = start_prepared(
         ctx,
         config,
         &validated,
@@ -1456,7 +1479,9 @@ pub async fn restart_service_or_deployment_with_refresh(
         Some(inputs),
         client,
     )
-    .await
+    .await?;
+    result.tasks_ran.splice(0..0,prepared);
+    Ok(result)
 }
 
 pub fn collect_caller_env(

@@ -1357,6 +1357,13 @@ fn launch_start(
             register_worktree_metadata(&ctx_c, &cfg_c, Some(path_c.as_path()), &wt_c);
         }
 
+        let prepared = match runtree_daemon::orchestrator::prepare_selection(&ctx_c,&cfg_c,&wt_c,&plan).await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                let _ = tx.send(BgOutcome::ActionError(e.message));
+                return;
+            }
+        };
         match start_deployment(
             &ctx_c,
             &cfg_c,
@@ -1381,10 +1388,11 @@ fn launch_start(
                 let _ = tx.send(BgOutcome::Started {
                     path: wt_c.path,
                     message: format!(
-                        "Started {} · {} — {} services ready",
+                        "Started {} · {} — {} services ready{}",
                         res.worktree_slug,
                         res.deployment_id,
-                        res.services.len()
+                        res.services.len(),
+                        prepared.iter().chain(&res.tasks_ran).map(|t|format!(" · {} {}",t.task_id,t.status)).collect::<String>()
                     ),
                     id: res.deployment_id,
                 });
