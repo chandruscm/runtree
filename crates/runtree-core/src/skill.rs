@@ -116,7 +116,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
 /// so `runtree doctor` detects actual config drift in generated agent docs.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     let summary = serde_json::json!({
-        "guideRevision": 2,
+        "guideRevision": 3,
         "project": config.project,
         "notes": config.notes,
         "routing": {
@@ -131,6 +131,7 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
             "environments": s.environments.iter().map(|(name, e)| {
                 let mut entry = serde_json::json!({
                     "scope": e.scope, "hasRoute": e.route.is_some(), "hasPorts": e.ports.is_some(),
+                    "prepare": e.prepare,
                     "hasDetect": e.detect.is_some(), "dependsOn": e.depends_on, "confirm": e.confirm,
                     "verify": e.verify.keys().collect::<Vec<_>>(),
                     "prerequisites": e.prerequisites.iter().map(|(id, p)| (id, &p.description, &p.hint)).collect::<Vec<_>>(),
@@ -142,7 +143,7 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
                 (name, entry)
             }).collect::<std::collections::BTreeMap<_,_>>(),
         }))).collect::<std::collections::BTreeMap<_, _>>(),
-        "tasks": config.tasks.keys().collect::<Vec<_>>(),
+        "tasks": config.tasks.iter().map(|(id,t)| (id,t.scope,t.check.is_some(),&t.watch,&t.interval)).collect::<Vec<_>>(),
         "prerequisites": config.prerequisites.keys().collect::<Vec<_>>(),
         "verify": config.verify.keys().collect::<Vec<_>>(),
         "worktree": {
@@ -296,13 +297,16 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                         "remote"
                     } else if env.command.is_empty() {
                         "configuration"
-                    } else if env.scope != ServiceScope::Run {
-                        "shared"
+                    } else if env.scope == ServiceScope::Worktree {
+                        "worktree shared"
+                    } else if env.scope == ServiceScope::Repository {
+                        "repository shared"
                     } else {
                         "managed"
                     };
                     let protected = if env.confirm { ", protected" } else { "" };
-                    format!("`{id}={name}` ({kind}{protected})")
+                    let preparation = if env.prepare.is_empty() {String::new()} else {format!(", prepare: {}",env.prepare.join(", "))};
+                    format!("`{id}={name}` ({kind}{protected}{preparation})")
                 })
                 .collect::<Vec<_>>();
             format!("- {}", names.join(", "))
@@ -364,10 +368,14 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                     .as_deref()
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
-                format!("- `runtree run {id}`{desc}")
+                let mut labels = vec![format!("{:?}",t.scope).to_lowercase()];
+                if t.check.is_some() {labels.push("checked".into());}
+                if let Some(w) = &t.watch {labels.push(if w.options().notify_only {"notify only"} else {"watched"}.into());}
+                if let Some(i) = &t.interval {labels.push(format!("every {i}"));}
+                format!("- `runtree run {id}`{desc} ({})",labels.join(", "))
             })
             .collect();
-        sections.push(format!("## Configured Tasks\n\n{}", task_lines.join("\n")));
+        sections.push(format!("## Configured Tasks\n\n{}\n\nUse `runtree wt setup {start_target} --json` to evaluate preparation without launching. Checks observe current state. Watch and interval triggers live only while a consumer is active; inspect `runtree status --active --compact --json`.", task_lines.join("\n")));
     }
 
     if feat.has_prereqs {

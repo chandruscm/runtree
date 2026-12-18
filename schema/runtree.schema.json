@@ -1260,7 +1260,7 @@
       ]
     },
     "TaskConfig": {
-      "description": "One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.",
+      "description": "Lifecycle task runnable manually or attached to selected environments.",
       "properties": {
         "check": {
           "anyOf": [
@@ -1352,6 +1352,13 @@
           "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
           "type": "boolean"
         },
+        "interval": {
+          "description": "Re-evaluate periodically while a selecting run is active, e.g. 5m.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "scope": {
           "$ref": "#/$defs/ServiceScope",
           "default": "run",
@@ -1368,8 +1375,54 @@
           "default": "2m",
           "description": "Maximum runtime allowed for this one-shot task before timing out.",
           "type": "string"
+        },
+        "watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskWatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Watch files or directories while a selecting run is active. Default debounce: 250ms."
         }
       },
+      "type": "object"
+    },
+    "TaskWatch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StringOrVec"
+        },
+        {
+          "$ref": "#/$defs/TaskWatchOptions"
+        }
+      ]
+    },
+    "TaskWatchOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "debounce": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notifyOnly": {
+          "default": false,
+          "description": "Signal that work is required without running the command on a change.",
+          "type": "boolean"
+        },
+        "paths": {
+          "$ref": "#/$defs/StringOrVec",
+          "description": "Files or recursive directories relative to the task directory."
+        }
+      },
+      "required": [
+        "paths"
+      ],
       "type": "object"
     },
     "VerifyCheckConfig": {

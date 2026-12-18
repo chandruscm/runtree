@@ -617,6 +617,8 @@ pub struct ServiceRuntimeStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentStatus {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, crate::TaskStatus>,
     pub selections: crate::Selections,
     pub preset: Option<String>,
     pub worktree_slug: String,

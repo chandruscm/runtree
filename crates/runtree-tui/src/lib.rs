@@ -102,6 +102,7 @@ mod tests {
                 default_preset: Some("local".into()),
                 available_presets: vec!["local".into(), "staging".into()],
                 deployments: vec![DeploymentStatus {
+                    tasks: Default::default(),
                     selections: Default::default(),
                     preset: None,
                     worktree_slug: "main".into(),

@@ -452,6 +452,87 @@ defaultPreset: ui
 }
 
 #[test]
+fn live_tasks_watch_recover_share_schedule_and_stop_with_their_consumers() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("input/nested")).unwrap();
+    let source = repo.join("input/nested/item");
+    fs::write(&source,"initial").unwrap();
+    fs::write(repo.join("manifest"),"initial").unwrap();
+    fs::write(repo.join("runtree.yaml"),r#"
+version: 1
+project: triggers
+services:
+  app:
+    environments:
+      dev: {command: sleep 40, prepare: [sync, refresh, alert]}
+  extra:
+    environments:
+      dev: {exports: {value: choice}}
+tasks:
+  sync:
+    scope: worktree
+    watch: {paths: [input], debounce: 80ms}
+    check: cmp -s input/nested/item output || exit 1
+    command: |
+      test ! -f blocked || exit 3
+      mkdir exclusive || { touch overlap; exit 1; }
+      trap 'rmdir exclusive' EXIT
+      sleep 0.1
+      cp input/nested/item output
+      echo ran >> log
+  refresh:
+    scope: worktree
+    interval: 200ms
+    command: echo tick >> ticks
+  alert:
+    scope: worktree
+    watch: {paths: manifest, notifyOnly: true}
+    check: cmp -s manifest baseline || exit 1
+    command: cp manifest baseline
+"#).unwrap();
+    let run = |args: &[&str]|cli_json(repo,&state,args,0);
+    let status = || run(&["status","--active","--compact"])["deployments"][0]["tasks"].clone();
+    let read = |file: &str| fs::read_to_string(repo.join(file)).unwrap_or_default();
+    let wait = |test: &dyn Fn()->bool| {
+        let start = std::time::Instant::now();
+        while !test() {
+            assert!(start.elapsed().as_secs()<6,"{}",status());
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+    };
+    let a = run(&["start","app=dev"]);
+    let b = run(&["start","app=dev","extra=dev"]);
+    assert_eq!(status()["sync"]["owners"],2);
+    assert_eq!(status()["refresh"]["scheduled"],true);
+    fs::write(repo.join("blocked"),"").unwrap();
+    fs::write(&source,"blocked").unwrap();
+    wait(&||status()["sync"]["status"]=="failed");
+    fs::remove_file(repo.join("blocked")).unwrap();
+    fs::write(repo.join("next"),"changed").unwrap();
+    fs::rename(repo.join("next"),repo.join("manifest")).unwrap();
+    for i in 0..15 { fs::write(&source,i.to_string()).unwrap(); }
+    wait(&|| read("output")=="14" && read("ticks").lines().count()>2);
+    wait(&||status()["alert"]["status"]=="pending");
+    assert_eq!(read("baseline"),"initial");
+    assert_eq!(read("log").lines().count(),2);
+    run(&["stop","--id",a["id"].as_str().unwrap()]);
+    assert_eq!(status()["sync"]["owners"],1);
+    fs::write(&source,"survived").unwrap();
+    wait(&||read("output")=="survived");
+    assert!(!repo.join("overlap").exists());
+    fs::remove_file(repo.join("runtree.yaml")).unwrap();
+    run(&["stop","--id",b["id"].as_str().unwrap()]);
+    let ticks = read("ticks");
+    fs::write(&source,"stopped").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(read("output"),"survived");
+    assert_eq!(read("ticks"),ticks);
+}
+
+#[test]
 fn selected_preparation_serializes_checks_before_env_files_without_history() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();

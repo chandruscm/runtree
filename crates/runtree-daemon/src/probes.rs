@@ -831,6 +831,15 @@ pub(crate) async fn run_command_with_timeout(
 
     let mut child = cmd.spawn().map_err(CommandTimeoutError::Spawn)?;
     let child_pid = child.id();
+    // Aborting a last-owner worker drops this future. kill_on_drop alone
+    // only terminates the shell, leaving its subprocesses behind.
+    struct GroupGuard(Option<u32>);
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 { kill_child_process_group(pid,Signal::SIGKILL); }
+        }
+    }
+    let mut group = GroupGuard(child_pid);
 
     let stdout_task = child
         .stdout
@@ -843,6 +852,7 @@ pub(crate) async fn run_command_with_timeout(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
+            group.0 = None;
             // Collect captured output (bounded wait in case a detached grandchild inherited pipes)
             let stdout = match stdout_task {
                 Some(mut h) => match tokio::time::timeout(Duration::from_millis(500), &mut h).await {

@@ -902,10 +902,44 @@ impl TaskCheckConfig {
     }
 }
 
-/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskWatchOptions {
+    /// Files or recursive directories relative to the task directory.
+    pub paths: StringOrVec,
+    #[serde(default)]
+    pub debounce: Option<String>,
+    /// Signal that work is required without running the command on a change.
+    #[serde(default)]
+    pub notify_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskWatch {
+    Paths(StringOrVec),
+    Detailed(TaskWatchOptions),
+}
+
+impl TaskWatch {
+    pub fn options(&self) -> TaskWatchOptions {
+        match self {
+            Self::Paths(paths) => TaskWatchOptions {paths: paths.clone(), debounce: None, notify_only: false},
+            Self::Detailed(opts) => opts.clone(),
+        }
+    }
+}
+
+/// Lifecycle task runnable manually or attached to selected environments.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
+    /// Watch files or directories while a selecting run is active. Default debounce: 250ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<TaskWatch>,
+    /// Re-evaluate periodically while a selecting run is active, e.g. 5m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
     /// Execution and sharing boundary. Repository tasks use the main checkout.
     #[serde(default)]
     pub scope: ServiceScope,
@@ -1615,6 +1649,19 @@ impl RuntreeConfig {
         }
 
         for (task_id, task) in &self.tasks {
+            if let Some(interval) = &task.interval && parse_duration_ms(interval)? == 0 {
+                return Err(invalid(format!("tasks.{task_id}.interval must be positive")));
+            }
+            if let Some(watch) = &task.watch {
+                let opts = watch.options();
+                let paths = opts.paths.to_vec();
+                if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()
+                    || std::path::Path::new(p).is_absolute()
+                    || std::path::Path::new(p).components().any(|c|matches!(c,std::path::Component::ParentDir))) {
+                    return Err(invalid(format!("tasks.{task_id}.watch requires relative paths inside the task directory")));
+                }
+                if let Some(d) = opts.debounce { parse_duration_ms(&d)?; }
+            }
             if let Some(check) = task.check.as_ref().map(TaskCheckConfig::expanded) {
                 if check.command.trim().is_empty() || check.skip_on.is_empty()
                     || check.skip_on.iter().any(|code| check.run_on.contains(code))

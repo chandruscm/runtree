@@ -262,7 +262,7 @@ enum Commands {
         /// Return immediately without waiting for `ready` probes
         #[arg(long)]
         no_wait: bool,
-        /// Skip `beforeStart` and `afterReady` one-shot tasks
+        /// Skip prepare, beforeStart, afterReady and new task subscriptions
         #[arg(long)]
         no_tasks: bool,
         /// Skip automatic worktree hydration (copy, CoW clone, symlink)
@@ -2057,7 +2057,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "preset": plan.preset,
                         "selections": plan.selections,
                         "protected": plan.protected,
-                        "prepare": preparation_preview(&loaded.config,&preparation),
+                        "prepare": task_preview(&loaded.config,&preparation),
                         "worktree": resolved.worktree.slug,
                         "confirmRequired": resolved.confirm,
                         "missingEnvFiles": resolved.missing_env_files,
@@ -2070,6 +2070,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "userConfigWarnings": loaded.user_config_warnings,
                         "services": redacted_services,
                     });
+                    if !no_tasks {
+                        let lifecycle: BTreeSet<_> = resolved.services.iter()
+                            .flat_map(|s|s.before_start.iter().chain(&s.after_ready))
+                            .map(String::as_str).collect();
+                        if !lifecycle.is_empty() {
+                            payload["lifecycleTasks"] = json!(task_preview(&loaded.config,&lifecycle.into_iter().collect::<Vec<_>>()));
+                        }
+                    }
                     if (!compact && allow_missing_env)
                         || !resolved.missing_required_env_files.is_empty()
                         || !resolved.missing_required_env_vars.is_empty()
@@ -3465,6 +3473,7 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
     });
+    if !dep.tasks.is_empty() {compact["tasks"] = json!(dep.tasks);}
     if !dep.missing_required_env_files.is_empty() {
         compact["missingRequiredEnvFiles"] = json!(dep.missing_required_env_files);
     }
@@ -3589,6 +3598,9 @@ async fn handle_status_cmd(
                     dep.running_count,
                     dep.total_count
                 );
+                for (id,task) in &dep.tasks {
+                    println!("    task {id}: {} {}",task.status,task.error_code.as_deref().unwrap_or_default());
+                }
                 if !dep.missing_required_env_files.is_empty() {
                     println!(
                         "    missing required envFiles: {}",
@@ -5751,10 +5763,11 @@ async fn handle_doctor_cmd(
     })
 }
 
-fn preparation_preview(config: &RuntreeConfig, ids: &[&str]) -> Vec<serde_json::Value> {
+fn task_preview(config: &RuntreeConfig, ids: &[&str]) -> Vec<serde_json::Value> {
     ids.iter().map(|&id| {
         let t = &config.tasks[id];
         json!({"taskId":id,"scope":t.scope,"status":"planned",
+            "watch": t.watch,"interval": t.interval,
             "check": t.check.as_ref().map(|_|"unevaluated")})
     }).collect()
 }
@@ -5923,7 +5936,7 @@ async fn handle_wt_cmd(
                 payload["selections"] = json!(plan.selections);
                 payload["protected"] = json!(plan.protected);
                 payload["prepare"] = if dry_run {
-                    json!(preparation_preview(&loaded.config,&ids))
+                    json!(task_preview(&loaded.config,&ids))
                 } else {
                     json!(runtree_daemon::orchestrator::prepare_selection(ctx,&loaded.config,target,plan).await?)
                 };
@@ -6934,6 +6947,9 @@ fn build_dry_run_validation(
     }
 
     let mut unverified = Vec::new();
+    if preview.preparation_pending {
+        unverified.push("selected preparation tasks and checks (unevaluated)".into());
+    }
     if !preview.unverified.is_empty() {
         unverified.push(format!(
             "unverified setup envFiles: {}",

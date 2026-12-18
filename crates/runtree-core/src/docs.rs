@@ -176,16 +176,31 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
   - Put a credential check on the specific service environment that needs it. Compact output reports failed checks with their selection, configured `hint` and `nextActions`. A required failure exits 1; optional failures appear as warnings. A successful preflight does not certify live connectivity.
   - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips the check for external reuse), `required: true|false`, and `hint:` with recovery instructions. Command output is scrubbed and only surfaced on failure."#;
 
-const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
+const TASKS_SECTION: &str = r#"## One-Shot Tasks, Active Triggers & Inline `shell:` Scripts (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
   - `prepare: [install]` on a selected environment evaluates named tasks once per operation after file setup, before service env files and commands, even on reuse. `runtree wt setup app=local` prepares without launch. Preview with `--dry-run`; checks remain unevaluated. No service references, `envFrom` or `dependsOn` during preparation.
   - Choose `scope: run` (default), `worktree` for checkout-local work, or `repository` for shared work in the main checkout. Concurrent evaluations of one scoped task serialize and recheck under the lock.
   - Optional `check: make -q` or `check: { command: ./inspect, skipOn: [0], runOn: [1], timeout: 10s }` observes current state. Inline checks default to `/bin/sh -c` and the task timeout. Arrays replace defaults. Unmapped codes, signals, timeouts and shell errors (126/127) fail. After a successful command the check must return a skip code; no retry loop. Map ambiguous tool failures explicitly in an inline script.
   - Use `beforeStart` to run a task after dependencies are ready, immediately before launch. `afterReady` runs after this service becomes ready, before dependents start. Reused processes skip both.
-  - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips lifecycle tasks and verification.
+  - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips launch hooks and verification.
   - Run any task manually with `runtree run <task> [--set 'KEY=VAL']`, or inspect its resolved command & redacted env without running via `runtree run <task> --dry-run --json`.
 - Inline commands default to `/bin/sh -c`. Set `shell` to the exact interpreter and arguments; the script is appended as one argument. Use `interpolate: false` to pass literal source. Task files run directly as executables or as an argument to the specified interpreter (`shell: sh` for a shell script).
+- **Active triggers:** Attach the task to `prepare`, `beforeStart` or `afterReady` on each consumer. `watch: [sources, settings.yaml]` uses native filesystem notifications; directories are recursive, relative to the task directory. `watch: {paths: [sources], debounce: 250ms, notifyOnly: true}` checks on change and reports `pending` instead of running the command. This does not suppress initial preparation. Keep generated output outside watched paths.
+  - `interval: 5m` evaluates periodically while consumers are active. A task may have both triggers. Work never overlaps within the same scope; bursts coalesce and missed ticks are not replayed. A failed evaluation waits for the next trigger. The last owner stops the worker. `wt setup`, manual runs and previews do not subscribe.
+  - `runtree status --active --compact --json` reports `tasks` by ID, including current status, `watching`, `scheduled`, owner count and failure code. No history is consulted across runs. Keep shared task inputs independent of the run and caller PATH consistent.
+```yaml
+tasks:
+  synchronize:
+    scope: worktree
+    check: cmp -s source.txt generated.txt || exit 1
+    command: cp source.txt generated.txt
+    watch: [source.txt]
+services:
+  reader:
+    environments:
+      local: {prepare: [synchronize], command: ./reader}
+```
 - **Escaping Rules (IMPORTANT — do NOT combine `$${` with `interpolate: false`!):**
   - When `interpolate: true` (default): escape literal `${VAR}` (e.g. application or shell syntax) as **`$${VAR}`** so `runtree` does not treat it as `${VAR:-fallback}`.
   - When **`interpolate: false`** (on `tasks.<id>`, `ready:`, or `verify.<id>`): `{{ ... }}` and `${...}` expansion is completely disabled — write `${VAR}` directly and **never** write `$${VAR}` (which would leave a literal `$$` in your script; `doctor` & `--dry-run` warn on this).

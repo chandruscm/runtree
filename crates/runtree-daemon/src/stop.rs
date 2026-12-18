@@ -217,7 +217,7 @@ pub(crate) async fn stop_locked(
     if run.origins.is_empty() {
         client.call(RpcMethod::ForgetRun(run.key.clone())).await?;
     } else {
-        client.call(RpcMethod::RecordRun(run.clone())).await?;
+        client.call(RpcMethod::RecordRun {run: run.clone(), subscriptions: None}).await?;
     }
     Ok(StopDeploymentResult {
         deployment_id: run.id,

@@ -59,6 +59,8 @@ impl DeploymentKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, TaskStatus>,
     pub id: String,
     pub key: DeploymentKey,
     pub worktree_slug: String,
@@ -96,6 +98,7 @@ impl crate::ResolvedDeployment {
 
     pub fn run_record(&self) -> RunRecord {
         RunRecord {
+            tasks: BTreeMap::new(),
             id: self.deployment_id.clone(),
             key: DeploymentKey::new(
                 &self.repo_root,
@@ -274,11 +277,35 @@ pub struct EnsureProxyRequest {
     pub key_path: Option<String>,
 }
 
+/// Private launch payload; never included in status or stored on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSubscription {
+    pub task: crate::ResolvedTask,
+    pub consumers: Vec<String>,
+    pub paths: Vec<String>,
+    pub debounce_ms: u64,
+    pub notify_only: bool,
+    pub interval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatus {
+    pub scope: ServiceScope,
+    pub status: String,
+    pub watching: bool,
+    pub scheduled: bool,
+    pub owners: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
-    RecordRun(RunRecord),
+    RecordRun {run: RunRecord, subscriptions: Option<Vec<TaskSubscription>>},
     ForgetRun(DeploymentKey),
     CheckLaunch(Box<StartServiceRequest>),
     ListPanes,

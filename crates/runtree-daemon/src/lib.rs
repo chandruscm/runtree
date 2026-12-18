@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod pty_manager;
 pub mod server;
 mod stop;
+mod triggers;
 pub mod tls;
 
 #[cfg(test)]

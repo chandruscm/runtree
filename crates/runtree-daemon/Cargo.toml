@@ -13,6 +13,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 nix.workspace = true
+notify = "8.2"
 portable-pty.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

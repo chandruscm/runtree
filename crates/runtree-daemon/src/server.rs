@@ -238,6 +238,7 @@ impl EnvCommandCache {
 }
 
 struct DaemonCtx {
+    workers: Mutex<crate::triggers::Workers>,
     runs: Mutex<BTreeMap<runtree_protocol::DeploymentKey, runtree_protocol::RunRecord>>,
     version: String,
     socket_path: PathBuf,
@@ -518,6 +519,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         locks,
         env_cache,
         runs: Mutex::default(),
+        workers: Mutex::default(),
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
         teardown_done_rx,
@@ -585,8 +587,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                     let rec_flag = Arc::clone(&reconcile_running);
                     tokio::spawn(async move {
                         let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty, &rec_ctx.locks).await;
-                        rec_ctx.runs.lock().unwrap().retain(|key, _| {
-                            !key.worktree_path.as_ref().is_some_and(|p| matches!(Path::new(p).try_exists(), Ok(false)))
+                        rec_ctx.runs.lock().unwrap().retain(|key, run| {
+                            let missing = key.worktree_path.as_ref().is_some_and(|p| matches!(Path::new(p).try_exists(), Ok(false)));
+                            if missing { rec_ctx.workers.lock().unwrap().forget(&run.id); }
+                            !missing
                         });
                         if cleaned > 0 {
                             rec_ctx.touch_activity();
@@ -636,6 +640,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     // Graceful teardown: stop all child PTYs, close reverse proxy, remove socket + meta
     drop(listener);
     ctx.pty.stop_all_panes().await;
+    *ctx.workers.lock().unwrap() = Default::default();
     ctx.proxy.shutdown().await;
     let sock_still_ours = bound_sock_id
         .map(|expected_id| {
@@ -903,7 +908,11 @@ async fn process_client_line(
         RpcMethod::Ping => {
             let settings = ctx.proxy.settings().await;
             Ok(RpcResultData::Pong(DaemonInfo {
-                runs: ctx.runs.lock().unwrap().values().cloned().collect(),
+                runs: {
+                    let runs = ctx.runs.lock().unwrap();
+                    let workers = ctx.workers.lock().unwrap();
+                    runs.values().cloned().map(|r|workers.snapshot(r)).collect()
+                },
                 protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
                 version: ctx.version.clone(),
@@ -918,7 +927,7 @@ async fn process_client_line(
                 proxy_settings: settings,
             }))
         }
-        RpcMethod::RecordRun(run) => {
+        RpcMethod::RecordRun {mut run, subscriptions} => {
             let mut runs = ctx.runs.lock().unwrap();
             if runs.values().any(|r| r.id == run.id && r.key != run.key) {
                 Err(RuntreeError::new(
@@ -927,12 +936,17 @@ async fn process_client_line(
                     ExitCode::Conflict,
                 ))
             } else {
-                runs.insert(run.key.clone(), run);
-                Ok(RpcResultData::Ok)
+                run.tasks.clear();
+                ctx.workers.lock().unwrap().update(&run,subscriptions).map(|()|{
+                    runs.insert(run.key.clone(), run);
+                    RpcResultData::Ok
+                })
             }
         }
         RpcMethod::ForgetRun(key) => {
-            ctx.runs.lock().unwrap().remove(&key);
+            if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {
+                ctx.workers.lock().unwrap().forget(&run.id);
+            }
             Ok(RpcResultData::Ok)
         }
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),

@@ -341,17 +341,24 @@ pub async fn prepare_selection(
 
 /// Hold the same OS lock across check, execution and validation, even across clients.
 pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionResult> {
+    evaluate_task(task,false, |_|{}).await
+}
+
+pub(crate) async fn evaluate_task(task: &ResolvedTask, notify_only: bool, progress: impl Fn(&str)) -> RuntreeResult<TaskExecutionResult> {
     let key = task.lock_key.clone();
     let _guard = tokio::task::spawn_blocking(move || runtree_core::worktree_state::acquire_worktree_lock(&key))
         .await.map_err(|e| RuntreeError::new("TASK_LOCK_FAILED",e.to_string(),ExitCode::GeneralError))??;
     let started = std::time::Instant::now();
-    if task_satisfied(task).await? {
+    if task.check.is_some() {progress("checking");}
+    let satisfied = task_satisfied(task).await?;
+    if satisfied || notify_only {
         return Ok(TaskExecutionResult {
-            status: "skipped", task_id: task.id.clone(), cwd: task.cwd.clone(),
+            status: if satisfied {"skipped"} else {"pending"}, task_id: task.id.clone(), cwd: task.cwd.clone(),
             command: task.sensitive.scrub(&task.command), exit_code: 0,
             duration_ms: started.elapsed().as_millis() as u64, output: String::new(),
         });
     }
+    progress("running");
     let mut cmd = if let Some(ref file_path) = task.file {
         let p = Path::new(file_path);
         if !p.is_file() {
@@ -412,6 +419,7 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
         .with_detail("output", serde_json::json!(scrubbed)));
     }
 
+    if task.check.is_some() {progress("checking");}
     if task.check.is_some() && !task_satisfied(task).await? {
         return Err(RuntreeError::new("TASK_VALIDATION_FAILED",
             format!("Task `{}` completed but its check still requests execution",task.id),
@@ -1134,7 +1142,8 @@ async fn start_prepared(
         if opts.preset.is_some() {
             record.preset = opts.preset.clone();
         }
-        client.call(RpcMethod::RecordRun(record)).await?;
+        let subscriptions = opts.run_tasks.then(|| crate::triggers::subscriptions(config,&resolved,&record)).transpose()?;
+        client.call(RpcMethod::RecordRun {run:record,subscriptions}).await?;
         Ok(())
     }
     .await;
@@ -1408,7 +1417,8 @@ pub async fn restart_service_or_deployment_with_refresh(
                     .dependencies
                     .insert(svc.id.clone(), svc.depends_on.clone());
             }
-            client.call(RpcMethod::RecordRun(record)).await?;
+            let subscriptions = Some(crate::triggers::subscriptions(config,&resolved,&record)?);
+            client.call(RpcMethod::RecordRun {run:record, subscriptions}).await?;
             Ok(())
         }
         .await;

@@ -354,6 +354,7 @@ pub fn build_workspace_snapshot(
                         }) =>
                 {
                     dep.preset = run.preset.clone();
+                    dep.tasks = run.tasks.clone();
                     dep.active |= dep.services.iter().all(|s| {
                         matches!(s.state, ServiceState::Configured | ServiceState::External)
                     });
@@ -521,6 +522,7 @@ impl RuntimeSnapshot {
             .filter(|s| s.state == ServiceState::Running)
             .count();
         DeploymentStatus {
+            tasks: run.tasks.clone(),
             deployment_id: run.id.clone(),
             env_name: run.key.env_name.clone(),
             selections: run.selections.clone(),
@@ -600,6 +602,7 @@ pub fn evaluate_deployment_status(
     let active = has_active_worktree_svc || owns_active_shared;
 
     DeploymentStatus {
+        tasks: BTreeMap::new(),
         selections: resolved
             .services
             .iter()

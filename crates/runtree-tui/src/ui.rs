@@ -463,6 +463,14 @@ fn render_sidebar(
                 ));
             }
         }
+        for (id, task) in &dep.tasks {
+            let color = match task.status.as_str() {
+                "failed" => Color::Red,
+                "pending" => Color::Yellow,
+                _ => Color::Cyan,
+            };
+            svc_items.push(ListItem::new(format!("  ↻ {id} · {}",task.status)).style(Style::default().fg(color)));
+        }
     }
     frame.render_widget(List::new(svc_items).block(svc_block), sections[1]);
 }
