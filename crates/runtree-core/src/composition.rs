@@ -217,26 +217,29 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap());
+
+static RUNTIME_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{\s*(?:(?:services|ports)\.[^}]+|environment|origin|wsOrigin|url|localUrl|publicUrl|hostname|port|internalUrl)\s*\}\}").unwrap()
 });
 
 /// Keep structured values intact, but order their leaves independently. JSON
 /// pointers preserve keys containing dots, slashes, and numeric array indices.
-fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String,&'a Value)>) {
+fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String, &'a Value)>) {
     match value {
         Value::Object(map) if !map.is_empty() => {
-            for (key,child) in map {
-                let part = key.replace('~',"~0").replace('/',"~1");
-                leaves(child,format!("{pointer}/{part}"),out);
+            for (key, child) in map {
+                let part = key.replace('~', "~0").replace('/', "~1");
+                leaves(child, format!("{pointer}/{part}"), out);
             }
         }
         Value::Array(values) if !values.is_empty() => {
-            for (idx,child) in values.iter().enumerate() {
-                leaves(child,format!("{pointer}/{idx}"),out);
+            for (idx, child) in values.iter().enumerate() {
+                leaves(child, format!("{pointer}/{idx}"), out);
             }
         }
-        _ => out.push((pointer,value)),
+        _ => out.push((pointer, value)),
     }
 }
 
@@ -550,22 +553,31 @@ impl Catalog<'_> {
         let mut missing = BTreeMap::<String, BTreeSet<String>>::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
-            if env.confirm || env.prepare.iter().chain(&env.before_start).chain(&env.after_ready)
-                .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true))) {
+            if env.confirm
+                || env
+                    .prepare
+                    .iter()
+                    .chain(&env.before_start)
+                    .chain(&env.after_ready)
+                    .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
+            {
                 protected.push(format!("{id}={name}"));
             }
             for task_id in &env.prepare {
                 let task = &self.tasks[task_id];
                 let mut fields = serde_json::to_value(task).unwrap();
                 template_fields(&mut fields);
-                let mut reads = BTreeSet::new();
-                references(&fields, &mut reads, &mut BTreeSet::new());
-                if task.interpolate && let Some(check) = &task.check {
-                    references(&Value::String(check.expanded().command), &mut reads, &mut BTreeSet::new());
+                if task.interpolate
+                    && let Some(check) = &task.check
+                {
+                    fields["check"] = Value::String(check.expanded().command);
                 }
-                if !reads.is_empty() {
-                    return Err(invalid("INVALID_PREPARATION",format!("tasks.{task_id} requires service values before resolution"))
-                        .with_hint("Use beforeStart to consume service endpoints or exports."));
+                if RUNTIME_TEMPLATE.is_match(&fields.to_string()) {
+                    return Err(invalid(
+                        "INVALID_PREPARATION",
+                        format!("tasks.{task_id} requires service values before resolution"),
+                    )
+                    .with_hint("Use beforeStart to consume service endpoints or exports."));
                 }
             }
             let service = self.service_plan(env);
@@ -901,6 +913,33 @@ verify:
             dep.services.iter().filter(|s| !s.splits.is_empty()).count(),
             1
         );
+    }
+
+    #[test]
+    fn task_checks_and_active_triggers_reject_ambiguous_or_invalid_settings() {
+        for invalid in [
+            "check: {command: probe, runOn: [0]}",
+            "check: {command: probe, skipOn: [1]}",
+            "check: {command: probe, runOn: [-1]}",
+            "check: {command: probe, skipOn: [256]}",
+            "check: {command: probe, skipOn: [127]}",
+            "check: {command: probe, timeout: later}",
+            "watch: []",
+            "watch: [../outside]",
+            "interval: 0s",
+            "envFrom: app",
+            "check: test {{ port }}",
+        ] {
+            let yaml = format!(
+                "version: 1\nproject: demo\nservices:\n  app:\n    environments:\n      dev: {{command: serve, prepare: [seed]}}\ntasks:\n  seed:\n    command: populate\n    {invalid}"
+            );
+            if let Ok(config) = serde_yaml_ng::from_str::<runtree_protocol::RuntreeConfig>(&yaml) {
+                assert!(
+                    config.validate().is_err() || catalog(&config).resolve("app=dev").is_err(),
+                    "accepted {invalid}"
+                );
+            }
+        }
     }
 
     #[test]

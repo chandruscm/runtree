@@ -1298,9 +1298,18 @@ pub fn resolve_deployment_with_preview(
     let ordered_ids = &selection.startup_order;
 
     let wt_db_slug = db_slug(&worktree.slug);
-    let wt_slot = options
-        .worktree_slot
-        .unwrap_or_else(|| get_or_assign_worktree_slot(repo_root, &worktree.slug, worktree.is_main));
+    let wt_slot = options.worktree_slot.unwrap_or_else(|| {
+        if preview.is_some() && !worktree.is_main {
+            let slots = crate::state::list_worktree_slots_for_repo(repo_root);
+            slots.get(&worktree.slug).copied().unwrap_or_else(|| {
+                (1..)
+                    .find(|n| !slots.values().any(|slot| slot == n))
+                    .unwrap()
+            })
+        } else {
+            get_or_assign_worktree_slot(repo_root, &worktree.slug, worktree.is_main)
+        }
+    });
     let wt_slot_str = wt_slot.to_string();
 
     // First pass: compute routed URLs, hostnames & loopback / named TCP ports for every enabled service
