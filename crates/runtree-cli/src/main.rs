@@ -4372,28 +4372,30 @@ async fn handle_init_cmd(
     let presets: Vec<_> = starter_cfg.presets.keys().collect();
 
     if dry_run {
+        const STARTER_NOTE: &str = "Starter template only — Runtree does not auto-discover application commands from manifests. Edit runtree.yaml directly or run `runtree prompt setup` for AI-assisted repository setup.";
         let next_cmd = format!(
             "runtree init --format {}{} --yes",
             format.as_str(),
             if include_agents { " --agents" } else { "" }
         );
         if json_mode {
-            print_json_ok(
-                json!({
-                    "dryRun": true,
-                    "repoRoot": ctx.repo_root,
-                    "worktreePath": ctx.current_worktree_path,
-                    "format": format.as_str(),
-                    "includeAgents": include_agents,
-                    "plannedFiles": planned_files,
-                    "services": service_ids,
-                    "editableTemplate": template,
-                    "presets": presets,
-                    "defaultPreset": starter_cfg.default_preset,
-                    "project": starter_cfg.project,
-                }),
-                &[next_cmd, "runtree prompt setup --copy".into()],
-            );
+            let mut payload = json!({
+                "dryRun": true,
+                "repoRoot": ctx.repo_root,
+                "worktreePath": ctx.current_worktree_path,
+                "format": format.as_str(),
+                "includeAgents": include_agents,
+                "plannedFiles": planned_files,
+                "services": service_ids,
+                "editableTemplate": template,
+                "presets": presets,
+                "defaultPreset": starter_cfg.default_preset,
+                "project": starter_cfg.project,
+            });
+            if template {
+                payload["note"] = json!(STARTER_NOTE);
+            }
+            print_json_ok(payload, &[next_cmd, "runtree prompt setup --copy".into()]);
         } else {
             println!("Dry run — files that would be created/updated:");
             for f in &planned_files {
@@ -4403,6 +4405,7 @@ async fn handle_init_cmd(
                 println!(
                     "Editable template: replace services.app.environments.local.command before starting."
                 );
+                println!("Note: {STARTER_NOTE}");
             } else {
                 println!("Starter services: {}", service_ids.join(", "));
             }

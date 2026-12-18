@@ -4005,4 +4005,64 @@ services:
         assert_eq!(resolved.applied_json_patches, 1);
         assert!(resolved.assumed_json_patch_targets.is_empty());
     }
+
+    #[test]
+    fn infers_repo_name_for_generic_worktree_and_bare_layouts() {
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("git@github.com:org/condens.git").as_deref(),
+            Some("condens")
+        );
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("https://github.com/org/condens/").as_deref(),
+            Some("condens")
+        );
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("ssh://git@gitlab.com/team/sub/my-app.git")
+                .as_deref(),
+            Some("my-app")
+        );
+
+        // Non-generic folder stays unchanged
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/code/HeyLio"), None),
+            "HeyLio"
+        );
+        // Generic `main` / `.bare` falls back to parent directory
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/main"), None),
+            "condens"
+        );
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/.bare"), None),
+            "condens"
+        );
+        // `.git` suffix stripped
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens.git"), None),
+            "condens"
+        );
+
+        // Real git repo named `main` with an `origin` remote prefers origin repo name
+        let tmp = tempfile::tempdir().unwrap();
+        let main_dir = tmp.path().join("condens-parent/main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&main_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", "git@github.com:org/condens.git"])
+                .current_dir(&main_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = worktrees::discover_repo_context(&main_dir).unwrap();
+        assert_eq!(ctx.repo_name, "condens");
+    }
 }

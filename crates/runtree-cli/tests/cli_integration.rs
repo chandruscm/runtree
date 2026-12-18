@@ -8571,3 +8571,22 @@ services:
 
     run(&["stop", "--all"], 0);
 }
+
+#[test]
+fn init_dry_run_infers_repo_name_from_main_worktree_layout_and_includes_starter_note() {
+    let tmp = TempDir::new().unwrap();
+    let main_repo = tmp.path().join("my-sample-app/main");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&main_repo).unwrap();
+    run_git(&main_repo, &["init", "-q"]);
+
+    let out = cli_json(&main_repo, &state, &["init", "--dry-run"], 0);
+    assert_eq!(out["project"], "my-sample-app");
+    assert_eq!(out["editableTemplate"], true);
+    assert!(
+        out["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runtree prompt setup")
+    );
+}
