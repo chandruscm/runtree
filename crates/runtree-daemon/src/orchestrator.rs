@@ -240,7 +240,6 @@ pub async fn resolve_env_commands_for_config(
 
 #[derive(Debug, Clone, Default)]
 pub struct StopOptions {
-    pub include_shared: bool,
     pub force: bool,
     /// Optional subset of service IDs to stop (empty stops the entire deployment).
     pub services: Vec<String>,

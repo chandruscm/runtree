@@ -2,7 +2,7 @@ use crate::client::DaemonClient;
 use crate::orchestrator::{ServiceActionResult, StopDeploymentResult, StopOptions};
 use runtree_core::detector::RuntimeSnapshot;
 use runtree_core::resolver::{ResolveOptions, resolve_deployment};
-use runtree_core::state::{clear_shared_owners, release_shared_owner};
+use runtree_core::state::release_shared_owner;
 use runtree_protocol::{
     DeploymentKey, ExitCode, RepoContext, RpcMethod, RunRecord, RuntreeConfig, RuntreeError,
     RuntreeResult, ServiceOrigin, ServiceScope, StopServiceRequest, WorktreeInfo,
@@ -61,9 +61,7 @@ pub async fn stop_selection(
     let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Run);
     if let Some(mut client) = DaemonClient::try_connect().await? {
         client.ensure_compatible().await?;
-        if !opts.force {
-            client.acquire_op_lock(&key.lock_key(), "stop", 0).await?;
-        }
+        client.acquire_op_lock(&key.lock_key(), "stop", 0).await?;
         if let Some(run) = client.ping().await?.runs.into_iter().find(|r| r.key == key) {
             return stop_locked(&mut client, run, opts).await;
         }
@@ -120,8 +118,7 @@ pub(crate) async fn stop_locked(
         }
     }
     let waves = stop_waves(&run, &opts.services);
-    if !opts.force
-        && waves
+    if waves
             .iter()
             .flatten()
             .any(|id| run.scopes[id] != ServiceScope::Run)
@@ -159,9 +156,7 @@ pub(crate) async fn stop_locked(
             } else if scope != ServiceScope::Run {
                 let owners =
                     release_shared_owner(&run.key.repo_root, &deployment.owner_environment(), &id, &run.id)?;
-                if opts.include_shared {
-                    clear_shared_owners(&run.key.repo_root, &deployment.owner_environment(), &id)?;
-                } else if !owners.is_empty() {
+                if !owners.is_empty() {
                     action.action = "kept-shared".into();
                 }
             }
@@ -252,9 +247,7 @@ pub async fn stop_all_deployments(
         let Some(mut conn) = DaemonClient::try_connect().await? else {
             break;
         };
-        if !opts.force {
-            conn.acquire_op_lock(&run.key.lock_key(), "stop", 0).await?;
-        }
+        conn.acquire_op_lock(&run.key.lock_key(), "stop", 0).await?;
         if let Some(current) = conn
             .ping()
             .await?

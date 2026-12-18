@@ -293,9 +293,6 @@ enum Commands {
         /// Stop all active deployments across every worktree
         #[arg(long)]
         all: bool,
-        /// Also stop shared services even if referenced by other worktrees
-        #[arg(long)]
-        include_shared: bool,
         /// Send SIGKILL immediately instead of graceful stopSignal
         #[arg(long)]
         force: bool,
@@ -2437,11 +2434,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         Some(Commands::Stop {
             services,
             all,
-            include_shared,
             force,
         }) => {
             let opts = StopOptions {
-                include_shared,
                 force,
                 services,
                 show_progress: !should_emit_json(g_json) && !g_quiet,
@@ -6716,7 +6711,6 @@ async fn run_foreground_log_stream(
                     wt,
                     env_name,
                     &StopOptions {
-                        include_shared: false,
                         force: false,
                         services: services_filter.to_vec(),
                         show_progress: false,
@@ -6742,7 +6736,6 @@ async fn run_foreground_log_stream(
                     wt,
                     env_name,
                     &StopOptions {
-                        include_shared: false,
                         force: false,
                         services: services_filter.to_vec(),
                         show_progress: false,

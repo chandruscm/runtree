@@ -658,7 +658,7 @@ services:
     assert_eq!(pid(&a,"builder"),pid(&b,"builder"));
     assert_ne!(pid(&a,"builder"),pid(&c,"builder"));
     assert_eq!(pid(&a,"tunnel"),pid(&c,"tunnel"));
-    let stop = |dir: &Path, v: &Value| cli_json(dir,&state,&["stop","--id",v["id"].as_str().unwrap()],0);
+    let stop = |dir: &Path, v: &Value| cli_json(dir,&state,&["stop","--force","--id",v["id"].as_str().unwrap()],0);
     assert_eq!(stop(&repo,&a)["services"]["builder"]["action"],"kept-shared");
     assert_eq!(stop(&repo,&b)["services"]["builder"]["action"],"stopped");
     assert_eq!(stop(&linked,&c)["services"]["tunnel"]["action"],"stopped");
@@ -1403,7 +1403,7 @@ defaultPreset: local
     fs::write(&ledger, original).unwrap();
     let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..3 {
+        for _ in 0..2 {
             let (mut socket, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&socket).read_line(&mut line).unwrap();
@@ -1416,7 +1416,7 @@ defaultPreset: local
             writeln!(socket, "{pong}").unwrap();
         }
     });
-    for extra in [vec![], vec!["--include-shared"], vec!["--all"]] {
+    for extra in [vec![], vec!["--all"]] {
         let mut args = vec!["stop", "--force"];
         args.extend(extra);
         let out = cli_json(repo.path(), &state, &args, 5);
@@ -4744,7 +4744,6 @@ defaultPreset: local
             state_dir.to_str().unwrap(),
             "stop",
             "--all",
-            "--include-shared",
             "--json",
         ])
         .current_dir(&repo)

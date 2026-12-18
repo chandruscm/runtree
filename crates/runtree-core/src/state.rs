@@ -177,15 +177,6 @@ pub fn reset_daemon_owners() -> RuntreeResult<()> {
     Ok(())
 }
 
-pub fn clear_shared_owners(repo_root: &str, env_name: &str, service_id: &str) -> RuntreeResult<()> {
-    let _lock = acquire_state_lock()?;
-    let mut state = load_shared_state()?;
-    let key = shared_service_key(repo_root, env_name, service_id);
-    state.shared_owners.remove(&key);
-    state.shared_owner_paths.remove(&key);
-    save_shared_state(&state)
-}
-
 /// Returns a stable numeric slot for `(repo_root, worktree_slug)`.
 /// The main worktree always has slot `0`; secondary worktrees receive the lowest available positive
 /// integer (`1, 2, ...`) persisted in `~/.runtree/state.json`. Falls back deterministically if the
