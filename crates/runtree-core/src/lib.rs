@@ -3746,6 +3746,7 @@ services:
           urls:
             eu: "{{ origin }}"
             us: "https://us.example.test"
+            client: "{{ services.webapp.exports.client.id }}"
           flags:
             retries: 3
             tls: true
@@ -3761,8 +3762,9 @@ services:
       local:
         command: ./serve-web
         exports:
-          client: {id: 42, endpoints: "{{ services.backend.exports.urls }}"}
+          client: {id: 42, endpoints: "{{ services.backend.exports.urls }}", region: "{{ env.REGION }}"}
         env:
+          REGION: "eu"
           URLS_STR: "{{ services.backend.exports.urls }}"
           EU_URL: "{{ services.backend.exports.urls.eu }}"
           RELAY_US: "{{ services.relay.exports.backendUrls.us }}"
@@ -3795,6 +3797,10 @@ services:
         let parsed_urls: serde_json::Value = serde_json::from_str(&web.env["URLS_STR"]).unwrap();
         assert_eq!(parsed_urls["eu"], "http://local.example.test:4444");
         assert_eq!(parsed_urls["us"], "https://us.example.test");
+        assert_eq!(parsed_urls["client"],42);
+        let backend = resolved.services.iter().find(|s|s.id=="backend").unwrap();
+        let peer:serde_json::Value = serde_json::from_str(&backend.env["PEER"]).unwrap();
+        assert_eq!(peer["region"],"eu");
 
         // Native JSON embedding in envJson (no double-encoded string!)
         let app_cfg: serde_json::Value = serde_json::from_str(&web.env["APP_CONFIG"]).unwrap();

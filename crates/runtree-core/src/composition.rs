@@ -65,7 +65,8 @@ pub struct Composition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ValueStep {
     Environment(String),
-    Export(String, String),
+    Variable(String, &'static str, String),
+    Export(String, String, String),
 }
 
 /// Static relationships only. A declared managed process may be reused at
@@ -216,6 +217,29 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+});
+
+/// Keep structured values intact, but order their leaves independently. JSON
+/// pointers preserve keys containing dots, slashes, and numeric array indices.
+fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String,&'a Value)>) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key,child) in map {
+                let part = key.replace('~',"~0").replace('/',"~1");
+                leaves(child,format!("{pointer}/{part}"),out);
+            }
+        }
+        Value::Array(values) if !values.is_empty() => {
+            for (idx,child) in values.iter().enumerate() {
+                leaves(child,format!("{pointer}/{idx}"),out);
+            }
+        }
+        _ => out.push((pointer,value)),
+    }
+}
+
 /// Visit only template-bearing config values, never application source or the contents of .env files.
 fn references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
     match value {
@@ -323,37 +347,63 @@ impl Catalog<'_> {
     fn value_steps(&self, selections: &Selections) -> RuntreeResult<Vec<ValueStep>> {
         let mut nodes = BTreeMap::new();
         let mut graph = BTreeMap::new();
+        let mut references = Vec::new();
+        let mut published = BTreeMap::<(&str,&str),Vec<(String,String)>>::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
             let prefix = format!("services.{id}.environments.{name}");
-            let environment = format!("{prefix}.env");
-            let fields = serde_json::json!([env.env_files, env.env, env.env_json, env.env_json_patch]);
-            let entries = std::iter::once((None, &fields))
-                .chain(env.exports.iter().map(|(k, v)| (Some(k), v)));
-            for (key, value) in entries {
-                let mut deps = BTreeSet::new();
-                let (path, step) = match key {
-                    None => (environment.clone(), ValueStep::Environment(id.clone())),
-                    Some(k) => (format!("{prefix}.exports.{k}"), ValueStep::Export(id.clone(), k.clone())),
-                };
-                let text = value.to_string();
-                if key.is_some() && (text.contains("${") || text.contains("env.")) {
-                    deps.insert(environment.clone());
+            let base = format!("{prefix}.envFiles");
+            let mut last = BTreeMap::<&str,String>::new();
+            let mut add = |path:String, step:ValueStep, text:String, prior:Option<String>, vars:&BTreeMap<&str,String>| {
+                let mut deps = BTreeSet::from_iter(prior);
+                for cap in VARIABLE.captures_iter(&text) {
+                    if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$') {continue;}
+                    if path != base {
+                        deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
+                    }
                 }
                 for cap in REFERENCE.captures_iter(&text) {
-                    if cap.get(2).is_none_or(|m| m.as_str() != "exports") { continue; }
-                    let peer = &cap[1];
-                    let Some(choice) = selections.get(peer) else { continue };
-                    let field = &cap[3];
-                    let provider = self.environment(peer, choice)?;
-                    if let Some(k) = provider.exports.keys().filter(|k| {
-                        field == *k || field.strip_prefix(k.as_str()).is_some_and(|s| s.starts_with('.'))
-                    }).max_by_key(|k| k.len()) {
-                        deps.insert(format!("services.{peer}.environments.{choice}.exports.{k}"));
+                    if cap.get(2).is_some_and(|m|m.as_str()=="exports") {
+                        references.push((path.clone(),cap[1].to_owned(),cap[3].to_owned()));
                     }
                 }
                 graph.insert(path.clone(), deps);
                 nodes.insert(path, step);
+            };
+            add(base.clone(),ValueStep::Environment(id.clone()),serde_json::json!(env.env_files).to_string(),None,&last);
+            // Same-key writes stay ordered; other keys only depend on values
+            // visible at the point of interpolation in the original sequence.
+            for (phase,key,text) in env.env.iter().map(|(k,v)|("env",k,v.clone()))
+                .chain(env.env_json.iter().map(|(k,v)|("envJson",k,v.to_string())))
+                .chain(env.env_json_patch.iter().map(|(k,v)|("envJsonPatch",k,v.to_string()))) {
+                let path = format!("{prefix}.{phase}.{key}");
+                add(path.clone(),ValueStep::Variable(id.clone(),phase,key.clone()),text,
+                    Some(last.get(key.as_str()).unwrap_or(&base).clone()),&last);
+                last.insert(key,path);
+            }
+            for (key,value) in &env.exports {
+                let mut parts = vec![];
+                leaves(value,String::new(),&mut parts);
+                for (pointer,leaf) in parts {
+                    let path = format!("{prefix}.exports.{key}{pointer}");
+                    let suffix = pointer.replace('/',".").replace("~1","/").replace("~0","~");
+                    published.entry((id,key)).or_default().push((suffix,path.clone()));
+                    add(path,ValueStep::Export(id.clone(),key.clone(),pointer),leaf.to_string(),None,&last);
+                }
+            }
+        }
+        for (path,peer,field) in references {
+            let Some(name) = selections.get(&peer) else {continue};
+            let provider = self.environment(&peer,name)?;
+            let Some(key) = provider.exports.keys().filter(|k| {
+                field == **k || field.strip_prefix(k.as_str()).is_some_and(|s|s.starts_with('.'))
+            }).max_by_key(|k|k.len()) else {continue};
+            let tail = &field[key.len()..];
+            let covers = |a:&str,b:&str| a==b || b.strip_prefix(a).is_some_and(|s|s.starts_with('.'));
+            for (suffix,dep) in &published[&(peer.as_str(),key.as_str())] {
+                if covers(tail,suffix) || covers(suffix,tail) {
+                    graph.get_mut(&path).unwrap().insert(dep.clone());
+                }
             }
         }
         Ok(ordered(&graph, "export", |edges| edges)?.into_iter()

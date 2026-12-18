@@ -1590,9 +1590,9 @@ pub fn resolve_deployment_with_preview(
     }
 
     use crate::composition::ValueStep;
-    let mut environments = BTreeMap::new();
+    let mut environments: BTreeMap<String,(_,BTreeSet<String>,_,_)> = BTreeMap::new();
     let steps = selection.values.iter().map(|step| match step {
-        ValueStep::Environment(id) | ValueStep::Export(id, _) => (id, Some(step)),
+        ValueStep::Environment(id) | ValueStep::Export(id, _, _) | ValueStep::Variable(id,_,_) => (id, Some(step)),
     }).chain(selection.value_order.iter().map(|id| (id, None)));
     for (svc_id, step) in steps {
         let svc_scope = format!("services.{svc_id}.environments.{}", selection.selections[svc_id]);
@@ -1647,12 +1647,33 @@ pub fn resolve_deployment_with_preview(
             missing_required_vars: missing_vars_sink,
         };
 
-        if let Some(ValueStep::Export(_, key)) = step {
+        if let Some(ValueStep::Export(_, key, pointer)) = step {
             let env = environments.get(svc_id).map(|(env, _, _, _)| env).unwrap_or(&empty_tctx_env);
-            let value = interpolate_json_value(&base_svc.exports[key], &base_svc_tctx.with_env(env))?;
+            let source = &base_svc.exports[key];
+            let value = interpolate_json_value(source.pointer(pointer).unwrap(), &base_svc_tctx.with_env(env))?;
             let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
-            exports.insert(key.clone(), value);
+            let target = exports.entry(key.clone()).or_insert_with(||source.clone());
+            *target.pointer_mut(pointer).unwrap() = value;
             sensitive.borrow_mut().record_exports(exports);
+            continue;
+        }
+        if let Some(ValueStep::Variable(_, phase, key)) = step {
+            let (env, explicit, _, _) = environments.get_mut(svc_id).unwrap();
+            if *phase=="env" {
+                let value = interpolate_string(&base_svc.env[key],&base_svc_tctx.with_env(env))?;
+                env.insert(key.clone(),value);
+                explicit.insert(key.clone());
+            } else {
+                let empty = BTreeMap::new();
+                let json = *phase=="envJson";
+                let source = if json {&base_svc.env_json} else {&base_svc.env_json_patch};
+                let field = BTreeMap::from([(key.clone(),source[key].clone())]);
+                apply_env_json_and_patch(
+                    if json {&field} else {&empty},if json {&empty} else {&field},env,explicit,
+                    &mut env_warnings,&mut applied_json_patches,&mut assumed_json_patch_targets,svc_id,&base_svc_tctx,
+                )?;
+            }
+            sensitive.borrow_mut().record_env(env);
             continue;
         }
         if step.is_some() {
@@ -1754,22 +1775,6 @@ pub fn resolve_deployment_with_preview(
                 }
             }
 
-            for (k, v) in &base_svc.env {
-                let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
-                svc_env.insert(k.clone(), rendered);
-                svc_explicit_keys.insert(k.clone());
-            }
-            apply_env_json_and_patch(
-                &base_svc.env_json,
-                &base_svc.env_json_patch,
-                &mut svc_env,
-                &mut svc_explicit_keys,
-                &mut env_warnings,
-                &mut applied_json_patches,
-                &mut assumed_json_patch_targets,
-                svc_id,
-                &base_svc_tctx,
-            )?;
             sensitive.borrow_mut().record_env(&svc_env);
             environments.insert(svc_id.clone(), (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes));
             continue;
