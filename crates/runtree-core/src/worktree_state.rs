@@ -1,12 +1,9 @@
-use chrono::Utc;
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 
-use runtree_protocol::{AgentOrigin, ExitCode, RuntreeError, RuntreeResult, WorktreeHooksConfig};
+use runtree_protocol::{AgentOrigin, ExitCode, RuntreeError, RuntreeResult};
 
 use crate::paths::{
     ensure_secure_dir, runtree_home_dir, worktree_lock_path, worktree_stamp_path,
@@ -28,43 +25,7 @@ pub fn fnv1a64_bytes_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-/// Computes deterministic per-file FNV-1a digests (`rel_path -> "present:<len>:<hex>" | "absent"`)
-/// for a list of repo-relative input paths inside `wt_dir`, along with a combined aggregate digest.
-/// Creating, modifying, or deleting any watched file immediately alters its digest.
-pub fn hash_worktree_input_files(
-    wt_dir: &Path,
-    rel_paths: &[String],
-) -> (String, BTreeMap<String, String>) {
-    let mut per_file = BTreeMap::new();
-    for raw in rel_paths {
-        let rel = raw.trim().trim_start_matches("./").to_string();
-        if rel.is_empty() || per_file.contains_key(&rel) {
-            continue;
-        }
-        let full = wt_dir.join(&rel);
-        let digest = match fs::read(&full) {
-            Ok(bytes) => format!("present:{}:{}", bytes.len(), fnv1a64_bytes_hex(&bytes)),
-            Err(_) => "absent".to_string(),
-        };
-        per_file.insert(rel, digest);
-    }
-    let mut combined = String::new();
-    for (k, v) in &per_file {
-        combined.push_str(k);
-        combined.push('=');
-        combined.push_str(v);
-        combined.push('\n');
-    }
-    (format!("fnv1a64:{}", fnv1a64_hex(&combined)), per_file)
-}
-
-/// Ignore changes outside worktree setup when validating the hydration stamp.
-pub fn compute_worktree_config_hash(worktree_cfg: &WorktreeHooksConfig) -> String {
-    let serialized = serde_json::to_string(worktree_cfg).unwrap_or_default();
-    format!("fnv1a64:{}", fnv1a64_hex(&serialized))
-}
-
-/// Out-of-tree hydration stamp and worktree metadata record stored under `~/.runtree/worktrees/<hash>.json`.
+/// Out-of-tree worktree cleanup metadata record stored under `~/.runtree/worktrees/<hash>.json`.
 /// Never creates files inside the git repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,42 +39,6 @@ pub struct WorktreeStateRecord {
     pub config_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<AgentOrigin>,
-    pub worktree_config_hash: String,
-    /// `"ready"` | `"failed"` | `"registered"`
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<String>,
-    #[serde(default)]
-    pub duration_ms: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub copied: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cloned: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clone_skipped_unsupported: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub symlinked: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped_existing: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing_sources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create_ran: Vec<String>,
-    /// Per-hook composite hash (`"<idx>:<raw_cmd>" -> "fnv1a64:..."`) covering effective command + input digests.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub post_create_hashes: BTreeMap<String, String>,
-    /// Per-hook per-input file digests (`"<idx>:<raw_cmd>" -> { "<rel_path>": "present:..." | "absent" }`)
-    /// so `runtree` can report the exact changed lockfile/config path(s) when re-running a hook.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub post_create_input_hashes: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl WorktreeStateRecord {
-    pub fn now_rfc3339() -> String {
-        Utc::now().to_rfc3339()
-    }
 }
 
 /// RAII exclusive OS file lock for serializing concurrent hydration on a single worktree path.
@@ -132,6 +57,7 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
     let lock_path = worktree_lock_path(&hash)?;
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)

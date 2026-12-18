@@ -20,6 +20,19 @@ pub struct DeploymentKey {
 }
 
 impl DeploymentKey {
+    /// Environment names cannot contain `:`. Namespace checkout owners without
+    /// changing the public environment or the repository owner record format.
+    pub fn owner_environment(&self) -> String {
+        match &self.worktree_path {
+            None => self.env_name.clone(),
+            Some(path) => format!(
+                "{}:{}",
+                self.env_name,
+                path.replace('%', "%25").replace(':', "%3A")
+            ),
+        }
+    }
+
     pub fn operation_lock(&self) -> String {
         if self.worktree_path.is_none() {
             // Serialize acquisition of multiple shared providers without lock ordering cycles.
@@ -37,7 +50,7 @@ impl DeploymentKey {
         Self {
             repo_root: repo.into(),
             env_name: env.into(),
-            worktree_path: (scope == ServiceScope::Worktree).then(|| path.into()),
+            worktree_path: (scope != ServiceScope::Repository).then(|| path.into()),
         }
     }
 
@@ -50,6 +63,8 @@ impl DeploymentKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, TaskStatus>,
     pub id: String,
     pub key: DeploymentKey,
     pub worktree_slug: String,
@@ -64,13 +79,17 @@ pub struct RunRecord {
 impl RunRecord {
     pub fn service_key(&self, id: &str) -> DeploymentKey {
         match self.scopes[id] {
-            ServiceScope::Shared => DeploymentKey::new(
+            ServiceScope::Repository => DeploymentKey::new(
                 &self.key.repo_root,
                 &self.selections[id],
                 "",
-                ServiceScope::Shared,
+                ServiceScope::Repository,
             ),
-            ServiceScope::Worktree => self.key.clone(),
+            ServiceScope::Run => self.key.clone(),
+            ServiceScope::Worktree => DeploymentKey {
+                env_name: self.selections[id].clone(),
+                ..self.key.clone()
+            },
         }
     }
 }
@@ -78,20 +97,21 @@ impl RunRecord {
 impl crate::ResolvedDeployment {
     pub fn service_key(&self, svc: &crate::ResolvedService) -> DeploymentKey {
         let name = match svc.scope {
-            ServiceScope::Shared => &svc.environment,
-            ServiceScope::Worktree => &self.env_name,
+            ServiceScope::Repository | ServiceScope::Worktree => &svc.environment,
+            ServiceScope::Run => &self.env_name,
         };
         DeploymentKey::new(&self.repo_root, name, &self.worktree.path, svc.scope)
     }
 
     pub fn run_record(&self) -> RunRecord {
         RunRecord {
+            tasks: BTreeMap::new(),
             id: self.deployment_id.clone(),
             key: DeploymentKey::new(
                 &self.repo_root,
                 &self.env_name,
                 &self.worktree.path,
-                ServiceScope::Worktree,
+                ServiceScope::Run,
             ),
             worktree_slug: self.worktree.slug.clone(),
             selections: self
@@ -264,11 +284,38 @@ pub struct EnsureProxyRequest {
     pub key_path: Option<String>,
 }
 
+/// Private launch payload; never included in status or stored on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSubscription {
+    pub task: crate::ResolvedTask,
+    pub consumers: Vec<String>,
+    pub paths: Vec<String>,
+    pub debounce_ms: u64,
+    pub notify_only: bool,
+    pub interval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatus {
+    pub scope: ServiceScope,
+    pub status: String,
+    pub watching: bool,
+    pub scheduled: bool,
+    pub owners: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
-    RecordRun(RunRecord),
+    RecordRun {
+        run: RunRecord,
+        subscriptions: Option<Vec<TaskSubscription>>,
+    },
     ForgetRun(DeploymentKey),
     CheckLaunch(Box<StartServiceRequest>),
     ListPanes,

@@ -19,6 +19,10 @@ Start with independently selectable services. The example uses arbitrary executa
 
 A **service** is a capability. Each **environment** completely defines how to provide it. A **preset** names a complete set of service=environment choices.
 
+Use a service for long-running infrastructure (including tunnels), a task for work, and `prerequisites` for machine access such as authentication. Default `scope: run` isolates combinations. Share a compatible provider within one checkout via `scope: worktree` or across linked checkouts via `scope: repository` (main checkout directory). Keep independent choices in separate providers, including `exports`-only providers.
+
+For fresh checkouts, `worktree.copy` and `worktree.clone` seed missing paths. Reference named `tasks` in each relevant environment's `prepare: [install, sync]`. A task `check` observes current state before work and once afterward; it also respects manual changes. `watch` paths and `interval` can keep synchronization active. See `runtree docs --section tasks`. Use `runtree wt setup web=local api=staging` to prepare without launching. Ask which workflows the user wants before writing presets.
+
 ```yaml
 version: 1
 project: sample
@@ -37,12 +41,24 @@ services:
         ready: { http: "{{ internalUrl }}/health" }
       staging:
         url: https://api.staging.example.test/v1
+        exports:
+          urls: { eu: "{{ origin }}", us: https://api-us.staging.example.test }
+        compatibleWith: { db: staging }
+  db:
+    environments:
+      local:
+        exports: { host: "127.0.0.1" }
+      staging:
+        exports: { host: "127.0.0.1" }
+        compatibleWith: { api: [local, staging] }
 ```
 
 For repeated YAML fields, anchor an existing environment (`local: &app`) and merge it into another (`test: { <<: *app, env: { MODE: test } }`). Explicit keys win regardless of position; in `<<: [*first, *second]` the first mapping wins ties. Merges are shallow: `env` replaces the whole map unless you also merge within it. Anchors are local to one YAML document and expand before validation. Each resulting environment stands alone; JSON/JSONC have no merge syntax.
 
-- Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, and `taskRequires` describes hook requirements.
-- Run `runtree doctor --services --select web=local,api=staging --compact --json`, then `runtree start web=local api=staging --dry-run --compact --json`. Launch with `runtree start web=local api=staging --compact --json`. Check the returned URLs and verification results. Validate one representative selection for basic setup; exhaustive combination testing is separate.
+- **Compatibility rules (`compatibleWith`):** Declare allowed peer environments right on an environment (`compatibleWith: { db: [local, staging] }` or `compatibleWith: { db: prod }`). Rules validate selected services symmetrically and **never add unselected services**. Invalid selections fail offline (`exit 2`, `INCOMPATIBLE_SELECTION`) with single-service repair suggestions, and `runtree start -i` / TUI Start highlight conflicts and show compatible vs. incompatible options live while editing.
+- **Structured exports (`exports`):** Export strings, numbers, booleans, arrays, or nested objects (`exports: { urls: { eu: "{{ origin }}", us: "https://..." } }`). Read whole maps (`{{ services.api.exports.urls }}`) or nested fields (`{{ services.api.exports.urls.eu }}`). String `env:` serializes objects/arrays as compact JSON; standalone references inside `envJson:` / `envJsonPatch:` / `verify.body` embed the native JSON value without double-encoding.
+- Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, `taskRequires` describes hook requirements, and `compatibleWith` lists peer environment rules.
+- Run `runtree doctor --services --select web=local --select api=staging --compact --json`, then `runtree start web=local api=staging --dry-run --compact --json`. Launch with `runtree start web=local api=staging --compact --json`. Check the returned URLs and verification results. Validate one representative selection for basic setup; exhaustive combination testing is separate. For fresh-worktree preparation and machine checks, see `runtree docs --section worktrees` and `runtree docs --section verify`.
 - Only if requested, add a shared preset such as `presets: { ui: { web: local, api: staging } }`. Then `runtree start -p ui` is equivalent to the explicit selection. Never combine the two. Bare `runtree start` and `runtree explain` require a user-chosen `defaultPreset`.
 - Select each service exactly once, even if it has just one environment. Include all required providers in each preset and explicit run. `runtree start web=local` reports that `api` is missing; choose `api=local` or `api=staging`. Nothing is added automatically.
 - `runtree start -i` and Start in the TUI use the same editor: ↑↓ select a row, ←→ change it, Enter accepts, Esc cancels. Focus the preset row for startup order or a selected service for waits and reads. `runtree start -i -p ui` opens `ui`; editing a row creates a custom copy. Complete all required rows before starting or saving with `s`. The CLI equivalent is `runtree start web=local api=staging --save-preset mine`. Personal presets live under `~/.runtree/projects/<hash>/presets/`. A selection with `confirm: true` requires confirmation before launch; inspect it first with `--dry-run --json`.
@@ -55,12 +71,14 @@ For repeated YAML fields, anchor an existing environment (`local: &app`) and mer
 const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`concepts`)
 
 - **Built-in PTY Split Panes:** Every managed service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
-- **Shared vs Worktree Scope & External Detection:**
-  - `scope: worktree` (default) starts an isolated instance per run.
-  - `scope: shared` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
+- **Run, Worktree and Repository Scopes & External Detection:**
+  - `scope: run` (default) starts an isolated instance per run.
+  - `SERVICE_CONFIG_CHANGED` names conflicting `changedFields` without printing values. `callerPath` means the requesting shell's PATH differs; use the original PATH or restart the owner by ID.
+  - `scope: worktree` shares a compatible process for the same service and environment within one exact checkout.
+  - `scope: repository` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
   - `reuseExternal: { port: 8080, matchCwd: false }` opts into using an existing listener. `reuseExternal.process` strictly filters listeners when a port is given. Set `ready` separately. External processes are never stopped by Runtree, even with `--force`. Disable external reuse with `--no-external-reuse` or `runtime: { allowExternalReuse: false }` in personal config. Declared `url` endpoints do not depend on detection.
   - A detected listener can supply a direct route or one dynamic named port. External proxy routes and ambiguous mappings fail with `EXTERNAL_ENDPOINT_CONFLICT`; use `route.mode: direct`, fixed ports or `--no-external-reuse`. A shared managed proxy service uses one repository-wide hostname per environment.
-  - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: shared` and `reuseExternal.port` are configured.
+  - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: repository` and `reuseExternal.port` are configured.
   - Reused services must pass declared readiness again unless `--no-wait` is set. Reuse skips `beforeStart` and `afterReady` tasks; external processes stay externally owned.
 - **Crash Auto-Restart (`restart: never | on-failure | always`) & Foreground Mode (`runtree start web=local api=staging --foreground`):**
   - Services with `restart: on-failure` or `always` respawn inside the same PTY pane with exponential backoff (`500ms -> 8s`, up to `maxRestarts`, resetting after 30s uptime). Exit codes `126`/`127` and exits within 2s of initial launch skip retries. Application output does not affect the restart policy.
@@ -88,9 +106,27 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
 
 const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
-  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths support templates such as `backend/.env.{{ services.db.environment }}`.
-  2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
+  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths resolve **relative to the service `dir` first**, falling back to the worktree root (or repo root for `scope: repository`), and support templates such as `.env.{{ services.db.environment }}`:
+     ```yaml
+     services:
+       api:
+         environments:
+           local:
+             dir: backend
+             command: ./serve-api --port {{ port }}
+             envFiles:
+               - path: .env.base # checks backend/.env.base first, then ./.env.base
+                 required: true
+               - .env.{{ services.db.environment }}
+     ```
+  2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` (scalar or structured YAML/JSON) to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
   3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
+- **Relative path resolution summary:**
+  - `dir`: relative to the worktree root (or repo root for `scope: repository`).
+  - `envFiles`: relative to `dir` first, falling back to worktree/repo root (do not repeat `dir/` in `envFiles` paths).
+  - `worktree.copy`, `worktree.clone`, `worktree.symlink`: repo-relative paths.
+  - `tasks.<id>.file`: relative to `tasks.<id>.dir` first, then worktree root.
+  - `prerequisites.<id>.file`: supports `~/` expansion or worktree/repo-relative paths.
 - **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
 - **Dynamic Secret & Config Fetch (`envCommand:`, RAM-Only Cache):**
   - Use a command string or `{ command, shell, format: auto|json|dotenv, ttl: 15m, timeout: 15s, required: true, hint }` on a service environment.
@@ -106,7 +142,7 @@ const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
   - Resolution errors include the worktree, environment, service (where applicable), config scope and phase in `error.details`. For missing required files, `resolvedPath` is the primary location and `searchedPaths` lists all candidates in order.
   - `${VAR:-fallback}` and `${VAR:?message}` consult **loaded `envFiles` (`.env`, `.env.staging`, etc.) first**, then previously resolved `env:` vars, and finally the host shell environment.
   - Mark remote env files as required (`envFiles: [{ path: ".env.staging", required: true }]`) and/or require variables via `${STAGING_DATABASE_URL:?Set STAGING_DATABASE_URL in .env.staging}` so a missing `.env.staging` fails fast instead of silently inheriting local `.env` values!
-  - Preview a selection with `runtree start web=local api=staging --dry-run --allow-missing-env --compact --json`. Missing inputs are listed; this does not certify the selection is ready to launch.
+  - Preview a selection with `runtree start web=local api=staging --dry-run --allow-missing-env --compact --json`. Every `--dry-run` reports `validation` coverage (`status`: `complete`, `deferred`, `unverified`, or `missing`, plus explicit `validated`, `assumed`, and `unverified` lists) so missing inputs, empty `envJsonPatch` bases, symbolic ports, and unrun prerequisites/verify checks remain clearly visible.
 - **Personal Machine Preferences (`~/.runtree/config.yaml`) & Out-of-Tree Per-Repo Overrides (`~/.runtree/projects/<hash>/config.yaml`):**
   - Config merges in 4 layers (lowest → highest): committed `runtree.yaml` → optional `~/.runtree/config.yaml` (strictly scoped to personal preferences: `routing`, `proxy`, `runtime`, and `open`) → optional out-of-tree per-repo `~/.runtree/projects/<repo-hash>/config.yaml` (full overrides with zero `.gitignore` modifications!) → optional repo-local `runtree.local.yaml`.
   - Keep committed `runtree.yaml` 100% team-portable across macOS, Linux, and WSL2 (`doctor` and `--dry-run` emit `portabilityWarnings` if committed config contains `/Users/...`, `/home/...`, `/opt/homebrew/...`, `proxy:`, `open:`, or non-default `routing.tld` in proxy mode).
@@ -145,13 +181,31 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
   - Put a credential check on the specific service environment that needs it. Compact output reports failed checks with their selection, configured `hint` and `nextActions`. A required failure exits 1; optional failures appear as warnings. A successful preflight does not certify live connectivity.
   - Optional `environments:` filter, `skipIfReused: <serviceId>` (skips the check for external reuse), `required: true|false`, and `hint:` with recovery instructions. Command output is scrubbed and only surfaced on failure."#;
 
-const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
+const TASKS_SECTION: &str = r#"## One-Shot Tasks, Active Triggers & Inline `shell:` Scripts (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
+  - `prepare: [install]` on a selected environment evaluates named tasks once per operation after file setup, before service env files and commands, even on reuse. `runtree wt setup app=local` prepares without launch. Preview with `--dry-run`; checks remain unevaluated. No service references, `envFrom` or `dependsOn` during preparation.
+  - Choose `scope: run` (default), `worktree` for checkout-local work, or `repository` for shared work in the main checkout. Concurrent evaluations of one scoped task serialize and recheck under the lock.
+  - Optional `check: make -q` or `check: { command: ./inspect, skipOn: [0], runOn: [1], timeout: 10s }` observes current state. Inline checks default to `/bin/sh -c` and the task timeout. Arrays replace defaults. Unmapped codes, signals, timeouts and shell errors (126/127) fail. After a successful command the check must return a skip code; no retry loop. Map ambiguous tool failures explicitly in an inline script.
   - Use `beforeStart` to run a task after dependencies are ready, immediately before launch. `afterReady` runs after this service becomes ready, before dependents start. Reused processes skip both.
-  - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips lifecycle tasks and verification.
+  - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips launch hooks and verification.
   - Run any task manually with `runtree run <task> [--set 'KEY=VAL']`, or inspect its resolved command & redacted env without running via `runtree run <task> --dry-run --json`.
 - Inline commands default to `/bin/sh -c`. Set `shell` to the exact interpreter and arguments; the script is appended as one argument. Use `interpolate: false` to pass literal source. Task files run directly as executables or as an argument to the specified interpreter (`shell: sh` for a shell script).
+- **Active triggers:** Attach the task to `prepare`, `beforeStart` or `afterReady` on each consumer. `watch: [sources, settings.yaml]` uses native filesystem notifications; directories are recursive, relative to the task directory. `watch: {paths: [sources], debounce: 250ms, notifyOnly: true}` checks on change and reports `pending` instead of running the command. This does not suppress initial preparation. Keep generated output outside watched paths.
+  - `interval: 5m` evaluates periodically while consumers are active. A task may have both triggers. Work never overlaps within the same scope; bursts coalesce and missed ticks are not replayed. A failed evaluation waits for the next trigger. The last owner stops the worker. `wt setup`, manual runs and previews do not subscribe.
+  - `runtree status --active --compact --json` reports `tasks` by ID, including current status, `watching`, `scheduled`, owner count and failure code. No history is consulted across runs. Keep shared task inputs independent of the run and caller PATH consistent.
+```yaml
+tasks:
+  synchronize:
+    scope: worktree
+    check: cmp -s source.txt generated.txt || exit 1
+    command: cp source.txt generated.txt
+    watch: [source.txt]
+services:
+  reader:
+    environments:
+      local: {prepare: [synchronize], command: ./reader}
+```
 - **Escaping Rules (IMPORTANT — do NOT combine `$${` with `interpolate: false`!):**
   - When `interpolate: true` (default): escape literal `${VAR}` (e.g. application or shell syntax) as **`$${VAR}`** so `runtree` does not treat it as `${VAR:-fallback}`.
   - When **`interpolate: false`** (on `tasks.<id>`, `ready:`, or `verify.<id>`): `{{ ... }}` and `${...}` expansion is completely disabled — write `${VAR}` directly and **never** write `$${VAR}` (which would leave a literal `$$` in your script; `doctor` & `--dry-run` warn on this).
@@ -166,15 +220,12 @@ const WORKTREES_SECTION: &str = r#"## Per-Worktree Hydration, Isolation & Extern
 - **Target selection:** `-w <branch|slug|path>` selects the checkout before loading configuration. For example, `runtree start -w feature` and `runtree exec -w feature -s api -- pwd` work from an unconfigured main checkout. `--config` takes priority, followed by the target's config and then the main checkout's. The same target-first lookup applies to `runtree.local.*`. Untargeted launches never borrow a sibling's config.
 - **Day-0 Fresh-Clone Bootstrap (`main`) & Universal Worktree Hydration (`runtree wt setup` + Lazy Auto-Hydration on `runtree start`):**
   - **Preview validation:** `runtree start web=local api=staging --dry-run --json` previews pending `copy`/`symlink` env files from their confined main-checkout sources (`validation.status: deferred`). It never runs setup hooks. Required files with no known source remain errors; pending hooks or optional CoW clones make their outputs `unverified`, not guaranteed. Inspect `error.details.validation` or preview with `--allow-missing-env`, then run `runtree wt setup --json` and retry.
-  - **Explain setup:** `runtree wt setup --dry-run --json` shows each `postCreatePlan` command, run/skip decision, reason, watched inputs and changes. `untracked-existing-directory` means the target already has a configured clone directory but lacks a matching successful setup stamp; the install still runs. `seeded-by-clone` depends on a successful CoW clone.
-  - **Fresh clone (`main`):** Teammates cloning an already-configured repo can run `runtree init` (detects existing `runtree.yaml` and offers the AI onboarding prompt or one-step CLI bootstrap), `runtree prompt onboard --copy`, or `runtree wt setup --from-example` (initializes missing `.env` files from sibling `.env.example`/`.env.sample`/`.env.template` without overwriting existing files, and runs `worktree.postCreate`).
-  - **Linked worktrees:** The first `runtree start` applies explicit setup steps unless `worktree.autoHydrate: false` or `--no-setup` is used.
-  - Out-of-tree stamps track hook configuration and hashes of declared inputs. Hooks run on main and linked worktrees. `copy`, `clone` and `symlink` apply only in linked worktrees.
-- **Copy vs. CoW `clone` vs. `postCreate` vs. Symlink:**
+  - `runtree wt setup app=local api=stage --dry-run --json` previews file operations and selected `prepare` tasks. Omit `--dry-run` to evaluate them. Without a selection only file operations apply.
+  - **Fresh clone (`main`):** `runtree wt setup --from-example` initializes missing files from templates only when explicitly requested.
+  - Each start applies missing filesystem steps unless `worktree.autoHydrate: false` or `--no-setup`. Existing destinations are preserved unless forced. `--no-tasks` skips lifecycle tasks.
+- **Copy vs. CoW clone vs. symlink:**
   - `worktree.copy`: explicitly list small gitignored files to copy from the main checkout. Existing files are skipped unless forced.
-  - `worktree.clone`: seed large relocatable directories via native Copy-on-Write. Missing sources and unsupported or cross-volume clones are skipped. Pair with a `postCreate` fallback declaring `outputs`. Existing directories alone cannot establish that outputs are current. Use `skipOnClone: false` to run a hook even after successful cloning.
-    - `runtree wt setup --dry-run --json` previews candidates. Inspect `cloned`, `cloneSkippedUnsupported`, `missingSources` and `postCreateSkippedByClone` on the actual `runtree wt setup --json` run.
-  - `worktree.postCreate`: plain commands run on initial setup, when changed or when forced. A structured hook may declare `inputs` (repo-relative files to watch), `outputs` and `skipOnClone`. No files are inferred. Run non-interactively; use a nonzero exit status to signal failure. Per-command timeout defaults to `worktree.setupTimeout: "5m"`.
+  - `worktree.clone` seeds relocatable directories via native Copy-on-Write. Missing or unsupported sources do not prevent preparation. Validate actual artifacts in task checks even after cloning. No prior runs, timestamps or hashes determine freshness.
   - `worktree.symlink`: reserve for read-only assets.
 - **Worktree Disk Visibility, Stale Cleanup & Layer-1/2 Interop (`wt list --disk`, `wt gc --stale`):**
   - Inspect apparent vs. actual CoW-allocated disk usage and last hydration time per worktree with `runtree wt list --disk [--json]` (default `wt list` stays instant with zero directory walks).
@@ -194,10 +245,10 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ worktree.slot % 16 }}` | `0..15` (modulo any `N >= 1`) | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.branch }}` | `feat/auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.path }}` | `/repo-worktrees/feat-auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
-| `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`postCreate`, `preRemove`, `postRemove`) |
+| `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`preRemove`, `postRemove`) |
 | `{{ environment }}` | `local` | selected service environment |
 | `{{ services.<id>.environment }}` | `staging` | including `envFiles` paths |
-| `{{ services.<id>.exports.<name> }}` | a declared value | including `env`, JSON, tasks, checks |
+| `{{ services.<id>.exports.<name> }}` | scalar or structured export (nested paths like `exports.urls.eu`; native JSON inside `envJson`/`envJsonPatch`, compact JSON in string `env`) | including `env`, JSON, tasks, checks |
 | `{{ run.id }}` | `f78f408f9b37` | templates in a resolved run |
 | `{{ env.<VAR> }}` | `example` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ origin }}` | `https://local.example.io:4342` (scheme + host + port, no path) | routed service `env`, `envJson`, `command`, `ready`, `links` |
@@ -227,13 +278,13 @@ Global flags accepted by every command: `-w, --worktree <wt>`, `-p, --preset <na
 
 Run records use `id`, `worktree` and a `services` object keyed by service ID. Read `services.api.port` or `services.api.ports.metrics`. A preview shows `null` for an unallocated named port and the actual number when reusing one. `status --compact --json` always returns `deployments: [...]`, even for zero or one result. Full status groups deployments under `worktrees[]`.
 
-`runtree start web=local api=staging --dry-run --compact --json` shows selected environments, ownership, endpoints, reuse, `verify.count`, confirmation and any warnings or missing inputs. Omit `--compact` for redacted environment values, commands, `startupOrder`, checks, routes and the setup plan.
+`runtree start web=local api=staging --dry-run --compact --json` shows selected environments, ownership, endpoints, reuse, `verify.count`, `validation` coverage (`status`, `validated`, `assumed`, `unverified`), confirmation and any warnings or missing inputs. Omit `--compact` for redacted environment values, commands, `startupOrder`, checks, routes and the setup plan.
 
 Add `--compact --json` to `start` or `restart` to summarize successful runs: `services` by ID (action, ownership, live ports, URLs and PID), `tasks` by ID (exit code and duration), `setup` when applicable, and `verify.status` (`passed`, `skipped`, or `not-configured`). Omit `--compact` for successful task logs. Failures always retain the full error details.
 
 | Command | Purpose |
 |---|---|
-| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, ordering and confirmation requirements offline |
+| `runtree explain [-p preset \| service=environment...]` | Inspect selected providers, dependencies, compatibility rules, ordering and confirmation requirements offline |
 | `runtree` | Launch full-screen 60fps interactive split-pane TUI (or `init` if unconfigured) |
 | `runtree prompt setup --copy` | Copy setup instructions for a coding agent. Use `runtree prompt onboard` for an existing configuration. |
 | `runtree init --dry-run --json` | Preview planned files. The starter is an editable example; replace its command before use. |
@@ -264,7 +315,7 @@ Use only recipes that match the actual application. These are configuration exam
 
 - A Vite development script invoked via npm may need `command: npm run dev -- --port {{ port }} --strictPort` with `route: true`. Check the script's argument forwarding. When proxying HTTP or WebSockets, `changeOrigin: true` may be needed. Check an actual module request and the injected public settings, not just the HTML.
 - An ASGI service can use `command: uvicorn app:main --port {{ port }}`. Use `shell: python3 -c` for inline Python or `shell: node --input-type=module -e` for inline JavaScript modules. Supply the entire interpreter argv.
-- For npm, `worktree.clone: [node_modules]` can seed a relocatable tree. Pair it with `worktree.postCreate: [{ command: npm ci, inputs: [package.json, package-lock.json], outputs: [node_modules] }]`. Recreate Python virtual environments locally if they contain absolute paths.
+- For npm, `worktree.clone: [node_modules]` can seed a relocatable tree. A `prepare` task can check direct dependency compatibility via `npm ls --depth=0 --include=dev` (not exact lockfile parity). Distinguish dependency problems from other failures before reinstalling; avoid destructive installs on file events.
 - Use a prerequisite with `command: docker info` and `hint: Start your container runtime.` if the environment requires Docker. For Redis, try `tcpSend: "PING\r\n"` with `tcpExpect: "+PONG"`; for a database tunnel, run a read-only query via the actual client.
 - With a local HTTPS proxy, set `NODE_EXTRA_CA_CERTS: "{{ env.RUNTREE_ROUTING_CA_CERT }}"` in the relevant environment if required. With a hosted workspace, pass the externally provided origin via `RUNTREE_PUBLIC_URL` and explicitly choose `RUNTREE_BIND`.
 - A secret provider can populate `envCommand`, e.g. `doppler secrets download --no-file --format json`. Never embed credentials in a command.
@@ -341,13 +392,27 @@ mod tests {
         for (section, selection) in [
             (COMPOSITION_SECTION, "web=local,api=staging"),
             (COMPOSITION_SECTION, "web=local,api=local"),
+            (COMPOSITION_SECTION, "web=local,api=staging,db=staging"),
             (RECIPES_SECTION, "worker=local,settings=testing"),
         ] {
             let yaml = section.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
             let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            cfg.validate().unwrap();
             assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
             crate::composition::catalog(&cfg).resolve(selection).unwrap();
         }
+        let comp_yaml = COMPOSITION_SECTION
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(comp_yaml).unwrap();
+        let err = crate::composition::catalog(&cfg)
+            .resolve("web=local,api=staging,db=local")
+            .unwrap_err();
+        assert_eq!(err.code, "INCOMPATIBLE_SELECTION");
     }
 }
 

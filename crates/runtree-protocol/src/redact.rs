@@ -16,8 +16,8 @@ impl std::fmt::Debug for SensitiveValues {
 }
 
 impl SensitiveValues {
-    pub fn record(&mut self, key: &str, value: &str) {
-        if !is_secret_key(key) || value.is_empty() {
+    fn record_raw(&mut self, value: &str) {
+        if value.is_empty() {
             return;
         }
         self.0.insert(value.into());
@@ -27,6 +27,13 @@ impl SensitiveValues {
         // Link query parameters are serialized after interpolation.
         self.0
             .insert(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
+    }
+
+    pub fn record(&mut self, key: &str, value: &str) {
+        if !is_secret_key(key) || value.is_empty() {
+            return;
+        }
+        self.record_raw(value);
     }
 
     pub fn record_url(&mut self, raw: &str) {
@@ -51,6 +58,38 @@ impl SensitiveValues {
             {
                 self.record_json(&json);
             }
+        }
+    }
+
+    pub fn record_exports(&mut self, exports: &BTreeMap<String, serde_json::Value>) {
+        for (key, value) in exports {
+            self.record_export_value(value, is_secret_key(key));
+        }
+    }
+
+    fn record_export_value(&mut self, value: &serde_json::Value, force_secret: bool) {
+        match value {
+            serde_json::Value::String(s) => {
+                if force_secret {
+                    self.record_raw(s);
+                }
+                if s.starts_with(['{', '['])
+                    && let Ok(json) = serde_json::from_str(s)
+                {
+                    self.record_export_value(&json, force_secret);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for (k, v) in obj {
+                    self.record_export_value(v, force_secret || is_secret_key(k));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    self.record_export_value(v, force_secret);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -231,11 +270,36 @@ static INLINE_KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid token regex")
 });
 
+fn normalize_camel_boundaries(key: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = key.as_bytes();
+    let has_camel = bytes
+        .windows(2)
+        .any(|w| (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase());
+    if !has_camel {
+        return std::borrow::Cow::Borrowed(key);
+    }
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut prev: Option<char> = None;
+    for ch in key.chars() {
+        if let Some(p) = prev
+            && (p.is_ascii_lowercase() || p.is_ascii_digit())
+            && ch.is_ascii_uppercase()
+        {
+            out.push('_');
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn is_secret_key(key: &str) -> bool {
-    if WEBHOOK_KEY_RE.is_match(key) {
+    let normalized = normalize_camel_boundaries(key);
+    let target = normalized.as_ref();
+    if WEBHOOK_KEY_RE.is_match(target) {
         return true;
     }
-    SECRET_KEY_RE.is_match(key) && !NON_SECRET_METADATA_SUFFIX_RE.is_match(key)
+    SECRET_KEY_RE.is_match(target) && !NON_SECRET_METADATA_SUFFIX_RE.is_match(target)
 }
 
 /// Scrubs credentials embedded in URLs, Bearer headers, known API token prefixes,

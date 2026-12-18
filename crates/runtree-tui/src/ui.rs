@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use runtree_protocol::{
     AgentOrigin, DeploymentStatus, PaneInfo, RepoStatusSnapshot, ResolvedLink, ServiceHealthState,
-    ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout, WorktreeStatusGroup,
+    ServiceRuntimeStatus, ServiceScope, ServiceState, SplitLayout, TaskStatus, WorktreeStatusGroup,
 };
 
 use crate::palette::{PaletteItem, PaletteSection, build_palette_items};
@@ -313,14 +313,16 @@ pub fn draw_workspace(frame: &mut Frame<'_>, view: &UiStateView<'_>, hits: &mut 
 
     // Render body first (so we know exact split divider junctions to connect into the top bar and rail divider)
     let stage_junctions = render_stage(frame, stage_rect, view, hits);
-    let links_sep_y = rail_rect.and_then(|r| render_rail(frame, r, view, hits));
+    let rail_sep_ys = rail_rect
+        .map(|r| render_rail(frame, r, view, hits))
+        .unwrap_or_default();
 
     // Render vertical rail divider (`│`, `┤`, `├`, `┼`) running straight into the top edge of the footer
     if let Some(sx) = sep_x {
         let buf = frame.buffer_mut();
         let hl = style_hairline();
         for y in body_rect.y..body_rect.y + body_rect.height {
-            let has_left = links_sep_y == Some(y);
+            let has_left = rail_sep_ys.contains(&y);
             let has_right = stage_junctions.horiz_ys.contains(&y);
             let ch = match (has_left, has_right) {
                 (true, true) => "┼",
@@ -414,7 +416,7 @@ fn render_top_bar(
         ]
     };
 
-    // Compute tabs (with optional :port on worktree-scoped services if everything fits nicely)
+    // Compute tabs (with optional :port on run- and worktree-scoped services if everything fits nicely)
     let services = cur_dep.map(|d| d.services.as_slice()).unwrap_or(&[]);
     let stage_avail = area.width.saturating_sub(brand_w + 1) as usize;
 
@@ -431,7 +433,7 @@ fn render_top_bar(
             .enumerate()
             .map(|(i, s)| {
                 let num_len = if i < 9 { 2 } else { 0 }; // "1 "
-                let port_len = if show_ports && s.scope == ServiceScope::Worktree {
+                let port_len = if show_ports && s.scope != ServiceScope::Repository {
                     s.port.map(|p| format!(" :{p}").len()).unwrap_or(0)
                 } else {
                     0
@@ -479,7 +481,7 @@ fn render_top_bar(
         } else {
             String::new()
         };
-        let port_str = if show_tab_ports && svc.scope == ServiceScope::Worktree {
+        let port_str = if show_tab_ports && svc.scope != ServiceScope::Repository {
             svc.port.map(|p| format!(" :{p}")).unwrap_or_default()
         } else {
             String::new()
@@ -604,20 +606,24 @@ fn render_top_bar(
     }
 }
 
-/// Renders the left sidebar rail (`Worktrees` at top, `Routes & Links` anchored at bottom).
-/// Returns the Y coordinate of the `Routes & Links` hairline separator (for the `┤` junction).
+/// Renders the left sidebar rail (`Worktrees` at top, conditional active `Tasks` above
+/// `Routes & Links` anchored at bottom).
+/// Returns the Y coordinates of horizontal hairline separators (for `┤` / `┼` junctions).
 fn render_rail(
     frame: &mut Frame<'_>,
     area: Rect,
     view: &UiStateView<'_>,
     hits: &mut HitRegions,
-) -> Option<u16> {
+) -> Vec<u16> {
     if area.width < 12 || area.height < 4 {
-        return None;
+        return Vec::new();
     }
     let w = area.width as usize;
     let cur_dep = current_deployment(view);
     let links = cur_dep.map(|d| d.links.as_slice()).unwrap_or(&[]);
+    let tasks: Vec<(&str, &TaskStatus)> = cur_dep
+        .map(|d| d.tasks.iter().map(|(id, t)| (id.as_str(), t)).collect())
+        .unwrap_or_default();
 
     // Bottom section (`Routes & Links`): 1 separator + 1 header + 1 blank + links + 1 breathing row above footer
     let show_links = area.height >= 10;
@@ -638,6 +644,21 @@ fn render_rail(
     } else {
         None
     };
+
+    // Conditional middle section (`Tasks`): shown above `Routes & Links` only when active
+    // watch/interval tasks exist and enough vertical height remains for Worktrees.
+    let bottom_anchor_y = links_sep_y.unwrap_or(area.y + area.height);
+    let reserved_for_wt_above_tasks = 5u16;
+    let avail_for_tasks = bottom_anchor_y.saturating_sub(area.y + reserved_for_wt_above_tasks);
+    let (tasks_sep_y, max_tasks) = if !tasks.is_empty() && avail_for_tasks >= 5 {
+        let max_t = tasks.len().min((avail_for_tasks - 4) as usize).min(5);
+        let block_h = (4 + max_t) as u16;
+        (Some(bottom_anchor_y.saturating_sub(block_h)), max_t)
+    } else {
+        (None, 0)
+    };
+
+    let mut sep_ys = Vec::new();
 
     // 1. Top Section: `Worktrees   n new`
     let wt_header_rect = Rect::new(area.x, area.y, area.width, 1);
@@ -668,7 +689,7 @@ fn render_rail(
 
     // Worktree rows start after 1 blank breathing row
     let wt_list_start_y = area.y + 2;
-    let wt_list_end_y = links_sep_y.unwrap_or(area.y + area.height);
+    let wt_list_end_y = tasks_sep_y.or(links_sep_y).unwrap_or(area.y + area.height);
     let wt_avail_rows = wt_list_end_y.saturating_sub(wt_list_start_y) as usize;
 
     let total_wts = view.filtered_wt_indices.len();
@@ -754,8 +775,61 @@ fn render_rail(
         frame.render_widget(Paragraph::new(line), row_rect);
     }
 
-    // 2. Bottom Section: `Routes & Links   o`
+    // 2. Conditional Middle Section: `Tasks   t` (only when watch/interval tasks are active)
+    if let Some(sep_y) = tasks_sep_y {
+        sep_ys.push(sep_y);
+        let sep_line = "─".repeat(w);
+        frame.render_widget(
+            Paragraph::new(Span::styled(sep_line, style_hairline())),
+            Rect::new(area.x, sep_y, area.width, 1),
+        );
+
+        let hdr_y = sep_y + 1;
+        if hdr_y < bottom_anchor_y {
+            let left = " Tasks";
+            let right = "t ";
+            let gap = w.saturating_sub(left.chars().count() + right.chars().count());
+            let hdr_rect = Rect::new(area.x, hdr_y, area.width, 1);
+            hits.toolbar_buttons.push((hdr_rect, ToolbarAction::Task));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(left, style_section_header()),
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(right, style_dim()),
+                ])),
+                hdr_rect,
+            );
+        }
+
+        let list_y = sep_y + 3;
+        for (i, (id, task)) in tasks.iter().take(max_tasks).enumerate() {
+            let y = list_y + i as u16;
+            if y >= bottom_anchor_y {
+                break;
+            }
+            let status_color = match task.status.as_str() {
+                "failed" => Color::Red,
+                "pending" => Color::Yellow,
+                _ => Color::Cyan,
+            };
+            let status_disp = format!("{} ", task.status);
+            let max_id = w.saturating_sub(3 + status_disp.chars().count() + 1);
+            let id_disp = truncate_chars(id, max_id);
+            let pad = w.saturating_sub(3 + id_disp.chars().count() + status_disp.chars().count());
+
+            let line = Line::from(vec![
+                Span::styled(" ↻ ", Style::default().fg(status_color)),
+                Span::styled(id_disp, style_body()),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(status_disp, Style::default().fg(status_color)),
+            ]);
+            frame.render_widget(Paragraph::new(line), Rect::new(area.x, y, area.width, 1));
+        }
+    }
+
+    // 3. Bottom Section: `Routes & Links   o`
     if let Some(sep_y) = links_sep_y {
+        sep_ys.push(sep_y);
         // Horizontal separator across rail width
         let sep_line = "─".repeat(w);
         frame.render_widget(
@@ -814,7 +888,7 @@ fn render_rail(
         }
     }
 
-    links_sep_y
+    sep_ys
 }
 
 fn render_stage(
@@ -1835,14 +1909,19 @@ fn render_picker_rows(
 }
 
 fn render_task_picker(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>, selected: usize) {
+    let active_tasks = current_deployment(view).map(|d| &d.tasks);
     let rows: Vec<(String, String, String)> = view
         .task_ids
         .iter()
         .map(|(id, desc)| {
+            let tag = active_tasks
+                .and_then(|tasks| tasks.get(id))
+                .map(|t| format!("↻ {}", t.status))
+                .unwrap_or_else(|| "run".to_string());
             (
                 id.clone(),
                 desc.clone().unwrap_or_else(|| "one-shot task".into()),
-                "run".to_string(),
+                tag,
             )
         })
         .collect();

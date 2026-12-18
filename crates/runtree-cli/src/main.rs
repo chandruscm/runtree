@@ -47,9 +47,7 @@ use runtree_core::skill::{
 use runtree_core::state::{
     list_worktree_slots_for_repo, release_all_shared_owners_for_worktree, release_worktree_slot,
 };
-use runtree_core::worktree_state::{
-    list_worktree_states_for_repo, load_worktree_state, remove_worktree_state,
-};
+use runtree_core::worktree_state::{list_worktree_states_for_repo, remove_worktree_state};
 use runtree_core::worktrees::{
     HydrateOptions, HydrateStepFilter, create_worktree, discover_repo_context,
     find_missing_env_template_pairs, hydrate_worktree, inspect_worktree_activity_age_secs,
@@ -262,10 +260,10 @@ enum Commands {
         /// Return immediately without waiting for `ready` probes
         #[arg(long)]
         no_wait: bool,
-        /// Skip `beforeStart` and `afterReady` one-shot tasks
+        /// Skip prepare, beforeStart, afterReady and new task subscriptions
         #[arg(long)]
         no_tasks: bool,
-        /// Skip automatic worktree hydration (copy, CoW clone, symlink and postCreate)
+        /// Skip automatic worktree hydration (copy, CoW clone, symlink)
         #[arg(long)]
         no_setup: bool,
         /// Skip post-start `verify:` smoke checks
@@ -293,9 +291,6 @@ enum Commands {
         /// Stop all active deployments across every worktree
         #[arg(long)]
         all: bool,
-        /// Also stop shared services even if referenced by other worktrees
-        #[arg(long)]
-        include_shared: bool,
         /// Send SIGKILL immediately instead of graceful stopSignal
         #[arg(long)]
         force: bool,
@@ -579,22 +574,28 @@ enum WtCommands {
         #[arg(long)]
         disk: bool,
     },
-    /// Bootstrap `main` or hydrate a linked worktree (copy, CoW clone, symlink and postCreate)
+    /// Bootstrap `main` or hydrate a linked worktree (copy, CoW clone, symlink)
     Setup {
-        /// Re-copy existing files and re-run postCreate even if already hydrated
+        /// Prepare selected service=environment pairs without starting services
+        #[arg(value_name = "SERVICE=ENVIRONMENT")]
+        services: Vec<String>,
+        /// Confirm protected selections
+        #[arg(long)]
+        yes: bool,
+        /// Replace existing filesystem destinations
         #[arg(short = 'f', long)]
         force: bool,
         /// Initialize missing `.env` files from sibling `.env.example` / `.env.sample` / `.env.template` (never overwrites existing files)
         #[arg(long)]
         from_example: bool,
-        /// Run only a single phase: copy | clone | symlink | postCreate
+        /// Run only a single phase: copy | clone | symlink
         #[arg(long, value_name = "STEP")]
         only: Option<String>,
         /// Preview what would be copied/run without modifying files (exit 0)
         #[arg(long)]
         dry_run: bool,
     },
-    /// Create a new git worktree and run copy, CoW clone, symlink and postCreate hooks
+    /// Create a new git worktree and run copy, CoW clone, symlink
     New {
         branch: String,
         /// Optional base git ref
@@ -610,7 +611,7 @@ enum WtCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Clean up orphaned panes, proxy routes, slots, stamps, `postRemove` hooks, and optional stale linked worktrees
+    /// Clean up orphaned panes, proxy routes, slots, cleanup records, `postRemove` hooks, and optional stale linked worktrees
     Gc {
         /// Preview orphaned/stale worktrees and cleanup actions without modifying state (exit 0)
         #[arg(long)]
@@ -955,8 +956,12 @@ fn schema_type_label(schema: &serde_json::Value) -> String {
     });
     match kind {
         Some("array") => format!("{}[]", schema_type_label(&schema["items"])),
-        Some("object") if schema["additionalProperties"].is_object() =>
-            format!("map<{}>", schema_type_label(&schema["additionalProperties"])),
+        Some("object") if schema["additionalProperties"].is_object() => {
+            format!("map<{}>", schema_type_label(&schema["additionalProperties"]))
+        }
+        Some("object") if schema["additionalProperties"] == serde_json::Value::Bool(true) => {
+            "map<any>".into()
+        }
         Some(t) => t.to_string(),
         None => "any".into(),
     }
@@ -1660,15 +1665,21 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     "id": id, "worktree": wt.slug, "preset": plan.preset,
                     "selections": plan.selections, "services": plan.services,
                     "startupOrder": plan.startup_order, "valueOrder": plan.value_order,
+                    "prepare": task_preview(&loaded.config,&plan.preparation(&loaded.config)),
                     "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                     "userConfigWarnings": loaded.user_config_warnings,
                 });
                 for (id, name) in &plan.selections {
                     payload["services"][id]["environment"] = json!(name);
+                    payload["services"][id]["scope"] =
+                        json!(plan.environment(&loaded.config.services, id).scope);
                 }
                 print_json_ok(payload, &[]);
             } else if !g_quiet {
                 output::print_explanation(&wt.slug, &id, &plan);
+                for id in plan.preparation(&loaded.config) {
+                    println!("Prepare: {id}");
+                }
                 for warning in loaded.user_config_warnings {
                     eprintln!("Warning: {warning}");
                 }
@@ -1762,7 +1773,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &plan,
                 )?;
             }
-            // Lazy auto-hydration in linked worktrees (plus fast <1ms `postCreate` input-drift check on `main`)
             // BEFORE `resolve_deployment` so freshly copied `.env` files and updated dependencies are ready immediately.
             let wt_setup_result = if !no_setup && loaded.config.worktree.auto_hydrate {
                 Some(hydrate_worktree(
@@ -1787,6 +1797,30 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 None
             };
 
+            let preparation = if no_tasks {
+                vec![]
+            } else {
+                plan.preparation(&loaded.config)
+            };
+            let prepared = if !dry_run && !preparation.is_empty() {
+                runtree_daemon::orchestrator::prepare_with_progress(
+                    &ctx,
+                    &loaded.config,
+                    &wt,
+                    &plan,
+                    |id, status| {
+                        if !should_emit_json(g_json)
+                            && !g_quiet
+                            && matches!(status, "checking" | "running")
+                        {
+                            eprintln!("  {status} task {id}");
+                        }
+                    },
+                )
+                .await?
+            } else {
+                vec![]
+            };
             let (env_cmd_values, missing_env_cmds) = if dry_run {
                 eval_env_commands_cli(
                     &loaded.config,
@@ -1820,6 +1854,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 &d_routes,
             );
             let mut preview = EnvFilePreview {
+                preparation_pending: !preparation.is_empty(),
                 setup: wt_setup_result.as_ref(),
                 ..Default::default()
             };
@@ -1980,6 +2015,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             );
                             obj.insert("environment".into(), json!(s.environment));
                             obj.insert("ownership".into(), json!(ownership));
+                            obj.insert("scope".into(), json!(s.scope));
                             if let Some(wr) = would_reuse {
                                 obj.insert("wouldReuse".into(), wr);
                             }
@@ -2023,6 +2059,18 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     })
                     .collect();
 
+                let (val_status, val_validated, val_assumed, val_unverified, mut dry_validation) =
+                    build_dry_run_validation(
+                        &loaded.config,
+                        &plan,
+                        &resolved,
+                        &preview,
+                        wt_setup_result.as_ref(),
+                        preview_client.is_some(),
+                        compact,
+                    );
+                resolved.sensitive.hide_json(&mut dry_validation);
+
                 if should_emit_json(g_json) {
                     let mut payload = json!({
                         "dryRun": true,
@@ -2031,6 +2079,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "preset": plan.preset,
                         "selections": plan.selections,
                         "protected": plan.protected,
+                        "prepare": task_preview(&loaded.config,&preparation),
                         "worktree": resolved.worktree.slug,
                         "confirmRequired": resolved.confirm,
                         "missingEnvFiles": resolved.missing_env_files,
@@ -2043,6 +2092,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "userConfigWarnings": loaded.user_config_warnings,
                         "services": redacted_services,
                     });
+                    if !no_tasks {
+                        let lifecycle: BTreeSet<_> = resolved
+                            .services
+                            .iter()
+                            .flat_map(|s| s.before_start.iter().chain(&s.after_ready))
+                            .map(String::as_str)
+                            .collect();
+                        if !lifecycle.is_empty() {
+                            payload["lifecycleTasks"] = json!(task_preview(
+                                &loaded.config,
+                                &lifecycle.into_iter().collect::<Vec<_>>()
+                            ));
+                        }
+                    }
                     if (!compact && allow_missing_env)
                         || !resolved.missing_required_env_files.is_empty()
                         || !resolved.missing_required_env_vars.is_empty()
@@ -2098,9 +2161,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             payload["worktreeSetup"] = json!(setup);
                         }
                     }
-                    if let Some(validation) = validation {
-                        payload["validation"] = validation;
-                    }
+                    payload["validation"] = dry_validation;
                     let next_start = if resolved.confirm {
                         format!("runtree start -w {} --select {} --yes", wt.slug, env)
                     } else {
@@ -2112,6 +2173,25 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "Dry run for {} ({}) [deployment: {}]",
                         wt.slug, env, resolved.deployment_id
                     );
+                    println!("  Validation coverage ({val_status}):");
+                    if !val_validated.is_empty() {
+                        println!(
+                            "    Validated:  {}",
+                            resolved.sensitive.hide(&val_validated.join(", "))
+                        );
+                    }
+                    if !val_assumed.is_empty() {
+                        println!(
+                            "    Assumed:    {}",
+                            resolved.sensitive.hide(&val_assumed.join("; "))
+                        );
+                    }
+                    if !val_unverified.is_empty() {
+                        println!(
+                            "    Unverified: {}",
+                            resolved.sensitive.hide(&val_unverified.join("; "))
+                        );
+                    }
                     if !preview.pending.is_empty() {
                         println!("  validation deferred until setup (previewing main sources): {}",
                             preview.pending.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -2120,18 +2200,17 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         println!("  unverified until setup: {}",
                             preview.unverified.iter().cloned().collect::<Vec<_>>().join(", "));
                     }
+                    for task in &preparation {
+                        println!("  would evaluate prepare task `{task}`");
+                    }
                     if let Some(ref setup) = wt_setup_result {
                         if !setup.would_copy.is_empty()
                             || !setup.would_clone.is_empty()
                             || !setup.would_symlink.is_empty()
-                            || !setup.would_run_post_create.is_empty()
                         {
                             println!(
-                                "  worktree setup (auto-hydrate on start): copy={:?}, clone={:?}, symlink={:?}, postCreate={} cmd(s)",
-                                setup.would_copy,
-                                setup.would_clone,
-                                setup.would_symlink,
-                                setup.would_run_post_create.len()
+                                "  worktree setup (auto-hydrate on start): copy={:?}, clone={:?}, symlink={:?}",
+                                setup.would_copy, setup.would_clone, setup.would_symlink,
                             );
                         }
                     }
@@ -2265,7 +2344,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             )
             .await
             {
-                Ok(r) => r,
+                Ok(mut r) => {
+                    r.tasks_ran.splice(0..0, prepared);
+                    r
+                }
                 Err(mut err) => {
                     if wt.is_main
                         && matches!(
@@ -2273,17 +2355,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             "SERVICE_EXITED" | "TASK_FAILED" | "SERVICE_READY_TIMEOUT"
                         )
                     {
-                        let main_stamped = load_worktree_state(&wt.path)
-                            .map(|r| r.state == "ready")
-                            .unwrap_or(false);
-                        let needs_bootstrap = !resolved.missing_env_templates.is_empty()
-                            || (!loaded.config.worktree.post_create.is_empty() && !main_stamped);
-                        if needs_bootstrap {
-                            let bootstrap_cmd = if !resolved.missing_env_templates.is_empty() {
-                                "runtree wt setup --from-example"
-                            } else {
-                                "runtree wt setup"
-                            };
+                        if !resolved.missing_env_templates.is_empty() {
+                            let bootstrap_cmd = "runtree wt setup --from-example";
                             let extra = format!(
                                 "Fresh clone? Run `{bootstrap_cmd}` (or `runtree init` to copy the AI onboarding prompt) before `runtree start`."
                             );
@@ -2342,40 +2415,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         } else {
                             String::new()
                         };
-                        let skipped_note = if !setup.post_create_skipped_by_clone.is_empty() {
-                            format!(
-                                " ({} skipped via clone)",
-                                setup.post_create_skipped_by_clone.len()
-                            )
-                        } else {
-                            String::new()
-                        };
                         println!(
-                            "  ✓ worktree setup ({} copied{}, {} symlinked, {} postCreate{} · {}ms)",
+                            "  ✓ worktree setup ({} copied{}, {} symlinked · {}ms)",
                             setup.copied.len(),
                             clone_note,
                             setup.symlinked.len(),
-                            setup.post_create_ran.len(),
-                            skipped_note,
                             setup.duration_ms
                         );
-                        for d in &setup.post_create_details {
-                            if d.reason == "inputs-changed" && !d.changed_inputs.is_empty() {
-                                println!(
-                                    "      ↳ postCreate ({}ms, inputs changed: {}): `{}`",
-                                    d.duration_ms,
-                                    d.changed_inputs.join(", "),
-                                    d.command
-                                );
-                            }
-                        }
                     }
                     for w in &setup.warnings {
                         println!("  ⚠ worktree setup warning: {w}");
                     }
                 }
                 for t in &res.tasks_ran {
-                    println!("  ✓ task {} ({}ms)", t.task_id, t.duration_ms);
+                    println!("  ✓ task {} {} ({}ms)", t.task_id, t.status, t.duration_ms);
                 }
                 for s in &res.services {
                     let endpoint_str = match (s.url.as_deref(), s.allocated_port) {
@@ -2402,11 +2455,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         Some(Commands::Stop {
             services,
             all,
-            include_shared,
             force,
         }) => {
             let opts = StopOptions {
-                include_shared,
                 force,
                 services,
                 show_progress: !should_emit_json(g_json) && !g_quiet,
@@ -2545,21 +2596,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         } else {
                             String::new()
                         };
-                        let skipped_note = if !setup.post_create_skipped_by_clone.is_empty() {
-                            format!(
-                                " ({} skipped via clone)",
-                                setup.post_create_skipped_by_clone.len()
-                            )
-                        } else {
-                            String::new()
-                        };
                         println!(
-                            "  ✓ worktree setup ({} copied{}, {} symlinked, {} postCreate{} · {}ms)",
+                            "  ✓ worktree setup ({} copied{}, {} symlinked · {}ms)",
                             setup.copied.len(),
                             clone_note,
                             setup.symlinked.len(),
-                            setup.post_create_ran.len(),
-                            skipped_note,
                             setup.duration_ms
                         );
                     }
@@ -2789,6 +2830,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         json!({
                             "dryRun": true,
                             "task": resolved_task.id,
+                            "check": resolved_task.check.as_ref().map(|c| json!({"command":resolved_task.sensitive.scrub(&c.command),"skipOn":c.skip_on,"runOn":c.run_on})),
                             "cwd": resolved_task.cwd,
                             "command": resolved_task.sensitive.scrub(&resolved_task.command),
                             "shell": resolved_task.shell,
@@ -2824,7 +2866,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if should_emit_json(g_json) {
                 print_json_ok(serde_json::to_value(&res).unwrap(), &[]);
             } else if !g_quiet {
-                println!("✓ Task `{}` completed in {}ms", res.task_id, res.duration_ms);
+                println!(
+                    "✓ Task `{}` {} in {}ms",
+                    res.task_id, res.status, res.duration_ms
+                );
                 if !res.output.is_empty() {
                     println!("{}", res.output);
                 }
@@ -3276,7 +3321,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             Ok(ExitCode::Ok)
         }
         Some(Commands::Wt { action }) => {
-            handle_wt_cmd(&ctx, g_cfg, &wt, action, g_json, g_quiet).await
+            handle_wt_cmd(&ctx, g_cfg, &wt, action, g_env, g_json, g_quiet).await
         }
         Some(Commands::InternalDaemon)
         | Some(Commands::Docs { .. })
@@ -3423,6 +3468,7 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         s_obj.insert("state".into(), json!(svc.state));
         s_obj.insert("environment".into(), json!(svc.environment));
         s_obj.insert("ownership".into(), json!(svc.ownership));
+        s_obj.insert("scope".into(), json!(svc.scope));
         if let Some(health) = svc.health {
             s_obj.insert("health".into(), json!(health));
         }
@@ -3450,6 +3496,9 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
     });
+    if !dep.tasks.is_empty() {
+        compact["tasks"] = json!(dep.tasks);
+    }
     if !dep.missing_required_env_files.is_empty() {
         compact["missingRequiredEnvFiles"] = json!(dep.missing_required_env_files);
     }
@@ -3574,6 +3623,13 @@ async fn handle_status_cmd(
                     dep.running_count,
                     dep.total_count
                 );
+                for (id, task) in &dep.tasks {
+                    println!(
+                        "    task {id}: {} {}",
+                        task.status,
+                        task.error_code.as_deref().unwrap_or_default()
+                    );
+                }
                 if !dep.missing_required_env_files.is_empty() {
                     println!(
                         "    missing required envFiles: {}",
@@ -4010,9 +4066,6 @@ async fn handle_init_cmd(
             if let Ok(loaded) = load_config(&wt_path, &repo_root, explicit_cfg) {
                 let default_env = loaded.config.default_preset.as_deref().unwrap_or("none");
                 let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
-                let stamped_ready = load_worktree_state(&wt_path.to_string_lossy())
-                    .map(|r| r.state == "ready")
-                    .unwrap_or(false);
                 println!(
                     "Found existing config at {} for \"{}\" ({} service(s), default preset: {default_env}).",
                     loaded.config_path.display(),
@@ -4024,12 +4077,9 @@ async fn handle_init_cmd(
                         .iter()
                         .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
                         .collect();
-                    println!("  • Missing local env files (templates found): {}", pairs.join(", "));
-                }
-                if !loaded.config.worktree.post_create.is_empty() && !stamped_ready {
                     println!(
-                        "  • Checkout not bootstrapped yet ({} postCreate step(s))",
-                        loaded.config.worktree.post_create.len()
+                        "  • Missing local env files (templates found): {}",
+                        pairs.join(", ")
                     );
                 }
                 println!();
@@ -4045,7 +4095,7 @@ async fn handle_init_cmd(
                         prompts::SelectOption {
                             value: "bootstrap",
                             label: "Bootstrap this machine now",
-                            hint: Some("Initializes missing env files from examples, runs postCreate, and checks doctor"),
+                            hint: Some("Initializes missing env files from examples, and checks doctor"),
                         },
                         prompts::SelectOption {
                             value: "author_prompt",
@@ -4128,14 +4178,6 @@ async fn handle_init_cmd(
                             println!(
                                 "✓ Initialized from templates: {}",
                                 res.initialized_from_example.join(", ")
-                            );
-                        }
-                        if !res.post_create_ran.is_empty() {
-                            println!("✓ Ran {} bootstrap command(s).", res.post_create_ran.len());
-                        } else if res.status == "already-hydrated" {
-                            println!(
-                                "✓ Checkout `{}` is already bootstrapped.",
-                                res.worktree_slug
                             );
                         }
                         println!();
@@ -4339,28 +4381,30 @@ async fn handle_init_cmd(
     let presets: Vec<_> = starter_cfg.presets.keys().collect();
 
     if dry_run {
+        const STARTER_NOTE: &str = "Starter template only — Runtree does not auto-discover application commands from manifests. Edit runtree.yaml directly or run `runtree prompt setup` for AI-assisted repository setup.";
         let next_cmd = format!(
             "runtree init --format {}{} --yes",
             format.as_str(),
             if include_agents { " --agents" } else { "" }
         );
         if json_mode {
-            print_json_ok(
-                json!({
-                    "dryRun": true,
-                    "repoRoot": ctx.repo_root,
-                    "worktreePath": ctx.current_worktree_path,
-                    "format": format.as_str(),
-                    "includeAgents": include_agents,
-                    "plannedFiles": planned_files,
-                    "services": service_ids,
-                    "editableTemplate": template,
-                    "presets": presets,
-                    "defaultPreset": starter_cfg.default_preset,
-                    "project": starter_cfg.project,
-                }),
-                &[next_cmd, "runtree prompt setup --copy".into()],
-            );
+            let mut payload = json!({
+                "dryRun": true,
+                "repoRoot": ctx.repo_root,
+                "worktreePath": ctx.current_worktree_path,
+                "format": format.as_str(),
+                "includeAgents": include_agents,
+                "plannedFiles": planned_files,
+                "services": service_ids,
+                "editableTemplate": template,
+                "presets": presets,
+                "defaultPreset": starter_cfg.default_preset,
+                "project": starter_cfg.project,
+            });
+            if template {
+                payload["note"] = json!(STARTER_NOTE);
+            }
+            print_json_ok(payload, &[next_cmd, "runtree prompt setup --copy".into()]);
         } else {
             println!("Dry run — files that would be created/updated:");
             for f in &planned_files {
@@ -4370,6 +4414,7 @@ async fn handle_init_cmd(
                 println!(
                     "Editable template: replace services.app.environments.local.command before starting."
                 );
+                println!("Note: {STARTER_NOTE}");
             } else {
                 println!("Starter services: {}", service_ids.join(", "));
             }
@@ -5208,13 +5253,7 @@ async fn handle_doctor_cmd(
                 None
             };
 
-            let main_stamped = load_worktree_state(&target_wt.path)
-                .map(|r| r.state == "ready")
-                .unwrap_or(false);
-            let clone_hint = if target_wt.is_main
-                && (!target_missing_templates.is_empty()
-                    || (!loaded.config.worktree.post_create.is_empty() && !main_stamped))
-            {
+            let clone_hint = if target_wt.is_main && !target_missing_templates.is_empty() {
                 let cmd = if !target_missing_templates.is_empty() {
                     "runtree wt setup --from-example"
                 } else {
@@ -5754,11 +5793,23 @@ async fn handle_doctor_cmd(
     })
 }
 
+fn task_preview(config: &RuntreeConfig, ids: &[&str]) -> Vec<serde_json::Value> {
+    ids.iter()
+        .map(|&id| {
+            let t = &config.tasks[id];
+            json!({"taskId":id,"scope":t.scope,"status":"planned",
+            "watch": t.watch,"interval": t.interval,
+            "check": t.check.as_ref().map(|_|"unevaluated")})
+        })
+        .collect()
+}
+
 async fn handle_wt_cmd(
     ctx: &RepoContext,
     explicit_cfg: Option<&Path>,
     target: &WorktreeInfo,
     action: WtCommands,
+    selector: Option<&str>,
     json_flag: bool,
     quiet: bool,
 ) -> RuntreeResult<ExitCode> {
@@ -5796,26 +5847,11 @@ async fn handle_wt_cmd(
     match action {
         WtCommands::List { disk } => {
             require_unrestricted_git("list")?;
-            let mut hydration_by_slug: BTreeMap<String, String> = BTreeMap::new();
-            let mut hydrated_at_by_slug: BTreeMap<String, String> = BTreeMap::new();
             let mut disk_by_slug: BTreeMap<String, serde_json::Value> = BTreeMap::new();
             let mut total_apparent_bytes: u64 = 0;
             let mut total_allocated_bytes: u64 = 0;
 
             for wt in &ctx.worktrees {
-                let rec = if !wt.is_main || disk {
-                    load_worktree_state(&wt.path)
-                } else {
-                    None
-                };
-                if !wt.is_main {
-                    if let Some(ref r) = rec {
-                        hydration_by_slug.insert(wt.slug.clone(), r.state.clone());
-                    }
-                }
-                if let Some(ts) = rec.as_ref().and_then(|r| r.completed_at.clone()) {
-                    hydrated_at_by_slug.insert(wt.slug.clone(), ts);
-                }
                 if disk {
                     let (apparent, allocated) = if Path::new(&wt.path).is_dir() {
                         disk_usage_bytes(Path::new(&wt.path))
@@ -5829,7 +5865,6 @@ async fn handle_wt_cmd(
                         json!({
                             "apparentBytes": apparent,
                             "allocatedBytes": allocated,
-                            "lastHydratedAt": hydrated_at_by_slug.get(&wt.slug),
                         }),
                     );
                 }
@@ -5837,9 +5872,6 @@ async fn handle_wt_cmd(
             if should_emit_json(json_flag) {
                 let mut payload = json!({ "worktrees": ctx.worktrees });
                 if let Some(map) = payload.as_object_mut() {
-                    if !hydration_by_slug.is_empty() {
-                        map.insert("hydrationBySlug".into(), json!(hydration_by_slug));
-                    }
                     if disk {
                         map.insert("diskBySlug".into(), json!(disk_by_slug));
                         map.insert("totalApparentBytes".into(), json!(total_apparent_bytes));
@@ -5854,10 +5886,6 @@ async fn handle_wt_cmd(
                     } else {
                         " "
                     };
-                    let hyd = hydration_by_slug
-                        .get(&wt.slug)
-                        .map(|s| format!(" ({s})"))
-                        .unwrap_or_default();
                     let disk_col = if disk {
                         let d = disk_by_slug.get(&wt.slug);
                         let apparent = d
@@ -5875,11 +5903,10 @@ async fn handle_wt_cmd(
                         String::new()
                     };
                     println!(
-                        "{cur} {:<24} [{:<11}] {}{}{}",
+                        "{cur} {:<24} [{:<11}] {}{}",
                         wt.slug,
                         wt.origin.as_str(),
                         wt.path,
-                        hyd,
                         disk_col
                     );
                 }
@@ -5895,12 +5922,40 @@ async fn handle_wt_cmd(
             Ok(ExitCode::Ok)
         }
         WtCommands::Setup {
+            services,
+            yes,
             force,
             from_example,
             only,
             dry_run,
         } => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
+            let catalog = runtree_core::composition::catalog(&loaded.config);
+            let plan = match (selector, services.is_empty()) {
+                (Some(_), false) => {
+                    return Err(RuntreeError::new(
+                        "SELECTION_CONFLICT",
+                        "Specify a single selection",
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+                (Some(s), true) => Some(catalog.resolve(s)?),
+                (None, false) => Some(catalog.compose(&target::composition_request(
+                    &catalog,
+                    None,
+                    services,
+                    vec![],
+                )?)?),
+                _ => None,
+            };
+            if !dry_run && !yes && plan.as_ref().is_some_and(|p| !p.protected.is_empty()) {
+                return Err(RuntreeError::new(
+                    "CONFIRMATION_REQUIRED",
+                    "Protected setup requires --yes",
+                    ExitCode::ConfirmationRequired,
+                )
+                .with_hint("Review the selection with --dry-run before passing --yes."));
+            }
             let step_filter = match only {
                 Some(ref raw) => Some(HydrateStepFilter::parse(raw).map_err(|msg| {
                     RuntreeError::new("INVALID_ARGS", msg, ExitCode::InvalidArgs)
@@ -5921,9 +5976,35 @@ async fn handle_wt_cmd(
                     from_example,
                 },
             )?;
+            let mut payload = serde_json::to_value(&res).unwrap();
+            if let Some(plan) = &plan
+                && step_filter.is_none()
+            {
+                let ids = plan.preparation(&loaded.config);
+                payload["selections"] = json!(plan.selections);
+                payload["protected"] = json!(plan.protected);
+                payload["prepare"] = if dry_run {
+                    json!(task_preview(&loaded.config, &ids))
+                } else {
+                    json!(
+                        runtree_daemon::orchestrator::prepare_selection(
+                            ctx,
+                            &loaded.config,
+                            target,
+                            plan
+                        )
+                        .await?
+                    )
+                };
+                if !should_emit_json(json_flag) && !quiet {
+                    for task in payload["prepare"].as_array().unwrap() {
+                        println!("  task {} {}", task["taskId"], task["status"]);
+                    }
+                }
+            }
             let next_actions = vec![format!("runtree start -w {}", target.slug)];
             if should_emit_json(json_flag) {
-                print_json_ok(serde_json::to_value(&res).unwrap(), &next_actions);
+                print_json_ok(payload, &next_actions);
             } else if !quiet {
                 match res.status.as_str() {
                     "skipped-main" => {
@@ -5934,7 +6015,7 @@ async fn handle_wt_cmd(
                     }
                     "not-configured" => {
                         println!(
-                            "No setup steps apply here. `worktree.copy`, `worktree.clone` and `worktree.symlink` apply to linked worktrees; `worktree.postCreate` also runs on main. Pass `--from-example` to initialize missing `.env` templates."
+                            "No file setup steps apply. Pass explicit selections for preparation tasks or --from-example for missing env templates."
                         );
                     }
                     "already-hydrated" => {
@@ -5973,13 +6054,6 @@ async fn handle_wt_cmd(
                         if !res.missing_sources.is_empty() {
                             println!("  missing in main: {}", res.missing_sources.join(", "));
                         }
-                        for decision in &res.post_create_plan {
-                            println!("  would {} postCreate ({}): `{}` — {}",
-                                decision.action, decision.reason, decision.command, decision.explanation);
-                            if !decision.changed_inputs.is_empty() {
-                                println!("    changed inputs: {}", decision.changed_inputs.join(", "));
-                            }
-                        }
                         for w in &res.warnings {
                             println!("  ⚠ warning: {w}");
                         }
@@ -6016,28 +6090,6 @@ async fn handle_wt_cmd(
                         if !res.missing_sources.is_empty() {
                             println!("  missing in main: {}", res.missing_sources.join(", "));
                         }
-                        for cmd in &res.post_create_skipped_by_clone {
-                            println!("  ✓ postCreate skipped (seeded by clone): `{cmd}`");
-                        }
-                        if !res.post_create_details.is_empty() {
-                            for d in &res.post_create_details {
-                                let reason_note = if d.reason == "inputs-changed"
-                                    && !d.changed_inputs.is_empty()
-                                {
-                                    format!("inputs changed: {}", d.changed_inputs.join(", "))
-                                } else {
-                                    d.reason.clone()
-                                };
-                                println!(
-                                    "  ✓ postCreate ({}ms, {}): `{}`",
-                                    d.duration_ms, reason_note, d.command
-                                );
-                            }
-                        } else {
-                            for cmd in &res.post_create_ran {
-                                println!("  ✓ postCreate: `{cmd}`");
-                            }
-                        }
                         for w in &res.warnings {
                             println!("  ⚠ warning: {w}");
                         }
@@ -6068,8 +6120,6 @@ async fn handle_wt_cmd(
                         "copied": created.copied,
                         "cloned": created.cloned,
                         "symlinked": created.symlinked,
-                        "postCreateRan": created.post_create_ran,
-                        "postCreateSkippedByClone": created.post_create_skipped_by_clone,
                     }),
                     &[format!("runtree start -w {}", created.worktree.slug)],
                 );
@@ -6140,7 +6190,7 @@ async fn handle_wt_cmd(
 
             let mut orphans: BTreeMap<String, OrphanWorktree> = BTreeMap::new();
 
-            // 1. Stale stamps in `~/.runtree/worktrees/*.json` whose directories vanished
+            // 1. Stale cleanup records in `~/.runtree/worktrees/*.json` whose directories vanished
             for rec in list_worktree_states_for_repo(&ctx.repo_root) {
                 if rec.worktree_path != ctx.repo_root && !Path::new(&rec.worktree_path).is_dir() {
                     orphans.insert(
@@ -6189,7 +6239,7 @@ async fn handle_wt_cmd(
             };
             for pane in &all_panes {
                 if pane.repo_root == ctx.repo_root
-                    && pane.scope != ServiceScope::Shared
+                    && pane.scope != ServiceScope::Repository
                     && !Path::new(&pane.worktree_path).is_dir()
                 {
                     orphans
@@ -6260,7 +6310,7 @@ async fn handle_wt_cmd(
                                     .iter()
                                     .filter(|p| {
                                         p.repo_root == ctx.repo_root
-                                            && p.scope == ServiceScope::Shared
+                                            && p.scope == ServiceScope::Repository
                                             && p.env_name == env_name
                                             && p.service_id == service_id
                                     })
@@ -6321,10 +6371,8 @@ async fn handle_wt_cmd(
                     if wt.is_main || !Path::new(&wt.path).is_dir() {
                         continue;
                     }
-                    let state_rec = load_worktree_state(&wt.path);
                     let age_secs =
-                        inspect_worktree_activity_age_secs(Path::new(&wt.path), state_rec.as_ref())
-                            .unwrap_or(0);
+                        inspect_worktree_activity_age_secs(Path::new(&wt.path)).unwrap_or(0);
                     if age_secs < threshold_secs {
                         continue;
                     }
@@ -6343,7 +6391,7 @@ async fn handle_wt_cmd(
                         .iter()
                         .filter(|p| {
                             p.repo_root == ctx.repo_root
-                                && p.scope != ServiceScope::Shared
+                                && p.scope != ServiceScope::Repository
                                 && p.worktree_path == wt.path
                         })
                         .map(|p| p.pane_id.clone())
@@ -6719,7 +6767,6 @@ async fn run_foreground_log_stream(
                     wt,
                     env_name,
                     &StopOptions {
-                        include_shared: false,
                         force: false,
                         services: services_filter.to_vec(),
                         show_progress: false,
@@ -6745,7 +6792,6 @@ async fn run_foreground_log_stream(
                     wt,
                     env_name,
                     &StopOptions {
-                        include_shared: false,
                         force: false,
                         services: services_filter.to_vec(),
                         show_progress: false,
@@ -6822,4 +6868,243 @@ fn write_prefixed_line(
     } else {
         let _ = writeln!(out, "[{svc_name:<width$}] {line}");
     }
+}
+
+fn build_dry_run_validation(
+    config: &RuntreeConfig,
+    plan: &runtree_core::composition::Composition,
+    resolved: &ResolvedDeployment,
+    preview: &EnvFilePreview<'_>,
+    wt_setup_result: Option<&runtree_core::worktrees::WorktreeHydrateResult>,
+    daemon_connected: bool,
+    compact: bool,
+) -> (
+    &'static str,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    serde_json::Value,
+) {
+    let has_missing_inputs = !preview.missing.is_empty()
+        || !resolved.missing_required_env_files.is_empty()
+        || !resolved.missing_required_env_vars.is_empty()
+        || !resolved.missing_env_commands.is_empty();
+    let status = if !preview.missing.is_empty() {
+        "missing"
+    } else if !preview.unverified.is_empty() {
+        "unverified"
+    } else if !resolved.missing_required_env_files.is_empty()
+        || !resolved.missing_required_env_vars.is_empty()
+        || !resolved.missing_env_commands.is_empty()
+    {
+        "missing"
+    } else if !preview.pending.is_empty() {
+        "deferred"
+    } else {
+        "complete"
+    };
+
+    let mut validated = vec!["config".to_string(), "composition".to_string()];
+    if plan.services.values().any(|s| !s.compatible_with.is_empty()) {
+        validated.push("compatibility".to_string());
+    }
+    let any_env_files = plan
+        .selections
+        .keys()
+        .any(|id| !plan.environment(&config.services, id).env_files.is_empty());
+    let any_optional_missing = resolved
+        .services
+        .iter()
+        .any(|s| !s.missing_env_files.is_empty());
+    if any_env_files
+        && !has_missing_inputs
+        && preview.pending.is_empty()
+        && preview.unverified.is_empty()
+        && !any_optional_missing
+    {
+        validated.push("envFiles".to_string());
+    } else if !resolved.loaded_env_files.is_empty() {
+        validated.push(format!("envFiles ({} loaded)", resolved.loaded_env_files.len()));
+    }
+    let any_env_cmds = plan
+        .selections
+        .keys()
+        .any(|id| plan.environment(&config.services, id).env_command.is_some());
+    if any_env_cmds && resolved.missing_env_commands.is_empty() {
+        validated.push("envCommands".to_string());
+    }
+    if !has_missing_inputs && preview.pending.is_empty() && preview.unverified.is_empty() {
+        validated.push("templates".to_string());
+    }
+    if resolved.applied_json_patches > 0 && resolved.assumed_json_patch_targets.is_empty() {
+        validated.push("jsonPatches".to_string());
+    }
+    if resolved
+        .services
+        .iter()
+        .any(|s| s.route.is_some() || s.endpoint.is_some())
+    {
+        validated.push("routes".to_string());
+    }
+    if daemon_connected {
+        validated.push("reuse".to_string());
+    }
+
+    let mut assumed = Vec::new();
+    if !resolved.missing_required_env_files.is_empty() {
+        assumed.push(format!(
+            "missing required envFiles tolerated (--allow-missing-env): {}",
+            resolved.missing_required_env_files.join(", ")
+        ));
+    }
+    if !resolved.missing_required_env_vars.is_empty() {
+        assumed.push(format!(
+            "unset required env vars replaced with placeholders: {}",
+            resolved.missing_required_env_vars.join(", ")
+        ));
+    }
+    if !resolved.missing_env_commands.is_empty() {
+        assumed.push(format!(
+            "envCommand skipped/failed: {}",
+            resolved.missing_env_commands.join("; ")
+        ));
+    }
+    if !preview.pending.is_empty() {
+        assumed.push(format!(
+            "pending setup envFiles previewed from main checkout: {}",
+            preview.pending.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !resolved.assumed_json_patch_targets.is_empty() {
+        assumed.push(format!(
+            "envJsonPatch initialized empty object (missing base value): {}",
+            resolved.assumed_json_patch_targets.join(", ")
+        ));
+    }
+    let mut dynamic_ports = Vec::new();
+    for s in &resolved.services {
+        if s.route
+            .as_ref()
+            .is_some_and(|r| r.allocated_port.is_none() && r.app_port.is_none())
+        {
+            dynamic_ports.push(format!("<{}-port>", s.id));
+        }
+        for (pname, fixed) in &s.named_ports {
+            if fixed.is_none() && !s.allocated_ports.contains_key(pname) {
+                dynamic_ports.push(format!("<{}-{pname}-port>", s.id));
+            }
+        }
+    }
+    if !dynamic_ports.is_empty() {
+        assumed.push(format!("dynamic ports ({})", dynamic_ports.join(", ")));
+    }
+
+    let mut unverified = Vec::new();
+    if preview.preparation_pending {
+        unverified.push("selected preparation tasks and checks (unevaluated)".into());
+    }
+    if !preview.unverified.is_empty() {
+        unverified.push(format!(
+            "unverified setup envFiles: {}",
+            preview
+                .unverified
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !resolved.missing_required_env_files.is_empty()
+        || !preview.missing.is_empty()
+        || !resolved.missing_env_commands.is_empty()
+    {
+        unverified.push(
+            "values, port overrides, and JSON patch bases from missing env inputs".to_string(),
+        );
+    }
+    if wt_setup_result.is_some_and(|s| {
+        !s.would_copy.is_empty() || !s.would_clone.is_empty() || !s.would_symlink.is_empty()
+    }) {
+        unverified.push("pending worktree setup hooks (run `runtree wt setup`)".to_string());
+    }
+    let selected_env_names: BTreeSet<&str> =
+        plan.selections.values().map(String::as_str).collect();
+    let root_prereq_count = config
+        .prerequisites
+        .values()
+        .filter(|p| {
+            p.environments.is_empty()
+                || p.environments
+                    .iter()
+                    .any(|e| selected_env_names.contains(e.as_str()))
+        })
+        .count();
+    let env_prereq_count: usize = plan
+        .selections
+        .keys()
+        .map(|id| plan.environment(&config.services, id).prerequisites.len())
+        .sum();
+    let prereq_count = root_prereq_count + env_prereq_count;
+    if prereq_count > 0 {
+        let select_flags = plan
+            .selections
+            .iter()
+            .map(|(k, v)| format!("--select {k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        unverified.push(format!(
+            "prerequisites ({prereq_count} configured; run `runtree doctor --services {select_flags}`)"
+        ));
+    }
+    let lifecycle_tasks: BTreeSet<&str> = resolved
+        .services
+        .iter()
+        .flat_map(|s| s.before_start.iter().chain(&s.after_ready))
+        .map(String::as_str)
+        .collect();
+    if !lifecycle_tasks.is_empty() {
+        unverified.push(format!(
+            "lifecycle tasks ({} beforeStart/afterReady task(s))",
+            lifecycle_tasks.len()
+        ));
+    }
+    let mut runtime_parts = Vec::new();
+    if resolved.services.iter().any(|s| s.managed) {
+        runtime_parts.push("process startup".to_string());
+    }
+    if resolved.services.iter().any(|s| s.ready.is_some()) {
+        runtime_parts.push("readiness probes".to_string());
+    }
+    if !resolved.verify.is_empty() {
+        runtime_parts.push(format!("{} verify check(s)", resolved.verify.len()));
+    }
+    if !runtime_parts.is_empty() {
+        unverified.push(runtime_parts.join(", "));
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), json!(status));
+    if !preview.pending.is_empty() || (!compact && status == "deferred") {
+        obj.insert("pendingEnvFiles".into(), json!(preview.pending));
+    }
+    if !preview.unverified.is_empty() || (!compact && status == "unverified") {
+        obj.insert("unverifiedEnvFiles".into(), json!(preview.unverified));
+    }
+    if !preview.missing.is_empty() || (!compact && status == "missing") {
+        obj.insert("missingEnvFiles".into(), json!(preview.missing));
+    }
+    obj.insert("validated".into(), json!(validated));
+    if !assumed.is_empty() || !compact {
+        obj.insert("assumed".into(), json!(assumed));
+    }
+    if !unverified.is_empty() || !compact {
+        obj.insert("unverified".into(), json!(unverified));
+    }
+    (
+        status,
+        validated,
+        assumed,
+        unverified,
+        serde_json::Value::Object(obj),
+    )
 }

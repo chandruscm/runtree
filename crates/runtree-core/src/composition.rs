@@ -58,6 +58,15 @@ pub struct Composition {
     pub startup_order: Vec<String>,
     #[serde(skip)]
     pub value_order: Vec<String>,
+    #[serde(skip)]
+    pub(crate) values: Vec<ValueStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ValueStep {
+    Environment(String),
+    Variable(String, &'static str, String),
+    Export(String, String, String),
 }
 
 /// Static relationships only. A declared managed process may be reused at
@@ -71,6 +80,85 @@ pub struct ServicePlan {
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
     pub task_requires: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compatible_with: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityConflict {
+    pub service: String,
+    pub environment: String,
+    pub target_service: String,
+    pub target_environment: String,
+    pub allowed: Vec<String>,
+}
+
+impl CompatibilityConflict {
+    pub fn describe(&self) -> String {
+        let choices = self
+            .allowed
+            .iter()
+            .map(|env| format!("{}={env}", self.target_service))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "{}={} only allows {choices} (got {}={})",
+            self.service, self.environment, self.target_service, self.target_environment
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionCompatibility {
+    pub environment: String,
+    pub conflicts: Vec<CompatibilityConflict>,
+}
+
+/// Resolves an export reference path such as `urls` or `urls.eu`, preferring exact
+/// top-level keys (preserving flat dotted names like `region.bucket`) before walking
+/// nested JSON objects and numeric array indices.
+pub fn lookup_export_path<'a>(exports: &'a BTreeMap<String, Value>, path: &str) -> Option<&'a Value> {
+    if let Some(val) = exports.get(path) {
+        return Some(val);
+    }
+    let mut best: Option<(&Value, &str)> = None;
+    for (k, v) in exports {
+        if let Some(rest) = path
+            .strip_prefix(k.as_str())
+            .and_then(|s| s.strip_prefix('.'))
+            && best.is_none_or(|(_, prev)| rest.len() < prev.len())
+        {
+            best = Some((v, rest));
+        }
+    }
+    let (mut current, mut rest) = best?;
+    while !rest.is_empty() {
+        match current {
+            Value::Object(map) => {
+                if let Some(exact) = map.get(rest) {
+                    return Some(exact);
+                }
+                let (seg, next_rest) = match rest.split_once('.') {
+                    Some((head, tail)) => (head, tail),
+                    None => (rest, ""),
+                };
+                current = map.get(seg)?;
+                rest = next_rest;
+            }
+            Value::Array(items) => {
+                let (seg, next_rest) = match rest.split_once('.') {
+                    Some((head, tail)) => (head, tail),
+                    None => (rest, ""),
+                };
+                let idx: usize = seg.parse().ok()?;
+                current = items.get(idx)?;
+                rest = next_rest;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
 }
 
 impl ServicePlan {
@@ -96,6 +184,16 @@ pub fn run_id(repo: &str, path: &str, key: &str) -> String {
 }
 
 impl Composition {
+    pub fn preparation<'a>(&self, config: &'a runtree_protocol::RuntreeConfig) -> Vec<&'a str> {
+        let mut seen = BTreeSet::new();
+        self.startup_order
+            .iter()
+            .flat_map(|id| &config.services[id].environments[&self.selections[id]].prepare)
+            .filter(|id| seen.insert(id.as_str()))
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn key(&self) -> String {
         selection_key(&self.selections)
     }
@@ -116,10 +214,36 @@ fn invalid(code: &str, message: String) -> RuntreeError {
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.[a-zA-Z0-9._-]+|[a-zA-Z0-9_-]+)\s*\}\}",
+        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.([a-zA-Z0-9._-]+)|[a-zA-Z0-9_-]+)\s*\}\}",
     )
     .unwrap()
 });
+
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap());
+
+static RUNTIME_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{\s*(?:(?:services|ports)\.[^}]+|environment|origin|wsOrigin|url|localUrl|publicUrl|hostname|port|internalUrl)\s*\}\}").unwrap()
+});
+
+/// Keep structured values intact, but order their leaves independently. JSON
+/// pointers preserve keys containing dots, slashes, and numeric array indices.
+fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String, &'a Value)>) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, child) in map {
+                let part = key.replace('~', "~0").replace('/', "~1");
+                leaves(child, format!("{pointer}/{part}"), out);
+            }
+        }
+        Value::Array(values) if !values.is_empty() => {
+            for (idx, child) in values.iter().enumerate() {
+                leaves(child, format!("{pointer}/{idx}"), out);
+            }
+        }
+        _ => out.push((pointer, value)),
+    }
+}
 
 /// Visit only template-bearing config values, never application source or the contents of .env files.
 fn references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
@@ -161,14 +285,14 @@ pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTr
     ids
 }
 
-fn ordered(
-    services: &BTreeMap<String, ServicePlan>,
+fn ordered<T>(
+    services: &BTreeMap<String, T>,
     kind: &str,
-    edges: fn(&ServicePlan) -> &BTreeSet<String>,
+    edges: fn(&T) -> &BTreeSet<String>,
 ) -> RuntreeResult<Vec<String>> {
-    fn visit<'a>(
-        services: &'a BTreeMap<String, ServicePlan>,
-        edges: fn(&ServicePlan) -> &BTreeSet<String>,
+    fn visit<'a, T>(
+        services: &'a BTreeMap<String, T>,
+        edges: fn(&T) -> &BTreeSet<String>,
         id: &'a str,
         kind: &str,
         stack: &mut Vec<&'a str>,
@@ -178,12 +302,15 @@ fn ordered(
         if done.contains(id) {
             return Ok(());
         }
-        if stack.contains(&id) {
+        if let Some(first) = stack.iter().position(|k| *k == id) {
             stack.push(id);
             return Err(invalid(
                 "CYCLIC_DEPENDENCY",
-                format!("Circular {kind} dependency: {}", stack.join(" → ")),
-            ));
+                format!("Circular {kind} dependency: {}", stack[first..].join(" → ")),
+            ).with_detail("cycle", serde_json::json!(&stack[first..]))
+            .with_hint(if kind == "export" {
+                "Break the value cycle; for an already allocated endpoint use {{ services.<id>.origin }}."
+            } else { "Remove a dependsOn edge from the startup cycle." }));
         }
         stack.push(id);
         for dep in edges(&services[id]) {
@@ -220,6 +347,131 @@ pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
 }
 
 impl Catalog<'_> {
+    // Endpoints are known before any of these values. Commands, links and
+    // probes are consumers only; they never block publishing an export.
+    fn value_steps(&self, selections: &Selections) -> RuntreeResult<Vec<ValueStep>> {
+        let mut nodes = BTreeMap::new();
+        let mut graph = BTreeMap::new();
+        let mut references = Vec::new();
+        let mut published = BTreeMap::<(&str, &str), Vec<(String, String)>>::new();
+        for (id, name) in selections {
+            let env = self.environment(id, name)?;
+            let prefix = format!("services.{id}.environments.{name}");
+            let base = format!("{prefix}.envFiles");
+            let mut last = BTreeMap::<&str, String>::new();
+            let mut add = |path: String,
+                           step: ValueStep,
+                           text: String,
+                           prior: Option<String>,
+                           vars: &BTreeMap<&str, String>| {
+                let mut deps = BTreeSet::from_iter(prior);
+                for cap in VARIABLE.captures_iter(&text) {
+                    if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$')
+                    {
+                        continue;
+                    }
+                    if path != base {
+                        deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
+                    }
+                }
+                for cap in REFERENCE.captures_iter(&text) {
+                    if cap.get(2).is_some_and(|m| m.as_str() == "exports") {
+                        references.push((path.clone(), cap[1].to_owned(), cap[3].to_owned()));
+                    }
+                }
+                graph.insert(path.clone(), deps);
+                nodes.insert(path, step);
+            };
+            add(
+                base.clone(),
+                ValueStep::Environment(id.clone()),
+                serde_json::json!(env.env_files).to_string(),
+                None,
+                &last,
+            );
+            // Same-key writes stay ordered; other keys only depend on values
+            // visible at the point of interpolation in the original sequence.
+            for (phase, key, text) in env
+                .env
+                .iter()
+                .map(|(k, v)| ("env", k, v.clone()))
+                .chain(
+                    env.env_json
+                        .iter()
+                        .map(|(k, v)| ("envJson", k, v.to_string())),
+                )
+                .chain(
+                    env.env_json_patch
+                        .iter()
+                        .map(|(k, v)| ("envJsonPatch", k, v.to_string())),
+                )
+            {
+                let path = format!("{prefix}.{phase}.{key}");
+                add(
+                    path.clone(),
+                    ValueStep::Variable(id.clone(), phase, key.clone()),
+                    text,
+                    Some(last.get(key.as_str()).unwrap_or(&base).clone()),
+                    &last,
+                );
+                last.insert(key, path);
+            }
+            for (key, value) in &env.exports {
+                let mut parts = vec![];
+                leaves(value, String::new(), &mut parts);
+                for (pointer, leaf) in parts {
+                    let path = format!("{prefix}.exports.{key}{pointer}");
+                    let suffix = pointer
+                        .replace('/', ".")
+                        .replace("~1", "/")
+                        .replace("~0", "~");
+                    published
+                        .entry((id, key))
+                        .or_default()
+                        .push((suffix, path.clone()));
+                    add(
+                        path,
+                        ValueStep::Export(id.clone(), key.clone(), pointer),
+                        leaf.to_string(),
+                        None,
+                        &last,
+                    );
+                }
+            }
+        }
+        for (path, peer, field) in references {
+            let Some(name) = selections.get(&peer) else {
+                continue;
+            };
+            let provider = self.environment(&peer, name)?;
+            let Some(key) = provider
+                .exports
+                .keys()
+                .filter(|k| {
+                    field == **k
+                        || field
+                            .strip_prefix(k.as_str())
+                            .is_some_and(|s| s.starts_with('.'))
+                })
+                .max_by_key(|k| k.len())
+            else {
+                continue;
+            };
+            let tail = &field[key.len()..];
+            let covers =
+                |a: &str, b: &str| a == b || b.strip_prefix(a).is_some_and(|s| s.starts_with('.'));
+            for (suffix, dep) in &published[&(peer.as_str(), key.as_str())] {
+                if covers(tail, suffix) || covers(suffix, tail) {
+                    graph.get_mut(&path).unwrap().insert(dep.clone());
+                }
+            }
+        }
+        Ok(ordered(&graph, "export", |edges| edges)?
+            .into_iter()
+            .map(|path| nodes.remove(&path).unwrap())
+            .collect())
+    }
+
     /// Also available to the editor while the selection is incomplete.
     pub fn service_plan(&self, env: &EnvironmentConfig) -> ServicePlan {
         let origin = if env.url.is_some() {
@@ -264,16 +516,34 @@ impl Catalog<'_> {
         {
             task_requires.extend(task.depends_on.iter().cloned());
             reads.extend(task.env_from.clone());
+            if task.interpolate
+                && let Some(check) = &task.check
+            {
+                references(
+                    &Value::String(check.expanded().command),
+                    &mut reads,
+                    &mut BTreeSet::new(),
+                );
+            }
             let mut fields = serde_json::to_value(task).unwrap();
             template_fields(&mut fields);
             references(&fields, &mut reads, &mut BTreeSet::new());
         }
+        let compatible_with = env
+            .compatible_with
+            .iter()
+            .map(|(target, rule)| {
+                let allowed: BTreeSet<String> = rule.to_vec().into_iter().collect();
+                (target.clone(), allowed.into_iter().collect())
+            })
+            .collect();
         ServicePlan {
             ownership: origin.ownership(env.scope),
             waits_for: env.depends_on.iter().cloned().collect(),
             reads_from: reads,
             export_inputs: export_refs,
             task_requires,
+            compatible_with,
         }
     }
 
@@ -348,8 +618,32 @@ impl Catalog<'_> {
         let mut missing = BTreeMap::<String, BTreeSet<String>>::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
-            if env.confirm {
+            if env.confirm
+                || env
+                    .prepare
+                    .iter()
+                    .chain(&env.before_start)
+                    .chain(&env.after_ready)
+                    .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
+            {
                 protected.push(format!("{id}={name}"));
+            }
+            for task_id in &env.prepare {
+                let task = &self.tasks[task_id];
+                let mut fields = serde_json::to_value(task).unwrap();
+                template_fields(&mut fields);
+                if task.interpolate
+                    && let Some(check) = &task.check
+                {
+                    fields["check"] = Value::String(check.expanded().command);
+                }
+                if RUNTIME_TEMPLATE.is_match(&fields.to_string()) {
+                    return Err(invalid(
+                        "INVALID_PREPARATION",
+                        format!("tasks.{task_id} requires service values before resolution"),
+                    )
+                    .with_hint("Use beforeStart to consume service endpoints or exports."));
+                }
             }
             let service = self.service_plan(env);
             for dep in service.required() {
@@ -371,14 +665,156 @@ impl Catalog<'_> {
         if !missing.is_empty() {
             return Err(self.incomplete(selections, &missing));
         }
+        let startup_order = ordered(&services, "startup", |s| &s.waits_for)?;
+        let values = self.value_steps(selections)?;
+        let value_order = values
+            .iter()
+            .filter_map(|step| match step {
+                ValueStep::Environment(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let conflicts = self.compatibility_conflicts(selections);
+        if !conflicts.is_empty() {
+            return Err(self.incompatible(selections, &conflicts));
+        }
         Ok(Composition {
             preset,
             selections: selections.clone(),
             protected,
-            startup_order: ordered(&services, "startup", |s| &s.waits_for)?,
-            value_order: ordered(&services, "export", |s| &s.export_inputs)?,
+            startup_order,
+            value_order,
+            values,
             services,
         })
+    }
+
+    /// Evaluates declared `compatibleWith` rules across all currently selected services.
+    /// Ignores unknown or unselected services so partial selections can be inspected live.
+    pub fn compatibility_conflicts(&self, selections: &Selections) -> Vec<CompatibilityConflict> {
+        let mut conflicts = Vec::new();
+        for (svc_id, env_name) in selections {
+            let Some(env) = self
+                .services
+                .get(svc_id)
+                .and_then(|s| s.environments.get(env_name))
+            else {
+                continue;
+            };
+            for (target_svc, allowed_rule) in &env.compatible_with {
+                let Some(target_env) = selections.get(target_svc) else {
+                    continue;
+                };
+                let allowed: BTreeSet<String> = allowed_rule.to_vec().into_iter().collect();
+                if !allowed.contains(target_env) {
+                    conflicts.push(CompatibilityConflict {
+                        service: svc_id.clone(),
+                        environment: env_name.clone(),
+                        target_service: target_svc.clone(),
+                        target_environment: target_env.clone(),
+                        allowed: allowed.into_iter().collect(),
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Checks each available environment of `service_id` against the other currently selected
+    /// services for interactive compatibility hints in the Composer.
+    pub fn service_option_compatibility(
+        &self,
+        choices: &Selections,
+        service_id: &str,
+    ) -> Vec<OptionCompatibility> {
+        let Some(service) = self.services.get(service_id) else {
+            return vec![];
+        };
+        service
+            .environments
+            .keys()
+            .map(|env_name| {
+                let mut trial = choices.clone();
+                trial.insert(service_id.to_owned(), env_name.clone());
+                let conflicts = self
+                    .compatibility_conflicts(&trial)
+                    .into_iter()
+                    .filter(|c| c.service == service_id || c.target_service == service_id)
+                    .collect();
+                OptionCompatibility {
+                    environment: env_name.clone(),
+                    conflicts,
+                }
+            })
+            .collect()
+    }
+
+    fn is_valid_selection(&self, selections: &Selections) -> bool {
+        if selections.is_empty() {
+            return false;
+        }
+        let mut services = BTreeMap::new();
+        for (id, name) in selections {
+            let Ok(env) = self.environment(id, name) else {
+                return false;
+            };
+            let plan = self.service_plan(env);
+            if plan.required().any(|dep| !selections.contains_key(dep)) {
+                return false;
+            }
+            services.insert(id.clone(), plan);
+        }
+        ordered(&services, "startup", |s| &s.waits_for).is_ok()
+            && self.value_steps(selections).is_ok()
+            && self.compatibility_conflicts(selections).is_empty()
+    }
+
+    fn single_service_repairs(&self, selections: &Selections) -> Vec<String> {
+        let mut suggestions = BTreeSet::new();
+        for (svc_id, current_env) in selections {
+            let Some(service) = self.services.get(svc_id) else {
+                continue;
+            };
+            for alt_env in service.environments.keys() {
+                if alt_env == current_env {
+                    continue;
+                }
+                let mut trial = selections.clone();
+                trial.insert(svc_id.clone(), alt_env.clone());
+                if self.is_valid_selection(&trial) {
+                    suggestions.insert(format!("{svc_id}={alt_env}"));
+                }
+            }
+        }
+        suggestions.into_iter().take(6).collect()
+    }
+
+    fn incompatible(
+        &self,
+        selections: &Selections,
+        conflicts: &[CompatibilityConflict],
+    ) -> RuntreeError {
+        let mut message = String::from("Incompatible selection:");
+        for conflict in conflicts {
+            message.push_str(&format!("\n  {}", conflict.describe()));
+        }
+        let suggestions = self.single_service_repairs(selections);
+        let interactive_cmd = format!(
+            "runtree start -i {}",
+            selection_key(selections).replace(',', " ")
+        );
+        let hint = if suggestions.is_empty() {
+            format!("Adjust the conflicting selections or run `{interactive_cmd}`.")
+        } else {
+            format!(
+                "Compatible single-service changes: {} — or run `{interactive_cmd}`.",
+                suggestions.join(", ")
+            )
+        };
+        invalid("INCOMPATIBLE_SELECTION", message)
+            .with_detail("conflicts", serde_json::json!(conflicts))
+            .with_detail("suggestions", serde_json::json!(suggestions))
+            .with_hint(hint)
     }
 
     fn incomplete(
@@ -548,6 +984,33 @@ verify:
     }
 
     #[test]
+    fn task_checks_and_active_triggers_reject_ambiguous_or_invalid_settings() {
+        for invalid in [
+            "check: {command: probe, runOn: [0]}",
+            "check: {command: probe, skipOn: [1]}",
+            "check: {command: probe, runOn: [-1]}",
+            "check: {command: probe, skipOn: [256]}",
+            "check: {command: probe, skipOn: [127]}",
+            "check: {command: probe, timeout: later}",
+            "watch: []",
+            "watch: [../outside]",
+            "interval: 0s",
+            "envFrom: app",
+            "check: test {{ port }}",
+        ] {
+            let yaml = format!(
+                "version: 1\nproject: demo\nservices:\n  app:\n    environments:\n      dev: {{command: serve, prepare: [seed]}}\ntasks:\n  seed:\n    command: populate\n    {invalid}"
+            );
+            if let Ok(config) = serde_yaml_ng::from_str::<runtree_protocol::RuntreeConfig>(&yaml) {
+                assert!(
+                    config.validate().is_err() || catalog(&config).resolve("app=dev").is_err(),
+                    "accepted {invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn export_order_is_independent_of_startup_and_each_rejects_cycles() {
         let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
             r#"
@@ -644,5 +1107,148 @@ db:
                 "SELECTION_CONFLICT"
             );
         }
+    }
+
+    #[test]
+    fn compatible_with_validates_selected_services_and_suggests_repairs() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: compat
+services:
+  webapp:
+    environments:
+      local:
+        command: ./web
+        env:
+          BACKEND: "{{ services.backend.origin }}"
+          FUNCTIONS: "{{ services.functions.origin }}"
+  backend:
+    environments:
+      staging:
+        url: https://backend-staging.example.test
+        compatibleWith: { functions: [staging, local] }
+      testing:
+        url: https://backend-testing.example.test
+        compatibleWith: { functions: [testing, local] }
+      local:
+        command: ./backend
+        dependsOn: [db]
+  functions:
+    environments:
+      staging: { url: https://fn-staging.example.test }
+      testing: { url: https://fn-testing.example.test }
+      local:
+        command: ./functions
+        dependsOn: [db]
+  db:
+    environments:
+      staging:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [staging, local]
+          functions: [staging, local]
+      testing:
+        exports: { host: "127.0.0.1" }
+        compatibleWith:
+          backend: [testing, local]
+          functions: [testing, local]
+  payments:
+    environments:
+      test:
+        url: https://pay-test.example.test
+        compatibleWith: { db: [staging, testing] }
+      live:
+        url: https://pay-live.example.test
+        compatibleWith: { db: staging }
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let cat = catalog(&config);
+
+        // Remote-only stack does not pull in db and succeeds when aligned.
+        let ok_remote = cat
+            .resolve("webapp=local,backend=staging,functions=staging")
+            .unwrap();
+        assert_eq!(ok_remote.services["backend"].compatible_with["functions"], vec!["local", "staging"]);
+
+        // Remote mismatch fails with single-service repair suggestions.
+        let remote_err = cat
+            .resolve("webapp=local,backend=staging,functions=testing")
+            .unwrap_err();
+        assert_eq!(remote_err.code, "INCOMPATIBLE_SELECTION");
+        let details = remote_err.details.unwrap();
+        assert_eq!(details["conflicts"][0]["service"], "backend");
+        assert_eq!(details["conflicts"][0]["targetService"], "functions");
+        let suggestions: Vec<String> = serde_json::from_value(details["suggestions"].clone()).unwrap();
+        assert!(suggestions.contains(&"backend=testing".to_string()));
+        assert!(suggestions.contains(&"functions=staging".to_string()));
+
+        // Local backend + db=testing + functions=staging fails via db=testing rule.
+        let mixed_err = cat
+            .resolve("webapp=local,backend=local,functions=staging,db=testing")
+            .unwrap_err();
+        assert_eq!(mixed_err.code, "INCOMPATIBLE_SELECTION");
+        assert!(mixed_err.message.contains("db=testing"));
+        assert!(mixed_err.message.contains("functions=staging"));
+        let mixed_sugs: Vec<String> =
+            serde_json::from_value(mixed_err.details.unwrap()["suggestions"].clone()).unwrap();
+        assert!(mixed_sugs.contains(&"db=staging".to_string()));
+        assert!(mixed_sugs.contains(&"functions=testing".to_string()));
+        assert!(mixed_sugs.contains(&"functions=local".to_string()));
+
+        // Full local against testing DB succeeds.
+        cat.resolve("webapp=local,backend=local,functions=local,db=testing")
+            .unwrap();
+
+        // Asymmetric guardrail: payments=live without db is allowed (never pulls db in),
+        // but payments=live + db=testing is rejected.
+        cat.resolve("payments=live").unwrap();
+        assert_eq!(
+            cat.resolve("payments=live,db=testing").unwrap_err().code,
+            "INCOMPATIBLE_SELECTION"
+        );
+        cat.resolve("payments=test,db=testing").unwrap();
+
+        // Interactive option compatibility hints for partial selection (backend=local, functions=staging, db unselected).
+        let partial: Selections = [
+            ("webapp".into(), "local".into()),
+            ("backend".into(), "local".into()),
+            ("functions".into(), "staging".into()),
+        ]
+        .into();
+        let db_opts = cat.service_option_compatibility(&partial, "db");
+        let staging_opt = db_opts.iter().find(|o| o.environment == "staging").unwrap();
+        let testing_opt = db_opts.iter().find(|o| o.environment == "testing").unwrap();
+        assert!(staging_opt.conflicts.is_empty());
+        assert_eq!(testing_opt.conflicts.len(), 1);
+        assert_eq!(testing_opt.conflicts[0].target_service, "functions");
+    }
+
+    #[test]
+    fn lookup_export_path_preserves_flat_dotted_keys_and_walks_nested_values() {
+        let mut exports = BTreeMap::new();
+        exports.insert("region.bucket".into(), serde_json::json!("flat-bucket"));
+        exports.insert(
+            "urls".into(),
+            serde_json::json!({
+                "eu": "https://eu.example.test",
+                "regions": ["eu", "us"]
+            }),
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "region.bucket"),
+            Some(&serde_json::json!("flat-bucket"))
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "urls.eu"),
+            Some(&serde_json::json!("https://eu.example.test"))
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "urls.regions.1"),
+            Some(&serde_json::json!("us"))
+        );
+        assert_eq!(lookup_export_path(&exports, "urls.missing"), None);
     }
 }

@@ -455,6 +455,12 @@ pub fn load_config(
                     err.code = "INCOMPLETE_PRESET".into();
                     format!("Add each missing service and its environment to `presets.{name}`.")
                 }
+                "INCOMPATIBLE_SELECTION" => {
+                    err.code = "INCOMPATIBLE_PRESET".into();
+                    err.hint
+                        .clone()
+                        .unwrap_or_else(|| format!("Fix incompatible selections in `presets.{name}`."))
+                }
                 "CYCLIC_DEPENDENCY" => "Remove a dependency from the reported cycle.".into(),
                 _ => "Check the service names and references in this preset.".into(),
             };
@@ -740,5 +746,35 @@ presets: {full: {app: final, db: test}}
         assert_eq!(load().unwrap_err().code, "INCOMPLETE_PRESET");
         fs::write(&path, yaml.replace("*test", "invalid")).unwrap();
         assert_eq!(load().unwrap_err().code, "CONFIG_PARSE_ERROR");
+    }
+
+    #[test]
+    fn incompatible_committed_preset_fails_with_incompatible_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtree.yaml");
+        fs::write(
+            &path,
+            r#"
+version: 1
+project: preset-compat
+services:
+  backend:
+    environments:
+      staging:
+        url: https://b-staging.example.test
+        compatibleWith: { db: staging }
+  db:
+    environments:
+      staging: { exports: { host: "127.0.0.1" } }
+      testing: { exports: { host: "127.0.0.1" } }
+presets:
+  bad: { backend: staging, db: testing }
+"#,
+        )
+        .unwrap();
+        let err = load_config(dir.path(), dir.path(), None).unwrap_err();
+        assert_eq!(err.code, "INCOMPATIBLE_PRESET");
+        assert_eq!(err.details.as_ref().unwrap()["preset"], "bad");
+        assert!(err.hint.unwrap_or_default().contains("db=staging"));
     }
 }

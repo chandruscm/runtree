@@ -11,6 +11,10 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentOrigin {
@@ -127,7 +131,7 @@ impl ServiceOrigin {
             Self::Remote => "remote",
             Self::Configuration => "configuration",
             Self::External => "external",
-            Self::Runtree if scope == ServiceScope::Shared => "shared",
+            Self::Runtree if scope != ServiceScope::Run => "shared",
             Self::Runtree => "managed",
             Self::None => "none",
         }
@@ -408,7 +412,7 @@ pub struct ResolvedService {
     /// Based on the declaration, even during observation before envCommand runs.
     pub managed: bool,
     #[serde(skip)]
-    pub exports: BTreeMap<String, String>,
+    pub exports: BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub dir: String,
     pub cwd: String,
@@ -472,6 +476,10 @@ impl ResolvedService {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedTask {
+    pub scope: ServiceScope,
+    pub lock_key: String,
+    #[serde(default)]
+    pub check: Option<crate::TaskCheck>,
     #[serde(skip)]
     pub sensitive: crate::SensitiveValues,
     pub id: String,
@@ -546,6 +554,12 @@ pub struct ResolvedDeployment {
     pub missing_required_env_vars: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_env_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_env_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumed_json_patch_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub applied_json_patches: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -603,6 +617,8 @@ pub struct ServiceRuntimeStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentStatus {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, crate::TaskStatus>,
     pub selections: crate::Selections,
     pub preset: Option<String>,
     pub worktree_slug: String,

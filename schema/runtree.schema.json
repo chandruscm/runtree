@@ -111,7 +111,7 @@
     "EnvFileEntry": {
       "anyOf": [
         {
-          "description": "Path to an optional `.env` file relative to worktree/service directory.",
+          "description": "Path to an optional `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root.",
           "type": "string"
         },
         {
@@ -119,12 +119,12 @@
           "description": "Structured `.env` file entry allowing `required: true` fail-fast enforcement."
         }
       ],
-      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`)."
+      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`)."
     },
     "EnvFileObject": {
       "properties": {
         "path": {
-          "description": "Path to the `.env` file relative to worktree/service directory (e.g. `\".env.staging\"`).",
+          "description": "Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `\".env.staging\"`).",
           "type": "string"
         },
         "required": {
@@ -162,6 +162,13 @@
           "description": "Command executed in this service's runner PTY pane.",
           "type": "string"
         },
+        "compatibleWith": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StringOrVec"
+          },
+          "description": "Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).\nValidates selected services only; never adds unselected services.",
+          "type": "object"
+        },
         "confirm": {
           "default": false,
           "description": "Include this selection in the run's protected-environment confirmation.",
@@ -177,7 +184,7 @@
         },
         "dir": {
           "default": ".",
-          "description": "Working directory relative to the worktree root (or repo root for `scope: shared`).",
+          "description": "Working directory relative to the worktree root (or repo root for `scope: repository`).",
           "type": "string"
         },
         "env": {
@@ -208,7 +215,7 @@
         },
         "envFiles": {
           "default": [],
-          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.",
+          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
@@ -232,10 +239,8 @@
           "type": "array"
         },
         "exports": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.",
+          "additionalProperties": true,
+          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.\nSupports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.\nWithout `command` or `url`, this defines a configuration-only environment.",
           "type": "object"
         },
         "health": {
@@ -285,6 +290,13 @@
           ],
           "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`."
         },
+        "prepare": {
+          "description": "Tasks to evaluate after checkout setup and before service environment resolution.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "prerequisites": {
           "additionalProperties": {
             "$ref": "#/$defs/PrerequisiteCheckConfig"
@@ -332,8 +344,8 @@
         },
         "scope": {
           "$ref": "#/$defs/ServiceScope",
-          "default": "worktree",
-          "description": "`worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment."
+          "default": "run",
+          "description": "`run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment."
         },
         "splits": {
           "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
@@ -473,53 +485,6 @@
         }
       ],
       "description": "Single named TCP port entry: either `\"auto\"` for dynamic loopback allocation or a fixed port number."
-    },
-    "PostCreateHook": {
-      "anyOf": [
-        {
-          "description": "Plain shell command executed in the worktree.",
-          "type": "string"
-        },
-        {
-          "$ref": "#/$defs/PostCreateHookObject",
-          "description": "Structured `postCreate` hook with optional explicit `inputs`."
-        }
-      ],
-      "description": "Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`."
-    },
-    "PostCreateHookObject": {
-      "description": "Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),\nStructured `worktree.postCreate` hook with optional inputs for automatic re-execution.",
-      "properties": {
-        "command": {
-          "description": "Shell command executed inside the worktree root.",
-          "type": "string"
-        },
-        "inputs": {
-          "description": "Only changes to these declared repo-relative inputs trigger automatic re-execution.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "outputs": {
-          "description": "Repo-relative output directories. Only a successful clone of every declared output can satisfy the initial hook; omitted or empty outputs disable clone-based skipping.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "skipOnClone": {
-          "description": "Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "command"
-      ],
-      "type": "object"
     },
     "PrerequisiteCheckConfig": {
       "description": "Declarative machine/environment prerequisite verified by `runtree doctor --services`.",
@@ -1156,8 +1121,9 @@
     },
     "ServiceScope": {
       "enum": [
+        "run",
         "worktree",
-        "shared"
+        "repository"
       ],
       "type": "string"
     },
@@ -1233,9 +1199,80 @@
       ],
       "description": "Accepts either a single string or a list of strings in YAML/JSON."
     },
-    "TaskConfig": {
-      "description": "One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.",
+    "TaskCheck": {
+      "additionalProperties": false,
       "properties": {
+        "command": {
+          "type": "string"
+        },
+        "runOn": {
+          "default": [
+            1
+          ],
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "shell": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skipOn": {
+          "default": [
+            0
+          ],
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "timeout": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "TaskCheckConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/TaskCheck"
+        }
+      ]
+    },
+    "TaskConfig": {
+      "description": "Lifecycle task runnable manually or attached to selected environments.",
+      "properties": {
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskCheckConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail."
+        },
         "command": {
           "description": "One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.",
           "type": [
@@ -1315,6 +1352,18 @@
           "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
           "type": "boolean"
         },
+        "interval": {
+          "description": "Re-evaluate periodically while a selecting run is active, e.g. 5m.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/ServiceScope",
+          "default": "run",
+          "description": "Execution and sharing boundary. Repository tasks use the main checkout."
+        },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
@@ -1326,8 +1375,54 @@
           "default": "2m",
           "description": "Maximum runtime allowed for this one-shot task before timing out.",
           "type": "string"
+        },
+        "watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskWatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Watch files or directories while a selecting run is active. Default debounce: 250ms."
         }
       },
+      "type": "object"
+    },
+    "TaskWatch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StringOrVec"
+        },
+        {
+          "$ref": "#/$defs/TaskWatchOptions"
+        }
+      ]
+    },
+    "TaskWatchOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "debounce": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notifyOnly": {
+          "default": false,
+          "description": "Signal that work is required without running the command on a change.",
+          "type": "boolean"
+        },
+        "paths": {
+          "$ref": "#/$defs/StringOrVec",
+          "description": "Files or recursive directories relative to the task directory."
+        }
+      },
+      "required": [
+        "paths"
+      ],
       "type": "object"
     },
     "VerifyCheckConfig": {
@@ -1437,10 +1532,11 @@
       "type": "object"
     },
     "WorktreeHooksConfig": {
-      "description": "Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),\n`runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.",
+      "additionalProperties": false,
+      "description": "Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),\nWorktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),\n`runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.",
       "properties": {
         "autoHydrate": {
-          "description": "Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).",
+          "description": "Automatically apply missing filesystem setup on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).",
           "type": "boolean"
         },
         "baseDir": {
@@ -1464,13 +1560,6 @@
           },
           "type": "array"
         },
-        "postCreate": {
-          "description": "Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.",
-          "items": {
-            "$ref": "#/$defs/PostCreateHook"
-          },
-          "type": "array"
-        },
         "postRemove": {
           "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).",
           "items": {
@@ -1486,7 +1575,7 @@
           "type": "array"
         },
         "setupTimeout": {
-          "description": "Per-command timeout for `postCreate` hooks (default `\"5m\"`).",
+          "description": "Per-command timeout for removal hooks (default `\"5m\"`).",
           "type": "string"
         },
         "symlink": {

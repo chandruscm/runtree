@@ -47,6 +47,7 @@ pub struct ServiceActionResult {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskExecutionResult {
+    pub status: &'static str,
     pub task_id: String,
     pub cwd: String,
     pub command: String,
@@ -133,8 +134,8 @@ pub async fn resolve_env_commands_for_config(
     for svc_id in selection.selections.keys() {
         let base_svc = selection.environment(&config.services, svc_id);
         let base_root = match base_svc.scope {
-            ServiceScope::Shared => root_path,
-            ServiceScope::Worktree => wt_path,
+            ServiceScope::Repository => root_path,
+            ServiceScope::Run | ServiceScope::Worktree => wt_path,
         };
         let svc_cwd = if base_svc.dir == "." {
             base_root.to_string_lossy().to_string()
@@ -239,7 +240,6 @@ pub async fn resolve_env_commands_for_config(
 
 #[derive(Debug, Clone, Default)]
 pub struct StopOptions {
-    pub include_shared: bool,
     pub force: bool,
     /// Optional subset of service IDs to stop (empty stops the entire deployment).
     pub services: Vec<String>,
@@ -302,9 +302,121 @@ fn validate_requested_services(
     Ok(())
 }
 
-/// Executes a resolved one-shot task (`runtree run <task>` or `beforeStart`) to completion.
+async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
+    let Some(check) = &task.check else {
+        return Ok(false);
+    };
+    let mut cmd = build_interpreter_command(check.shell.as_deref(), &check.command)?;
+    cmd.current_dir(&task.cwd).envs(&task.env);
+    let timeout = check
+        .timeout
+        .as_deref()
+        .map(runtree_protocol::parse_duration_ms)
+        .transpose()?
+        .unwrap_or(task.timeout_ms);
+    let failure = |why: &str| {
+        RuntreeError::new(
+            "TASK_CHECK_FAILED",
+            format!("Task `{}` check failed: {why}", task.id),
+            ExitCode::ServiceExited,
+        )
+        .with_detail("task", serde_json::json!(task.id))
+        .with_hint("Check the command and its skipOn/runOn exit codes in runtree.yaml.")
+    };
+    let output = run_command_with_timeout(cmd, Duration::from_millis(timeout))
+        .await
+        .map_err(|e| {
+            failure(match e {
+                CommandTimeoutError::Spawn(_) => "could not start",
+                CommandTimeoutError::Wait(_) => "could not wait for command",
+                CommandTimeoutError::TimedOut => "timed out",
+            })
+        })?;
+    let code = output
+        .status
+        .code()
+        .ok_or_else(|| failure("terminated by signal"))? as u8;
+    if check.skip_on.contains(&code) {
+        return Ok(true);
+    }
+    if check.run_on.contains(&code) {
+        return Ok(false);
+    }
+    Err(failure(&format!("unexpected exit code {code}"))
+        .with_detail("processExitCode", serde_json::json!(code))
+        .with_detail(
+            "stderr",
+            task.sensitive
+                .scrub(&String::from_utf8_lossy(&output.stderr))
+                .into(),
+        ))
+}
+
+pub async fn prepare_selection(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    plan: &runtree_core::composition::Composition,
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    prepare_with_progress(ctx, config, wt, plan, |_, _| {}).await
+}
+
+pub async fn prepare_with_progress(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    plan: &runtree_core::composition::Composition,
+    progress: impl Fn(&str, &str),
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    let mut results = Vec::new();
+    for id in plan.preparation(config) {
+        let task = runtree_core::resolver::resolve_preparation(
+            config,
+            &ctx.repo_root,
+            wt,
+            &plan.key(),
+            id,
+        )?;
+        let result = evaluate_task(&task, false, |status| progress(id, status)).await?;
+        progress(id, result.status);
+        results.push(result);
+    }
+    Ok(results)
+}
+
+/// Hold the same OS lock across check, execution and validation, even across clients.
 pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionResult> {
+    evaluate_task(task, false, |_| {}).await
+}
+
+pub(crate) async fn evaluate_task(
+    task: &ResolvedTask,
+    notify_only: bool,
+    progress: impl Fn(&str),
+) -> RuntreeResult<TaskExecutionResult> {
+    let key = task.lock_key.clone();
+    let _guard = tokio::task::spawn_blocking(move || {
+        runtree_core::worktree_state::acquire_worktree_lock(&key)
+    })
+    .await
+    .map_err(|e| RuntreeError::new("TASK_LOCK_FAILED", e.to_string(), ExitCode::GeneralError))??;
     let started = std::time::Instant::now();
+    if task.check.is_some() {
+        progress("checking");
+    }
+    let satisfied = task_satisfied(task).await?;
+    if satisfied || notify_only {
+        return Ok(TaskExecutionResult {
+            status: if satisfied { "skipped" } else { "pending" },
+            task_id: task.id.clone(),
+            cwd: task.cwd.clone(),
+            command: task.sensitive.scrub(&task.command),
+            exit_code: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: String::new(),
+        });
+    }
+    progress("running");
     let mut cmd = if let Some(ref file_path) = task.file {
         let p = Path::new(file_path);
         if !p.is_file() {
@@ -354,8 +466,6 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
     );
     let scrubbed = task.sensitive.scrub(combined.trim());
     let code = output.status.code().unwrap_or(1);
-    let duration_ms = started.elapsed().as_millis() as u64;
-
     if !output.status.success() {
         return Err(RuntreeError::new(
             "TASK_FAILED",
@@ -367,12 +477,28 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
         .with_detail("output", serde_json::json!(scrubbed)));
     }
 
+    if task.check.is_some() {
+        progress("checking");
+    }
+    if task.check.is_some() && !task_satisfied(task).await? {
+        return Err(RuntreeError::new(
+            "TASK_VALIDATION_FAILED",
+            format!(
+                "Task `{}` completed but its check still requests execution",
+                task.id
+            ),
+            ExitCode::ServiceExited,
+        )
+        .with_detail("task", serde_json::json!(task.id))
+        .with_hint("Review the task output and check command; the task was not retried."));
+    }
     Ok(TaskExecutionResult {
+        status: "completed",
         task_id: task.id.clone(),
         cwd: task.cwd.clone(),
         command: task.sensitive.scrub(&task.command),
         exit_code: code,
-        duration_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
         output: scrubbed,
     })
 }
@@ -669,10 +795,10 @@ struct LaunchBatch<'a> {
 
 impl<'a> LaunchBatch<'a> {
     fn claim(&mut self, plan: &ResolvedDeployment, svc: &'a ResolvedService) -> RuntreeResult<()> {
-        if svc.scope == ServiceScope::Shared
+        if svc.scope != ServiceScope::Run
             && register_shared_owner(
                 &plan.repo_root,
-                &svc.environment,
+                &plan.service_key(svc).owner_environment(),
                 &svc.id,
                 &plan.deployment_id,
                 &plan.worktree.path,
@@ -688,7 +814,7 @@ impl<'a> LaunchBatch<'a> {
         for svc in self.acquired.into_iter().rev() {
             let remaining = release_shared_owner(
                 &plan.repo_root,
-                &svc.environment,
+                &plan.service_key(svc).owner_environment(),
                 &svc.id,
                 &plan.deployment_id,
             );
@@ -782,7 +908,7 @@ impl<'a> LaunchBatch<'a> {
 
 /// Starts a full selection in one worktree:
 /// ensures the background daemon + built-in reverse proxy are up, respects topological `dependsOn`,
-/// executes `beforeStart` tasks, ref-counts/reuses `scope: shared` services, and races `ready` probes
+/// executes `beforeStart` tasks, ref-counts/reuses `scope: repository` services, and races `ready` probes
 /// against instant fail-fast crash events.
 pub async fn start_deployment(
     ctx: &RepoContext,
@@ -827,8 +953,8 @@ async fn start_prepared(
 ) -> RuntreeResult<StartDeploymentResult> {
     let worktree = &initial.worktree;
     let env_name = initial.env_name.as_str();
-    let dep_lock = deployment_key(initial, ServiceScope::Worktree).lock_key();
-    let shared_lock = deployment_key(initial, ServiceScope::Shared).operation_lock();
+    let dep_lock = deployment_key(initial, ServiceScope::Run).lock_key();
+    let shared_lock = deployment_key(initial, ServiceScope::Repository).operation_lock();
     acquire_op_lock_with_notice(
         &mut client,
         &dep_lock,
@@ -843,7 +969,7 @@ async fn start_prepared(
     let has_shared = initial
         .services
         .iter()
-        .any(|s| s.scope == ServiceScope::Shared);
+        .any(|s| s.scope != ServiceScope::Run);
     if has_shared {
         acquire_op_lock_with_notice(
             &mut client,
@@ -906,7 +1032,16 @@ async fn start_prepared(
 
     let mut actions = Vec::new();
     let mut tasks_ran = Vec::new();
-    let mut completed_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut completed_tasks: BTreeSet<String> = resolved
+        .services
+        .iter()
+        .flat_map(|s| {
+            config.services[&s.id].environments[&s.environment]
+                .prepare
+                .iter()
+                .cloned()
+        })
+        .collect();
     let mut batch = LaunchBatch::default();
     let launch: RuntreeResult<()> = async {
         for svc in target_services {
@@ -1080,7 +1215,16 @@ async fn start_prepared(
         if opts.preset.is_some() {
             record.preset = opts.preset.clone();
         }
-        client.call(RpcMethod::RecordRun(record)).await?;
+        let subscriptions = opts
+            .run_tasks
+            .then(|| crate::triggers::subscriptions(config, &resolved, &record))
+            .transpose()?;
+        client
+            .call(RpcMethod::RecordRun {
+                run: record,
+                subscriptions,
+            })
+            .await?;
         Ok(())
     }
     .await;
@@ -1148,6 +1292,25 @@ pub async fn restart_service_or_deployment(
     services: &[String],
     wait_ready: bool,
 ) -> RuntreeResult<StartDeploymentResult> {
+    if services.is_empty() && config.worktree.auto_hydrate {
+        let args = (
+            ctx.clone(),
+            config.clone(),
+            config_path.to_owned(),
+            worktree.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            runtree_core::worktrees::hydrate_worktree(
+                &args.0,
+                &args.1,
+                Some(&args.2),
+                &args.3,
+                &Default::default(),
+            )
+        })
+        .await
+        .map_err(|e| RuntreeError::new("SETUP_FAILED", e.to_string(), ExitCode::GeneralError))??;
+    }
     restart_service_or_deployment_with_refresh(
         ctx,
         config,
@@ -1174,6 +1337,17 @@ pub async fn restart_service_or_deployment_with_refresh(
     wait_ready: bool,
     refresh_env: bool,
 ) -> RuntreeResult<StartDeploymentResult> {
+    let plan = runtree_core::composition::catalog(config).resolve(env_name)?;
+    for id in services {
+        if !plan.selections.contains_key(id) {
+            return Err(RuntreeError::new(
+                "SERVICE_NOT_FOUND",
+                format!("Unknown service `{id}`"),
+                ExitCode::NotFound,
+            ));
+        }
+    }
+    let prepared = prepare_selection(ctx, config, worktree, &plan).await?;
     let initial = resolve_deployment(
         config,
         worktree,
@@ -1189,7 +1363,7 @@ pub async fn restart_service_or_deployment_with_refresh(
     let env_name = initial.env_name.as_str();
     if !services.is_empty() {
         validate_requested_services(&initial, services)?;
-        let dep_lock = deployment_key(&initial, ServiceScope::Worktree).lock_key();
+        let dep_lock = deployment_key(&initial, ServiceScope::Run).lock_key();
         acquire_op_lock_with_notice(&mut client, &dep_lock, "restart", START_LOCK_WAIT_MS, false)
             .await?;
         let previous = check_ownership(&mut client, &initial).await?;
@@ -1199,9 +1373,9 @@ pub async fn restart_service_or_deployment_with_refresh(
         if initial
             .services
             .iter()
-            .any(|s| s.scope == ServiceScope::Shared)
+            .any(|s| s.scope != ServiceScope::Run)
         {
-            let shared_lock = deployment_key(&initial, ServiceScope::Shared).operation_lock();
+            let shared_lock = deployment_key(&initial, ServiceScope::Repository).operation_lock();
             acquire_op_lock_with_notice(
                 &mut client,
                 &shared_lock,
@@ -1279,7 +1453,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             }
             // Restart may change a private launch. It must not silently rebind
             // another run's shared process to this caller's inputs.
-            if svc.scope == ServiceScope::Shared
+            if svc.scope != ServiceScope::Run
                 && existing
                     .services
                     .iter()
@@ -1347,7 +1521,13 @@ pub async fn restart_service_or_deployment_with_refresh(
                     .dependencies
                     .insert(svc.id.clone(), svc.depends_on.clone());
             }
-            client.call(RpcMethod::RecordRun(record)).await?;
+            let subscriptions = Some(crate::triggers::subscriptions(config, &resolved, &record)?);
+            client
+                .call(RpcMethod::RecordRun {
+                    run: record,
+                    subscriptions,
+                })
+                .await?;
             Ok(())
         }
         .await;
@@ -1361,7 +1541,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),
             env_name: env_name.to_string(),
-            tasks_ran: vec![],
+            tasks_ran: prepared,
             services: results,
             links: resolved.sensitive.links(&resolved.links),
             verify_results: vec![],
@@ -1391,16 +1571,16 @@ pub async fn restart_service_or_deployment_with_refresh(
         if record
             .scopes
             .values()
-            .any(|scope| *scope == ServiceScope::Shared)
+            .any(|scope| *scope != ServiceScope::Run)
         {
-            let shared = deployment_key(&validated, ServiceScope::Shared).operation_lock();
+            let shared = deployment_key(&validated, ServiceScope::Repository).operation_lock();
             acquire_op_lock_with_notice(&mut client, &shared, "restart", START_LOCK_WAIT_MS, false)
                 .await?;
         }
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
 
-    start_prepared(
+    let mut result = start_prepared(
         ctx,
         config,
         &validated,
@@ -1418,7 +1598,9 @@ pub async fn restart_service_or_deployment_with_refresh(
         Some(inputs),
         client,
     )
-    .await
+    .await?;
+    result.tasks_ran.splice(0..0, prepared);
+    Ok(result)
 }
 
 pub fn collect_caller_env(
@@ -1450,10 +1632,15 @@ fn build_start_service_request(
     cli_passthrough: &[String],
 ) -> StartServiceRequest {
     let eff_dep_id = match svc.scope {
-        ServiceScope::Shared => {
+        ServiceScope::Repository => {
             runtree_core::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
         }
-        ServiceScope::Worktree => resolved.deployment_id.clone(),
+        ServiceScope::Run => resolved.deployment_id.clone(),
+        ServiceScope::Worktree => runtree_core::composition::run_id(
+            &resolved.repo_root,
+            &resolved.worktree.path,
+            &svc.environment,
+        ),
     };
 
     let splits: Vec<SplitLaunchSpec> = svc

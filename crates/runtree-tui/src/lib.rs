@@ -41,7 +41,7 @@ mod tests {
             worktree_path: "/tmp/demo".into(),
             env_name: "local".into(),
             service_id: "api".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
             cwd: "/tmp/demo".into(),
@@ -104,6 +104,7 @@ mod tests {
                 default_preset: Some("local".into()),
                 available_presets: vec!["local".into(), "staging".into()],
                 deployments: vec![DeploymentStatus {
+                    tasks: Default::default(),
                     selections: Default::default(),
                     preset: None,
                     worktree_slug: "main".into(),
@@ -122,7 +123,7 @@ mod tests {
                         environment: "local".into(),
                         ownership: "managed".into(),
                         id: "api".into(),
-                        scope: ServiceScope::Worktree,
+                        scope: ServiceScope::Run,
                         layout: SplitLayout::Horizontal,
                         state: ServiceState::Running,
                         origin: ServiceOrigin::Runtree,
@@ -383,5 +384,111 @@ mod tests {
         let compose_rendered: String = compose_buf.content.iter().map(|c| c.symbol()).collect();
         assert!(compose_rendered.contains("Compose & Start"));
         assert!(compose_rendered.contains("Preset:"));
+    }
+
+    #[test]
+    fn renders_active_tasks_in_rail_and_task_picker_and_respects_service_scopes() {
+        let mut snapshot = sample_snapshot();
+        let dep = &mut snapshot.worktrees[0].deployments[0];
+        let mut wt_svc = dep.services[0].clone();
+        wt_svc.id = "web".into();
+        wt_svc.scope = ServiceScope::Worktree;
+        wt_svc.port = Some(4200);
+        wt_svc.panes.clear();
+        let mut repo_svc = dep.services[0].clone();
+        repo_svc.id = "db".into();
+        repo_svc.scope = ServiceScope::Repository;
+        repo_svc.port = Some(5432);
+        repo_svc.panes.clear();
+        dep.services.push(wt_svc);
+        dep.services.push(repo_svc);
+        dep.tasks.insert(
+            "codegen".into(),
+            runtree_protocol::TaskStatus {
+                scope: ServiceScope::Worktree,
+                status: "running".into(),
+                watching: true,
+                scheduled: false,
+                owners: 1,
+                error_code: None,
+            },
+        );
+        dep.tasks.insert(
+            "sync".into(),
+            runtree_protocol::TaskStatus {
+                scope: ServiceScope::Run,
+                status: "failed".into(),
+                watching: false,
+                scheduled: true,
+                owners: 1,
+                error_code: Some("TASK_FAILED".into()),
+            },
+        );
+
+        let bufs = HashMap::new();
+        let filtered = vec![0usize];
+        let tasks = vec![
+            ("codegen".to_string(), Some("Watch codegen".to_string())),
+            ("migrate".to_string(), Some("Run DB migrations".to_string())),
+        ];
+        let modal = ui::ActiveModal::None;
+        let view = ui::UiStateView {
+            snapshot: &snapshot,
+            filtered_wt_indices: &filtered,
+            selected_wt_pos: 0,
+            selected_dep_idx: 0,
+            selected_svc_idx: 0,
+            compare_svc_idx: 0,
+            focused_pane_id: Some("p1"),
+            focus: ui::FocusArea::Worktrees,
+            input_mode: false,
+            zoomed: false,
+            compare_mode: false,
+            rail_hidden: false,
+            mouse_enabled: true,
+            filter_text: "",
+            status_message: "",
+            busy_label: None,
+            modal: &modal,
+            task_ids: &tasks,
+            pane_buffers: &bufs,
+        };
+
+        let mut hits = ui::HitRegions::default();
+        let backend = TestBackend::new(140, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_no_rgb_colors(buffer);
+
+        let rendered: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        // Run and Worktree scopes show :port; Repository scope hides :port
+        assert!(rendered.contains("1 ● api :4100"));
+        assert!(rendered.contains("2 ● web :4200"));
+        assert!(rendered.contains("3 ● db "));
+        assert!(!rendered.contains("3 ● db :5432"));
+        // Conditional Tasks section appears in the left rail with live statuses
+        assert!(rendered.contains(" Tasks"));
+        assert!(rendered.contains("↻ codegen"));
+        assert!(rendered.contains("running"));
+        assert!(rendered.contains("↻ sync"));
+        assert!(rendered.contains("failed"));
+
+        // Task Picker modal shows live status for watched tasks and `run` for one-shot tasks
+        let picker_modal = ui::ActiveModal::TaskPicker { selected: 0 };
+        let picker_view = ui::UiStateView {
+            modal: &picker_modal,
+            ..view
+        };
+        terminal
+            .draw(|f| ui::draw_workspace(f, &picker_view, &mut hits))
+            .unwrap();
+        let picker_buf = terminal.backend().buffer();
+        assert_no_rgb_colors(picker_buf);
+        let picker_rendered: String = picker_buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(picker_rendered.contains("↻ running"));
+        assert!(picker_rendered.contains("run"));
     }
 }

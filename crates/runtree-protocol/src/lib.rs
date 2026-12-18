@@ -144,7 +144,7 @@ mod tests {
         assert!(text.contains("environments"));
         assert!(text.contains("query"));
         assert!(schema["$defs"]["ReadyCheckConfig"]["properties"]["command"].is_object());
-        assert!(schema["$defs"]["PostCreateHookObject"]["properties"]["outputs"].is_object());
+        assert!(schema["$defs"]["TaskCheck"]["properties"]["skipOn"].is_object());
         assert!(text.contains("worktree.slug"));
         assert!(text.contains("RouteMode"));
         assert!(text.contains("PrerequisiteCheckConfig"));
@@ -269,10 +269,6 @@ mod tests {
             "project": "demo",
             "worktree": {
                 "clone": ["node_modules", "backend/node_modules"],
-                "postCreate": [
-                    { "command": "npm ci", "skipOnClone": true },
-                    { "command": "node scripts/init.js", "skipOnClone": false }
-                ]
             },
             "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
             "presets": { "local": { "web": "local" } }
@@ -419,5 +415,140 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_env_cmd_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn validates_compatible_with_and_structured_exports() {
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "db": {
+                    "environments": {
+                        "staging": {
+                            "exports": {
+                                "urls": { "eu": "https://eu.example.test", "us": "https://us.example.test" },
+                                "retries": 3,
+                                "tls": true
+                            },
+                            "compatibleWith": { "api": ["staging", "local"] }
+                        },
+                        "testing": {
+                            "exports": { "host": "127.0.0.1" },
+                            "compatibleWith": { "api": "testing" }
+                        }
+                    }
+                },
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://api-staging.example.test" },
+                        "testing": { "url": "https://api-testing.example.test" },
+                        "local": { "command": "echo ok", "dependsOn": ["db"] }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok(), "unexpected error: {:?}", valid.validate());
+
+        // Self-reference rejected
+        let self_ref: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "api": ["staging"] } }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(self_ref.validate().is_err());
+
+        // Unknown service rejected
+        let unknown_svc: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "missing": ["local"] } }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(unknown_svc.validate().is_err());
+
+        // Empty list rejected
+        let empty_list: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "db": [] } }
+                    }
+                },
+                "db": { "environments": { "local": { "exports": { "host": "127.0.0.1" } } } }
+            }
+        }))
+        .unwrap();
+        assert!(empty_list.validate().is_err());
+
+        // Unknown environment on target service rejected with available list hint
+        let unknown_env: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "staging": { "url": "https://a.example.test", "compatibleWith": { "db": ["prod"] } }
+                    }
+                },
+                "db": { "environments": { "staging": { "exports": { "host": "127.0.0.1" } } } }
+            }
+        }))
+        .unwrap();
+        let err = unknown_env.validate().unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.hint.unwrap_or_default().contains("staging"));
+    }
+
+    #[test]
+    fn redacts_secrets_through_structured_exports() {
+        let mut sensitive = SensitiveValues::default();
+        let mut exports = BTreeMap::new();
+        exports.insert(
+            "config".into(),
+            serde_json::json!({
+                "public": "visible-val",
+                "apiToken": "nested-secret-xyz",
+                "apiTokenExpiresIn": "3600s",
+                "authUrl": "https://auth.example.test",
+                "nested": [{ "password": "array-secret-456" }]
+            }),
+        );
+        exports.insert(
+            "authSecret".into(),
+            serde_json::json!({ "value": "outer-key-secret-789" }),
+        );
+        sensitive.record_exports(&exports);
+
+        let mut env = BTreeMap::new();
+        env.insert("PUBLIC_LABEL".into(), "visible-val".into());
+        env.insert("EXPIRY".into(), "3600s".into());
+        env.insert("PUBLIC_LOGIN_LINK".into(), "https://auth.example.test".into());
+        env.insert("RENAMED_NESTED".into(), "nested-secret-xyz".into());
+        env.insert("RENAMED_ARRAY".into(), "array-secret-456".into());
+        env.insert("RENAMED_OUTER".into(), "outer-key-secret-789".into());
+        let redacted = sensitive.env(&env, false);
+        assert_eq!(redacted["PUBLIC_LABEL"], "visible-val");
+        assert_eq!(redacted["EXPIRY"], "3600s");
+        assert_eq!(redacted["PUBLIC_LOGIN_LINK"], "https://auth.example.test");
+        assert_eq!(redacted["RENAMED_NESTED"], REDACTED);
+        assert_eq!(redacted["RENAMED_ARRAY"], REDACTED);
+        assert_eq!(redacted["RENAMED_OUTER"], REDACTED);
     }
 }

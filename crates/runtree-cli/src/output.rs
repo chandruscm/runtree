@@ -179,6 +179,32 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
             println!("{service} tasks require: {}", names(&s.task_requires));
         }
     }
+    let compat_rows: Vec<(String, String)> = plan
+        .services
+        .iter()
+        .filter(|(_, s)| !s.compatible_with.is_empty())
+        .map(|(service, s)| {
+            let env = &plan.selections[service];
+            let rules = s
+                .compatible_with
+                .iter()
+                .map(|(target, allowed)| format!("{target}: {}", allowed.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            (format!("{service}={env}"), rules)
+        })
+        .collect();
+    if !compat_rows.is_empty() {
+        println!("Compatibility:");
+        let width = compat_rows
+            .iter()
+            .map(|(lhs, _)| lhs.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (lhs, rules) in compat_rows {
+            println!("  {lhs:<width$}  → {rules}");
+        }
+    }
     if !plan.protected.is_empty() {
         println!("Confirmation required: {}", plan.protected.join(", "));
     }
@@ -253,7 +279,6 @@ pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {
             + setup.would_symlink.len()
             + setup.would_init_from_example.len();
         summary["pendingFiles"] = json!(files);
-        summary["pendingHooks"] = json!(setup.would_run_post_create.len());
     } else {
         summary["durationMs"] = json!(setup.duration_ms);
     }
@@ -305,6 +330,7 @@ pub fn lifecycle_json(
             svc.pid,
         );
         entry.insert("action".into(), json!(svc.action));
+        entry.insert("scope".into(), json!(svc.scope));
         entry.insert(
             "environment".into(),
             json!(plan.selections[&svc.service_id]),
@@ -319,7 +345,7 @@ pub fn lifecycle_json(
     for task in &result.tasks_ran {
         tasks.insert(
             task.task_id.clone(),
-            json!({ "exitCode": task.exit_code, "durationMs": task.duration_ms }),
+            json!({ "status": task.status, "exitCode": task.exit_code, "durationMs": task.duration_ms }),
         );
     }
     let verify = if !result.verify_results.is_empty() {

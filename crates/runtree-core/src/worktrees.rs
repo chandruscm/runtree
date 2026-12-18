@@ -1,7 +1,7 @@
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -21,8 +21,7 @@ use crate::cow::{
 };
 use crate::state::{get_or_assign_worktree_slot, release_worktree_slot};
 use crate::worktree_state::{
-    WorktreeStateRecord, acquire_worktree_lock, compute_worktree_config_hash, fnv1a64_hex,
-    hash_worktree_input_files, load_worktree_state, remove_worktree_state, save_worktree_state,
+    WorktreeStateRecord, acquire_worktree_lock, remove_worktree_state, save_worktree_state,
 };
 
 static HOOK_TEMPLATE_RE: LazyLock<Regex> =
@@ -172,11 +171,8 @@ pub fn classify_agent_origin(path: &str, is_main: bool) -> AgentOrigin {
 }
 
 /// Computes the age in seconds since a linked worktree was last active, using the most recent
-/// timestamp among its hydration record `completed_at`, `.git` file mtime, and directory mtime.
-pub fn inspect_worktree_activity_age_secs(
-    wt_path: &Path,
-    rec: Option<&WorktreeStateRecord>,
-) -> Option<u64> {
+/// timestamp among `.git` file mtime and directory mtime for `wt gc --stale`.
+pub fn inspect_worktree_activity_age_secs(wt_path: &Path) -> Option<u64> {
     use std::time::SystemTime;
 
     let now_unix = SystemTime::now()
@@ -185,12 +181,6 @@ pub fn inspect_worktree_activity_age_secs(
         .as_secs();
     let mut latest_unix: Option<u64> = None;
 
-    if let Some(ts_str) = rec.and_then(|r| r.completed_at.as_deref()) {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_str) {
-            let secs = dt.timestamp().max(0) as u64;
-            latest_unix = Some(latest_unix.map_or(secs, |cur| cur.max(secs)));
-        }
-    }
     for probe in [wt_path.join(".git"), wt_path.to_path_buf()] {
         if let Ok(meta) = fs::metadata(&probe) {
             if let Ok(modified) = meta.modified() {
@@ -291,6 +281,75 @@ pub fn inspect_worktree_git_cleanliness(
     };
 
     (is_clean, has_unpushed)
+}
+
+fn is_generic_repo_dir_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "" | "main" | "master" | "trunk" | "bare" | ".bare" | ".git"
+    )
+}
+
+fn is_container_dir_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "" | "tmp" | "temp" | "var" | "users" | "home" | "opt" | "srv" | "workspaces" | "worktrees" | "repos" | "projects" | "src" | "code" | "dev"
+    )
+}
+
+/// Extracts a repository name from a local Git remote URL (SSH, SCP-like, HTTPS, or file path)
+/// without touching the network.
+pub(crate) fn parse_git_remote_repo_name(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let segment = without_git
+        .rsplit(['/', ':', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if is_generic_repo_dir_name(segment) {
+        return None;
+    }
+    Some(segment.to_string())
+}
+
+/// Determines a repository's display/starter name from pure Git metadata and checkout path.
+/// Preserves non-generic checkout folder names verbatim; falls back to `remote.origin.url`
+/// and then the parent directory when the main checkout folder is a generic Git name such as
+/// `main`, `master`, `trunk`, `bare`, or `.bare`.
+pub(crate) fn infer_repo_name(repo_root: &Path, git_cwd: Option<&Path>) -> String {
+    let folder_name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    if let Some(stem) = folder_name.strip_suffix(".git")
+        && !stem.is_empty()
+        && !is_generic_repo_dir_name(stem)
+    {
+        return stem.to_string();
+    }
+    if !is_generic_repo_dir_name(folder_name) {
+        return folder_name.to_string();
+    }
+    if let Some(cwd) = git_cwd
+        && let Ok(remote_url) = run_git(cwd, &["config", "--get", "remote.origin.url"])
+        && let Some(from_remote) = parse_git_remote_repo_name(&remote_url)
+    {
+        return from_remote;
+    }
+    if let Some(parent_name) = repo_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        && !is_generic_repo_dir_name(parent_name)
+        && !is_container_dir_name(parent_name)
+    {
+        return parent_name.to_string();
+    }
+    folder_name.to_string()
 }
 
 fn canonical_string(p: &Path) -> String {
@@ -401,11 +460,7 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             gitdir_norm.rsplit_once("/.git/worktrees/")
                         {
                             let main_repo_root = canonical_string(Path::new(main_raw));
-                            let repo_name = Path::new(&main_repo_root)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("repo")
-                                .to_string();
+                            let repo_name = infer_repo_name(Path::new(&main_repo_root), None);
                             let (head, branch, is_detached) =
                                 read_head_file_best_effort(&resolved_gitdir);
                             let leaf = leaf_raw.trim_matches('/');
@@ -452,9 +507,10 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             is_prunable: false,
                             origin: AgentOrigin::Main,
                         };
+                        let repo_name = infer_repo_name(Path::new(&wt_path), None);
                         return Some(RepoContext {
                             repo_root: wt_path.clone(),
-                            repo_name: wt_folder_name,
+                            repo_name,
                             current_worktree_path: wt_path,
                             worktrees: vec![wt.clone()],
                             current_worktree: wt,
@@ -477,9 +533,10 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                     is_prunable: false,
                     origin: AgentOrigin::Main,
                 };
+                let repo_name = infer_repo_name(Path::new(&wt_path), None);
                 return Some(RepoContext {
                     repo_root: wt_path.clone(),
-                    repo_name: wt_folder_name,
+                    repo_name,
                     current_worktree_path: wt_path,
                     worktrees: vec![wt.clone()],
                     current_worktree: wt,
@@ -657,11 +714,7 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
     })?;
 
     let repo_root = main_wt.path.clone();
-    let repo_name = Path::new(&repo_root)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo")
-        .to_string();
+    let repo_name = infer_repo_name(Path::new(&repo_root), Some(Path::new(&current_wt_path)));
 
     let current_worktree = raw_entries
         .iter()
@@ -964,7 +1017,6 @@ pub enum HydrateStepFilter {
     Copy,
     Clone,
     Symlink,
-    PostCreate,
 }
 
 impl HydrateStepFilter {
@@ -973,9 +1025,8 @@ impl HydrateStepFilter {
             "copy" => Ok(Self::Copy),
             "clone" => Ok(Self::Clone),
             "symlink" => Ok(Self::Symlink),
-            "postcreate" | "post-create" | "post_create" => Ok(Self::PostCreate),
             other => Err(format!(
-                "Invalid --only step \"{other}\"; expected copy, clone, symlink, or postCreate"
+                "Invalid --only step \"{other}\"; expected copy, clone or symlink"
             )),
         }
     }
@@ -988,36 +1039,11 @@ pub struct HydrateOptions {
     pub dry_run: bool,
     pub show_progress: bool,
     /// Marks explicit `runtree wt setup` / `runtree init` invocation on `main` (distinguishes
-    /// `"not-configured"` from `"skipped-main"` when `postCreate` is empty).
+    /// `"not-configured"` from `"skipped-main"`).
     pub allow_main: bool,
     /// Initialize missing `.env` files from sibling `.env.example` / `.env.sample` / `.env.template`
     /// templates when the target `.env` file does not exist (never overwrites existing `.env` files).
     pub from_example: bool,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PostCreateHookRun {
-    pub command: String,
-    /// `"initial"` | `"inputs-changed"` | `"config-changed"` | `"forced"`
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changed_inputs: Vec<String>,
-    pub duration_ms: u64,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PostCreateDecision {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<String>,
-    pub command: String,
-    pub action: &'static str,
-    pub reason: &'static str,
-    pub explanation: &'static str,
-    pub inputs: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub changed_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1045,14 +1071,6 @@ pub struct WorktreeHydrateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create_ran: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create_skipped_by_clone: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create_details: Vec<PostCreateHookRun>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub post_create_plan: Vec<PostCreateDecision>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_copy: Vec<String>,
@@ -1062,8 +1080,6 @@ pub struct WorktreeHydrateResult {
     pub would_init_from_example: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_symlink: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub would_run_post_create: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -1102,273 +1118,16 @@ pub fn find_missing_env_template_pairs(
     pairs
 }
 
-// A clone can also succeed for files and symlinks. Only a directory reached
-// without traversing links can satisfy a declared output. Its contents may
-// include symlinks (e.g. package manager bins).
-fn isolated_directory(root: &Path, rel: &str) -> bool {
-    let mut path = root.to_path_buf();
-    for component in Path::new(rel).components() {
-        match component {
-            Component::CurDir => continue,
-            Component::Normal(name) => path.push(name),
-            _ => return false,
-        }
-        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
-    }
-    path != root
-}
-
-fn clone_covers_outputs(cloned_paths: &BTreeSet<String>, outputs: &[String]) -> bool {
-    !outputs.is_empty() && outputs.iter().all(|out| {
-        cloned_paths.iter().any(|p| Path::new(p.trim().trim_start_matches("./")) == Path::new(out))
-    })
-}
-
-fn check_copy_symlink_fresh(
-    rec: &WorktreeStateRecord,
-    wt_dir: &Path,
-    main_repo_root: &Path,
-    is_main: bool,
-    copy_entries: &[String],
-    clone_entries: &[String],
-    symlink_entries: &[String],
-) -> bool {
-    if rec.state != "ready" {
-        return false;
-    }
-    if is_main {
-        return true;
-    }
-    for rel in copy_entries {
-        if let (Ok(src), Ok(dst)) = (
-            resolve_confined_path(main_repo_root, rel),
-            resolve_confined_path(wt_dir, rel),
-        ) {
-            if src.exists() && !dst.exists() {
-                return false;
-            }
-        }
-    }
-    for rel in clone_entries {
-        if rec.clone_skipped_unsupported.contains(rel) {
-            continue;
-        }
-        if let (Ok(src), Ok(dst)) = (
-            resolve_confined_path(main_repo_root, rel),
-            resolve_confined_path(wt_dir, rel),
-        ) {
-            if src.exists() && !dst.exists() && is_same_filesystem(&src, wt_dir) {
-                return false;
-            }
-        }
-    }
-    for rel in symlink_entries {
-        if let (Ok(src), Ok(dst)) = (
-            resolve_confined_path(main_repo_root, rel),
-            resolve_confined_path(wt_dir, rel),
-        ) {
-            if src.exists() && fs::symlink_metadata(&dst).is_err() {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-struct PreparedPostCreateHook {
-    outputs: Vec<String>,
-    skip_on_clone: bool,
-    key: String,
-    rendered_cmd: String,
-    hook_env: BTreeMap<String, String>,
-    composite_hash: String,
-    per_file_hashes: BTreeMap<String, String>,
-    should_run: bool,
-    reason: String,
-    changed_inputs: Vec<String>,
-}
-
-fn hook_hash(command: &str, inputs: &str, outputs: &[String], skip_on_clone: bool) -> String {
-    let mut definition = format!("{command}\n--inputs--\n{inputs}");
-    if !outputs.is_empty() {
-        definition.push_str(&format!("\n--outputs--\n{outputs:?}:{skip_on_clone}"));
-    }
-    format!("fnv1a64:{}", fnv1a64_hex(&definition))
-}
-
-impl PreparedPostCreateHook {
-    fn preview(&self, existing_dirs: &BTreeSet<String>) -> PostCreateDecision {
-        let inputs = self.per_file_hashes.keys().cloned().collect::<Vec<_>>();
-        let (reason, explanation) = match self.reason.as_str() {
-            "forced" => ("forced", "Explicitly requested a fresh run."),
-            "up-to-date" => ("inputs-unchanged", "The command and watched inputs match the last successful setup."),
-            "inputs-changed" => ("inputs-changed", "Watched inputs changed since the last successful setup."),
-            "config-changed" => ("config-changed", "The hook definition or effective command changed."),
-            "seeded-by-clone" => ("seeded-by-clone", "Matching inputs allow a skip if the planned CoW clone succeeds."),
-            _ if clone_covers_outputs(existing_dirs, &self.outputs) => (
-                "untracked-existing-directory",
-                "A configured clone directory already exists, but no successful setup stamp verifies this hook.",
-            ),
-            _ => ("initial", "No successful setup stamp for this hook."),
-        };
-        PostCreateDecision {
-            outputs: self.outputs.clone(),
-            command: runtree_protocol::scrub_text(&self.rendered_cmd),
-            action: if self.should_run { "run" } else { "skip" },
-            reason,
-            explanation,
-            inputs,
-            changed_inputs: self.changed_inputs.clone(),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_post_create_plan(
-    config: &RuntreeConfig,
-    wt: &WorktreeInfo,
-    wt_dir: &Path,
-    main_repo_root: &Path,
-    slot: u32,
-    repo_root: &str,
-    existing_rec: Option<&WorktreeStateRecord>,
-    main_state: Option<&WorktreeStateRecord>,
-    seeded_clones: &BTreeSet<String>,
-    force: bool,
-) -> RuntreeResult<Vec<PreparedPostCreateHook>> {
-    let mut plan = Vec::with_capacity(config.worktree.post_create.len());
-    for (idx, hook) in config.worktree.post_create.iter().enumerate() {
-        let raw_cmd = hook.command();
-        let (rendered_cmd, hook_env) =
-            render_worktree_hook_with_main(raw_cmd, &config.project, wt, slot, Some(repo_root));
-        let tracked_inputs: Vec<String> = match hook.inputs() {
-            Some(explicit) => {
-                let mut clean = Vec::with_capacity(explicit.len());
-                for inp in explicit {
-                    let _ = resolve_confined_path(wt_dir, inp.trim())?;
-                    clean.push(inp.trim().trim_start_matches("./").to_string());
-                }
-                clean
-            }
-            None => Vec::new(),
-        };
-        let (inputs_agg, per_file_hashes) = hash_worktree_input_files(wt_dir, &tracked_inputs);
-        let outputs: Vec<_> = hook.outputs().iter()
-            .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/').to_owned())
-            .collect();
-        for out in &outputs {
-            resolve_confined_path(wt_dir, out)?;
-        }
-        // The composite hash tracks the exact command. Never persist its credentials in map keys.
-        let key = format!("{idx}:{}", scrub_text(raw_cmd));
-        let composite_hash = hook_hash(&rendered_cmd, &inputs_agg, &outputs, hook.skip_on_clone());
-
-        let (mut should_run, mut reason, changed_inputs) = if force {
-            (true, "forced".to_string(), Vec::new())
-        } else if let Some(rec) = existing_rec.filter(|r| r.state == "ready") {
-            match rec.post_create_hashes.get(&key) {
-                Some(prev) if prev == &composite_hash => (false, "up-to-date".to_string(), Vec::new()),
-                Some(_) => {
-                    let mut changed = Vec::new();
-                    if let Some(prev_files) = rec.post_create_input_hashes.get(&key) {
-                        for (rel, cur_dig) in &per_file_hashes {
-                            if prev_files.get(rel) != Some(cur_dig) {
-                                changed.push(rel.clone());
-                            }
-                        }
-                        for prev_rel in prev_files.keys() {
-                            if !per_file_hashes.contains_key(prev_rel) && !changed.contains(prev_rel) {
-                                changed.push(prev_rel.clone());
-                            }
-                        }
-                    }
-                    let why = if !changed.is_empty() {
-                        "inputs-changed"
-                    } else {
-                        "config-changed"
-                    };
-                    (true, why.to_string(), changed)
-                }
-                None => {
-                    let why = if rec.post_create_hashes.is_empty() {
-                        "initial"
-                    } else {
-                        "config-changed"
-                    };
-                    (true, why.to_string(), Vec::new())
-                }
-            }
-        } else {
-            (true, "initial".to_string(), Vec::new())
-        };
-
-        // Skip initial install hook if a matching `worktree.clone:` dir was CoW-cloned from `main`
-        // AND every watched input file hash in this worktree matches `main` (and `main` is not known stale/failed).
-        if should_run
-            && !force
-            && !wt.is_main
-            && reason == "initial"
-            && hook.skip_on_clone()
-            && clone_covers_outputs(seeded_clones, &outputs)
-        {
-            let has_present_input = per_file_hashes
-                .values()
-                .any(|v| v.starts_with("present:"));
-            let main_known_bad = main_state
-                .map(|ms| {
-                    if ms.state == "failed" {
-                        return true;
-                    }
-                    if ms.state == "ready" {
-                        if let Some(prev_main_inputs) = ms.post_create_input_hashes.get(&key) {
-                            let (_, cur_main_inputs) =
-                                hash_worktree_input_files(main_repo_root, &tracked_inputs);
-                            return *prev_main_inputs != cur_main_inputs;
-                        }
-                    }
-                    false
-                })
-                .unwrap_or(false);
-            if has_present_input && !main_known_bad {
-                let (_, main_file_hashes) =
-                    hash_worktree_input_files(main_repo_root, &tracked_inputs);
-                if main_file_hashes == per_file_hashes {
-                    should_run = false;
-                    reason = "seeded-by-clone".to_string();
-                }
-            }
-        }
-
-        plan.push(PreparedPostCreateHook {
-            outputs,
-            skip_on_clone: hook.skip_on_clone(),
-            key,
-            rendered_cmd,
-            hook_env,
-            composite_hash,
-            per_file_hashes,
-            should_run,
-            reason,
-            changed_inputs,
-        });
-    }
-    Ok(plan)
-}
-
 /// Records lightweight worktree metadata under `~/.runtree/worktrees/<hash>.json` so external
 /// worktree deletion cleanup (`runtree wt gc`) can still find the worktree's `slug`, `dbSlug`, and `slot`
 /// even when no `worktree:` hooks are configured.
 pub fn register_worktree_metadata(
     ctx: &RepoContext,
-    config: &RuntreeConfig,
+    _config: &RuntreeConfig,
     config_path: Option<&Path>,
     wt: &WorktreeInfo,
 ) {
     if wt.is_main {
-        return;
-    }
-    let existing = load_worktree_state(&wt.path);
-    if existing.as_ref().map(|r| r.state.as_str()) == Some("ready") {
         return;
     }
     let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
@@ -1380,28 +1139,12 @@ pub fn register_worktree_metadata(
         slot,
         config_path: config_path.map(|p| p.to_string_lossy().to_string()),
         origin: Some(wt.origin),
-        worktree_config_hash: compute_worktree_config_hash(&config.worktree),
-        state: "registered".into(),
-        completed_at: Some(WorktreeStateRecord::now_rfc3339()),
-        duration_ms: 0,
-        copied: vec![],
-        cloned: vec![],
-        clone_skipped_unsupported: vec![],
-        symlinked: vec![],
-        skipped_existing: vec![],
-        missing_sources: vec![],
-        post_create_ran: vec![],
-        post_create_hashes: BTreeMap::new(),
-        post_create_input_hashes: BTreeMap::new(),
-        error: None,
     };
     let _ = save_worktree_state(&rec);
 }
 
 /// Idempotently hydrates a worktree by applying explicit `worktree.copy`,
-/// fallback), `worktree.symlink` (linked worktrees only), and selective input-hashed `worktree.postCreate`
-/// hooks (on both `main` and linked worktrees), serialized under an OS `flock` and stamped out-of-tree
-/// under `~/.runtree/worktrees/<hash>.json`.
+/// `worktree.clone` and `worktree.symlink` under an OS lock. Only current destinations matter.
 pub fn hydrate_worktree(
     ctx: &RepoContext,
     config: &RuntreeConfig,
@@ -1414,14 +1157,14 @@ pub fn hydrate_worktree(
     let wt_dir = Path::new(&wt.path);
 
     let copy_entries = config.worktree.copy.clone();
-    let copy_source = if copy_entries.is_empty() { "none" } else { "config" };
-
-    // Never copy/clone/symlink `main` onto itself; on `main` we run optional `--from-example` + selective `postCreate`.
-    let effective_copy_entries: Vec<String> = if wt.is_main {
-        Vec::new()
+    let copy_source = if copy_entries.is_empty() {
+        "none"
     } else {
-        copy_entries
+        "config"
     };
+
+    // Never copy/clone/symlink `main` onto itself; on `main` we run optional `--from-example`.
+    let effective_copy_entries: Vec<String> = if wt.is_main { Vec::new() } else { copy_entries };
     let effective_clone_entries: Vec<String> = if wt.is_main {
         Vec::new()
     } else {
@@ -1442,7 +1185,6 @@ pub fn hydrate_worktree(
         && effective_clone_entries.is_empty()
         && effective_symlink_entries.is_empty()
         && missing_example_pairs.is_empty()
-        && config.worktree.post_create.is_empty()
     {
         if !opts.dry_run {
             register_worktree_metadata(ctx, config, config_path, wt);
@@ -1465,82 +1207,18 @@ pub fn hydrate_worktree(
             symlinked: vec![],
             skipped_existing: vec![],
             missing_sources: vec![],
-            post_create_ran: vec![],
-            post_create_skipped_by_clone: vec![],
-            post_create_details: vec![],
-            post_create_plan: vec![],
             warnings: vec![],
             would_copy: vec![],
             would_clone: vec![],
             would_init_from_example: vec![],
             would_symlink: vec![],
-            would_run_post_create: vec![],
             duration_ms: started.elapsed().as_millis() as u64,
         });
     }
 
-    let config_hash = compute_worktree_config_hash(&config.worktree);
-    let slot = get_or_assign_worktree_slot(&ctx.repo_root, &wt.slug, wt.is_main);
-
     let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
     let run_clone = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Clone);
     let run_symlink = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Symlink);
-    let run_post = opts.only.is_none() || opts.only == Some(HydrateStepFilter::PostCreate);
-
-    let pre_lock_rec = load_worktree_state(&wt.path);
-    let main_state_rec = if wt.is_main {
-        None
-    } else {
-        load_worktree_state(&ctx.repo_root)
-    };
-    let pre_copy_fresh = pre_lock_rec
-        .as_ref()
-        .map(|r| {
-            check_copy_symlink_fresh(
-                r,
-                wt_dir,
-                main_repo_root,
-                wt.is_main,
-                &effective_copy_entries,
-                &effective_clone_entries,
-                &effective_symlink_entries,
-            )
-        })
-        .unwrap_or(false);
-
-    // Simulate which `worktree.clone` entries would CoW-clone for dry-run preview & fast-path check
-    let mut simulated_clones: BTreeSet<String> = BTreeSet::new();
-    if run_clone && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
-        for rel in &effective_clone_entries {
-            if let (Ok(src), Ok(dst)) = (
-                resolve_confined_path(main_repo_root, rel),
-                resolve_confined_path(wt_dir, rel),
-            ) {
-                if isolated_directory(main_repo_root, rel)
-                    && (dst.symlink_metadata().is_err() || opts.force)
-                    && is_same_filesystem(&src, wt_dir)
-                {
-                    simulated_clones.insert(rel.clone());
-                }
-            }
-        }
-    }
-
-    let pre_plan = build_post_create_plan(
-        config,
-        wt,
-        wt_dir,
-        main_repo_root,
-        slot,
-        &ctx.repo_root,
-        pre_lock_rec.as_ref(),
-        main_state_rec.as_ref(),
-        &simulated_clones,
-        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
-    )?;
-    let pre_post_fresh = pre_plan.iter().all(|h| !h.should_run);
-    let pre_all_fresh = pre_copy_fresh && pre_post_fresh && missing_example_pairs.is_empty();
-
     if opts.dry_run {
         let mut would_copy = Vec::new();
         let mut would_clone = Vec::new();
@@ -1548,74 +1226,58 @@ pub fn hydrate_worktree(
         let mut would_symlink = Vec::new();
         let mut skipped_existing = Vec::new();
         let mut missing_sources = Vec::new();
-        let mut would_run_post_create = Vec::new();
-        let mut post_create_skipped_by_clone = Vec::new();
-        if !(pre_all_fresh && !opts.force && opts.only.is_none()) {
-            if run_copy && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Copy) || !missing_example_pairs.is_empty()) {
-                for (target_rel, tpl_rel) in &missing_example_pairs {
-                    would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
-                }
-                for rel in &effective_copy_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if dst.exists() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else {
-                        would_copy.push(rel.clone());
-                    }
+        if run_copy {
+            for (target_rel, tpl_rel) in &missing_example_pairs {
+                would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
+            }
+            for rel in &effective_copy_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if dst.symlink_metadata().is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else {
+                    would_copy.push(rel.clone());
                 }
             }
-            if run_clone && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
-                for rel in &effective_clone_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if dst.exists() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else if is_same_filesystem(&src, wt_dir) {
-                        would_clone.push(rel.clone());
-                    }
+        }
+        if run_clone {
+            for rel in &effective_clone_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if dst.symlink_metadata().is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else if is_same_filesystem(&src, wt_dir) {
+                    would_clone.push(rel.clone());
                 }
             }
-            if run_symlink && (!pre_copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Symlink)) {
-                for rel in &effective_symlink_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else {
-                        would_symlink.push(rel.clone());
-                    }
+        }
+        if run_symlink {
+            for rel in &effective_symlink_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else {
+                    would_symlink.push(rel.clone());
                 }
             }
         }
 
-        let mut post_create_plan = Vec::new();
-        if run_post {
-            let existing_dirs = effective_clone_entries.iter()
-                .filter(|rel| isolated_directory(wt_dir, rel))
-                .cloned()
-                .collect();
-            for h in &pre_plan {
-                if h.should_run {
-                    would_run_post_create.push(runtree_protocol::scrub_text(&h.rendered_cmd));
-                } else if h.reason == "seeded-by-clone" {
-                    post_create_skipped_by_clone.push(runtree_protocol::scrub_text(&h.rendered_cmd));
-                }
-                post_create_plan.push(h.preview(&existing_dirs));
-            }
-        }
         return Ok(WorktreeHydrateResult {
             status: "dry-run".into(),
             worktree_slug: wt.slug.clone(),
             worktree_path: wt.path.clone(),
             copy_source: copy_source.into(),
-            hydrated: pre_all_fresh,
+            hydrated: would_copy.is_empty()
+                && would_clone.is_empty()
+                && would_symlink.is_empty()
+                && would_init_from_example.is_empty(),
             copied: vec![],
             cloned: vec![],
             clone_skipped_unsupported: vec![],
@@ -1623,50 +1285,17 @@ pub fn hydrate_worktree(
             symlinked: vec![],
             skipped_existing,
             missing_sources,
-            post_create_ran: vec![],
-            post_create_skipped_by_clone,
-            post_create_details: vec![],
-            post_create_plan,
             warnings: Vec::new(),
             would_copy,
             would_clone,
             would_init_from_example,
             would_symlink,
-            would_run_post_create,
-            duration_ms: started.elapsed().as_millis() as u64,
-        });
-    }
-
-    // Fast path before lock if stamp and all watched lockfile/config inputs are fresh (<1ms)
-    if !opts.force && opts.only.is_none() && pre_all_fresh {
-        return Ok(WorktreeHydrateResult {
-            status: "already-hydrated".into(),
-            worktree_slug: wt.slug.clone(),
-            worktree_path: wt.path.clone(),
-            copy_source: copy_source.into(),
-            hydrated: true,
-            copied: vec![],
-            cloned: vec![],
-            clone_skipped_unsupported: vec![],
-            initialized_from_example: vec![],
-            symlinked: vec![],
-            skipped_existing: vec![],
-            missing_sources: vec![],
-            post_create_ran: vec![],
-            post_create_skipped_by_clone: vec![],
-            post_create_details: vec![],
-            post_create_plan: vec![],
-            warnings: vec![],
-            would_copy: vec![],
-            would_clone: vec![],
-            would_init_from_example: vec![],
-            would_symlink: vec![],
-            would_run_post_create: vec![],
             duration_ms: started.elapsed().as_millis() as u64,
         });
     }
 
     let _lock = acquire_worktree_lock(&wt.path)?;
+    register_worktree_metadata(ctx, config, config_path, wt);
 
     // Re-check after acquiring lock in case a concurrent caller just finished hydration
     let missing_example_pairs = if opts.from_example {
@@ -1674,82 +1303,21 @@ pub fn hydrate_worktree(
     } else {
         BTreeMap::new()
     };
-    let locked_rec = load_worktree_state(&wt.path);
-    let copy_fresh = locked_rec
-        .as_ref()
-        .map(|r| {
-            check_copy_symlink_fresh(
-                r,
-                wt_dir,
-                main_repo_root,
-                wt.is_main,
-                &effective_copy_entries,
-                &effective_clone_entries,
-                &effective_symlink_entries,
-            )
-        })
-        .unwrap_or(false);
-    let empty_clones = BTreeSet::new();
-    let pre_locked_post_plan = build_post_create_plan(
-        config,
-        wt,
-        wt_dir,
-        main_repo_root,
-        slot,
-        &ctx.repo_root,
-        locked_rec.as_ref(),
-        main_state_rec.as_ref(),
-        &empty_clones,
-        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
-    )?;
-    let post_fresh = pre_locked_post_plan.iter().all(|h| !h.should_run);
-
-    if !opts.force && opts.only.is_none() && copy_fresh && post_fresh && missing_example_pairs.is_empty() {
-        return Ok(WorktreeHydrateResult {
-            status: "already-hydrated".into(),
-            worktree_slug: wt.slug.clone(),
-            worktree_path: wt.path.clone(),
-            copy_source: copy_source.into(),
-            hydrated: true,
-            copied: vec![],
-            cloned: vec![],
-            clone_skipped_unsupported: vec![],
-            initialized_from_example: vec![],
-            symlinked: vec![],
-            skipped_existing: vec![],
-            missing_sources: vec![],
-            post_create_ran: vec![],
-            post_create_skipped_by_clone: vec![],
-            post_create_details: vec![],
-            post_create_plan: vec![],
-            warnings: vec![],
-            would_copy: vec![],
-            would_clone: vec![],
-            would_init_from_example: vec![],
-            would_symlink: vec![],
-            would_run_post_create: vec![],
-            duration_ms: started.elapsed().as_millis() as u64,
-        });
-    }
 
     let mut copied = Vec::new();
     let mut cloned = Vec::new();
     let mut clone_skipped_unsupported = Vec::new();
-    let mut seeded_clones: BTreeSet<String> = BTreeSet::new();
     let mut initialized_from_example = Vec::new();
     let mut symlinked = Vec::new();
     let mut skipped_existing = Vec::new();
     let mut missing_sources = Vec::new();
-    let mut post_create_ran = Vec::new();
-    let mut post_create_skipped_by_clone = Vec::new();
-    let mut post_create_details = Vec::new();
     let mut warnings = Vec::new();
 
-    if run_copy && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Copy) || !missing_example_pairs.is_empty()) {
+    if run_copy {
         for (target_rel, tpl_rel) in &missing_example_pairs {
             let src = resolve_confined_path(wt_dir, tpl_rel)?;
             let dst = resolve_confined_path(wt_dir, target_rel)?;
-            if dst.exists() {
+            if dst.symlink_metadata().is_ok() {
                 skipped_existing.push(target_rel.clone());
                 continue;
             }
@@ -1812,7 +1380,7 @@ pub fn hydrate_worktree(
         }
     }
 
-    if run_clone && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Clone)) {
+    if run_clone {
         for rel in &effective_clone_entries {
             let src = resolve_confined_path(main_repo_root, rel)?;
             let dst = resolve_confined_path(wt_dir, rel)?;
@@ -1835,14 +1403,11 @@ pub fn hydrate_worktree(
                     match cow_clone_tree_strict(&src, &dst) {
                         Ok(CowOutcome::Cloned) => {
                             cloned.push(rel.clone());
-                            if isolated_directory(main_repo_root, rel) && isolated_directory(wt_dir, rel) {
-                                seeded_clones.insert(rel.clone());
-                            }
                         }
                         Ok(CowOutcome::Unsupported) => {
                             clone_skipped_unsupported.push(rel.clone());
                             warnings.push(format!(
-                                "Skipped worktree.clone \"{rel}\" (filesystem does not support Copy-on-Write or spans volumes); falling back to postCreate."
+                                "Skipped worktree.clone \"{rel}\" (filesystem does not support Copy-on-Write or spans volumes); check selected preparation tasks."
                             ));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1891,7 +1456,7 @@ pub fn hydrate_worktree(
         }
     }
 
-    if run_symlink && (!copy_fresh || opts.force || opts.only == Some(HydrateStepFilter::Symlink)) {
+    if run_symlink {
         for rel in &effective_symlink_entries {
             let src = resolve_confined_path(main_repo_root, rel)?;
             let dst = resolve_confined_path(wt_dir, rel)?;
@@ -1942,193 +1507,21 @@ pub fn hydrate_worktree(
         }
     }
 
-    let post_plan = build_post_create_plan(
-        config,
-        wt,
-        wt_dir,
-        main_repo_root,
-        slot,
-        &ctx.repo_root,
-        locked_rec.as_ref(),
-        main_state_rec.as_ref(),
-        &seeded_clones,
-        opts.force || opts.only == Some(HydrateStepFilter::PostCreate),
-    )?;
-
-    let mut next_post_hashes: BTreeMap<String, String> = locked_rec
-        .as_ref()
-        .map(|r| r.post_create_hashes.clone())
-        .unwrap_or_default();
-    let mut next_input_hashes: BTreeMap<String, BTreeMap<String, String>> = locked_rec
-        .as_ref()
-        .map(|r| r.post_create_input_hashes.clone())
-        .unwrap_or_default();
-
-    if run_post && !post_plan.is_empty() {
-        let timeout_ms =
-            parse_duration_ms(&config.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
-        let active_keys: BTreeSet<&str> = post_plan.iter().map(|h| h.key.as_str()).collect();
-        next_post_hashes.retain(|k, _| active_keys.contains(k.as_str()));
-        next_input_hashes.retain(|k, _| active_keys.contains(k.as_str()));
-
-        for h in &post_plan {
-            let display = scrub_text(&h.rendered_cmd);
-            if !h.should_run {
-                next_post_hashes.insert(h.key.clone(), h.composite_hash.clone());
-                next_input_hashes.insert(h.key.clone(), h.per_file_hashes.clone());
-                if h.reason == "seeded-by-clone" {
-                    post_create_skipped_by_clone.push(display);
-                }
-                continue;
-            }
-            if opts.show_progress {
-                if !h.changed_inputs.is_empty() {
-                    eprintln!(
-                        "  running postCreate ({}: {}): `{}`...",
-                        h.reason,
-                        h.changed_inputs.join(", "),
-                        display
-                    );
-                } else {
-                    eprintln!("  running postCreate: `{display}`...");
-                }
-            }
-            let hook_t0 = Instant::now();
-            let (code, output) = match run_shell_hook_with_timeout(
-                "POST_CREATE",
-                &h.rendered_cmd,
-                wt_dir,
-                &h.hook_env,
-                timeout_ms,
-                opts.show_progress,
-            ) {
-                Ok(res) => res,
-                Err(err) => {
-                    let failed_rec = WorktreeStateRecord {
-                        worktree_path: wt.path.clone(),
-                        repo_root: ctx.repo_root.clone(),
-                        worktree_slug: wt.slug.clone(),
-                        db_slug: db_slug(&wt.slug),
-                        slot,
-                        config_path: config_path.map(|p| p.to_string_lossy().to_string()),
-                        origin: Some(wt.origin),
-                        worktree_config_hash: config_hash.clone(),
-                        state: "failed".into(),
-                        completed_at: Some(WorktreeStateRecord::now_rfc3339()),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        copied: copied.clone(),
-                        cloned: cloned.clone(),
-                        clone_skipped_unsupported: clone_skipped_unsupported.clone(),
-                        symlinked: symlinked.clone(),
-                        skipped_existing: skipped_existing.clone(),
-                        missing_sources: missing_sources.clone(),
-                        post_create_ran: post_create_ran.clone(),
-                        post_create_hashes: next_post_hashes,
-                        post_create_input_hashes: next_input_hashes,
-                        error: Some(err.message.clone()),
-                    };
-                    let _ = save_worktree_state(&failed_rec);
-                    return Err(err);
-                }
-            };
-            let hook_duration_ms = hook_t0.elapsed().as_millis() as u64;
-
-            if code != 0 {
-                let err_msg = format!(
-                    "postCreate hook \"{}\" exited with code {code}",
-                    display
-                );
-                let failed_rec = WorktreeStateRecord {
-                    worktree_path: wt.path.clone(),
-                    repo_root: ctx.repo_root.clone(),
-                    worktree_slug: wt.slug.clone(),
-                    db_slug: db_slug(&wt.slug),
-                    slot,
-                    config_path: config_path.map(|p| p.to_string_lossy().to_string()),
-                    origin: Some(wt.origin),
-                    worktree_config_hash: config_hash.clone(),
-                    state: "failed".into(),
-                    completed_at: Some(WorktreeStateRecord::now_rfc3339()),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    copied: copied.clone(),
-                    cloned: cloned.clone(),
-                    clone_skipped_unsupported: clone_skipped_unsupported.clone(),
-                    symlinked: symlinked.clone(),
-                    skipped_existing: skipped_existing.clone(),
-                    missing_sources: missing_sources.clone(),
-                    post_create_ran: post_create_ran.clone(),
-                    post_create_hashes: next_post_hashes,
-                    post_create_input_hashes: next_input_hashes,
-                    error: Some(err_msg.clone()),
-                };
-                let _ = save_worktree_state(&failed_rec);
-                let mut err = RuntreeError::new("POST_CREATE_FAILED", err_msg, ExitCode::ServiceExited)
-                    .with_detail("command", serde_json::json!(display))
-                    .with_detail("exitCode", serde_json::json!(code))
-                    .with_detail("durationMs", serde_json::json!(hook_duration_ms));
-                if !output.is_empty() {
-                    err = err.with_detail("output", serde_json::json!(output));
-                }
-                return Err(err.with_hint(
-                    "Fix the failing setup command and re-run `runtree wt setup` (or `runtree start`).",
-                ));
-            }
-
-
-            let tracked_after: Vec<String> = h.per_file_hashes.keys().cloned().collect();
-            let (after_agg, after_files) = hash_worktree_input_files(wt_dir, &tracked_after);
-            let final_hash = hook_hash(&h.rendered_cmd, &after_agg, &h.outputs, h.skip_on_clone);
-            next_post_hashes.insert(h.key.clone(), final_hash);
-            next_input_hashes.insert(h.key.clone(), after_files);
-
-            post_create_ran.push(display.clone());
-            post_create_details.push(PostCreateHookRun {
-                command: display,
-                reason: h.reason.clone(),
-                changed_inputs: h.changed_inputs.clone(),
-                duration_ms: hook_duration_ms,
-            });
-        }
-    }
-
     let duration_ms = started.elapsed().as_millis() as u64;
-    if opts.only.is_none() || opts.only == Some(HydrateStepFilter::PostCreate) {
-        let state_val = if opts.only.is_none()
-            || locked_rec.as_ref().map(|r| r.state.as_str()) == Some("ready")
-            || wt.is_main
-        {
-            "ready"
-        } else {
-            "registered"
-        };
-        let ready_rec = WorktreeStateRecord {
-            worktree_path: wt.path.clone(),
-            repo_root: ctx.repo_root.clone(),
-            worktree_slug: wt.slug.clone(),
-            db_slug: db_slug(&wt.slug),
-            slot,
-            config_path: config_path.map(|p| p.to_string_lossy().to_string()),
-            origin: Some(wt.origin),
-            worktree_config_hash: config_hash,
-            state: state_val.into(),
-            completed_at: Some(WorktreeStateRecord::now_rfc3339()),
-            duration_ms,
-            copied: copied.clone(),
-            cloned: cloned.clone(),
-            clone_skipped_unsupported: clone_skipped_unsupported.clone(),
-            symlinked: symlinked.clone(),
-            skipped_existing: skipped_existing.clone(),
-            missing_sources: missing_sources.clone(),
-            post_create_ran: post_create_ran.clone(),
-            post_create_hashes: next_post_hashes,
-            post_create_input_hashes: next_input_hashes,
-            error: None,
-        };
-        let _ = save_worktree_state(&ready_rec);
-    }
 
     Ok(WorktreeHydrateResult {
-        status: "hydrated".into(),
+        status: if copied.is_empty()
+            && cloned.is_empty()
+            && symlinked.is_empty()
+            && initialized_from_example.is_empty()
+            && warnings.is_empty()
+            && missing_sources.is_empty()
+        {
+            "already-hydrated"
+        } else {
+            "hydrated"
+        }
+        .into(),
         worktree_slug: wt.slug.clone(),
         worktree_path: wt.path.clone(),
         copy_source: copy_source.into(),
@@ -2140,16 +1533,11 @@ pub fn hydrate_worktree(
         symlinked,
         skipped_existing,
         missing_sources,
-        post_create_ran,
-        post_create_skipped_by_clone,
-        post_create_details,
-        post_create_plan: vec![],
         warnings,
         would_copy: vec![],
         would_clone: vec![],
         would_init_from_example: vec![],
         would_symlink: vec![],
-        would_run_post_create: vec![],
         duration_ms,
     })
 }
@@ -2232,8 +1620,6 @@ pub struct CreatedWorktree {
     pub copied: Vec<String>,
     pub cloned: Vec<String>,
     pub symlinked: Vec<String>,
-    pub post_create_ran: Vec<String>,
-    pub post_create_skipped_by_clone: Vec<String>,
 }
 
 /// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine.
@@ -2372,8 +1758,6 @@ pub fn create_worktree(
         copied: hydrated.copied,
         cloned: hydrated.cloned,
         symlinked: hydrated.symlinked,
-        post_create_ran: hydrated.post_create_ran,
-        post_create_skipped_by_clone: hydrated.post_create_skipped_by_clone,
     })
 }
 

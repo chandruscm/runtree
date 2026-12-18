@@ -80,7 +80,7 @@ services:
       local:
         envFiles: [".env"]
         command: echo db
-        scope: shared
+        scope: repository
         links:
           tableplus:
             url: "postgresql://127.0.0.1:5432/db"
@@ -90,7 +90,7 @@ services:
       local:
         envFiles: [".env"]
         command: echo redis
-        scope: shared
+        scope: repository
         links:
           tableplus:
             url: "redis://127.0.0.1:6379"
@@ -226,7 +226,7 @@ services:
     environments:
       local:
         command: echo db
-        scope: shared
+        scope: repository
         env: {color: "2E8B57"}
         envFiles: [".env", ".env.missing.env", .env.missing.svc]
         links:
@@ -671,8 +671,6 @@ defaultPreset: local
 version: 1
 project: dbiso
 worktree:
-  postCreate:
-    - "echo created {{ project }}_{{ worktree.dbSlug }}_slot{{ worktree.slot }}"
   preRemove:
     - "echo dropped {{ worktree.dbSlug }}"
 services:
@@ -1297,7 +1295,7 @@ services:
     environments:
       local:
         command: "echo pg"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 55432, process: "/postgres|docker/i", matchCwd: false }
         ready: { tcp: "127.0.0.1:55432" }
   worker:
@@ -1430,7 +1428,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo pg"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 5432, matchCwd: false }
         ready:
           tcp: "127.0.0.1:5432"
@@ -1444,7 +1442,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo redis"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 6379, matchCwd: false }
         ready:
           tcp: "127.0.0.1:6379"
@@ -2283,7 +2281,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo db"
-        scope: shared
+        scope: repository
   web:
     environments:
       local:
@@ -2293,7 +2291,6 @@ services:
         route: true
 worktree:
   copy: [".env"]
-  postCreate: ["echo install"]
 presets:
   local:
     db: local
@@ -2771,7 +2768,7 @@ defaultPreset: local
             worktree_path: repo_root.clone(),
             env_name: "webapp=local".into(),
             service_id: "webapp".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
             cwd: repo_root.clone(),
@@ -2952,41 +2949,17 @@ worktree:
         for guide in [onboard, operate, skill::render_agent_skill(&cfg)] {
             assert!(guide.contains("web/node_modules"));
             assert!(guide.contains("cloneSkippedUnsupported"));
-            assert!(guide.contains("No `postCreate` fallback"));
+            assert!(guide.contains("only a seed"));
         }
         assert!(skill::build_agents_md_snippet(&cfg).contains("worktree.clone"));
         skill::write_agent_docs(dir.path(), &cfg).unwrap();
         cfg.worktree.clone.clear();
         assert!(!skill::check_skill_sync(dir.path(), &cfg).in_sync);
         assert!(!skill::render_agent_skill(&cfg).contains("worktree.clone"));
-        cfg.worktree.clone.push("web/node_modules".into());
-        cfg.worktree.post_create = serde_yaml_ng::from_str(
-            r#"
-- command: cd web && npm ci
-  inputs: [web/package-lock.json]
-  outputs: [web/node_modules]
-- command: generate
-  skipOnClone: false
-"#,
-        )
-        .unwrap();
-        let guidance = skill::render_agent_skill(&cfg);
-        assert!(guidance.contains("postCreateSkippedByClone"));
-        assert!(guidance.contains("skipOnClone: false"));
-        skill::write_agent_docs(dir.path(), &cfg).unwrap();
-        for inputs in [
-            "inputs: [web/package-lock.json]\nskipOnClone: false",
-            "inputs: [web/package.json]",
-        ] {
-            let mut changed = cfg.clone();
-            changed.worktree.post_create[0] =
-                serde_yaml_ng::from_str(&format!("command: cd web && npm ci\n{inputs}")).unwrap();
-            assert!(!skill::check_skill_sync(dir.path(), &changed).in_sync);
-        }
     }
 
     #[test]
-    fn cow_clone_primitives_and_lockfile_parity_skip_work() {
+    fn cow_clone_primitives_and_stateless_checkout_setup() {
         let tmp = TempDir::new().unwrap();
         let src_dir = tmp.path().join("src_tree");
         let dst_dir = tmp.path().join("dst_tree");
@@ -3016,12 +2989,10 @@ worktree:
             );
         }
 
-        // Now test full `hydrate_worktree` with `worktree.clone` + lockfile-parity skip + drift detection!
+        // A clone is independent of the application files beside it.
         let main_dir = tmp.path().join("repo-main");
         let wt_same = tmp.path().join("repo-wt-same");
         let wt_diff = tmp.path().join("repo-wt-diff");
-        let hook_marker_same = wt_same.join("install_ran.txt");
-        let hook_marker_diff = wt_diff.join("install_ran.txt");
         for d in [&main_dir, &wt_same, &wt_diff] {
             fs::create_dir_all(d.join("backend")).unwrap();
         }
@@ -3043,25 +3014,6 @@ worktree:
     - backend/node_modules
     - backend/plain
     - backend/alias
-  postCreate:
-    - command: "echo RAN >> install_ran.txt"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules]
-    - command: "echo ALWAYS >> always_ran.txt"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules]
-      skipOnClone: false
-    - command: "touch unrelated"
-      inputs: ["backend/package-lock.json"]
-    - command: "touch partial"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules, backend/generated]
-    - command: "touch file-hook"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/plain]
-    - command: "touch link-hook"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/alias]
 services:
   api:
     environments:
@@ -3100,11 +3052,23 @@ defaultPreset: local
 
         let test_home = tmp.path().join("runtree_home");
         paths::with_test_home(&test_home, || {
-            let preview = worktrees::hydrate_worktree(&ctx, &cfg, None, &wt_s,
-                &worktrees::HydrateOptions { dry_run: true, ..Default::default() }).unwrap();
-            for cmd in ["touch file-hook", "touch link-hook"] {
-                assert!(preview.would_run_post_create.iter().any(|c| c == cmd));
-            }
+            let preview = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_s,
+                &worktrees::HydrateOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                preview
+                    .would_clone
+                    .iter()
+                    .any(|c| c == "backend/node_modules")
+            );
             let res_same = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
@@ -3113,48 +3077,19 @@ defaultPreset: local
                 &worktrees::HydrateOptions::default(),
             )
             .unwrap();
-            // `skipOnClone: false` hook ALWAYS runs
-            assert!(wt_same.join("always_ran.txt").is_file());
-            assert!(wt_same.join("unrelated").is_file());
-            assert!(wt_same.join("partial").is_file());
-            assert!(wt_same.join("file-hook").is_file());
-            assert!(wt_same.join("link-hook").is_file());
             if outcome == cow::CowOutcome::Cloned {
-                assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
+                assert!(
+                    res_same
+                        .cloned
+                        .contains(&"backend/node_modules".to_string())
+                );
                 assert!(
                     wt_same.join("backend/node_modules/pkg/index.js").is_file(),
                     "cloned node_modules must exist in wt_same"
                 );
-                assert!(
-                    !hook_marker_same.exists(),
-                    "matching lockfile + CoW clone must skip install hook: {:?}",
-                    res_same
-                );
-                assert_eq!(res_same.post_create_skipped_by_clone.len(), 1);
-
-                // Mutating lockfile in `wt_same` afterward MUST trigger drift re-run!
-                fs::write(
-                    wt_same.join("backend/package-lock.json"),
-                    r#"{"lockfileVersion":3,"v":99}"#,
-                )
-                .unwrap();
-                let res_drift = worktrees::hydrate_worktree(
-                    &ctx,
-                    &cfg,
-                    None,
-                    &wt_s,
-                    &worktrees::HydrateOptions::default(),
-                )
-                .unwrap();
-                assert!(
-                    hook_marker_same.exists(),
-                    "lockfile drift after seeded clone must re-run install"
-                );
-                assert_eq!(res_drift.post_create_details[0].reason, "inputs-changed");
             }
 
-            // `wt_diff` has different lockfile from main -> install hook MUST run even after CoW clone!
-            let res_diff = worktrees::hydrate_worktree(
+            let _ = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
                 None,
@@ -3162,12 +3097,6 @@ defaultPreset: local
                 &worktrees::HydrateOptions::default(),
             )
             .unwrap();
-            assert!(
-                hook_marker_diff.exists(),
-                "different lockfile must run postCreate even after CoW clone: {:?}",
-                res_diff
-            );
-            assert!(res_diff.post_create_skipped_by_clone.is_empty());
         });
     }
 
@@ -3223,7 +3152,7 @@ defaultPreset: local
             worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
             (true, false)
         );
-        assert!(worktrees::inspect_worktree_activity_age_secs(&wt_clean, None).is_some());
+        assert!(worktrees::inspect_worktree_activity_age_secs(&wt_clean).is_some());
 
         // Dirty file -> clean == false
         fs::write(wt_clean.join("dirty.txt"), "untracked").unwrap();
@@ -3350,7 +3279,7 @@ defaultPreset: local
             worktree_path: "/tmp/healthdemo".into(),
             env_name: resolved_local.env_name.clone(),
             service_id: "api".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
             cwd: "/tmp/healthdemo".into(),
@@ -3801,5 +3730,282 @@ defaultPreset: local
         )
         .unwrap_err();
         assert_eq!(err_cmd.code, "INVALID_ARGS");
+    }
+
+    #[test]
+    fn resolves_structured_exports_dotted_paths_and_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = runtree_protocol::WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: structured-exports
+services:
+  backend:
+    environments:
+      local:
+        command: ./serve-backend --port {{ port }}
+        route: { mode: direct, host: local.example.test, appPort: 4444 }
+        env:
+          INTERNAL_TOKEN: "super-secret-export-token"
+        envJson:
+          PEER: "{{ services.webapp.exports.client }}"
+        exports:
+          urls:
+            eu: "{{ origin }}"
+            us: "https://us.example.test"
+            client: "{{ services.webapp.exports.client.id }}"
+          flags:
+            retries: 3
+            tls: true
+          authBundle:
+            apiToken: "{{ env.INTERNAL_TOKEN }}"
+  relay:
+    environments:
+      local:
+        exports:
+          backendUrls: "{{ services.backend.exports.urls }}"
+  webapp:
+    environments:
+      local:
+        command: ./serve-web
+        exports:
+          client: {id: 42, endpoints: "{{ services.backend.exports.urls }}", region: "{{ env.REGION }}"}
+        env:
+          REGION: "eu"
+          URLS_STR: "{{ services.backend.exports.urls }}"
+          EU_URL: "{{ services.backend.exports.urls.eu }}"
+          RELAY_US: "{{ services.relay.exports.backendUrls.us }}"
+          RETRIES: "{{ services.backend.exports.flags.retries }}"
+          RENAMED_BUNDLE: "{{ services.backend.exports.authBundle.apiToken }}"
+        envJson:
+          APP_CONFIG:
+            backends: "{{ services.backend.exports.urls }}"
+            flags: "{{ services.backend.exports.flags }}"
+            nestedUs: "{{ services.backend.exports.urls.us }}"
+        envJsonPatch:
+          PATCH_BASE_MISSING:
+            backends: "{{ services.backend.exports.urls }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "webapp=local,backend=local,relay=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        let web = resolved.services.iter().find(|s| s.id == "webapp").unwrap();
+        assert_eq!(web.env["EU_URL"], "http://local.example.test:4444");
+        assert_eq!(web.env["RELAY_US"], "https://us.example.test");
+        assert_eq!(web.env["RETRIES"], "3");
+        let parsed_urls: serde_json::Value = serde_json::from_str(&web.env["URLS_STR"]).unwrap();
+        assert_eq!(parsed_urls["eu"], "http://local.example.test:4444");
+        assert_eq!(parsed_urls["us"], "https://us.example.test");
+        assert_eq!(parsed_urls["client"], 42);
+        let backend = resolved
+            .services
+            .iter()
+            .find(|s| s.id == "backend")
+            .unwrap();
+        let peer: serde_json::Value = serde_json::from_str(&backend.env["PEER"]).unwrap();
+        assert_eq!(peer["region"], "eu");
+
+        // Native JSON embedding in envJson (no double-encoded string!)
+        let app_cfg: serde_json::Value = serde_json::from_str(&web.env["APP_CONFIG"]).unwrap();
+        assert!(app_cfg["backends"].is_object());
+        assert_eq!(app_cfg["backends"]["eu"], "http://local.example.test:4444");
+        assert_eq!(app_cfg["flags"]["retries"], 3);
+        assert_eq!(app_cfg["flags"]["tls"], true);
+        assert_eq!(app_cfg["nestedUs"], "https://us.example.test");
+
+        // Native JSON embedding in envJsonPatch + assumed patch target tracking
+        let patched: serde_json::Value =
+            serde_json::from_str(&web.env["PATCH_BASE_MISSING"]).unwrap();
+        assert_eq!(patched["backends"]["us"], "https://us.example.test");
+        assert_eq!(
+            resolved.assumed_json_patch_targets,
+            vec!["webapp:PATCH_BASE_MISSING".to_string()]
+        );
+        assert_eq!(resolved.applied_json_patches, 0);
+
+        // Secret redaction preserved through structured export and renamed variable
+        let redacted = resolved.sensitive.env(&web.env, false);
+        assert_eq!(redacted["RENAMED_BUNDLE"], runtree_protocol::REDACTED);
+    }
+
+    #[test]
+    fn env_file_missing_detects_doubled_service_dir_prefix_and_tracks_loaded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("backend")).unwrap();
+        std::fs::write(
+            tmp.path().join("backend/.env.base"),
+            "EXISTING_JSON={\"us\":\"https://us.example.test\"}\n",
+        )
+        .unwrap();
+        let wt = runtree_protocol::WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let bad_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: backend/.env.base
+            required: true
+"#,
+        )
+        .unwrap();
+        // Wait: fallback finds repo_root/backend/.env.base when it exists! Test with a missing file:
+        let missing_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: backend/.env.missing
+            required: true
+"#,
+        )
+        .unwrap();
+        let err = resolver::resolve_deployment(
+            &missing_cfg,
+            &wt,
+            "api=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "REQUIRED_ENV_FILE_MISSING");
+        let hint = err.hint.unwrap_or_default();
+        assert!(
+            hint.contains("did you mean \".env.missing\""),
+            "expected doubled-prefix hint, got: {hint}"
+        );
+
+        // And with the proper relative path + real envJsonPatch, loaded_env_files & applied_json_patches track cleanly.
+        let _ = bad_cfg;
+        let ok_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: .env.base
+            required: true
+        envJsonPatch:
+          EXISTING_JSON:
+            eu: "https://eu.example.test"
+"#,
+        )
+        .unwrap();
+        let resolved = resolver::resolve_deployment(
+            &ok_cfg,
+            &wt,
+            "api=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.loaded_env_files, vec!["backend/.env.base"]);
+        assert_eq!(resolved.applied_json_patches, 1);
+        assert!(resolved.assumed_json_patch_targets.is_empty());
+    }
+
+    #[test]
+    fn infers_repo_name_for_generic_worktree_and_bare_layouts() {
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("git@github.com:org/condens.git").as_deref(),
+            Some("condens")
+        );
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("https://github.com/org/condens/").as_deref(),
+            Some("condens")
+        );
+        assert_eq!(
+            worktrees::parse_git_remote_repo_name("ssh://git@gitlab.com/team/sub/my-app.git")
+                .as_deref(),
+            Some("my-app")
+        );
+
+        // Non-generic folder stays unchanged
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/code/HeyLio"), None),
+            "HeyLio"
+        );
+        // Generic `main` / `.bare` falls back to parent directory
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/main"), None),
+            "condens"
+        );
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/.bare"), None),
+            "condens"
+        );
+        // `.git` suffix stripped
+        assert_eq!(
+            worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens.git"), None),
+            "condens"
+        );
+
+        // Real git repo named `main` with an `origin` remote prefers origin repo name
+        let tmp = tempfile::tempdir().unwrap();
+        let main_dir = tmp.path().join("condens-parent/main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&main_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["remote", "add", "origin", "git@github.com:org/condens.git"])
+                .current_dir(&main_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = worktrees::discover_repo_context(&main_dir).unwrap();
+        assert_eq!(ctx.repo_name, "condens");
     }
 }

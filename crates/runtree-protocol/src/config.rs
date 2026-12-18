@@ -204,8 +204,9 @@ fn default_no_proxy() -> String {
 #[serde(rename_all = "lowercase")]
 pub enum ServiceScope {
     #[default]
+    Run,
     Worktree,
-    Shared,
+    Repository,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -385,10 +386,11 @@ pub struct ServiceRouteObject {
 }
 
 /// Accepts either a plain `.env` file path (`".env"`) or an object with `required: true` (`{ path: ".env.staging", required: true }`).
+/// Relative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvFileEntry {
-    /// Path to an optional `.env` file relative to worktree/service directory.
+    /// Path to an optional `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root.
     Path(String),
     /// Structured `.env` file entry allowing `required: true` fail-fast enforcement.
     Detailed(EnvFileObject),
@@ -397,7 +399,7 @@ pub enum EnvFileEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvFileObject {
-    /// Path to the `.env` file relative to worktree/service directory (e.g. `".env.staging"`).
+    /// Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `".env.staging"`).
     pub path: String,
     /// When `true`, missing file fails resolution with `REQUIRED_ENV_FILE_MISSING` instead of silently falling back (recommended for remote envs like `staging`/`production`).
     #[serde(default)]
@@ -519,7 +521,7 @@ impl EnvCommandConfig {
 }
 
 /// Accepts either a single string or a list of strings in YAML/JSON.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum StringOrVec {
     Single(String),
@@ -758,9 +760,11 @@ pub struct EnvironmentConfig {
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.
+    /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
+    /// Supports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.
+    /// Without `command` or `url`, this defines a configuration-only environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub exports: BTreeMap<String, String>,
+    pub exports: BTreeMap<String, Value>,
     /// Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verify: BTreeMap<String, VerifyCheckConfig>,
@@ -770,13 +774,13 @@ pub struct EnvironmentConfig {
     /// Include this selection in the run's protected-environment confirmation.
     #[serde(default)]
     pub confirm: bool,
-    /// Working directory relative to the worktree root (or repo root for `scope: shared`).
+    /// Working directory relative to the worktree root (or repo root for `scope: repository`).
     #[serde(default = "default_dot")]
     pub dir: String,
     /// Command executed in this service's runner PTY pane.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    /// `worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment.
+    /// `run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment.
     #[serde(default)]
     pub scope: ServiceScope,
     /// Split direction between the runner PTY pane and secondary debug shell pane(s).
@@ -788,6 +792,13 @@ pub struct EnvironmentConfig {
     /// Selected services that must start (and pass `ready`) first. This never adds services to a run.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).
+    /// Validates selected services only; never adds unselected services.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compatible_with: BTreeMap<String, StringOrVec>,
+    /// Tasks to evaluate after checkout setup and before service environment resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepare: Vec<String>,
     /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.
     #[serde(default)]
     pub before_start: Vec<String>,
@@ -810,7 +821,7 @@ pub struct EnvironmentConfig {
     /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.
+    /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
     /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.
@@ -855,10 +866,97 @@ pub struct EnvironmentConfig {
     pub max_restarts: u32,
 }
 
-/// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.
+fn skip_codes() -> Vec<u8> {
+    vec![0]
+}
+fn run_codes() -> Vec<u8> {
+    vec![1]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskCheck {
+    pub command: String,
+    #[serde(default = "skip_codes")]
+    pub skip_on: Vec<u8>,
+    #[serde(default = "run_codes")]
+    pub run_on: Vec<u8>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskCheckConfig {
+    Command(String),
+    Detailed(TaskCheck),
+}
+
+impl TaskCheckConfig {
+    pub fn expanded(&self) -> TaskCheck {
+        match self {
+            Self::Command(command) => TaskCheck {
+                command: command.clone(),
+                skip_on: skip_codes(),
+                run_on: run_codes(),
+                shell: None,
+                timeout: None,
+            },
+            Self::Detailed(check) => check.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskWatchOptions {
+    /// Files or recursive directories relative to the task directory.
+    pub paths: StringOrVec,
+    #[serde(default)]
+    pub debounce: Option<String>,
+    /// Signal that work is required without running the command on a change.
+    #[serde(default)]
+    pub notify_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskWatch {
+    Paths(StringOrVec),
+    Detailed(TaskWatchOptions),
+}
+
+impl TaskWatch {
+    pub fn options(&self) -> TaskWatchOptions {
+        match self {
+            Self::Paths(paths) => TaskWatchOptions {
+                paths: paths.clone(),
+                debounce: None,
+                notify_only: false,
+            },
+            Self::Detailed(opts) => opts.clone(),
+        }
+    }
+}
+
+/// Lifecycle task runnable manually or attached to selected environments.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
+    /// Watch files or directories while a selecting run is active. Default debounce: 250ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<TaskWatch>,
+    /// Re-evaluate periodically while a selecting run is active, e.g. 5m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    /// Execution and sharing boundary. Repository tasks use the main checkout.
+    #[serde(default)]
+    pub scope: ServiceScope,
+    /// Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<TaskCheckConfig>,
     /// Working directory relative to the worktree root.
     #[serde(default = "default_dot")]
     pub dir: String,
@@ -1058,75 +1156,18 @@ impl RoutingGlobalConfig {
 }
 
 /// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
-/// Structured `worktree.postCreate` hook with optional inputs for automatic re-execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PostCreateHookObject {
-    /// Repo-relative output directories. Only a successful clone of every declared output can satisfy the initial hook; omitted or empty outputs disable clone-based skipping.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<String>,
-    /// Shell command executed inside the worktree root.
-    pub command: String,
-    /// Only changes to these declared repo-relative inputs trigger automatic re-execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<Vec<String>>,
-    /// Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub skip_on_clone: bool,
-}
-
-/// Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PostCreateHook {
-    /// Plain shell command executed in the worktree.
-    Command(String),
-    /// Structured `postCreate` hook with optional explicit `inputs`.
-    Object(PostCreateHookObject),
-}
-
-impl PostCreateHook {
-    pub fn outputs(&self) -> &[String] {
-        match self {
-            Self::Command(_) => &[],
-            Self::Object(o) => &o.outputs,
-        }
-    }
-
-    pub fn command(&self) -> &str {
-        match self {
-            Self::Command(s) => s.as_str(),
-            Self::Object(o) => o.command.as_str(),
-        }
-    }
-
-    pub fn inputs(&self) -> Option<&[String]> {
-        match self {
-            Self::Command(_) => None,
-            Self::Object(o) => o.inputs.as_deref(),
-        }
-    }
-
-    pub fn skip_on_clone(&self) -> bool {
-        match self {
-            Self::Command(_) => true,
-            Self::Object(o) => o.skip_on_clone,
-        }
-    }
-}
-
 /// Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),
 /// `runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeHooksConfig {
     /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_dir: Option<String>,
-    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
+    /// Automatically apply missing filesystem setup on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
-    /// Per-command timeout for `postCreate` hooks (default `"5m"`).
+    /// Per-command timeout for removal hooks (default `"5m"`).
     #[serde(
         default = "default_worktree_setup_timeout",
         skip_serializing_if = "is_default_worktree_setup_timeout"
@@ -1141,9 +1182,6 @@ pub struct WorktreeHooksConfig {
     /// Repository-relative symlinks for read-only assets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create: Vec<PostCreateHook>,
     /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
@@ -1161,7 +1199,6 @@ impl Default for WorktreeHooksConfig {
             copy: Vec::new(),
             clone: Vec::new(),
             symlink: Vec::new(),
-            post_create: Vec::new(),
             pre_remove: Vec::new(),
             post_remove: Vec::new(),
         }
@@ -1363,43 +1400,6 @@ impl RuntreeConfig {
                 ));
             }
         }
-        for (idx, hook) in self.worktree.post_create.iter().enumerate() {
-            for output in hook.outputs() {
-                let path = std::path::Path::new(output.trim());
-                if path.is_absolute() || path.file_name().is_none()
-                    || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                    return Err(RuntreeError::new("CONFIG_INVALID",
-                        format!("worktree.postCreate[{idx}].outputs must be relative directories inside the repository"),
-                        ExitCode::InvalidArgs));
-                }
-            }
-            if hook.command().trim().is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("worktree.postCreate[{idx}] command cannot be empty"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            if let Some(inputs) = hook.inputs() {
-                for inp in inputs {
-                    let trimmed = inp.trim();
-                    let p = std::path::Path::new(trimmed);
-                    if trimmed.is_empty()
-                        || p.is_absolute()
-                        || p.components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        return Err(RuntreeError::new(
-                            "CONFIG_INVALID",
-                            format!(
-                                "worktree.postCreate[{idx}] input \"{inp}\" must be a non-empty relative path inside the repository (no leading `/` or `..`)"
-                            ),
-                            ExitCode::InvalidArgs,
-                        ));
-                    }
-                }
-            }
-        }
         for (svc_id, definition) in &self.services {
             if !is_valid_identifier(svc_id) {
                 return Err(RuntreeError::new(
@@ -1431,7 +1431,7 @@ impl RuntreeConfig {
                         || svc.health.is_some()
                         || svc.restart != RestartPolicy::Never
                         || svc.ports.is_some()
-                        || svc.scope == ServiceScope::Shared
+                        || svc.scope != ServiceScope::Run
                         || !svc.before_start.is_empty()
                         || !svc.after_ready.is_empty())
                 {
@@ -1590,6 +1590,55 @@ impl RuntreeConfig {
                         ));
                     }
                 }
+                for (target_svc, allowed_rule) in &svc.compatible_with {
+                    if target_svc == svc_id {
+                        return Err(invalid(format!(
+                            "{path}.compatibleWith cannot reference itself (\"{svc_id}\")"
+                        )));
+                    }
+                    let Some(target_def) = self.services.get(target_svc) else {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.compatibleWith references unknown service \"{target_svc}\""),
+                            ExitCode::InvalidArgs,
+                        ));
+                    };
+                    let allowed_envs = allowed_rule.to_vec();
+                    if allowed_envs.is_empty() {
+                        return Err(invalid(format!(
+                            "{path}.compatibleWith.{target_svc} must specify at least one environment"
+                        )));
+                    }
+                    for allowed_env in &allowed_envs {
+                        if !target_def.environments.contains_key(allowed_env) {
+                            let available: Vec<_> =
+                                target_def.environments.keys().cloned().collect();
+                            return Err(RuntreeError::new(
+                                "CONFIG_INVALID",
+                                format!(
+                                    "{path}.compatibleWith.{target_svc} references unknown environment \"{allowed_env}\""
+                                ),
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_hint(format!(
+                                "Available environments for {target_svc}: {}",
+                                available.join(", ")
+                            )));
+                        }
+                    }
+                }
+                for task_id in &svc.prepare {
+                    let task = self.tasks.get(task_id).ok_or_else(|| {
+                        invalid(format!(
+                            "{svc_id} prepare references unknown task `{task_id}`"
+                        ))
+                    })?;
+                    if task.env_from.is_some() || !task.depends_on.is_empty() {
+                        return Err(invalid(format!(
+                            "tasks.{task_id}: prepare runs before services; move envFrom or dependsOn work to beforeStart"
+                        )));
+                    }
+                }
                 for task_id in &svc.before_start {
                     if !self.tasks.contains_key(task_id) {
                         return Err(RuntreeError::new(
@@ -1616,6 +1665,55 @@ impl RuntreeConfig {
         }
 
         for (task_id, task) in &self.tasks {
+            if let Some(interval) = &task.interval
+                && parse_duration_ms(interval)? == 0
+            {
+                return Err(invalid(format!(
+                    "tasks.{task_id}.interval must be positive"
+                )));
+            }
+            if let Some(watch) = &task.watch {
+                let opts = watch.options();
+                let paths = opts.paths.to_vec();
+                if paths.is_empty()
+                    || paths.iter().any(|p| {
+                        p.trim().is_empty()
+                            || std::path::Path::new(p).is_absolute()
+                            || std::path::Path::new(p)
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                    })
+                {
+                    return Err(invalid(format!(
+                        "tasks.{task_id}.watch requires relative paths inside the task directory"
+                    )));
+                }
+                if let Some(d) = opts.debounce {
+                    parse_duration_ms(&d)?;
+                }
+            }
+            if let Some(check) = task.check.as_ref().map(TaskCheckConfig::expanded) {
+                if check.command.trim().is_empty()
+                    || check.skip_on.is_empty()
+                    || check.skip_on.iter().any(|code| check.run_on.contains(code))
+                    || check
+                        .skip_on
+                        .iter()
+                        .chain(&check.run_on)
+                        .any(|c| matches!(c, 126 | 127))
+                {
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!(
+                            "tasks.{task_id}.check needs a command, nonempty skipOn and disjoint skipOn/runOn codes (126 and 127 reserved for shell errors)"
+                        ),
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+                if let Some(timeout) = check.timeout {
+                    parse_duration_ms(&timeout)?;
+                }
+            }
             if !is_valid_identifier(task_id) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
