@@ -671,8 +671,6 @@ defaultPreset: local
 version: 1
 project: dbiso
 worktree:
-  postCreate:
-    - "echo created {{ project }}_{{ worktree.dbSlug }}_slot{{ worktree.slot }}"
   preRemove:
     - "echo dropped {{ worktree.dbSlug }}"
 services:
@@ -2293,7 +2291,6 @@ services:
         route: true
 worktree:
   copy: [".env"]
-  postCreate: ["echo install"]
 presets:
   local:
     db: local
@@ -2952,41 +2949,17 @@ worktree:
         for guide in [onboard, operate, skill::render_agent_skill(&cfg)] {
             assert!(guide.contains("web/node_modules"));
             assert!(guide.contains("cloneSkippedUnsupported"));
-            assert!(guide.contains("No `postCreate` fallback"));
+            assert!(guide.contains("only a seed"));
         }
         assert!(skill::build_agents_md_snippet(&cfg).contains("worktree.clone"));
         skill::write_agent_docs(dir.path(), &cfg).unwrap();
         cfg.worktree.clone.clear();
         assert!(!skill::check_skill_sync(dir.path(), &cfg).in_sync);
         assert!(!skill::render_agent_skill(&cfg).contains("worktree.clone"));
-        cfg.worktree.clone.push("web/node_modules".into());
-        cfg.worktree.post_create = serde_yaml_ng::from_str(
-            r#"
-- command: cd web && npm ci
-  inputs: [web/package-lock.json]
-  outputs: [web/node_modules]
-- command: generate
-  skipOnClone: false
-"#,
-        )
-        .unwrap();
-        let guidance = skill::render_agent_skill(&cfg);
-        assert!(guidance.contains("postCreateSkippedByClone"));
-        assert!(guidance.contains("skipOnClone: false"));
-        skill::write_agent_docs(dir.path(), &cfg).unwrap();
-        for inputs in [
-            "inputs: [web/package-lock.json]\nskipOnClone: false",
-            "inputs: [web/package.json]",
-        ] {
-            let mut changed = cfg.clone();
-            changed.worktree.post_create[0] =
-                serde_yaml_ng::from_str(&format!("command: cd web && npm ci\n{inputs}")).unwrap();
-            assert!(!skill::check_skill_sync(dir.path(), &changed).in_sync);
-        }
     }
 
     #[test]
-    fn cow_clone_primitives_and_lockfile_parity_skip_work() {
+    fn cow_clone_primitives_and_stateless_checkout_setup() {
         let tmp = TempDir::new().unwrap();
         let src_dir = tmp.path().join("src_tree");
         let dst_dir = tmp.path().join("dst_tree");
@@ -3016,12 +2989,10 @@ worktree:
             );
         }
 
-        // Now test full `hydrate_worktree` with `worktree.clone` + lockfile-parity skip + drift detection!
+        // A clone is independent of the application files beside it.
         let main_dir = tmp.path().join("repo-main");
         let wt_same = tmp.path().join("repo-wt-same");
         let wt_diff = tmp.path().join("repo-wt-diff");
-        let hook_marker_same = wt_same.join("install_ran.txt");
-        let hook_marker_diff = wt_diff.join("install_ran.txt");
         for d in [&main_dir, &wt_same, &wt_diff] {
             fs::create_dir_all(d.join("backend")).unwrap();
         }
@@ -3043,25 +3014,6 @@ worktree:
     - backend/node_modules
     - backend/plain
     - backend/alias
-  postCreate:
-    - command: "echo RAN >> install_ran.txt"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules]
-    - command: "echo ALWAYS >> always_ran.txt"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules]
-      skipOnClone: false
-    - command: "touch unrelated"
-      inputs: ["backend/package-lock.json"]
-    - command: "touch partial"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules, backend/generated]
-    - command: "touch file-hook"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/plain]
-    - command: "touch link-hook"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/alias]
 services:
   api:
     environments:
@@ -3102,9 +3054,7 @@ defaultPreset: local
         paths::with_test_home(&test_home, || {
             let preview = worktrees::hydrate_worktree(&ctx, &cfg, None, &wt_s,
                 &worktrees::HydrateOptions { dry_run: true, ..Default::default() }).unwrap();
-            for cmd in ["touch file-hook", "touch link-hook"] {
-                assert!(preview.would_run_post_create.iter().any(|c| c == cmd));
-            }
+            assert!(preview.would_clone.iter().any(|c| c == "backend/node_modules"));
             let res_same = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
@@ -3113,48 +3063,15 @@ defaultPreset: local
                 &worktrees::HydrateOptions::default(),
             )
             .unwrap();
-            // `skipOnClone: false` hook ALWAYS runs
-            assert!(wt_same.join("always_ran.txt").is_file());
-            assert!(wt_same.join("unrelated").is_file());
-            assert!(wt_same.join("partial").is_file());
-            assert!(wt_same.join("file-hook").is_file());
-            assert!(wt_same.join("link-hook").is_file());
             if outcome == cow::CowOutcome::Cloned {
                 assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
                 assert!(
                     wt_same.join("backend/node_modules/pkg/index.js").is_file(),
                     "cloned node_modules must exist in wt_same"
                 );
-                assert!(
-                    !hook_marker_same.exists(),
-                    "matching lockfile + CoW clone must skip install hook: {:?}",
-                    res_same
-                );
-                assert_eq!(res_same.post_create_skipped_by_clone.len(), 1);
-
-                // Mutating lockfile in `wt_same` afterward MUST trigger drift re-run!
-                fs::write(
-                    wt_same.join("backend/package-lock.json"),
-                    r#"{"lockfileVersion":3,"v":99}"#,
-                )
-                .unwrap();
-                let res_drift = worktrees::hydrate_worktree(
-                    &ctx,
-                    &cfg,
-                    None,
-                    &wt_s,
-                    &worktrees::HydrateOptions::default(),
-                )
-                .unwrap();
-                assert!(
-                    hook_marker_same.exists(),
-                    "lockfile drift after seeded clone must re-run install"
-                );
-                assert_eq!(res_drift.post_create_details[0].reason, "inputs-changed");
             }
 
-            // `wt_diff` has different lockfile from main -> install hook MUST run even after CoW clone!
-            let res_diff = worktrees::hydrate_worktree(
+            let _ = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
                 None,
@@ -3162,12 +3079,6 @@ defaultPreset: local
                 &worktrees::HydrateOptions::default(),
             )
             .unwrap();
-            assert!(
-                hook_marker_diff.exists(),
-                "different lockfile must run postCreate even after CoW clone: {:?}",
-                res_diff
-            );
-            assert!(res_diff.post_create_skipped_by_clone.is_empty());
         });
     }
 
@@ -3223,7 +3134,7 @@ defaultPreset: local
             worktrees::inspect_worktree_git_cleanliness(&wt_clean, Some(&main_dir)),
             (true, false)
         );
-        assert!(worktrees::inspect_worktree_activity_age_secs(&wt_clean, None).is_some());
+        assert!(worktrees::inspect_worktree_activity_age_secs(&wt_clean).is_some());
 
         // Dirty file -> clean == false
         fs::write(wt_clean.join("dirty.txt"), "untracked").unwrap();

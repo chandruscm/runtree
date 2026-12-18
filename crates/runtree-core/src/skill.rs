@@ -96,7 +96,6 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     let has_worktree_hooks = !config.worktree.copy.is_empty()
         || !config.worktree.clone.is_empty()
         || !config.worktree.symlink.is_empty()
-        || !config.worktree.post_create.is_empty()
         || !config.worktree.pre_remove.is_empty()
         || !config.worktree.post_remove.is_empty();
 
@@ -151,7 +150,6 @@ pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
             "copy": config.worktree.copy,
             "clone": config.worktree.clone,
             "symlink": config.worktree.symlink,
-            "postCreate": config.worktree.post_create,
         },
         "presets": config.presets,
         "defaultPreset": config.default_preset,
@@ -170,16 +168,7 @@ pub(crate) fn clone_guidance(config: &RuntreeConfig) -> Option<String> {
         "`worktree.clone` seeds `{}` from the main checkout into linked worktrees using Copy-on-Write (CoW). Check `cloned`, `cloneSkippedUnsupported` and `missingSources` in `runtree wt setup --json`.",
         hooks.clone.join("`, `")
     );
-    if hooks.post_create.is_empty() {
-        note.push_str(" No `postCreate` fallback is configured. If cloning is skipped, check whether dependencies need installing locally.");
-    } else {
-        if hooks.post_create.iter().any(|hook| hook.skip_on_clone() && !hook.outputs().is_empty()) {
-            note.push_str(" Cloning all declared `outputs` with matching watched inputs can skip an initial `postCreate` hook (`postCreateSkippedByClone`); otherwise the hook runs. Changed inputs trigger a re-run.");
-        }
-        if hooks.post_create.iter().any(|hook| !hook.skip_on_clone()) {
-            note.push_str(" Hooks with `skipOnClone: false` still run on initial setup after a successful clone.");
-        }
-    }
+    note.push_str(" A clone is only a seed. Evaluate the selected prepare tasks against current files even if cloning succeeds.");
     Some(note)
 }
 
@@ -441,17 +430,10 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         ));
         next_num += 1;
     }
-    if !config.worktree.post_create.is_empty() {
-        onboard_steps.push(format!(
-            "{next_num}. Run `runtree wt setup --json` to run checkout bootstrap hooks, then start with `runtree start {start_target} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
-        ));
-        next_num += 1;
-    } else {
         onboard_steps.push(format!(
             "{next_num}. Start the stack with `runtree start {start_target} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
         next_num += 1;
-    }
     onboard_steps.push(format!(
         "{next_num}. **Do NOT edit committed `runtree.yaml` for personal preferences** — place machine-wide prefs in **`~/.runtree/config.yaml`** or per-repo overrides in **`~/.runtree/projects/<hash>/config.yaml`** (zero `.gitignore` changes required)."
     ));
@@ -472,17 +454,11 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         if !config.worktree.symlink.is_empty() {
             parts.push(format!("symlinks `[{}]`", config.worktree.symlink.join(", ")));
         }
-        if !config.worktree.post_create.is_empty() {
-            parts.push(format!(
-                "checks {} `postCreate` hook(s)",
-                config.worktree.post_create.len()
-            ));
-        }
         let mut wt_summary = if parts.is_empty() {
             "Linked worktrees are isolated automatically by `runtree start`.".to_string()
         } else if config.worktree.auto_hydrate {
             format!(
-                "On first `runtree start` in a linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading env files.",
+                "On each `runtree start` in a linked worktree (or standalone via `runtree wt setup --json`), `runtree` automatically {} before loading env files.",
                 parts.join(" and ")
             )
         } else {
@@ -494,9 +470,6 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         if let Some(note) = clone_guidance(config) {
             wt_summary.push_str("\n\n");
             wt_summary.push_str(&note);
-        }
-        if !config.worktree.post_create.is_empty() {
-            wt_summary.push_str(" Subsequent setup runs check declared input hashes stored under `~/.runtree/worktrees/` and re-run affected hooks.");
         }
         sections.push(format!("## Worktree Hydration\n\n{wt_summary}"));
     }
@@ -534,7 +507,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     );
     if feat.has_worktree_hooks || feat.has_env_files {
         cmd_lines.push(
-            "- **Prepare a worktree without booting servers:** `runtree wt setup --dry-run --json` explains `postCreatePlan` decisions. Run `runtree wt setup --json` and recheck any deferred or unverified env files.".to_string(),
+            "- **Prepare without booting servers:** `runtree wt setup SERVICE=ENVIRONMENT --dry-run --json` previews setup. Omit `--dry-run` to evaluate checks and prepare.".to_string(),
         );
     }
     cmd_lines.push(if feat.has_shared_or_detect {

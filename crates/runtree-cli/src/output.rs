@@ -279,7 +279,6 @@ pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {
             + setup.would_symlink.len()
             + setup.would_init_from_example.len();
         summary["pendingFiles"] = json!(files);
-        summary["pendingHooks"] = json!(setup.would_run_post_create.len());
     } else {
         summary["durationMs"] = json!(setup.duration_ms);
     }

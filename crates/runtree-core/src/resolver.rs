@@ -1059,8 +1059,7 @@ impl EnvFilePreview<'_> {
         let label = sensitive.hide(&rel.unwrap_or(&path).to_string_lossy());
         let uncertain = self.preparation_pending || self.setup.is_some_and(|plan| {
             rel.is_some_and(|rel| {
-                !plan.would_run_post_create.is_empty()
-                    || plan.would_clone.iter().any(|p| rel.starts_with(p))
+                plan.would_clone.iter().any(|p| rel.starts_with(p))
             })
         });
         if uncertain {

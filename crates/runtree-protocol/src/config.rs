@@ -1111,75 +1111,18 @@ impl RoutingGlobalConfig {
 }
 
 /// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
-/// Structured `worktree.postCreate` hook with optional inputs for automatic re-execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PostCreateHookObject {
-    /// Repo-relative output directories. Only a successful clone of every declared output can satisfy the initial hook; omitted or empty outputs disable clone-based skipping.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<String>,
-    /// Shell command executed inside the worktree root.
-    pub command: String,
-    /// Only changes to these declared repo-relative inputs trigger automatic re-execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<Vec<String>>,
-    /// Allow skipping the initial hook when all declared `outputs` were cloned and watched `inputs` match main. Set `false` to force the initial hook even after cloning.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub skip_on_clone: bool,
-}
-
-/// Accepts a plain command string or `{ command, inputs, outputs, skipOnClone }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum PostCreateHook {
-    /// Plain shell command executed in the worktree.
-    Command(String),
-    /// Structured `postCreate` hook with optional explicit `inputs`.
-    Object(PostCreateHookObject),
-}
-
-impl PostCreateHook {
-    pub fn outputs(&self) -> &[String] {
-        match self {
-            Self::Command(_) => &[],
-            Self::Object(o) => &o.outputs,
-        }
-    }
-
-    pub fn command(&self) -> &str {
-        match self {
-            Self::Command(s) => s.as_str(),
-            Self::Object(o) => o.command.as_str(),
-        }
-    }
-
-    pub fn inputs(&self) -> Option<&[String]> {
-        match self {
-            Self::Command(_) => None,
-            Self::Object(o) => o.inputs.as_deref(),
-        }
-    }
-
-    pub fn skip_on_clone(&self) -> bool {
-        match self {
-            Self::Command(_) => true,
-            Self::Object(o) => o.skip_on_clone,
-        }
-    }
-}
-
 /// Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),
 /// `runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeHooksConfig {
     /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_dir: Option<String>,
-    /// Automatically hydrate unhydrated worktrees and re-run `postCreate` hooks whose declared inputs changed on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
+    /// Automatically apply missing filesystem setup on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
-    /// Per-command timeout for `postCreate` hooks (default `"5m"`).
+    /// Per-command timeout for removal hooks (default `"5m"`).
     #[serde(
         default = "default_worktree_setup_timeout",
         skip_serializing_if = "is_default_worktree_setup_timeout"
@@ -1194,9 +1137,6 @@ pub struct WorktreeHooksConfig {
     /// Repository-relative symlinks for read-only assets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlink: Vec<String>,
-    /// Shell commands or `{ command, inputs, outputs, skipOnClone }` objects executed after hydration and re-run when watched inputs change. Only hooks with explicit outputs can skip the initial run after cloning.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub post_create: Vec<PostCreateHook>,
     /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
@@ -1214,7 +1154,6 @@ impl Default for WorktreeHooksConfig {
             copy: Vec::new(),
             clone: Vec::new(),
             symlink: Vec::new(),
-            post_create: Vec::new(),
             pre_remove: Vec::new(),
             post_remove: Vec::new(),
         }
@@ -1414,43 +1353,6 @@ impl RuntreeConfig {
                     ),
                     ExitCode::InvalidArgs,
                 ));
-            }
-        }
-        for (idx, hook) in self.worktree.post_create.iter().enumerate() {
-            for output in hook.outputs() {
-                let path = std::path::Path::new(output.trim());
-                if path.is_absolute() || path.file_name().is_none()
-                    || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                    return Err(RuntreeError::new("CONFIG_INVALID",
-                        format!("worktree.postCreate[{idx}].outputs must be relative directories inside the repository"),
-                        ExitCode::InvalidArgs));
-                }
-            }
-            if hook.command().trim().is_empty() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("worktree.postCreate[{idx}] command cannot be empty"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
-            if let Some(inputs) = hook.inputs() {
-                for inp in inputs {
-                    let trimmed = inp.trim();
-                    let p = std::path::Path::new(trimmed);
-                    if trimmed.is_empty()
-                        || p.is_absolute()
-                        || p.components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                    {
-                        return Err(RuntreeError::new(
-                            "CONFIG_INVALID",
-                            format!(
-                                "worktree.postCreate[{idx}] input \"{inp}\" must be a non-empty relative path inside the repository (no leading `/` or `..`)"
-                            ),
-                            ExitCode::InvalidArgs,
-                        ));
-                    }
-                }
             }
         }
         for (svc_id, definition) in &self.services {

@@ -7,7 +7,6 @@ use crate::command::check_service_binary_preflight_with_external;
 use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::skill::{clone_guidance, render_operating_instructions};
-use crate::worktree_state::load_worktree_state;
 use crate::worktrees::find_missing_env_template_pairs;
 
 /// Agents discover the application. Setup must not assume a user's workflows.
@@ -15,8 +14,8 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
     format!(r#"Set up Runtree for `{repo_name}` in `{}`. Use the supplied Runtree binary for all commands.
 
 1. Inspect the repository's development instructions, actual commands, configuration, fresh-checkout setup steps, and any incompatible cross-service environment pairings. Start with `runtree docs --section composition` and consult `env`, `worktrees`, `verify`, or `runtree docs --schema <Definition> --fields-only` only as needed.
-2. Create or update only `runtree.yaml` (version 1). Preserve existing choices. Leave application sources and .env files untouched; keep secrets out of configuration and output. Define complete `services.<id>.environments.<name>` entries with explicit commands, port arguments, inputs, structured `exports`, `compatibleWith` rules where selections must align, readiness probes, and `dependsOn`. Capture reproducible fresh-worktree preparation in `worktree:` (`copy`, `clone`, `postCreate` with explicit `inputs`/`outputs`) and one-shot setup in `tasks:`/`beforeStart`; declare one-time machine requirements (auth, local certs, `/etc/hosts`, tunnels, CLIs) as environment-scoped `prerequisites`. Pass resolved values through process environments and prefer existing commands and inline checks.
-3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree explain PAIRS --json`, `runtree doctor --services --select ... --compact --json` (repeating `--select` per pair), `runtree wt setup --dry-run --json` (when `worktree:` hooks exist), and `runtree start PAIRS --dry-run --compact --json` (checking `validation` coverage if `--allow-missing-env` is needed). Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
+2. Create or update only `runtree.yaml` (version 1). Preserve existing choices. Leave application sources and .env files untouched; keep secrets out of configuration and output. Define complete `services.<id>.environments.<name>` entries with explicit commands, port arguments, inputs, structured `exports`, `compatibleWith` rules where selections must align, readiness probes, and `dependsOn`. Use `worktree.copy` or `clone` only for seeding. Put installs and synchronization in named `tasks` with current-state `check` and `scope: worktree`, referenced by each relevant environment’s `prepare`. Use `beforeStart` for work needing live dependencies. Long-lived infrastructure such as tunnels are services with readiness and explicit sharing scope. Model auth, local certs, `/etc/hosts` and CLIs as `prerequisites`, application correctness as `verify`. Prefer separate configuration-only providers for independent choices. Restrict compatibility only for application invariants. Pass resolved values through process environments and prefer existing commands and inline checks.
+3. Use explicit `service=environment` selections, including every required provider. Replace PAIRS below with space-separated pairs. Inspect `runtree explain PAIRS --json`, `runtree doctor --services --select ... --compact --json` (repeating `--select` per pair), `runtree wt setup PAIRS --dry-run --json`, and `runtree start PAIRS --dry-run --compact --json` (checking `validation` coverage if `--allow-missing-env` is needed). Launch a representative safe selection with `runtree start PAIRS --compact --json`. Verify actual behavior with configured checks or an independent observation. Respect confirmations and existing runs. Report missing credentials or prerequisites precisely. Exhaustive combinations are outside basic setup.
 4. Check the diff. Report available choices, working example commands, what you verified live, what is automated for fresh worktrees vs. one-time machine prerequisites or blockers, and any runs left active. Show `runtree start -i` and how to save a personal preset. Ask which workflows the user wants before adding presets. Omit `presets` and `defaultPreset` unless explicitly requested."#, repo_root.display())
 }
 
@@ -85,22 +84,6 @@ pub fn build_onboard_prompt_with_runtime(
             .map(|(dst, tpl)| format!("`{dst}` ← `{tpl}`"))
             .collect();
         format!("Missing gitignored env files with templates: {}", pairs.join(", "))
-    };
-
-    let wt_stamp_exists = load_worktree_state(&wt_path.to_string_lossy())
-        .map(|r| r.state == "ready")
-        .unwrap_or(false);
-    let post_create_line = if config.worktree.post_create.is_empty() {
-        "None configured.".to_string()
-    } else {
-        let joined = config
-            .worktree
-            .post_create
-            .iter()
-            .map(|h| h.command())
-            .collect::<Vec<_>>()
-            .join(" && ");
-        format!("`{joined}` (bootstrapped={wt_stamp_exists})")
     };
 
     // Fast read-only preflight snapshot for the default preset
@@ -227,11 +210,11 @@ pub fn build_onboard_prompt_with_runtime(
     let clone_note = clone_guidance(config)
         .map(|note| format!("\n- {note}"))
         .unwrap_or_default();
-    let bootstrap_phase = if !config.worktree.post_create.is_empty()
+    let bootstrap_phase = if !config.tasks.is_empty()
         || (!worktree.is_main && !config.worktree.clone.is_empty())
     {
         "\n### Phase 3 — Bootstrap Checkout (`runtree wt setup --json`)\n\
-         1. Run `runtree wt setup --json` and check the hydration status, warnings and missing sources.\n\
+         1. Run `runtree wt setup PAIRS --json` with explicit selections and check the hydration status, warnings and missing sources.\n\
          2. If any step fails (e.g. toolchain version mismatch), resolve the local environment issue and re-run `runtree wt setup --json`.\n"
     } else {
         ""
@@ -257,7 +240,7 @@ pub fn build_onboard_prompt_with_runtime(
 - Committed config: `{cfg_display}` · Default preset: `{default_env}`
 - Available choices: {available}
 - {default_summary}
-- Bootstrap (`worktree.postCreate`): {post_create_line}{clone_note}
+- Preparation: run `runtree wt setup PAIRS --json` for the chosen explicit selections. Checks inspect the current checkout.{clone_note}
 - Local env files: {env_template_line}
 - Personal user config: {personal_cfg_status}
 - Live service preflight:

@@ -119,7 +119,7 @@ const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 - **Relative path resolution summary:**
   - `dir`: relative to the worktree root (or repo root for `scope: repository`).
   - `envFiles`: relative to `dir` first, falling back to worktree/repo root (do not repeat `dir/` in `envFiles` paths).
-  - `worktree.copy`, `worktree.clone`, `worktree.symlink`, `postCreate[].inputs` / `outputs`: repo-relative paths.
+  - `worktree.copy`, `worktree.clone`, `worktree.symlink`: repo-relative paths.
   - `tasks.<id>.file`: relative to `tasks.<id>.dir` first, then worktree root.
   - `prerequisites.<id>.file`: supports `~/` expansion or worktree/repo-relative paths.
 - **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
@@ -200,15 +200,12 @@ const WORKTREES_SECTION: &str = r#"## Per-Worktree Hydration, Isolation & Extern
 - **Target selection:** `-w <branch|slug|path>` selects the checkout before loading configuration. For example, `runtree start -w feature` and `runtree exec -w feature -s api -- pwd` work from an unconfigured main checkout. `--config` takes priority, followed by the target's config and then the main checkout's. The same target-first lookup applies to `runtree.local.*`. Untargeted launches never borrow a sibling's config.
 - **Day-0 Fresh-Clone Bootstrap (`main`) & Universal Worktree Hydration (`runtree wt setup` + Lazy Auto-Hydration on `runtree start`):**
   - **Preview validation:** `runtree start web=local api=staging --dry-run --json` previews pending `copy`/`symlink` env files from their confined main-checkout sources (`validation.status: deferred`). It never runs setup hooks. Required files with no known source remain errors; pending hooks or optional CoW clones make their outputs `unverified`, not guaranteed. Inspect `error.details.validation` or preview with `--allow-missing-env`, then run `runtree wt setup --json` and retry.
-  - **Explain setup:** `runtree wt setup --dry-run --json` shows each `postCreatePlan` command, run/skip decision, reason, watched inputs and changes. `untracked-existing-directory` means the target already has a configured clone directory but lacks a matching successful setup stamp; the install still runs. `seeded-by-clone` depends on a successful CoW clone.
-  - **Fresh clone (`main`):** Teammates cloning an already-configured repo can run `runtree init` (detects existing `runtree.yaml` and offers the AI onboarding prompt or one-step CLI bootstrap), `runtree prompt onboard --copy`, or `runtree wt setup --from-example` (initializes missing `.env` files from sibling `.env.example`/`.env.sample`/`.env.template` without overwriting existing files, and runs `worktree.postCreate`).
-  - **Linked worktrees:** The first `runtree start` applies explicit setup steps unless `worktree.autoHydrate: false` or `--no-setup` is used.
-  - Out-of-tree stamps track hook configuration and hashes of declared inputs. Hooks run on main and linked worktrees. `copy`, `clone` and `symlink` apply only in linked worktrees.
-- **Copy vs. CoW `clone` vs. `postCreate` vs. Symlink:**
+  - `runtree wt setup app=local api=stage --dry-run --json` previews file operations and selected `prepare` tasks. Omit `--dry-run` to evaluate them. Without a selection only file operations apply.
+  - **Fresh clone (`main`):** `runtree wt setup --from-example` initializes missing files from templates only when explicitly requested.
+  - Each start applies missing filesystem steps unless `worktree.autoHydrate: false` or `--no-setup`. Existing destinations are preserved unless forced. `--no-tasks` skips lifecycle tasks.
+- **Copy vs. CoW clone vs. symlink:**
   - `worktree.copy`: explicitly list small gitignored files to copy from the main checkout. Existing files are skipped unless forced.
-  - `worktree.clone`: seed large relocatable directories via native Copy-on-Write. Missing sources and unsupported or cross-volume clones are skipped. Pair with a `postCreate` fallback declaring `outputs`. Existing directories alone cannot establish that outputs are current. Use `skipOnClone: false` to run a hook even after successful cloning.
-    - `runtree wt setup --dry-run --json` previews candidates. Inspect `cloned`, `cloneSkippedUnsupported`, `missingSources` and `postCreateSkippedByClone` on the actual `runtree wt setup --json` run.
-  - `worktree.postCreate`: plain commands run on initial setup, when changed or when forced. A structured hook may declare `inputs` (repo-relative files to watch), `outputs` and `skipOnClone`. No files are inferred. Run non-interactively; use a nonzero exit status to signal failure. Per-command timeout defaults to `worktree.setupTimeout: "5m"`.
+  - `worktree.clone` seeds relocatable directories via native Copy-on-Write. Missing or unsupported sources do not prevent preparation. Validate actual artifacts in task checks even after cloning. No prior runs, timestamps or hashes determine freshness.
   - `worktree.symlink`: reserve for read-only assets.
 - **Worktree Disk Visibility, Stale Cleanup & Layer-1/2 Interop (`wt list --disk`, `wt gc --stale`):**
   - Inspect apparent vs. actual CoW-allocated disk usage and last hydration time per worktree with `runtree wt list --disk [--json]` (default `wt list` stays instant with zero directory walks).
@@ -228,7 +225,7 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ worktree.slot % 16 }}` | `0..15` (modulo any `N >= 1`) | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.branch }}` | `feat/auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
 | `{{ worktree.path }}` | `/repo-worktrees/feat-auth` | `env`, `command`, `ready`, `verify`, `links`, `tasks`, `worktree` hooks |
-| `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`postCreate`, `preRemove`, `postRemove`) |
+| `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`preRemove`, `postRemove`) |
 | `{{ environment }}` | `local` | selected service environment |
 | `{{ services.<id>.environment }}` | `staging` | including `envFiles` paths |
 | `{{ services.<id>.exports.<name> }}` | scalar or structured export (nested paths like `exports.urls.eu`; native JSON inside `envJson`/`envJsonPatch`, compact JSON in string `env`) | including `env`, JSON, tasks, checks |
@@ -298,7 +295,7 @@ Use only recipes that match the actual application. These are configuration exam
 
 - A Vite development script invoked via npm may need `command: npm run dev -- --port {{ port }} --strictPort` with `route: true`. Check the script's argument forwarding. When proxying HTTP or WebSockets, `changeOrigin: true` may be needed. Check an actual module request and the injected public settings, not just the HTML.
 - An ASGI service can use `command: uvicorn app:main --port {{ port }}`. Use `shell: python3 -c` for inline Python or `shell: node --input-type=module -e` for inline JavaScript modules. Supply the entire interpreter argv.
-- For npm, `worktree.clone: [node_modules]` can seed a relocatable tree. Pair it with `worktree.postCreate: [{ command: npm ci, inputs: [package.json, package-lock.json], outputs: [node_modules] }]`. Recreate Python virtual environments locally if they contain absolute paths.
+- For npm, `worktree.clone: [node_modules]` can seed a relocatable tree. A `prepare` task can check direct dependency compatibility via `npm ls --depth=0 --include=dev` (not exact lockfile parity). Distinguish dependency problems from other failures before reinstalling; avoid destructive installs on file events.
 - Use a prerequisite with `command: docker info` and `hint: Start your container runtime.` if the environment requires Docker. For Redis, try `tcpSend: "PING\r\n"` with `tcpExpect: "+PONG"`; for a database tunnel, run a read-only query via the actual client.
 - With a local HTTPS proxy, set `NODE_EXTRA_CA_CERTS: "{{ env.RUNTREE_ROUTING_CA_CERT }}"` in the relevant environment if required. With a hosted workspace, pass the externally provided origin via `RUNTREE_PUBLIC_URL` and explicitly choose `RUNTREE_BIND`.
 - A secret provider can populate `envCommand`, e.g. `doppler secrets download --no-file --format json`. Never embed credentials in a command.

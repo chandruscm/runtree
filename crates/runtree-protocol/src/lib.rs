@@ -144,7 +144,7 @@ mod tests {
         assert!(text.contains("environments"));
         assert!(text.contains("query"));
         assert!(schema["$defs"]["ReadyCheckConfig"]["properties"]["command"].is_object());
-        assert!(schema["$defs"]["PostCreateHookObject"]["properties"]["outputs"].is_object());
+        assert!(schema["$defs"]["TaskCheck"]["properties"]["skipOn"].is_object());
         assert!(text.contains("worktree.slug"));
         assert!(text.contains("RouteMode"));
         assert!(text.contains("PrerequisiteCheckConfig"));
@@ -269,10 +269,6 @@ mod tests {
             "project": "demo",
             "worktree": {
                 "clone": ["node_modules", "backend/node_modules"],
-                "postCreate": [
-                    { "command": "npm ci", "skipOnClone": true },
-                    { "command": "node scripts/init.js", "skipOnClone": false }
-                ]
             },
             "services": { "web": { "environments": { "local": { "command": "echo hi" } } } },
             "presets": { "local": { "web": "local" } }

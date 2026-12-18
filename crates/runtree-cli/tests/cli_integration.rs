@@ -452,6 +452,58 @@ defaultPreset: ui
 }
 
 #[test]
+fn selected_preparation_serializes_checks_before_env_files_without_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    run_git(repo, &["init", "-b", "main"]);
+    run_git(repo,&["-c","user.name=Dev","-c","user.email=d@example.org","commit","--allow-empty","-m","fixture"]);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.join("runtree.yaml"),r#"
+version: 1
+project: preparation
+tasks:
+  materialize:
+    scope: worktree
+    check: "echo observed >> checks; test -f generated"
+    command: "echo ran >> log; sleep 0.2; echo INPUT=ready > generated"
+  dangerous: {command: touch unexpected, confirm: true}
+services:
+  app:
+    environments:
+      local:
+        prepare: [materialize]
+        envFiles: [{path: generated, required: true}]
+        command: sleep 40
+        ready: {command: 'test "$INPUT" = ready'}
+      protected: {prepare: [dangerous], command: sleep 40}
+  second:
+    environments:
+      dev: {prepare: [materialize], exports: {label: test}}
+"#).unwrap();
+    let run = |args: &[&str], code| cli_json(repo,&state,args,code);
+    run(&["wt","setup","app=protected"],4);
+    let dry = run(&["wt","setup","app=local","second=dev","--dry-run"],0);
+    assert_eq!(dry["prepare"].as_array().unwrap().len(),1);
+    assert!(!repo.join("checks").exists() && !repo.join("unexpected").exists());
+    std::thread::scope(|s| {
+        s.spawn(||run(&["wt","setup","app=local"],0));
+        s.spawn(||run(&["wt","setup","second=dev"],0));
+    });
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(),"ran\n");
+    assert_eq!(fs::read_to_string(repo.join("checks")).unwrap().lines().count(),3);
+    let clean_state = repo.join("empty");
+    let _guard2 = DaemonGuard::for_state_dir(&clean_state);
+    let fresh = cli_json(repo,&clean_state,&["wt","setup","app=local"],0);
+    assert_eq!(fresh["prepare"][0]["status"],"skipped");
+    fs::remove_file(repo.join("generated")).unwrap();
+    let start = run(&["start","app=local","second=dev","--compact"],0);
+    assert_eq!(start["tasks"]["materialize"]["status"],"completed");
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(),"ran\nran\n");
+    run(&["stop","--id",start["id"].as_str().unwrap()],0);
+}
+
+#[test]
 fn task_checks_observe_external_changes_and_recheck_only_once() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
@@ -979,12 +1031,13 @@ fn hook_and_service_diagnostics_scrub_commands_without_changing_execution() {
         fs::write(repo.path().join("runtree.yaml"), format!(r#"
 version: 1
 project: redaction
-worktree:
-  postCreate: ['echo --token "private-value" > marker && {end}']
+tasks:
+  seed: {{command: 'echo --token "private-value" > marker && {end}'}}
 services:
   worker:
     environments:
       local:
+        prepare: [seed]
         command: "API_KEY=private-value sleep 30"
 presets:
   local:
@@ -997,7 +1050,7 @@ defaultPreset: local
         let hook = cli_json(
             repo.path(),
             &state,
-            &["wt", "setup", "--only", "postCreate"],
+            &["wt", "setup", "worker=local"],
             code,
         );
         assert!(!hook.to_string().contains("private-value"), "{hook}");
@@ -1518,12 +1571,13 @@ fn targeted_commands_use_the_selected_checkouts_config_and_overrides() {
     let config = r#"
 version: 1
 project: selected
-worktree:
-  postCreate: ["touch prepared"]
+tasks:
+  seed: {command: touch prepared}
 services:
   api:
     environments:
       dev:
+        prepare: [seed]
         command: "echo $SOURCE && sleep 60"
         ready: { command: "test -f prepared" }
 presets:
@@ -1544,7 +1598,7 @@ defaultPreset: dev
     .unwrap();
     let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
     assert_eq!(run(&["start"], 3)["error"]["code"], "CONFIG_NOT_FOUND");
-    run(&["wt", "setup", "-w", "feat/app"], 0);
+    run(&["wt", "setup", "-w", "feat/app", "api=dev"], 0);
     assert!(app.join("prepared").is_file());
     assert!(!repo.join("prepared").exists());
     let start = run(&["start", "-w", "feat-app", "--compact"], 0);
@@ -1679,19 +1733,19 @@ project: preview
 worktree:
   copy: [api/.env]
   clone: [api/deps]
-  postCreate:
-    - command: "touch installed"
-      inputs: [api/lock]
-      outputs: [api/deps]
+tasks:
+  install: {check: test -f installed, command: touch installed}
 services:
   api:
     environments:
       local:
+        prepare: [install]
         dir: api
         command: sleep 10
         envFiles: [{path: .env, required: true}]
         env: { LABEL: "${BUILD_LABEL:?required}" }
       both:
+        prepare: [install]
         dir: api
         command: sleep 10
         envFiles: [{path: .env, required: true}]
@@ -1723,21 +1777,14 @@ defaultPreset: local
     .unwrap();
     fs::create_dir(repo.join("api/deps")).unwrap();
     let run = |args: &[&str], code| cli_json(&linked, &state, args, code);
-    let plan = || run(&["wt", "setup", "--dry-run"], 0);
-    let seed = plan();
-    if seed["wouldClone"].is_array() {
-        assert_eq!(seed["postCreatePlan"][0]["reason"], "seeded-by-clone");
-    }
+    let plan = || run(&["wt", "setup", "api=local","--dry-run"], 0);
     fs::create_dir(linked.join("api/deps")).unwrap();
     let dry = run(&["start", "--dry-run"], 0);
     assert_eq!(dry["validation"]["status"], "deferred");
     assert_eq!(dry["validation"]["pendingEnvFiles"][0], "api/.env");
     assert_eq!(dry["services"]["api"]["env"]["LABEL"], "from-main");
     assert!(!dry.to_string().contains("hidden-preview"));
-    let hook = &dry["worktreeSetup"]["postCreatePlan"][0];
-    assert_eq!(hook["action"], "run");
-    assert_eq!(hook["reason"], "untracked-existing-directory");
-    assert_eq!(hook["inputs"][0], "api/lock");
+    assert_eq!(dry["prepare"][0]["check"], "unevaluated");
     let both = run(&["start", "-p", "both", "--dry-run"], 2);
     assert_eq!(both["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
     assert_eq!(
@@ -1749,13 +1796,13 @@ defaultPreset: local
         0,
     );
     assert_eq!(tolerant["validation"]["status"], "unverified");
-    let skipped = run(&["start", "--dry-run", "--no-setup"], 2);
+    let skipped = run(&["start", "--dry-run", "--no-setup","--no-tasks"], 2);
     assert_eq!(
         skipped["error"]["details"]["validation"]["status"],
         "missing"
     );
     assert!(!linked.join("api/.env").exists() && !linked.join("installed").exists());
-    run(&["wt", "setup"], 0);
+    run(&["wt", "setup", "api=local"], 0);
     assert!(linked.join("installed").exists());
     let clean_dry = run(&["start", "--dry-run"], 0);
     assert_eq!(clean_dry["validation"]["status"], "complete");
@@ -1768,14 +1815,7 @@ defaultPreset: local
             .any(|v| v == "envFiles")
     );
     let fresh = plan();
-    assert_eq!(fresh["postCreatePlan"][0]["action"], "skip");
-    assert_eq!(fresh["postCreatePlan"][0]["reason"], "inputs-unchanged");
-    fs::write(linked.join("api/lock"), "v2").unwrap();
-    let drift = plan();
-    assert_eq!(drift["postCreatePlan"][0]["reason"], "inputs-changed");
-    assert_eq!(drift["postCreatePlan"][0]["changedInputs"][0], "api/lock");
-    let forced = run(&["wt", "setup", "--dry-run", "--only", "postCreate"], 0);
-    assert_eq!(forced["postCreatePlan"][0]["reason"], "forced");
+    assert_eq!(fresh["prepare"][0]["check"], "unevaluated");
 }
 
 #[test]
@@ -2149,21 +2189,22 @@ fn compact_lifecycle_summarizes_success_and_retains_failure_diagnostics() {
 version: 1
 project: compact
 routing: { mode: direct }
-worktree:
-  postCreate: ["touch prepared"]
 services:
   app:
     environments:
       local:
+        prepare: [seed]
         verify: {"check": {"command": "test ! -f broken"}}
         command: "sleep 60"
         route: true
         beforeStart: [sync]
       other:
+        prepare: [seed]
         command: "sleep 60"
         route: true
         beforeStart: [sync]
 tasks:
+  seed: {command: touch prepared, check: test -f prepared}
   sync:
     command: |
       if test -f fail; then echo broken-task >&2; exit 23; fi
@@ -2187,7 +2228,7 @@ defaultPreset: local
     assert_eq!(start["ok"], true);
     assert_eq!(start["worktree"], "linked");
     assert_eq!(start["preset"], "local");
-    assert_eq!(start["setup"]["status"], "hydrated");
+    assert_eq!(start["tasks"]["seed"]["status"],"completed");
     assert_eq!(start["services"]["app"]["action"], "started");
     assert_eq!(start["verify"]["status"], "passed");
     assert_eq!(start["verify"]["passed"], 1);
@@ -2197,7 +2238,7 @@ defaultPreset: local
     let again = run(&["start", "--compact", "--no-verify"], 0);
     assert_eq!(again["services"]["app"]["action"], "reused");
     assert_eq!(again["verify"]["status"], "skipped");
-    assert!(again["tasks"].as_object().unwrap().is_empty());
+    assert_eq!(again["tasks"]["seed"]["status"],"skipped");
     let status = run(&["status", "-w", "current", "--compact"], 0);
     for key in ["ownership", "port", "url", "pid"] {
         let value = &start["services"]["app"][key];
@@ -2209,7 +2250,8 @@ defaultPreset: local
     assert_eq!(hot["services"]["app"]["action"], "restarted");
     assert_eq!(hot["verify"]["status"], "skipped");
     let full = run(&["restart"], 0);
-    assert!(full["tasksRan"][0]["output"].as_str().unwrap().len() > 10_000);
+    let sync = full["tasksRan"].as_array().unwrap().iter().find(|t|t["taskId"]=="sync").unwrap();
+    assert!(sync["output"].as_str().unwrap().len() > 10_000);
     assert_eq!(full["verifyResults"][0]["id"], "app.check");
     let compact = run(&["restart", "--compact"], 0);
     assert_eq!(compact["verify"]["status"], "passed");
@@ -3265,8 +3307,6 @@ project: isoapp
 routing:
   enabled: false
 worktree:
-  postCreate:
-    - "echo CREATE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
   preRemove:
     - "echo REMOVE:{{{{ worktree.slug }}}}:{{{{ worktree.dbSlug }}}}:{{{{ worktree.slot }}}} >> '{}'"
 services:
@@ -3291,7 +3331,6 @@ presets:
     worker: local
 defaultPreset: local
 "#,
-            hook_log.display(),
             hook_log.display()
         ),
     )
@@ -3300,7 +3339,7 @@ defaultPreset: local
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    // 1. Create worktree `feat/auth-db` -> verifies templated `postCreate` hook with dbSlug + slot=1!
+    // Create worktree and exercise the removal hook below.
     let wt_new = Command::new(runtree_bin())
         .args(["wt", "new", "feat/auth-db", "--json"])
         .current_dir(&repo)
@@ -3312,11 +3351,6 @@ defaultPreset: local
         "wt new failed: stdout={} stderr={}",
         String::from_utf8_lossy(&wt_new.stdout),
         String::from_utf8_lossy(&wt_new.stderr)
-    );
-    let log_after_create = fs::read_to_string(&hook_log).unwrap();
-    assert!(
-        log_after_create.contains("CREATE:feat-auth-db:feat_auth_db:1"),
-        "expected templated postCreate output, got: {log_after_create}"
     );
 
     // 2. Start `feat-auth-db` in `--foreground` mode, verify live TCP port in `runtree env`,
@@ -5551,12 +5585,14 @@ worktree:
   copy:
     - .env
     - backend/.env
-  postCreate:
-    - "echo PIN=$COREPACK_ENABLE_AUTO_PIN MAIN={{ worktree.mainPath }} SLUG={{ worktree.slug }} > hydrated.marker"
+tasks:
+  seed:
+    command: "echo PIN=$COREPACK_ENABLE_AUTO_PIN MAIN=$RUNTREE_MAIN_PATH SLUG={{ worktree.slug }} > hydrated.marker"
 services:
   app:
     environments:
       local:
+        prepare: [seed]
         envFiles: [.env, backend/.env]
         command: "sh -c 'echo HYD_BOOT MAIN_VAL=$MAIN_FLAG BACKEND=$BACKEND_FLAG && sleep 30'"
 presets:
@@ -5637,7 +5673,7 @@ defaultPreset: local
     assert!(
         marker.contains(&format!("PIN={} ", std::env::var("COREPACK_ENABLE_AUTO_PIN").unwrap_or_default()))
             && marker.contains("SLUG=feat-external"),
-        "unexpected postCreate marker: {marker}"
+        "unexpected task marker: {marker}"
     );
     // Verify out-of-tree stamp leaves zero untracked stamp files in `git status`
     let git_status = Command::new("git")
@@ -5671,7 +5707,7 @@ defaultPreset: local
         "service should see lazily copied .env values: {logs_txt}"
     );
 
-    // 4. Subsequent `runtree wt setup --json` hits out-of-tree stamp immediately
+    // Existing destinations are preserved.
     let setup_hit = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -6128,12 +6164,13 @@ services:
   app:
     environments:
       local:
+        prepare: [bootstrap]
         envFiles: [.env]
         command: "echo app"
 worktree:
   copy: [".env"]
-  postCreate:
-    - "echo BOOTSTRAPPED > bootstrap.marker"
+tasks:
+  bootstrap: {{command: "echo BOOTSTRAPPED > bootstrap.marker"}}
 presets:
   local:
     app: local
@@ -6197,14 +6234,14 @@ defaultPreset: local
         "expected freshCloneHint in doctor: {doc_json}"
     );
 
-    // 5. `wt setup --from-example --json` on `main` initializes `.env` from `.env.example` & runs `postCreate`!
+    // Initialize from example before running selected tasks.
     let setup = Command::new(runtree_bin())
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
             "wt",
             "setup",
-            "--from-example",
+            "--from-example", "app=local",
             "--json",
         ])
         .current_dir(&repo)
@@ -6230,7 +6267,7 @@ defaultPreset: local
         "BOOTSTRAPPED"
     );
 
-    // 6. Second `wt setup --json` hits fast-path `already-hydrated`, and editing `.env` is NEVER overwritten
+    // Existing .env is preserved
     //    even with `--from-example --force`!
     let setup_again = Command::new(runtree_bin())
         .args([
@@ -6245,7 +6282,7 @@ defaultPreset: local
         .unwrap();
     assert!(setup_again.status.success());
     let again_json: Value = serde_json::from_slice(&setup_again.stdout).unwrap();
-    assert_eq!(again_json["status"], "already-hydrated");
+    assert_eq!(again_json["status"], "not-configured");
 
     fs::write(repo.join(".env"), "LOCAL_FLAG=user-edited\n").unwrap();
     let setup_force = Command::new(runtree_bin())
@@ -6316,223 +6353,6 @@ defaultPreset: staging
     );
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["error"]["code"], "CONFIRMATION_REQUIRED");
-}
-
-#[test]
-fn post_create_uses_explicit_inputs_and_preserves_commands_and_exit_status() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = TempDir::new().unwrap();
-    let repo = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let fake_bin = tmp.path().join("fake-bin");
-    let hook_log = tmp.path().join("post_create_runs.log");
-    fs::create_dir_all(repo.join("frontend")).unwrap();
-    fs::create_dir_all(repo.join("backend")).unwrap();
-    fs::create_dir_all(repo.join("prisma")).unwrap();
-    fs::create_dir_all(&fake_bin).unwrap();
-    let _guard = DaemonGuard::for_state_dir(&state_dir);
-
-    // A recognized name and diagnostic text must not affect argv or exit status.
-    let pnpm_script = fake_bin.join("pnpm");
-    fs::write(
-        &pnpm_script,
-        format!(
-            r#"#!/bin/sh
-echo "PNPM:$*" >> '{}'
-echo ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY
-exit 0
-"#,
-            hook_log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&pnpm_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let uv_script = fake_bin.join("uv");
-    fs::write(
-        &uv_script,
-        format!(
-            "#!/bin/sh\necho \"UV:$*\" >> '{}'\nexit 0\n",
-            hook_log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&uv_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", fake_bin.display());
-
-    run_git(&repo, &["init", "-b", "main"]);
-    run_git(&repo, &["config", "user.email", "dev@example.com"]);
-    run_git(&repo, &["config", "user.name", "Dev"]);
-
-    fs::write(repo.join(".gitignore"), "frontend/node_modules/\n").unwrap();
-    fs::write(repo.join("frontend/pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-    fs::write(repo.join("backend/uv.lock"), "version = 1\n").unwrap();
-    fs::write(repo.join("backend/pyproject.toml"), "[project]\nname = \"api\"\n").unwrap();
-    fs::write(repo.join("prisma/schema.prisma"), "model User { id Int @id }\n").unwrap();
-
-    let base_yaml = format!(
-        r#"
-version: 1
-project: heylio
-routing:
-  enabled: false
-worktree:
-  postCreate:
-    - command: "pnpm --dir frontend install --frozen-lockfile"
-      inputs: [frontend/.npmrc]
-    - "uv sync --frozen --directory backend"
-    - command: "echo CODEGEN >> '{}'"
-      inputs: ["prisma/schema.prisma"]
-services:
-  app:
-    environments:
-      local:
-        command: "sh -c 'echo APP_READY && sleep 30'"
-presets:
-  local:
-    app: local
-defaultPreset: local
-"#,
-        hook_log.display()
-    );
-    fs::write(repo.join("runtree.yaml"), &base_yaml).unwrap();
-    run_git(&repo, &["add", "."]);
-    run_git(&repo, &["commit", "-m", "init"]);
-
-    // 1. Initial `runtree start` on `main` runs all 3 `postCreate` hooks as declared
-    let start1 = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
-        .current_dir(&repo)
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert!(
-        start1.status.success(),
-        "start1 failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start1.stdout),
-        String::from_utf8_lossy(&start1.stderr)
-    );
-    let s1_json: Value = serde_json::from_slice(&start1.stdout).unwrap();
-    assert_eq!(s1_json["worktreeSetup"]["status"], "hydrated");
-    let details1 = s1_json["worktreeSetup"]["postCreateDetails"]
-        .as_array()
-        .unwrap();
-    assert_eq!(details1.len(), 3);
-    assert_eq!(details1[0]["reason"], "initial");
-    let log1 = fs::read_to_string(&hook_log).unwrap();
-    assert!(log1.lines().any(|line| line == "PNPM:--dir frontend install --frozen-lockfile"));
-    assert!(log1.contains("UV:sync --frozen --directory backend"));
-    assert!(log1.contains("CODEGEN"));
-    assert_eq!(log1.lines().count(), 3);
-
-    // A plain hook has no implicit watched files.
-    fs::write(repo.join("backend/uv.lock"), "changed").unwrap();
-    let start2 = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
-        .current_dir(&repo)
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert!(start2.status.success());
-    let s2_json: Value = serde_json::from_slice(&start2.stdout).unwrap();
-    assert_eq!(s2_json["worktreeSetup"]["status"], "already-hydrated");
-    assert_eq!(
-        fs::read_to_string(&hook_log).unwrap().lines().count(),
-        3,
-        "no hooks should re-run when lockfiles and .npmrc are unchanged"
-    );
-
-    // 3. Simulate `git pull` adding `frontend/.npmrc` with `public-hoist-pattern[]=pdfjs-dist` on `main`:
-    //    `runtree start` detects `frontend/.npmrc` drift, re-runs ONLY the `pnpm` hook (skipping `uv` & `CODEGEN`),
-    fs::write(
-        repo.join("frontend/.npmrc"),
-        "public-hoist-pattern[]=pdfjs-dist\n",
-    )
-    .unwrap();
-    let start3 = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
-        .current_dir(&repo)
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert!(
-        start3.status.success(),
-        "start3 after .npmrc drift failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start3.stdout),
-        String::from_utf8_lossy(&start3.stderr)
-    );
-    let s3_json: Value = serde_json::from_slice(&start3.stdout).unwrap();
-    assert_eq!(s3_json["worktreeSetup"]["status"], "hydrated");
-    assert_eq!(
-        s3_json["worktreeSetup"]["postCreateRan"],
-        serde_json::json!(["pnpm --dir frontend install --frozen-lockfile"])
-    );
-    let details3 = s3_json["worktreeSetup"]["postCreateDetails"]
-        .as_array()
-        .unwrap();
-    assert_eq!(details3.len(), 1);
-    assert_eq!(details3[0]["reason"], "inputs-changed");
-    assert_eq!(
-        details3[0]["changedInputs"],
-        serde_json::json!(["frontend/.npmrc"])
-    );
-    assert_eq!(
-        fs::read_to_string(&hook_log).unwrap().lines().count(),
-        4,
-        "only the single drifted pnpm hook should have executed"
-    );
-
-    // 4. Edit `prisma/schema.prisma` and run full `runtree restart --json`:
-    //    re-runs ONLY the structured `inputs: ["prisma/schema.prisma"]` hook!
-    fs::write(
-        repo.join("prisma/schema.prisma"),
-        "model User { id Int @id\n email String }\n",
-    )
-    .unwrap();
-    let restart_out = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "restart",
-            "--json",
-        ])
-        .current_dir(&repo)
-        .env("PATH", &test_path)
-        .output()
-        .unwrap();
-    assert!(
-        restart_out.status.success(),
-        "restart failed: {}",
-        String::from_utf8_lossy(&restart_out.stdout)
-    );
-    let rs_json: Value = serde_json::from_slice(&restart_out.stdout).unwrap();
-    assert_eq!(rs_json["worktreeSetup"]["status"], "hydrated");
-    let rs_details = rs_json["worktreeSetup"]["postCreateDetails"]
-        .as_array()
-        .unwrap();
-    assert_eq!(rs_details.len(), 1);
-    assert_eq!(rs_details[0]["reason"], "inputs-changed");
-    assert_eq!(
-        rs_details[0]["changedInputs"],
-        serde_json::json!(["prisma/schema.prisma"])
-    );
-    assert_eq!(fs::read_to_string(&hook_log).unwrap().lines().count(), 5);
-
-    let stop_out = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "stop",
-            "--all",
-            "--json",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(stop_out.status.success());
 }
 
 #[test]
@@ -7387,7 +7207,7 @@ defaultPreset: staging
 }
 
 #[test]
-fn e2e_roadmap_cow_clone_parity_skip_disk_and_stale_gc() {
+fn e2e_cow_clone_disk_and_stale_gc() {
     let tmp = TempDir::new().unwrap();
     let runtree_home = tmp.path().join("runtree-home");
     let repo = tmp.path().join("cow-repo");
@@ -7428,10 +7248,6 @@ defaultPreset: local
 worktree:
   clone:
     - backend/node_modules
-  postCreate:
-    - command: "touch backend/.install_ran"
-      inputs: ["backend/package-lock.json"]
-      outputs: [backend/node_modules]
   preRemove:
     - "echo {{ worktree.slug }} >> {{ worktree.mainPath }}/pre_remove_log.txt"
 "#,
@@ -7440,7 +7256,7 @@ worktree:
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "initial"]);
 
-    // 1. Create clean linked worktree -> CoW clone + lockfile-parity skip (on CoW FS)
+    // Seed a clean linked checkout when CoW is available.
     let wt_base = tmp.path().join("wts");
     let new_clean = Command::new(runtree_bin())
         .args([
@@ -7467,33 +7283,6 @@ worktree:
     if !cloned_list.is_empty() {
         assert_eq!(cloned_list[0], "backend/node_modules");
         assert!(wt_clean_path.join("backend/node_modules/pkg/index.js").is_file());
-        assert!(
-            !wt_clean_path.join("backend/.install_ran").exists(),
-            "matching lockfile + CoW clone must skip postCreate install"
-        );
-        assert_eq!(
-            clean_v["postCreateSkippedByClone"].as_array().unwrap().len(),
-            1
-        );
-
-        // Lockfile drift in linked worktree MUST trigger incremental postCreate re-run
-        fs::write(
-            wt_clean_path.join("backend/package-lock.json"),
-            r#"{"lockfileVersion":3,"packages":{"pkg":{"version":"2.0.0"}}}"#,
-        )
-        .unwrap();
-        let drift_setup = Command::new(runtree_bin())
-            .args(["wt", "setup", "--json"])
-            .current_dir(&wt_clean_path)
-            .env("RUNTREE_HOME", &runtree_home)
-            .output()
-            .unwrap();
-        assert!(drift_setup.status.success());
-        let drift_v: Value = serde_json::from_slice(&drift_setup.stdout).unwrap();
-        assert_eq!(drift_v["postCreateDetails"][0]["reason"], "inputs-changed");
-        assert!(wt_clean_path.join("backend/.install_ran").exists());
-        // Restore lockfile so feat-clean is git-clean for stale GC verification below
-        run_git(&wt_clean_path, &["checkout", "--", "backend/package-lock.json"]);
     }
 
     // 2. Create dirty linked worktree (must be protected by `wt gc --stale`)
@@ -7525,7 +7314,7 @@ worktree:
     assert!(list_disk.status.success());
     let list_v: Value = serde_json::from_slice(&list_disk.stdout).unwrap();
     assert!(list_v["diskBySlug"]["feat-clean"]["apparentBytes"].as_u64().unwrap() > 0);
-    assert!(list_v["diskBySlug"]["feat-clean"]["lastHydratedAt"].is_string());
+    assert!(list_v["diskBySlug"]["feat-clean"].get("lastHydratedAt").is_none());
     assert!(list_v["totalApparentBytes"].as_u64().unwrap() > 0);
 
     // 4. `wt gc --stale 0s --dry-run --json` selects feat-clean and protects feat-dirty
