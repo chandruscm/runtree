@@ -1589,7 +1589,13 @@ pub fn resolve_deployment_with_preview(
         }
     }
 
-    for svc_id in &selection.value_order {
+    use crate::composition::ValueStep;
+    let mut environments = BTreeMap::new();
+    let steps = selection.values.iter().map(|step| match step {
+        ValueStep::Environment(id) | ValueStep::Export(id, _) => (id, Some(step)),
+    }).chain(selection.value_order.iter().map(|id| (id, None)));
+    for (svc_id, step) in steps {
+        let svc_scope = format!("services.{svc_id}.environments.{}", selection.selections[svc_id]);
         let base_svc = selection.environment(&config.services, svc_id);
         let selected_env = &selection.selections[svc_id];
         let route_spec = service_routes.get(svc_id).cloned().flatten();
@@ -1604,105 +1610,6 @@ pub fn resolve_deployment_with_preview(
             service_base_root.join(&base_svc.dir)
         };
         let svc_cwd = svc_cwd_path.to_string_lossy().to_string();
-
-        // Resolve only the selected environment; no service inheritance.
-        let mut svc_env = env_resolved.clone();
-        let mut svc_explicit_keys = base_explicit_keys.clone();
-        if base_svc.scope != ServiceScope::Run {
-            // A repository provider must not inherit the first consumer's worktree
-            // or unrelated endpoint variables. Bind dependencies explicitly via env.
-            svc_env.retain(|key, _| !runtree_env.contains_key(key) || key == "RUNTREE_PROJECT");
-        }
-        let mut svc_missing_files = Vec::new();
-        let mut svc_missing_templates = BTreeMap::new();
-        let svc_scope = format!("services.{svc_id}.environments.{selected_env}");
-        svc_env.insert("RUNTREE_ENV".into(), selected_env.clone());
-        let file_error = |err, scope: &str| {
-            with_resolution_context(
-                err,
-                worktree,
-                env_name,
-                Some(svc_id),
-                &format!("{scope}.envFiles"),
-                "resolve",
-            )
-        };
-        let mut files = base_svc.env_files.clone();
-        for file in &mut files {
-            let path = match file {
-                EnvFileEntry::Path(p) => p,
-                EnvFileEntry::Detailed(f) => &mut f.path,
-            };
-            *path = interpolate_string(
-                path,
-                &TemplateCtx {
-                    scope: &svc_scope,
-                    service_id: Some(svc_id),
-                    service_endpoints: &service_endpoints,
-                    env_map: &svc_env,
-                    ..root_tctx
-                },
-            )?;
-        }
-        let (base_file_vars, base_missing) = resolve_env_files(
-            &svc_cwd_path,
-            service_base_root,
-            &base_svc.dir,
-            &allowed_roots,
-            &files,
-            options.allow_missing_required_env,
-            &mut missing_required_env_files,
-            &mut svc_missing_templates,
-            &mut loaded_env_files,
-            preview.as_deref_mut(),
-            &sensitive.borrow(),
-        )
-        .map_err(|err| file_error(sensitive.borrow().error(err), &svc_scope))?;
-        svc_env.extend(base_file_vars);
-        svc_missing_files.extend(base_missing);
-        for (rel_f, tpl) in svc_missing_templates {
-            let prefix = if base_svc.dir == "." {
-                String::new()
-            } else {
-                format!("{}/", base_svc.dir.trim_end_matches('/'))
-            };
-            let display_rel = if svc_cwd_path.join(&tpl).is_file() {
-                (format!("{prefix}{rel_f}"), format!("{prefix}{tpl}"))
-            } else {
-                (rel_f, tpl)
-            };
-            missing_env_templates.insert(display_rel.0, display_rel.1);
-        }
-
-        // Apply per-service `envExclude` before applying service-owned `envCommand` & explicit `env:` maps
-        if !base_svc.env_exclude.is_empty() {
-            svc_env.retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
-            svc_explicit_keys.retain(|k| !matches_env_exclude(k, &base_svc.env_exclude));
-        }
-
-        // Apply envCommand after envFiles/envExclude, before explicit values.
-        if let Some(svc_cmd_vars) = options
-            .env_command_values
-            .get(&env_cmd_scope_service(svc_id))
-        {
-            svc_env.extend(svc_cmd_vars.clone());
-        }
-        let mut runtime_notes = Vec::new();
-        if let Some(ref r) = route_spec {
-            if r.app_port.is_none() {
-                let port_var = r.port_var.as_deref().unwrap_or("PORT");
-                if let Some(static_port) = svc_env.get(port_var) {
-                    let target = if r.mode == RouteMode::Direct {
-                        "runtree (direct route)"
-                    } else {
-                        "runtree's built-in proxy"
-                    };
-                    runtime_notes.push(format!(
-                        "{port_var}={static_port} from config/.env will be overridden dynamically at runtime by {target}"
-                    ));
-                }
-            }
-        }
 
         // Apply environment variables with endpoint interpolation.
         let svc_ep = service_endpoints.get(svc_id);
@@ -1740,30 +1647,136 @@ pub fn resolve_deployment_with_preview(
             missing_required_vars: missing_vars_sink,
         };
 
-        for (k, v) in &base_svc.env {
-            let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
-            svc_env.insert(k.clone(), rendered);
-            svc_explicit_keys.insert(k.clone());
+        if let Some(ValueStep::Export(_, key)) = step {
+            let env = environments.get(svc_id).map(|(env, _, _, _)| env).unwrap_or(&empty_tctx_env);
+            let value = interpolate_json_value(&base_svc.exports[key], &base_svc_tctx.with_env(env))?;
+            let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
+            exports.insert(key.clone(), value);
+            sensitive.borrow_mut().record_exports(exports);
+            continue;
         }
-        apply_env_json_and_patch(
-            &base_svc.env_json,
-            &base_svc.env_json_patch,
-            &mut svc_env,
-            &mut svc_explicit_keys,
-            &mut env_warnings,
-            &mut applied_json_patches,
-            &mut assumed_json_patch_targets,
-            svc_id,
-            &base_svc_tctx,
-        )?;
+        if step.is_some() {
+            // Resolve only the selected environment; no service inheritance.
+            let mut svc_env = env_resolved.clone();
+            let mut svc_explicit_keys = base_explicit_keys.clone();
+            if base_svc.scope != ServiceScope::Run {
+                // A repository provider must not inherit the first consumer's worktree
+                // or unrelated endpoint variables. Bind dependencies explicitly via env.
+                svc_env.retain(|key, _| !runtree_env.contains_key(key) || key == "RUNTREE_PROJECT");
+            }
+            let mut svc_missing_files = Vec::new();
+            let mut svc_missing_templates = BTreeMap::new();
+            svc_env.insert("RUNTREE_ENV".into(), selected_env.clone());
+            let file_error = |err, scope: &str| {
+                with_resolution_context(
+                    err,
+                    worktree,
+                    env_name,
+                    Some(svc_id),
+                    &format!("{scope}.envFiles"),
+                    "resolve",
+                )
+            };
+            let mut files = base_svc.env_files.clone();
+            for file in &mut files {
+                let path = match file {
+                    EnvFileEntry::Path(p) => p,
+                    EnvFileEntry::Detailed(f) => &mut f.path,
+                };
+                *path = interpolate_string(
+                    path,
+                    &TemplateCtx {
+                        scope: &svc_scope,
+                        service_id: Some(svc_id),
+                        service_endpoints: &service_endpoints,
+                        env_map: &svc_env,
+                        ..root_tctx
+                    },
+                )?;
+            }
+            let (base_file_vars, base_missing) = resolve_env_files(
+                &svc_cwd_path,
+                service_base_root,
+                &base_svc.dir,
+                &allowed_roots,
+                &files,
+                options.allow_missing_required_env,
+                &mut missing_required_env_files,
+                &mut svc_missing_templates,
+                &mut loaded_env_files,
+                preview.as_deref_mut(),
+                &sensitive.borrow(),
+            )
+            .map_err(|err| file_error(sensitive.borrow().error(err), &svc_scope))?;
+            svc_env.extend(base_file_vars);
+            svc_missing_files.extend(base_missing);
+            for (rel_f, tpl) in svc_missing_templates {
+                let prefix = if base_svc.dir == "." {
+                    String::new()
+                } else {
+                    format!("{}/", base_svc.dir.trim_end_matches('/'))
+                };
+                let display_rel = if svc_cwd_path.join(&tpl).is_file() {
+                    (format!("{prefix}{rel_f}"), format!("{prefix}{tpl}"))
+                } else {
+                    (rel_f, tpl)
+                };
+                missing_env_templates.insert(display_rel.0, display_rel.1);
+            }
+
+            // Apply per-service `envExclude` before applying service-owned `envCommand` & explicit `env:` maps
+            if !base_svc.env_exclude.is_empty() {
+                svc_env.retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
+                svc_explicit_keys.retain(|k| !matches_env_exclude(k, &base_svc.env_exclude));
+            }
+
+            // Apply envCommand after envFiles/envExclude, before explicit values.
+            if let Some(svc_cmd_vars) = options
+                .env_command_values
+                .get(&env_cmd_scope_service(svc_id))
+            {
+                svc_env.extend(svc_cmd_vars.clone());
+            }
+            let mut runtime_notes = Vec::new();
+            if let Some(ref r) = route_spec {
+                if r.app_port.is_none() {
+                    let port_var = r.port_var.as_deref().unwrap_or("PORT");
+                    if let Some(static_port) = svc_env.get(port_var) {
+                        let target = if r.mode == RouteMode::Direct {
+                            "runtree (direct route)"
+                        } else {
+                            "runtree's built-in proxy"
+                        };
+                        runtime_notes.push(format!(
+                            "{port_var}={static_port} from config/.env will be overridden dynamically at runtime by {target}"
+                        ));
+                    }
+                }
+            }
+
+            for (k, v) in &base_svc.env {
+                let rendered = interpolate_string(v, &base_svc_tctx.with_env(&svc_env))?;
+                svc_env.insert(k.clone(), rendered);
+                svc_explicit_keys.insert(k.clone());
+            }
+            apply_env_json_and_patch(
+                &base_svc.env_json,
+                &base_svc.env_json_patch,
+                &mut svc_env,
+                &mut svc_explicit_keys,
+                &mut env_warnings,
+                &mut applied_json_patches,
+                &mut assumed_json_patch_targets,
+                svc_id,
+                &base_svc_tctx,
+            )?;
+            sensitive.borrow_mut().record_env(&svc_env);
+            environments.insert(svc_id.clone(), (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes));
+            continue;
+        }
+        let (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes) = environments.remove(svc_id).unwrap();
         let tctx = base_svc_tctx.with_env(&svc_env);
-        let exports = base_svc
-            .exports
-            .iter()
-            .map(|(key, value)| Ok((key.clone(), interpolate_json_value(value, &tctx)?)))
-            .collect::<RuntreeResult<BTreeMap<_, _>>>()?;
-        sensitive.borrow_mut().record_env(&svc_env);
-        sensitive.borrow_mut().record_exports(&exports);
+        let exports = service_endpoints[svc_id].exports.clone();
         let managed = !base_svc.command.trim().is_empty();
         let command = interpolate_string(&base_svc.command, &tctx)?;
         if managed && command.trim().is_empty() && !options.allow_missing_required_env {
@@ -2131,7 +2144,6 @@ pub fn resolve_deployment_with_preview(
         let stop_timeout_ms = parse_duration_ms(&base_svc.stop_timeout)?;
         let restart = base_svc.restart;
         let max_restarts = base_svc.max_restarts;
-        service_endpoints.get_mut(svc_id).unwrap().exports = exports.clone();
         resolved_services.push(ResolvedService {
             id: svc_id.clone(),
             environment: selected_env.clone(),

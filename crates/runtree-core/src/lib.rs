@@ -3829,6 +3829,8 @@ services:
         route: { mode: direct, host: local.example.test, appPort: 4444 }
         env:
           INTERNAL_TOKEN: "super-secret-export-token"
+        envJson:
+          PEER: "{{ services.webapp.exports.client }}"
         exports:
           urls:
             eu: "{{ origin }}"
@@ -3847,6 +3849,8 @@ services:
     environments:
       local:
         command: ./serve-web
+        exports:
+          client: {id: 42, endpoints: "{{ services.backend.exports.urls }}"}
         env:
           URLS_STR: "{{ services.backend.exports.urls }}"
           EU_URL: "{{ services.backend.exports.urls.eu }}"

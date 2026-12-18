@@ -58,6 +58,14 @@ pub struct Composition {
     pub startup_order: Vec<String>,
     #[serde(skip)]
     pub value_order: Vec<String>,
+    #[serde(skip)]
+    pub(crate) values: Vec<ValueStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ValueStep {
+    Environment(String),
+    Export(String, String),
 }
 
 /// Static relationships only. A declared managed process may be reused at
@@ -195,7 +203,7 @@ fn invalid(code: &str, message: String) -> RuntreeError {
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.[a-zA-Z0-9._-]+|[a-zA-Z0-9_-]+)\s*\}\}",
+        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.([a-zA-Z0-9._-]+)|[a-zA-Z0-9_-]+)\s*\}\}",
     )
     .unwrap()
 });
@@ -240,14 +248,14 @@ pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTr
     ids
 }
 
-fn ordered(
-    services: &BTreeMap<String, ServicePlan>,
+fn ordered<T>(
+    services: &BTreeMap<String, T>,
     kind: &str,
-    edges: fn(&ServicePlan) -> &BTreeSet<String>,
+    edges: fn(&T) -> &BTreeSet<String>,
 ) -> RuntreeResult<Vec<String>> {
-    fn visit<'a>(
-        services: &'a BTreeMap<String, ServicePlan>,
-        edges: fn(&ServicePlan) -> &BTreeSet<String>,
+    fn visit<'a, T>(
+        services: &'a BTreeMap<String, T>,
+        edges: fn(&T) -> &BTreeSet<String>,
         id: &'a str,
         kind: &str,
         stack: &mut Vec<&'a str>,
@@ -257,12 +265,15 @@ fn ordered(
         if done.contains(id) {
             return Ok(());
         }
-        if stack.contains(&id) {
+        if let Some(first) = stack.iter().position(|k| *k == id) {
             stack.push(id);
             return Err(invalid(
                 "CYCLIC_DEPENDENCY",
-                format!("Circular {kind} dependency: {}", stack.join(" → ")),
-            ));
+                format!("Circular {kind} dependency: {}", stack[first..].join(" → ")),
+            ).with_detail("cycle", serde_json::json!(&stack[first..]))
+            .with_hint(if kind == "export" {
+                "Break the value cycle; for an already allocated endpoint use {{ services.<id>.origin }}."
+            } else { "Remove a dependsOn edge from the startup cycle." }));
         }
         stack.push(id);
         for dep in edges(&services[id]) {
@@ -299,6 +310,48 @@ pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
 }
 
 impl Catalog<'_> {
+    // Endpoints are known before any of these values. Commands, links and
+    // probes are consumers only; they never block publishing an export.
+    fn value_steps(&self, selections: &Selections) -> RuntreeResult<Vec<ValueStep>> {
+        let mut nodes = BTreeMap::new();
+        let mut graph = BTreeMap::new();
+        for (id, name) in selections {
+            let env = self.environment(id, name)?;
+            let prefix = format!("services.{id}.environments.{name}");
+            let environment = format!("{prefix}.env");
+            let fields = serde_json::json!([env.env_files, env.env, env.env_json, env.env_json_patch]);
+            let entries = std::iter::once((None, &fields))
+                .chain(env.exports.iter().map(|(k, v)| (Some(k), v)));
+            for (key, value) in entries {
+                let mut deps = BTreeSet::new();
+                let (path, step) = match key {
+                    None => (environment.clone(), ValueStep::Environment(id.clone())),
+                    Some(k) => (format!("{prefix}.exports.{k}"), ValueStep::Export(id.clone(), k.clone())),
+                };
+                let text = value.to_string();
+                if key.is_some() && (text.contains("${") || text.contains("env.")) {
+                    deps.insert(environment.clone());
+                }
+                for cap in REFERENCE.captures_iter(&text) {
+                    if cap.get(2).is_none_or(|m| m.as_str() != "exports") { continue; }
+                    let peer = &cap[1];
+                    let Some(choice) = selections.get(peer) else { continue };
+                    let field = &cap[3];
+                    let provider = self.environment(peer, choice)?;
+                    if let Some(k) = provider.exports.keys().filter(|k| {
+                        field == *k || field.strip_prefix(k.as_str()).is_some_and(|s| s.starts_with('.'))
+                    }).max_by_key(|k| k.len()) {
+                        deps.insert(format!("services.{peer}.environments.{choice}.exports.{k}"));
+                    }
+                }
+                graph.insert(path.clone(), deps);
+                nodes.insert(path, step);
+            }
+        }
+        Ok(ordered(&graph, "export", |edges| edges)?.into_iter()
+            .map(|path| nodes.remove(&path).unwrap()).collect())
+    }
+
     /// Also available to the editor while the selection is incomplete.
     pub fn service_plan(&self, env: &EnvironmentConfig) -> ServicePlan {
         let origin = if env.url.is_some() {
@@ -460,7 +513,11 @@ impl Catalog<'_> {
             return Err(self.incomplete(selections, &missing));
         }
         let startup_order = ordered(&services, "startup", |s| &s.waits_for)?;
-        let value_order = ordered(&services, "export", |s| &s.export_inputs)?;
+        let values = self.value_steps(selections)?;
+        let value_order = values.iter().filter_map(|step| match step {
+            ValueStep::Environment(id) => Some(id.clone()),
+            _ => None,
+        }).collect();
         let conflicts = self.compatibility_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));
@@ -471,6 +528,7 @@ impl Catalog<'_> {
             protected,
             startup_order,
             value_order,
+            values,
             services,
         })
     }
@@ -551,7 +609,7 @@ impl Catalog<'_> {
             services.insert(id.clone(), plan);
         }
         ordered(&services, "startup", |s| &s.waits_for).is_ok()
-            && ordered(&services, "export", |s| &s.export_inputs).is_ok()
+            && self.value_steps(selections).is_ok()
             && self.compatibility_conflicts(selections).is_empty()
     }
 
