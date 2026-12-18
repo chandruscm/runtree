@@ -3889,10 +3889,15 @@ services:
         assert_eq!(app_cfg["flags"]["tls"], true);
         assert_eq!(app_cfg["nestedUs"], "https://us.example.test");
 
-        // Native JSON embedding in envJsonPatch
+        // Native JSON embedding in envJsonPatch + assumed patch target tracking
         let patched: serde_json::Value =
             serde_json::from_str(&web.env["PATCH_BASE_MISSING"]).unwrap();
         assert_eq!(patched["backends"]["us"], "https://us.example.test");
+        assert_eq!(
+            resolved.assumed_json_patch_targets,
+            vec!["webapp:PATCH_BASE_MISSING".to_string()]
+        );
+        assert_eq!(resolved.applied_json_patches, 0);
 
         // Secret redaction preserved through structured export and renamed variable
         let redacted = resolved.sensitive.env(&web.env, false);

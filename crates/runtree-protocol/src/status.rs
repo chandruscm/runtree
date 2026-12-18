@@ -11,6 +11,10 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentOrigin {
@@ -546,6 +550,12 @@ pub struct ResolvedDeployment {
     pub missing_required_env_vars: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_env_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_env_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumed_json_patch_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub applied_json_patches: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

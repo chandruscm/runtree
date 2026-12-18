@@ -871,6 +871,9 @@ fn apply_env_json_and_patch(
     env_map: &mut BTreeMap<String, String>,
     explicit_keys: &mut BTreeSet<String>,
     env_warnings: &mut Vec<String>,
+    applied_patches: &mut usize,
+    assumed_patch_targets: &mut Vec<String>,
+    owner_label: &str,
     base_ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<()> {
     let scope_label = base_ctx.scope;
@@ -884,6 +887,7 @@ fn apply_env_json_and_patch(
         let rendered_patch = interpolate_json_value(raw_patch, &base_ctx.with_env(env_map))?;
         let mut base_val = match env_map.get(k) {
             Some(existing_str) if !existing_str.trim().is_empty() => {
+                *applied_patches += 1;
                 serde_json::from_str::<serde_json::Value>(existing_str).map_err(|e| {
                     base_ctx.error(RuntreeError::new(
                         "ENV_JSON_PATCH_ERROR",
@@ -902,6 +906,7 @@ fn apply_env_json_and_patch(
                 env_warnings.push(format!(
                     "envJsonPatch for \"{k}\" ({scope_label}) found no existing value in envFiles/env; initialized a new JSON value from the patch."
                 ));
+                assumed_patch_targets.push(format!("{owner_label}:{k}"));
                 serde_json::Value::Object(serde_json::Map::new())
             }
         };
@@ -1075,6 +1080,7 @@ fn resolve_env_files(
     allow_missing_required: bool,
     missing_required_out: &mut BTreeSet<String>,
     missing_templates_out: &mut BTreeMap<String, String>,
+    loaded_files_out: &mut BTreeSet<String>,
     mut preview: Option<&mut EnvFilePreview<'_>>,
     sensitive: &runtree_protocol::SensitiveValues,
 ) -> RuntreeResult<(BTreeMap<String, String>, Vec<String>)> {
@@ -1088,6 +1094,7 @@ fn resolve_env_files(
         ensure_confined_env_file(rel, &p1, allowed_roots)?;
         ensure_confined_env_file(rel, &p2, allowed_roots)?;
         let mut target = None;
+        let mut from_pending = false;
         for path in [&p1, &p2] {
             if path.is_file() {
                 target = Some(path.clone());
@@ -1096,11 +1103,21 @@ fn resolve_env_files(
             if let Some(preview) = preview.as_deref_mut() {
                 target = preview.pending_source(path, main, sensitive)?;
                 if target.is_some() {
+                    from_pending = true;
                     break;
                 }
             }
         }
         if let Some(target) = target {
+            if !from_pending {
+                let norm = normalize_lexical_path(&target);
+                let label = norm
+                    .strip_prefix(normalize_lexical_path(worktree))
+                    .or_else(|_| norm.strip_prefix(normalize_lexical_path(main)))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| rel.to_string());
+                loaded_files_out.insert(sensitive.hide(&label));
+            }
             for (k, v) in load_dotenv_file(&target) {
                 out.insert(k, v);
             }
@@ -1345,6 +1362,9 @@ pub fn resolve_deployment_with_preview(
     let root_path = Path::new(repo_root);
     let mut missing_required_env_files = BTreeSet::new();
     let mut missing_env_templates = BTreeMap::new();
+    let mut loaded_env_files = BTreeSet::new();
+    let mut assumed_json_patch_targets = Vec::new();
+    let mut applied_json_patches = 0usize;
     let missing_required_vars_cell = std::cell::RefCell::new(BTreeSet::new());
     let missing_vars_sink = if options.allow_missing_required_env {
         Some(&missing_required_vars_cell)
@@ -1608,6 +1628,7 @@ pub fn resolve_deployment_with_preview(
             options.allow_missing_required_env,
             &mut missing_required_env_files,
             &mut svc_missing_templates,
+            &mut loaded_env_files,
             preview.as_deref_mut(),
             &sensitive.borrow(),
         )
@@ -1705,6 +1726,9 @@ pub fn resolve_deployment_with_preview(
             &mut svc_env,
             &mut svc_explicit_keys,
             &mut env_warnings,
+            &mut applied_json_patches,
+            &mut assumed_json_patch_targets,
+            svc_id,
             &base_svc_tctx,
         )?;
         let tctx = base_svc_tctx.with_env(&svc_env);
@@ -2431,6 +2455,9 @@ pub fn resolve_deployment_with_preview(
         missing_required_env_files: missing_required_env_files.into_iter().collect(),
         missing_required_env_vars,
         missing_env_commands: options.missing_env_commands.clone(),
+        loaded_env_files: loaded_env_files.into_iter().collect(),
+        assumed_json_patch_targets,
+        applied_json_patches,
         proxy_url,
         proxy_ca_cert,
         routing_enabled: config.routing.enabled,
@@ -2571,6 +2598,7 @@ pub fn resolve_task_with_overrides(
         false,
         &mut BTreeSet::new(),
         &mut BTreeMap::new(),
+        &mut BTreeSet::new(),
         None,
         &sensitive.borrow(),
     )
@@ -2587,6 +2615,8 @@ pub fn resolve_task_with_overrides(
     env_map.extend(task_file_vars);
     let mut task_explicit = BTreeSet::new();
     let mut task_warnings = Vec::new();
+    let mut task_applied_patches = 0usize;
+    let mut task_assumed_patches = Vec::new();
     for (k, v) in &task_cfg.env {
         let rendered = interpolate_string(v, &base_task_tctx.with_env(&env_map))?;
         env_map.insert(k.clone(), rendered);
@@ -2598,6 +2628,9 @@ pub fn resolve_task_with_overrides(
         &mut env_map,
         &mut task_explicit,
         &mut task_warnings,
+        &mut task_applied_patches,
+        &mut task_assumed_patches,
+        task_id,
         &base_task_tctx,
     )?;
 

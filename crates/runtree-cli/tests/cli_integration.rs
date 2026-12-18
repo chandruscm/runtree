@@ -1677,7 +1677,16 @@ defaultPreset: local
     assert!(!linked.join("api/.env").exists() && !linked.join("installed").exists());
     run(&["wt", "setup"], 0);
     assert!(linked.join("installed").exists());
-    assert!(run(&["start", "--dry-run"], 0).get("validation").is_none());
+    let clean_dry = run(&["start", "--dry-run"], 0);
+    assert_eq!(clean_dry["validation"]["status"], "complete");
+    assert!(clean_dry["validation"].get("pendingEnvFiles").is_none());
+    assert!(
+        clean_dry["validation"]["validated"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "envFiles")
+    );
     let fresh = plan();
     assert_eq!(fresh["postCreatePlan"][0]["action"], "skip");
     assert_eq!(fresh["postCreatePlan"][0]["reason"], "inputs-unchanged");
@@ -8419,6 +8428,146 @@ sys.exit(os.waitstatus_to_exitcode(status))
         .unwrap();
     assert!(esc_out.status.success());
     assert!(!String::from_utf8_lossy(&esc_out.stdout).contains("\"dryRun\""));
+
+    run(&["stop", "--all"], 0);
+}
+
+#[test]
+fn structured_exports_and_dry_run_validation_coverage_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("exports-coverage");
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("web")).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+
+    // Arbitrary executable name to ensure zero tool-specific behavior
+    let runner = repo.join("web/emit-env");
+    fs::write(
+        &runner,
+        "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$APP_URLS\" \"$APP_CONFIG\" \"$EU_ONLY\" > \"$DUMP_PATH\"\nsleep 30\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let dump_path = tmp.path().join("live-env.txt");
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: expcov
+services:
+  backend:
+    environments:
+      local:
+        command: sleep 30
+        route: {{ mode: direct, host: localhost }}
+        env:
+          API_SECRET: "live-secret-do-not-leak"
+        exports:
+          urls:
+            eu: "{{{{ origin }}}}"
+            us: "https://us.example.test"
+          auth:
+            apiToken: "{{{{ env.API_SECRET }}}}"
+  webapp:
+    environments:
+      local:
+        dir: web
+        command: ./emit-env
+        envFiles:
+          - path: .env.local
+            required: true
+        prerequisites:
+          shell:
+            command: "true"
+            description: "Dummy prereq"
+        env:
+          DUMP_PATH: "{}"
+          APP_URLS: "{{{{ services.backend.exports.urls }}}}"
+          EU_ONLY: "{{{{ services.backend.exports.urls.eu }}}}"
+          RENAMED_SECRET: "{{{{ services.backend.exports.auth.apiToken }}}}"
+        envJson:
+          APP_CONFIG:
+            backends: "{{{{ services.backend.exports.urls }}}}"
+        envJsonPatch:
+          EXTRA_MAP:
+            eu: "{{{{ services.backend.origin }}}}"
+"#,
+            dump_path.display()
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "fixture"]);
+
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+
+    // 1. Partial dry-run with --allow-missing-env surfaces explicit validated/assumed/unverified coverage
+    let partial = run(
+        &[
+            "start",
+            "webapp=local",
+            "backend=local",
+            "--dry-run",
+            "--allow-missing-env",
+            "--compact",
+        ],
+        0,
+    );
+    assert_eq!(partial["validation"]["status"], "missing");
+    let assumed = partial["validation"]["assumed"].as_array().unwrap();
+    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("missing required envFiles")));
+    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("webapp:EXTRA_MAP")));
+    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("<backend-port>")));
+    let unverified = partial["validation"]["unverified"].as_array().unwrap();
+    assert!(unverified.iter().any(|v| v.as_str().unwrap_or("").contains("prerequisites (1 configured")));
+    assert!(!partial.to_string().contains("live-secret-do-not-leak"));
+
+    // 2. Populate web/.env.local -> clean dry-run reports status=complete and real jsonPatches validated
+    fs::write(
+        repo.join("web/.env.local"),
+        "EXTRA_MAP={\"us\":\"https://us-from-file.example.test\"}\n",
+    )
+    .unwrap();
+    let dry_full = run(&["start", "webapp=local", "backend=local", "--dry-run"], 0);
+    assert_eq!(dry_full["validation"]["status"], "complete");
+    let validated = dry_full["validation"]["validated"].as_array().unwrap();
+    assert!(validated.iter().any(|v| v == "envFiles"));
+    assert!(validated.iter().any(|v| v == "jsonPatches"));
+    assert_eq!(
+        dry_full["services"]["webapp"]["env"]["RENAMED_SECRET"],
+        runtree_protocol::REDACTED
+    );
+    assert!(!dry_full.to_string().contains("live-secret-do-not-leak"));
+
+    // 3. Live start delivers exact structured JSON to the child process matching live allocated port
+    let started = run(&["start", "webapp=local", "backend=local", "--compact"], 0);
+    let live_port = started["services"]["backend"]["port"].as_u64().unwrap();
+    let expected_origin = format!("http://localhost:{live_port}");
+    for _ in 0..40 {
+        if dump_path.is_file() && !fs::read_to_string(&dump_path).unwrap_or_default().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let dumped = fs::read_to_string(&dump_path).unwrap();
+    let lines: Vec<&str> = dumped.lines().collect();
+    assert_eq!(lines.len(), 3, "dumped={dumped:?}");
+    let live_urls: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(live_urls["eu"], expected_origin);
+    assert_eq!(live_urls["us"], "https://us.example.test");
+    let live_cfg: Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(live_cfg["backends"].is_object());
+    assert_eq!(live_cfg["backends"]["eu"], expected_origin);
+    assert_eq!(lines[2], expected_origin);
 
     run(&["stop", "--all"], 0);
 }

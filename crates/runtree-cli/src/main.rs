@@ -2027,6 +2027,18 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     })
                     .collect();
 
+                let (val_status, val_validated, val_assumed, val_unverified, mut dry_validation) =
+                    build_dry_run_validation(
+                        &loaded.config,
+                        &plan,
+                        &resolved,
+                        &preview,
+                        wt_setup_result.as_ref(),
+                        preview_client.is_some(),
+                        compact,
+                    );
+                resolved.sensitive.hide_json(&mut dry_validation);
+
                 if should_emit_json(g_json) {
                     let mut payload = json!({
                         "dryRun": true,
@@ -2102,9 +2114,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             payload["worktreeSetup"] = json!(setup);
                         }
                     }
-                    if let Some(validation) = validation {
-                        payload["validation"] = validation;
-                    }
+                    payload["validation"] = dry_validation;
                     let next_start = if resolved.confirm {
                         format!("runtree start -w {} --select {} --yes", wt.slug, env)
                     } else {
@@ -2116,6 +2126,25 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "Dry run for {} ({}) [deployment: {}]",
                         wt.slug, env, resolved.deployment_id
                     );
+                    println!("  Validation coverage ({val_status}):");
+                    if !val_validated.is_empty() {
+                        println!(
+                            "    Validated:  {}",
+                            resolved.sensitive.hide(&val_validated.join(", "))
+                        );
+                    }
+                    if !val_assumed.is_empty() {
+                        println!(
+                            "    Assumed:    {}",
+                            resolved.sensitive.hide(&val_assumed.join("; "))
+                        );
+                    }
+                    if !val_unverified.is_empty() {
+                        println!(
+                            "    Unverified: {}",
+                            resolved.sensitive.hide(&val_unverified.join("; "))
+                        );
+                    }
                     if !preview.pending.is_empty() {
                         println!("  validation deferred until setup (previewing main sources): {}",
                             preview.pending.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -6826,4 +6855,243 @@ fn write_prefixed_line(
     } else {
         let _ = writeln!(out, "[{svc_name:<width$}] {line}");
     }
+}
+
+fn build_dry_run_validation(
+    config: &RuntreeConfig,
+    plan: &runtree_core::composition::Composition,
+    resolved: &ResolvedDeployment,
+    preview: &EnvFilePreview<'_>,
+    wt_setup_result: Option<&runtree_core::worktrees::WorktreeHydrateResult>,
+    daemon_connected: bool,
+    compact: bool,
+) -> (
+    &'static str,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    serde_json::Value,
+) {
+    let has_missing_inputs = !preview.missing.is_empty()
+        || !resolved.missing_required_env_files.is_empty()
+        || !resolved.missing_required_env_vars.is_empty()
+        || !resolved.missing_env_commands.is_empty();
+    let status = if !preview.missing.is_empty() {
+        "missing"
+    } else if !preview.unverified.is_empty() {
+        "unverified"
+    } else if !resolved.missing_required_env_files.is_empty()
+        || !resolved.missing_required_env_vars.is_empty()
+        || !resolved.missing_env_commands.is_empty()
+    {
+        "missing"
+    } else if !preview.pending.is_empty() {
+        "deferred"
+    } else {
+        "complete"
+    };
+
+    let mut validated = vec!["config".to_string(), "composition".to_string()];
+    if plan.services.values().any(|s| !s.compatible_with.is_empty()) {
+        validated.push("compatibility".to_string());
+    }
+    let any_env_files = plan
+        .selections
+        .keys()
+        .any(|id| !plan.environment(&config.services, id).env_files.is_empty());
+    let any_optional_missing = resolved
+        .services
+        .iter()
+        .any(|s| !s.missing_env_files.is_empty());
+    if any_env_files
+        && !has_missing_inputs
+        && preview.pending.is_empty()
+        && preview.unverified.is_empty()
+        && !any_optional_missing
+    {
+        validated.push("envFiles".to_string());
+    } else if !resolved.loaded_env_files.is_empty() {
+        validated.push(format!("envFiles ({} loaded)", resolved.loaded_env_files.len()));
+    }
+    let any_env_cmds = plan
+        .selections
+        .keys()
+        .any(|id| plan.environment(&config.services, id).env_command.is_some());
+    if any_env_cmds && resolved.missing_env_commands.is_empty() {
+        validated.push("envCommands".to_string());
+    }
+    if !has_missing_inputs && preview.pending.is_empty() && preview.unverified.is_empty() {
+        validated.push("templates".to_string());
+    }
+    if resolved.applied_json_patches > 0 && resolved.assumed_json_patch_targets.is_empty() {
+        validated.push("jsonPatches".to_string());
+    }
+    if resolved
+        .services
+        .iter()
+        .any(|s| s.route.is_some() || s.endpoint.is_some())
+    {
+        validated.push("routes".to_string());
+    }
+    if daemon_connected {
+        validated.push("reuse".to_string());
+    }
+
+    let mut assumed = Vec::new();
+    if !resolved.missing_required_env_files.is_empty() {
+        assumed.push(format!(
+            "missing required envFiles tolerated (--allow-missing-env): {}",
+            resolved.missing_required_env_files.join(", ")
+        ));
+    }
+    if !resolved.missing_required_env_vars.is_empty() {
+        assumed.push(format!(
+            "unset required env vars replaced with placeholders: {}",
+            resolved.missing_required_env_vars.join(", ")
+        ));
+    }
+    if !resolved.missing_env_commands.is_empty() {
+        assumed.push(format!(
+            "envCommand skipped/failed: {}",
+            resolved.missing_env_commands.join("; ")
+        ));
+    }
+    if !preview.pending.is_empty() {
+        assumed.push(format!(
+            "pending setup envFiles previewed from main checkout: {}",
+            preview.pending.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !resolved.assumed_json_patch_targets.is_empty() {
+        assumed.push(format!(
+            "envJsonPatch initialized empty object (missing base value): {}",
+            resolved.assumed_json_patch_targets.join(", ")
+        ));
+    }
+    let mut dynamic_ports = Vec::new();
+    for s in &resolved.services {
+        if s.route
+            .as_ref()
+            .is_some_and(|r| r.allocated_port.is_none() && r.app_port.is_none())
+        {
+            dynamic_ports.push(format!("<{}-port>", s.id));
+        }
+        for (pname, fixed) in &s.named_ports {
+            if fixed.is_none() && !s.allocated_ports.contains_key(pname) {
+                dynamic_ports.push(format!("<{}-{pname}-port>", s.id));
+            }
+        }
+    }
+    if !dynamic_ports.is_empty() {
+        assumed.push(format!("dynamic ports ({})", dynamic_ports.join(", ")));
+    }
+
+    let mut unverified = Vec::new();
+    if !preview.unverified.is_empty() {
+        unverified.push(format!(
+            "unverified setup envFiles: {}",
+            preview
+                .unverified
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !resolved.missing_required_env_files.is_empty()
+        || !preview.missing.is_empty()
+        || !resolved.missing_env_commands.is_empty()
+    {
+        unverified.push(
+            "values, port overrides, and JSON patch bases from missing env inputs".to_string(),
+        );
+    }
+    if wt_setup_result.is_some_and(|s| {
+        !s.would_copy.is_empty()
+            || !s.would_clone.is_empty()
+            || !s.would_symlink.is_empty()
+            || !s.would_run_post_create.is_empty()
+    }) {
+        unverified.push("pending worktree setup hooks (run `runtree wt setup`)".to_string());
+    }
+    let selected_env_names: BTreeSet<&str> =
+        plan.selections.values().map(String::as_str).collect();
+    let root_prereq_count = config
+        .prerequisites
+        .values()
+        .filter(|p| {
+            p.environments.is_empty()
+                || p.environments
+                    .iter()
+                    .any(|e| selected_env_names.contains(e.as_str()))
+        })
+        .count();
+    let env_prereq_count: usize = plan
+        .selections
+        .keys()
+        .map(|id| plan.environment(&config.services, id).prerequisites.len())
+        .sum();
+    let prereq_count = root_prereq_count + env_prereq_count;
+    if prereq_count > 0 {
+        let select_flags = plan
+            .selections
+            .iter()
+            .map(|(k, v)| format!("--select {k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        unverified.push(format!(
+            "prerequisites ({prereq_count} configured; run `runtree doctor --services {select_flags}`)"
+        ));
+    }
+    let lifecycle_tasks: BTreeSet<&str> = resolved
+        .services
+        .iter()
+        .flat_map(|s| s.before_start.iter().chain(&s.after_ready))
+        .map(String::as_str)
+        .collect();
+    if !lifecycle_tasks.is_empty() {
+        unverified.push(format!(
+            "lifecycle tasks ({} beforeStart/afterReady task(s))",
+            lifecycle_tasks.len()
+        ));
+    }
+    let mut runtime_parts = Vec::new();
+    if resolved.services.iter().any(|s| s.managed) {
+        runtime_parts.push("process startup".to_string());
+    }
+    if resolved.services.iter().any(|s| s.ready.is_some()) {
+        runtime_parts.push("readiness probes".to_string());
+    }
+    if !resolved.verify.is_empty() {
+        runtime_parts.push(format!("{} verify check(s)", resolved.verify.len()));
+    }
+    if !runtime_parts.is_empty() {
+        unverified.push(runtime_parts.join(", "));
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), json!(status));
+    if !preview.pending.is_empty() || (!compact && status == "deferred") {
+        obj.insert("pendingEnvFiles".into(), json!(preview.pending));
+    }
+    if !preview.unverified.is_empty() || (!compact && status == "unverified") {
+        obj.insert("unverifiedEnvFiles".into(), json!(preview.unverified));
+    }
+    if !preview.missing.is_empty() || (!compact && status == "missing") {
+        obj.insert("missingEnvFiles".into(), json!(preview.missing));
+    }
+    obj.insert("validated".into(), json!(validated));
+    if !assumed.is_empty() || !compact {
+        obj.insert("assumed".into(), json!(assumed));
+    }
+    if !unverified.is_empty() || !compact {
+        obj.insert("unverified".into(), json!(unverified));
+    }
+    (
+        status,
+        validated,
+        assumed,
+        unverified,
+        serde_json::Value::Object(obj),
+    )
 }
