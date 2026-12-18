@@ -6225,7 +6225,7 @@ async fn handle_wt_cmd(
             };
             for pane in &all_panes {
                 if pane.repo_root == ctx.repo_root
-                    && pane.scope != ServiceScope::Shared
+                    && pane.scope != ServiceScope::Repository
                     && !Path::new(&pane.worktree_path).is_dir()
                 {
                     orphans
@@ -6296,7 +6296,7 @@ async fn handle_wt_cmd(
                                     .iter()
                                     .filter(|p| {
                                         p.repo_root == ctx.repo_root
-                                            && p.scope == ServiceScope::Shared
+                                            && p.scope == ServiceScope::Repository
                                             && p.env_name == env_name
                                             && p.service_id == service_id
                                     })
@@ -6379,7 +6379,7 @@ async fn handle_wt_cmd(
                         .iter()
                         .filter(|p| {
                             p.repo_root == ctx.repo_root
-                                && p.scope != ServiceScope::Shared
+                                && p.scope != ServiceScope::Repository
                                 && p.worktree_path == wt.path
                         })
                         .map(|p| p.pane_id.clone())

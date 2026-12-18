@@ -58,7 +58,7 @@ pub async fn stop_selection(
     config: Option<&RuntreeConfig>,
     opts: &StopOptions,
 ) -> RuntreeResult<StopDeploymentResult> {
-    let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Worktree);
+    let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Run);
     if let Some(mut client) = DaemonClient::try_connect().await? {
         client.ensure_compatible().await?;
         if !opts.force {
@@ -86,7 +86,7 @@ pub async fn stop_selection(
             let mut run = dep.run_record();
             for svc in status.services {
                 if svc.origin == ServiceOrigin::External
-                    || (svc.scope == ServiceScope::Worktree && !svc.panes.is_empty())
+                    || (svc.scope == ServiceScope::Run && !svc.panes.is_empty())
                 {
                     run.origins.insert(svc.id, svc.origin);
                 }
@@ -124,7 +124,7 @@ pub(crate) async fn stop_locked(
         && let Some(id) = waves
             .iter()
             .flatten()
-            .find(|id| run.scopes[*id] == ServiceScope::Shared)
+            .find(|id| run.scopes[*id] != ServiceScope::Run)
     {
         client
             .acquire_op_lock(&run.service_key(id).operation_lock(), "stop", 0)
@@ -156,11 +156,11 @@ pub(crate) async fn stop_locked(
                 action.action = "kept-external".into();
             } else if origin != ServiceOrigin::Runtree {
                 continue;
-            } else if scope == ServiceScope::Shared {
+            } else if scope != ServiceScope::Run {
                 let owners =
-                    release_shared_owner(&run.key.repo_root, &run.selections[&id], &id, &run.id)?;
+                    release_shared_owner(&run.key.repo_root, &deployment.owner_environment(), &id, &run.id)?;
                 if opts.include_shared {
-                    clear_shared_owners(&run.key.repo_root, &run.selections[&id], &id)?;
+                    clear_shared_owners(&run.key.repo_root, &deployment.owner_environment(), &id)?;
                 } else if !owners.is_empty() {
                     action.action = "kept-shared".into();
                 }

@@ -322,7 +322,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
     let state = load_shared_state().ok();
     let missing = |path: &str| !path.is_empty() && matches!(Path::new(path).try_exists(), Ok(false));
     for p in &panes {
-        if p.scope == ServiceScope::Shared {
+        if p.scope == ServiceScope::Repository {
             let key = shared_service_key(&p.repo_root, &p.env_name, &p.service_id);
             if let Some(owners) = state.as_ref().and_then(|s| s.shared_owner_paths.get(&key)) {
                 for path in owners.values().filter(|path| missing(path)) {
@@ -366,7 +366,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
         let mut busy = false;
         for pane in panes.iter().filter(|p| {
             p.repo_root == repo_root
-                && (p.scope == ServiceScope::Shared || p.worktree_path == wt_path)
+                && (p.scope == ServiceScope::Repository || p.worktree_path == wt_path)
         }) {
             if locks
                 .acquire(0, &pane.deployment_key().operation_lock(), "reconcile", 0)
@@ -394,7 +394,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
                         .into_iter()
                         .filter(|p| {
                             p.repo_root == repo_root
-                                && p.scope == ServiceScope::Shared
+                                && p.scope == ServiceScope::Repository
                                 && p.env_name == env_name
                                 && p.service_id == service_id
                         })

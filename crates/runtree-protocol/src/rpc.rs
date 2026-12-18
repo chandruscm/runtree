@@ -20,8 +20,17 @@ pub struct DeploymentKey {
 }
 
 impl DeploymentKey {
+    /// Environment names cannot contain `:`. Namespace checkout owners without
+    /// changing the public environment or the repository owner record format.
+    pub fn owner_environment(&self) -> String {
+        match &self.worktree_path {
+            None => self.env_name.clone(),
+            Some(path) => format!("{}:{}", self.env_name, path.replace('%', "%25").replace(':', "%3A")),
+        }
+    }
+
     pub fn operation_lock(&self) -> String {
-        if self.worktree_path.is_none() {
+        if self.worktree_path.is_none() || !self.env_name.contains('=') {
             // Serialize acquisition of multiple shared providers without lock ordering cycles.
             Self::shared_operation_lock(&self.repo_root)
         } else {
@@ -37,7 +46,7 @@ impl DeploymentKey {
         Self {
             repo_root: repo.into(),
             env_name: env.into(),
-            worktree_path: (scope == ServiceScope::Worktree).then(|| path.into()),
+            worktree_path: (scope != ServiceScope::Repository).then(|| path.into()),
         }
     }
 
@@ -64,13 +73,14 @@ pub struct RunRecord {
 impl RunRecord {
     pub fn service_key(&self, id: &str) -> DeploymentKey {
         match self.scopes[id] {
-            ServiceScope::Shared => DeploymentKey::new(
+            ServiceScope::Repository => DeploymentKey::new(
                 &self.key.repo_root,
                 &self.selections[id],
                 "",
-                ServiceScope::Shared,
+                ServiceScope::Repository,
             ),
-            ServiceScope::Worktree => self.key.clone(),
+            ServiceScope::Run => self.key.clone(),
+            ServiceScope::Worktree => DeploymentKey { env_name: self.selections[id].clone(), ..self.key.clone() },
         }
     }
 }
@@ -78,8 +88,8 @@ impl RunRecord {
 impl crate::ResolvedDeployment {
     pub fn service_key(&self, svc: &crate::ResolvedService) -> DeploymentKey {
         let name = match svc.scope {
-            ServiceScope::Shared => &svc.environment,
-            ServiceScope::Worktree => &self.env_name,
+            ServiceScope::Repository | ServiceScope::Worktree => &svc.environment,
+            ServiceScope::Run => &self.env_name,
         };
         DeploymentKey::new(&self.repo_root, name, &self.worktree.path, svc.scope)
     }
@@ -91,7 +101,7 @@ impl crate::ResolvedDeployment {
                 &self.repo_root,
                 &self.env_name,
                 &self.worktree.path,
-                ServiceScope::Worktree,
+                ServiceScope::Run,
             ),
             worktree_slug: self.worktree.slug.clone(),
             selections: self

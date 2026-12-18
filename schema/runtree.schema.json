@@ -119,7 +119,7 @@
           "description": "Structured `.env` file entry allowing `required: true` fail-fast enforcement."
         }
       ],
-      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: shared`)."
+      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`)."
     },
     "EnvFileObject": {
       "properties": {
@@ -184,7 +184,7 @@
         },
         "dir": {
           "default": ".",
-          "description": "Working directory relative to the worktree root (or repo root for `scope: shared`).",
+          "description": "Working directory relative to the worktree root (or repo root for `scope: repository`).",
           "type": "string"
         },
         "env": {
@@ -215,7 +215,7 @@
         },
         "envFiles": {
           "default": [],
-          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: shared`). Paths can reference `{{ services.<id>.environment }}`.",
+          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
@@ -337,8 +337,8 @@
         },
         "scope": {
           "$ref": "#/$defs/ServiceScope",
-          "default": "worktree",
-          "description": "`worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment."
+          "default": "run",
+          "description": "`run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment."
         },
         "splits": {
           "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
@@ -1161,8 +1161,9 @@
     },
     "ServiceScope": {
       "enum": [
+        "run",
         "worktree",
-        "shared"
+        "repository"
       ],
       "type": "string"
     },

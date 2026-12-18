@@ -197,7 +197,7 @@ mod tests {
                 worktree_path: "/tmp".into(),
                 env_name: "local".into(),
                 service_id: "demo".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: "/tmp".into(),
                 command: "echo RUNNER_BOOT_OK && sleep 10".into(),
                 env: BTreeMap::from([("DEMO_TOKEN".into(), "42".into())]),
@@ -281,7 +281,7 @@ mod tests {
                 worktree_path: tmp.path().to_string_lossy().to_string(),
                 env_name: "local".into(),
                 service_id: "flaky".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().to_string(),
                 command: script.clone(),
                 env: BTreeMap::new(),
@@ -343,7 +343,7 @@ mod tests {
                 worktree_path: tmp.path().to_string_lossy().to_string(),
                 env_name: "local".into(),
                 service_id: "broken-shim".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().to_string(),
                 command: "echo 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' && exit 1".into(),
                 env: BTreeMap::new(),
@@ -439,7 +439,7 @@ mod tests {
                 worktree_path: tmp.path().to_string_lossy().to_string(),
                 env_name: "local".into(),
                 service_id: "pathtest".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().to_string(),
                 command: "runtree-custom-tool".into(),
                 env: BTreeMap::from([("OVERRIDDEN".into(), "from_config".into())]),
@@ -1111,7 +1111,7 @@ print(msg)
             worktree_path: "/tmp".into(),
             env_name: "local".into(),
             service_id: "web".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             cwd: "/tmp".into(),
             command: "sleep 30".into(),
             env: BTreeMap::new(),
@@ -1150,7 +1150,7 @@ print(msg)
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t0 = std::time::Instant::now();
         mgr.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new("/tmp", "local", "/tmp", ServiceScope::Worktree),
+            deployment: runtree_protocol::DeploymentKey::new("/tmp", "local", "/tmp", ServiceScope::Run),
             service_id: "web".into(),
             force: false,
         })
@@ -1335,7 +1335,7 @@ print(msg)
                 worktree_path: tmp.path().to_string_lossy().into(),
                 env_name: "local".into(),
                 service_id: "nested".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().into(),
                 command: cmd.clone(),
                 env: BTreeMap::new(),
@@ -1554,7 +1554,7 @@ print(msg)
                 worktree_path: tmp.path().to_string_lossy().into(),
                 env_name: "local".into(),
                 service_id: "flaky".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().into(),
                 command: cmd.clone(),
                 env: BTreeMap::new(),
@@ -1640,7 +1640,7 @@ print(msg)
                 worktree_path: vanished_wt.to_string_lossy().into(),
                 env_name: "local".into(),
                 service_id: "web".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: vanished_wt.to_string_lossy().into(),
                 command: "sleep 30".into(),
                 env: BTreeMap::new(),
@@ -1880,7 +1880,7 @@ print(msg)
                     worktree_path: format!("{cwd}/{slug}"),
                     env_name: "local".into(),
                     service_id: "webapp".into(),
-                    scope: ServiceScope::Worktree,
+                    scope: ServiceScope::Run,
                     cwd: cwd.clone(),
                     command: "sleep 30".into(),
                     env: BTreeMap::new(),
@@ -1953,7 +1953,7 @@ print(msg)
                 worktree_path: cwd.clone(),
                 env_name: "local".into(),
                 service_id: "webapp".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: cwd.clone(),
                 command: "sleep 30".into(),
                 env: BTreeMap::new(),
@@ -2012,7 +2012,7 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let _ = pty
                 .stop_service(&runtree_protocol::StopServiceRequest {
-                    deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &format!("{cwd}/{slug}"), ServiceScope::Worktree),
+                    deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &format!("{cwd}/{slug}"), ServiceScope::Run),
                     service_id: "webapp".into(),
                     force: true,
                 })
@@ -2067,7 +2067,7 @@ print(msg)
                 worktree_path: cwd.clone(),
                 env_name: "local".into(),
                 service_id: "warn-svc".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: cwd.clone(),
                 command: "sleep 30".into(),
                 env: BTreeMap::new(),
@@ -2151,7 +2151,7 @@ print(msg)
         assert!(recovered, "expected warn-svc to recover back to Healthy");
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Run),
             service_id: "warn-svc".into(),
             force: true,
         })
@@ -2191,7 +2191,7 @@ print(msg)
                 worktree_path: cwd.clone(),
                 env_name: "local".into(),
                 service_id: "restart-svc".into(),
-                scope: ServiceScope::Worktree,
+                scope: ServiceScope::Run,
                 cwd: cwd.clone(),
                 // First boot is instant; second boot sleeps 0.6s (> failures * interval_ms = 240ms)
                 // to verify post-restart startup_grace protects slow reboots without re-killing.
@@ -2266,7 +2266,7 @@ print(msg)
         );
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Worktree),
+            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Run),
             service_id: "restart-svc".into(),
             force: true,
         })

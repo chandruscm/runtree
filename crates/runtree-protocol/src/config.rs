@@ -204,8 +204,9 @@ fn default_no_proxy() -> String {
 #[serde(rename_all = "lowercase")]
 pub enum ServiceScope {
     #[default]
+    Run,
     Worktree,
-    Shared,
+    Repository,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -385,7 +386,7 @@ pub struct ServiceRouteObject {
 }
 
 /// Accepts either a plain `.env` file path (`".env"`) or an object with `required: true` (`{ path: ".env.staging", required: true }`).
-/// Relative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: shared`).
+/// Relative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvFileEntry {
@@ -773,13 +774,13 @@ pub struct EnvironmentConfig {
     /// Include this selection in the run's protected-environment confirmation.
     #[serde(default)]
     pub confirm: bool,
-    /// Working directory relative to the worktree root (or repo root for `scope: shared`).
+    /// Working directory relative to the worktree root (or repo root for `scope: repository`).
     #[serde(default = "default_dot")]
     pub dir: String,
     /// Command executed in this service's runner PTY pane.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    /// `worktree` isolates each resolved run; `shared` reference-counts one compatible process per repository, service and environment.
+    /// `run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment.
     #[serde(default)]
     pub scope: ServiceScope,
     /// Split direction between the runner PTY pane and secondary debug shell pane(s).
@@ -817,7 +818,7 @@ pub struct EnvironmentConfig {
     /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: shared`). Paths can reference `{{ services.<id>.environment }}`.
+    /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
     /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.
@@ -1438,7 +1439,7 @@ impl RuntreeConfig {
                         || svc.health.is_some()
                         || svc.restart != RestartPolicy::Never
                         || svc.ports.is_some()
-                        || svc.scope == ServiceScope::Shared
+                        || svc.scope != ServiceScope::Run
                         || !svc.before_start.is_empty()
                         || !svc.after_ready.is_empty())
                 {

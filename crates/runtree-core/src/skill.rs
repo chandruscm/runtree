@@ -86,7 +86,7 @@ fn analyze_config_features(config: &RuntreeConfig) -> SkillFeatures {
     }
     let has_shared_or_detect = config
         .environments()
-        .any(|s| s.scope == ServiceScope::Shared || s.detect.is_some());
+        .any(|s| s.scope != ServiceScope::Run || s.detect.is_some());
     let has_env_files = config.environments().any(|s| !s.env_files.is_empty());
     let has_verify =
         !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty());
@@ -307,7 +307,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                         "remote"
                     } else if env.command.is_empty() {
                         "configuration"
-                    } else if env.scope == ServiceScope::Shared {
+                    } else if env.scope != ServiceScope::Run {
                         "shared"
                     } else {
                         "managed"
@@ -557,7 +557,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     let mut rules = Vec::new();
     if feat.has_shared_or_detect {
         rules.push(
-            "Never manually kill `scope: shared` services or external processes (`origin: \"external\"`)."
+            "Never manually kill `scope: repository` services or external processes (`origin: \"external\"`)."
                 .to_string(),
         );
     }

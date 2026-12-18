@@ -422,7 +422,7 @@ fn render_sidebar(
                 ServiceState::Unhealthy => ("✖", Color::Red),
                 ServiceState::Stopped => ("○", Color::DarkGray),
             };
-            let shared_tag = if svc.scope == ServiceScope::Shared {
+            let shared_tag = if svc.scope != ServiceScope::Run {
                 " [S]"
             } else {
                 ""

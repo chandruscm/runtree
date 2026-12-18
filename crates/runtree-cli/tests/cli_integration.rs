@@ -452,6 +452,48 @@ defaultPreset: ui
 }
 
 #[test]
+fn scopes_follow_run_checkout_and_repository_with_last_owner_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: scopes
+services:
+  app:
+    environments:
+      a: {command: sleep 40}
+      b: {command: sleep 40}
+  builder:
+    environments:
+      dev: {command: sleep 40, scope: worktree, ports: [rpc]}
+  tunnel:
+    environments:
+      dev: {command: sleep 40, scope: repository}
+"#).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["-c","user.name=Dev","-c","user.email=d@example.org","commit","-m","fixture"]);
+    run_git(&repo, &["worktree","add","--detach",linked.to_str().unwrap()]);
+    let start = |dir: &Path, app: &str| cli_json(dir, &state, &["start",app,"builder=dev","tunnel=dev"],0);
+    let a = start(&repo,"app=a");
+    let b = start(&repo,"app=b");
+    let c = start(&linked,"app=a");
+    let pid = |v: &Value, id: &str| v["services"][id]["pid"].as_u64().unwrap();
+    assert_ne!(pid(&a,"app"),pid(&b,"app"));
+    assert_eq!(pid(&a,"builder"),pid(&b,"builder"));
+    assert_ne!(pid(&a,"builder"),pid(&c,"builder"));
+    assert_eq!(pid(&a,"tunnel"),pid(&c,"tunnel"));
+    let stop = |dir: &Path, v: &Value| cli_json(dir,&state,&["stop","--id",v["id"].as_str().unwrap()],0);
+    assert_eq!(stop(&repo,&a)["services"]["builder"]["action"],"kept-shared");
+    assert_eq!(stop(&repo,&b)["services"]["builder"]["action"],"stopped");
+    assert_eq!(stop(&linked,&c)["services"]["tunnel"]["action"],"stopped");
+}
+
+#[test]
 fn concurrent_combinations_keep_distinct_runners_and_exact_shared_owners() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
@@ -469,7 +511,7 @@ services:
         env: {SOURCE: "{{ services.api.origin }}", LABEL: "{{ services.data.exports.name }}"}
   cache:
     environments:
-      local: {scope: shared, command: sleep 40}
+      local: {scope: repository, command: sleep 40}
   data:
     environments:
       test: {exports: {name: sample}}
@@ -743,7 +785,7 @@ services:
   server:
     environments:
       dev:
-        scope: shared
+        scope: repository
         command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
         route: {subdomain: api}
         ready: {http: "{{ internalUrl }}", timeout: 5s}
@@ -950,7 +992,7 @@ project: orphan
 services:
   cache:
     environments:
-      local: { command: "sleep 30", scope: shared }
+      local: { command: "sleep 30", scope: repository }
 presets:
   local:
     cache: local
@@ -1069,7 +1111,7 @@ project: restart
 services:
   cache:
     environments:
-      dev: {command: sleep 40, scope: shared}
+      dev: {command: sleep 40, scope: repository}
   app:
     environments:
       dev:
@@ -1100,7 +1142,7 @@ defaultPreset: full
     let full = run(&["start"], 0);
     let id = full["id"].as_str().unwrap();
     run(&["stop", "--id", id, "cache"], 0);
-    let changed = config.replace("scope: shared", "scope: worktree");
+    let changed = config.replace("scope: repository", "scope: run");
     fs::write(repo.join("runtree.yaml"), changed).unwrap();
     run(&["restart", "--id", id, "cache"], 0);
     assert!(panes().as_u64().unwrap() > shared_panes.as_u64().unwrap());
@@ -1125,7 +1167,7 @@ services:
   server:
     environments:
       local:
-        scope: shared
+        scope: repository
         command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
         route: { mode: direct }
         ports: [extra]
@@ -1176,7 +1218,7 @@ project: compatibility
 services:
   cache:
     environments:
-      local: { command: "sleep 30", scope: shared }
+      local: { command: "sleep 30", scope: repository }
 presets:
   local:
     cache: local
@@ -1226,7 +1268,7 @@ project: compatibility
 services:
   cache:
     environments:
-      local: { command: "sleep 30", scope: shared }
+      local: { command: "sleep 30", scope: repository }
 presets:
   local:
     cache: local
@@ -1712,7 +1754,7 @@ services:
   external:
     environments:
       local:
-        scope: shared
+        scope: repository
         command: "exit 1"
         reuseExternal: {{ port: {port}, matchCwd: false }}
         ready: {{ command: "test -f allowed", timeout: 250ms }}
@@ -1776,10 +1818,10 @@ services:
   helper:
     environments:
       local:
-        scope: shared
+        scope: repository
         command: "sleep 60"
       other:
-        scope: shared
+        scope: repository
         command: "sleep 60"
   api:
     environments:
@@ -2481,7 +2523,7 @@ services:
     environments:
       local:
         command: "python3 srv.py {shared_port}"
-        scope: shared
+        scope: repository
         ready:
           tcp: "127.0.0.1:{shared_port}"
           timeout: 15s
@@ -3427,7 +3469,7 @@ services:
   shared:
     environments:
       local:
-        scope: shared
+        scope: repository
         command: python3 -m http.server {port} --bind 127.0.0.1
         reuseExternal: {{ port: {port}, matchCwd: false }}
         ready: {{ tcp: "127.0.0.1:{port}" }}
@@ -4068,7 +4110,7 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
     assert!(String::from_utf8_lossy(&bad_sec.stdout).contains("SECTION_NOT_FOUND"));
 
     // 2. Repo with `.env`, top-level `env:`, inline `shell: python3 -c` multiline task,
-    //    and a `scope: shared` service whose detect port is externally bound!
+    //    and a `scope: repository` service whose detect port is externally bound!
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
@@ -4103,7 +4145,7 @@ services:
       local:
         envFiles: [.env]
         command: "sh -c 'echo RAN_OWN_CMD > \"{marker}\" && sleep 20'"
-        scope: shared
+        scope: repository
         reuseExternal:
           port: {ext_port}
           matchCwd: false
@@ -4349,7 +4391,7 @@ services:
     environments:
       local:
         command: "python3 mock_resp.py"
-        scope: shared
+        scope: repository
         reuseExternal: {{ port: {resp_port}, matchCwd: false }}
         ready:
           tcp: "127.0.0.1:{resp_port}"
@@ -4616,7 +4658,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert_eq!(props["command"]["type"], "string");
     assert_eq!(props["exports"]["type"], "map<any>");
     assert_eq!(props["compatibleWith"]["type"], "map<StringOrVec>");
-    assert_eq!(props["scope"]["default"], "worktree");
+    assert_eq!(props["scope"]["default"], "run");
     assert_eq!(props["inheritEnv"]["default"], false);
     assert_eq!(props["env"]["type"], "map<string>");
     assert_eq!(props["splits"]["type"], "SplitConfig[]");
@@ -6734,7 +6776,7 @@ services:
   tunnel:
     environments:
       staging:
-        scope: shared
+        scope: repository
         command: "python3 -c 'import time; time.sleep(60)'"
         reuseExternal:
           port: {tunnel_port}

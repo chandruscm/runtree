@@ -80,7 +80,7 @@ services:
       local:
         envFiles: [".env"]
         command: echo db
-        scope: shared
+        scope: repository
         links:
           tableplus:
             url: "postgresql://127.0.0.1:5432/db"
@@ -90,7 +90,7 @@ services:
       local:
         envFiles: [".env"]
         command: echo redis
-        scope: shared
+        scope: repository
         links:
           tableplus:
             url: "redis://127.0.0.1:6379"
@@ -226,7 +226,7 @@ services:
     environments:
       local:
         command: echo db
-        scope: shared
+        scope: repository
         env: {color: "2E8B57"}
         envFiles: [".env", ".env.missing.env", .env.missing.svc]
         links:
@@ -1297,7 +1297,7 @@ services:
     environments:
       local:
         command: "echo pg"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 55432, process: "/postgres|docker/i", matchCwd: false }
         ready: { tcp: "127.0.0.1:55432" }
   worker:
@@ -1430,7 +1430,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo pg"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 5432, matchCwd: false }
         ready:
           tcp: "127.0.0.1:5432"
@@ -1444,7 +1444,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo redis"
-        scope: shared
+        scope: repository
         reuseExternal: { port: 6379, matchCwd: false }
         ready:
           tcp: "127.0.0.1:6379"
@@ -2283,7 +2283,7 @@ services:
       local:
         envFiles: [.env]
         command: "echo db"
-        scope: shared
+        scope: repository
   web:
     environments:
       local:
@@ -2771,7 +2771,7 @@ defaultPreset: local
             worktree_path: repo_root.clone(),
             env_name: "webapp=local".into(),
             service_id: "webapp".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
             cwd: repo_root.clone(),
@@ -3350,7 +3350,7 @@ defaultPreset: local
             worktree_path: "/tmp/healthdemo".into(),
             env_name: resolved_local.env_name.clone(),
             service_id: "api".into(),
-            scope: ServiceScope::Worktree,
+            scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
             cwd: "/tmp/healthdemo".into(),

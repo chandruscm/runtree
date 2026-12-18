@@ -68,11 +68,12 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
 
 - **Built-in PTY Split Panes:** Every managed service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
 - **Shared vs Worktree Scope & External Detection:**
-  - `scope: worktree` (default) starts an isolated instance per run.
-  - `scope: shared` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
+  - `scope: run` (default) starts an isolated instance per run.
+  - `scope: worktree` shares a compatible process for the same service and environment within one exact checkout.
+  - `scope: repository` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
   - `reuseExternal: { port: 8080, matchCwd: false }` opts into using an existing listener. `reuseExternal.process` strictly filters listeners when a port is given. Set `ready` separately. External processes are never stopped by Runtree, even with `--force`. Disable external reuse with `--no-external-reuse` or `runtime: { allowExternalReuse: false }` in personal config. Declared `url` endpoints do not depend on detection.
   - A detected listener can supply a direct route or one dynamic named port. External proxy routes and ambiguous mappings fail with `EXTERNAL_ENDPOINT_CONFLICT`; use `route.mode: direct`, fixed ports or `--no-external-reuse`. A shared managed proxy service uses one repository-wide hostname per environment.
-  - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: shared` and `reuseExternal.port` are configured.
+  - `matchCwd: true` requires evidence that the process runs inside the service directory, even for shared listeners. This defaults to true except when both `scope: repository` and `reuseExternal.port` are configured.
   - Reused services must pass declared readiness again unless `--no-wait` is set. Reuse skips `beforeStart` and `afterReady` tasks; external processes stay externally owned.
 - **Crash Auto-Restart (`restart: never | on-failure | always`) & Foreground Mode (`runtree start web=local api=staging --foreground`):**
   - Services with `restart: on-failure` or `always` respawn inside the same PTY pane with exponential backoff (`500ms -> 8s`, up to `maxRestarts`, resetting after 30s uptime). Exit codes `126`/`127` and exits within 2s of initial launch skip retries. Application output does not affect the restart policy.
@@ -100,7 +101,7 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
 
 const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
-  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths resolve **relative to the service `dir` first**, falling back to the worktree root (or repo root for `scope: shared`), and support templates such as `.env.{{ services.db.environment }}`:
+  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths resolve **relative to the service `dir` first**, falling back to the worktree root (or repo root for `scope: repository`), and support templates such as `.env.{{ services.db.environment }}`:
      ```yaml
      services:
        api:
@@ -116,7 +117,7 @@ const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
   2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` (scalar or structured YAML/JSON) to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
   3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
 - **Relative path resolution summary:**
-  - `dir`: relative to the worktree root (or repo root for `scope: shared`).
+  - `dir`: relative to the worktree root (or repo root for `scope: repository`).
   - `envFiles`: relative to `dir` first, falling back to worktree/repo root (do not repeat `dir/` in `envFiles` paths).
   - `worktree.copy`, `worktree.clone`, `worktree.symlink`, `postCreate[].inputs` / `outputs`: repo-relative paths.
   - `tasks.<id>.file`: relative to `tasks.<id>.dir` first, then worktree root.

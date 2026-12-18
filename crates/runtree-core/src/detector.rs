@@ -272,7 +272,7 @@ pub fn build_workspace_snapshot(
             envs_to_check.extend(records.keys().map(|s| s.to_string()));
             // Include exited panes too: their logs and cleanup remain available until stop.
             for p in panes.iter().filter(|p| p.repo_root == ctx.repo_root) {
-                if p.scope == ServiceScope::Worktree && p.worktree_path == wt.path {
+                if p.scope == ServiceScope::Run && p.worktree_path == wt.path {
                     envs_to_check.insert(p.env_name.clone());
                 }
             }
@@ -504,7 +504,7 @@ impl RuntimeSnapshot {
                     .shared_owners
                     .get(&shared_service_key(
                         &run.key.repo_root,
-                        &run.selections[id],
+                        &run.service_key(id).owner_environment(),
                         id,
                     ))
                     .cloned(),
@@ -555,10 +555,11 @@ pub fn evaluate_deployment_status(
 
     for svc in &resolved.services {
         let effective_dep_id = match svc.scope {
-            ServiceScope::Shared => {
+            ServiceScope::Repository => {
                 crate::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
             }
-            ServiceScope::Worktree => resolved.deployment_id.clone(),
+            ServiceScope::Run => resolved.deployment_id.clone(),
+            ServiceScope::Worktree => crate::composition::run_id(&resolved.repo_root, &resolved.worktree.path, &svc.environment),
         };
         let status = evaluate_service_status(
             resolved,
@@ -579,7 +580,7 @@ pub fn evaluate_deployment_status(
     // A deployment counts as active if any worktree-scoped service is running/starting
     // (or if all services are shared and at least one is managed by runtree for this owner).
     let has_active_worktree_svc = svc_statuses.iter().any(|s| {
-        s.scope == ServiceScope::Worktree
+        s.scope == ServiceScope::Run
             && matches!(
                 s.state,
                 ServiceState::Running
@@ -589,7 +590,7 @@ pub fn evaluate_deployment_status(
             )
     });
     let owns_active_shared = svc_statuses.iter().any(|s| {
-        s.scope == ServiceScope::Shared
+        s.scope != ServiceScope::Run
             && s.origin == ServiceOrigin::Runtree
             && s.shared_owners
                 .as_ref()
@@ -646,8 +647,8 @@ fn evaluate_service_status(
 
     let route_info = runner_pane.and_then(|p| routes_by_svc.get(&p.pane_id));
 
-    let shared_owners = if svc.scope == ServiceScope::Shared {
-        let key = shared_service_key(&resolved.repo_root, &svc.environment, &svc.id);
+    let shared_owners = if svc.scope != ServiceScope::Run {
+        let key = shared_service_key(&resolved.repo_root, &key.owner_environment(), &svc.id);
         shared_owners_map.get(&key).cloned()
     } else {
         None
@@ -832,7 +833,7 @@ pub fn detect_external_service(
         }
 
         // A TCP connection alone cannot prove identity or disprove managed ownership.
-        if svc.scope == ServiceScope::Shared && detect_proc.is_none() && !match_cwd
+        if svc.scope != ServiceScope::Run && detect_proc.is_none() && !match_cwd
             && managed_pid_tree.is_empty()
             && !sys_snap.listeners.iter().any(|l| l.port == port)
             && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120) {

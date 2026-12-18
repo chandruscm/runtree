@@ -133,8 +133,8 @@ pub async fn resolve_env_commands_for_config(
     for svc_id in selection.selections.keys() {
         let base_svc = selection.environment(&config.services, svc_id);
         let base_root = match base_svc.scope {
-            ServiceScope::Shared => root_path,
-            ServiceScope::Worktree => wt_path,
+            ServiceScope::Repository => root_path,
+            ServiceScope::Run | ServiceScope::Worktree => wt_path,
         };
         let svc_cwd = if base_svc.dir == "." {
             base_root.to_string_lossy().to_string()
@@ -669,10 +669,10 @@ struct LaunchBatch<'a> {
 
 impl<'a> LaunchBatch<'a> {
     fn claim(&mut self, plan: &ResolvedDeployment, svc: &'a ResolvedService) -> RuntreeResult<()> {
-        if svc.scope == ServiceScope::Shared
+        if svc.scope != ServiceScope::Run
             && register_shared_owner(
                 &plan.repo_root,
-                &svc.environment,
+                &plan.service_key(svc).owner_environment(),
                 &svc.id,
                 &plan.deployment_id,
                 &plan.worktree.path,
@@ -688,7 +688,7 @@ impl<'a> LaunchBatch<'a> {
         for svc in self.acquired.into_iter().rev() {
             let remaining = release_shared_owner(
                 &plan.repo_root,
-                &svc.environment,
+                &plan.service_key(svc).owner_environment(),
                 &svc.id,
                 &plan.deployment_id,
             );
@@ -782,7 +782,7 @@ impl<'a> LaunchBatch<'a> {
 
 /// Starts a full selection in one worktree:
 /// ensures the background daemon + built-in reverse proxy are up, respects topological `dependsOn`,
-/// executes `beforeStart` tasks, ref-counts/reuses `scope: shared` services, and races `ready` probes
+/// executes `beforeStart` tasks, ref-counts/reuses `scope: repository` services, and races `ready` probes
 /// against instant fail-fast crash events.
 pub async fn start_deployment(
     ctx: &RepoContext,
@@ -827,8 +827,8 @@ async fn start_prepared(
 ) -> RuntreeResult<StartDeploymentResult> {
     let worktree = &initial.worktree;
     let env_name = initial.env_name.as_str();
-    let dep_lock = deployment_key(initial, ServiceScope::Worktree).lock_key();
-    let shared_lock = deployment_key(initial, ServiceScope::Shared).operation_lock();
+    let dep_lock = deployment_key(initial, ServiceScope::Run).lock_key();
+    let shared_lock = deployment_key(initial, ServiceScope::Repository).operation_lock();
     acquire_op_lock_with_notice(
         &mut client,
         &dep_lock,
@@ -843,7 +843,7 @@ async fn start_prepared(
     let has_shared = initial
         .services
         .iter()
-        .any(|s| s.scope == ServiceScope::Shared);
+        .any(|s| s.scope != ServiceScope::Run);
     if has_shared {
         acquire_op_lock_with_notice(
             &mut client,
@@ -1189,7 +1189,7 @@ pub async fn restart_service_or_deployment_with_refresh(
     let env_name = initial.env_name.as_str();
     if !services.is_empty() {
         validate_requested_services(&initial, services)?;
-        let dep_lock = deployment_key(&initial, ServiceScope::Worktree).lock_key();
+        let dep_lock = deployment_key(&initial, ServiceScope::Run).lock_key();
         acquire_op_lock_with_notice(&mut client, &dep_lock, "restart", START_LOCK_WAIT_MS, false)
             .await?;
         let previous = check_ownership(&mut client, &initial).await?;
@@ -1199,9 +1199,9 @@ pub async fn restart_service_or_deployment_with_refresh(
         if initial
             .services
             .iter()
-            .any(|s| s.scope == ServiceScope::Shared)
+            .any(|s| s.scope != ServiceScope::Run)
         {
-            let shared_lock = deployment_key(&initial, ServiceScope::Shared).operation_lock();
+            let shared_lock = deployment_key(&initial, ServiceScope::Repository).operation_lock();
             acquire_op_lock_with_notice(
                 &mut client,
                 &shared_lock,
@@ -1279,7 +1279,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             }
             // Restart may change a private launch. It must not silently rebind
             // another run's shared process to this caller's inputs.
-            if svc.scope == ServiceScope::Shared
+            if svc.scope != ServiceScope::Run
                 && existing
                     .services
                     .iter()
@@ -1391,9 +1391,9 @@ pub async fn restart_service_or_deployment_with_refresh(
         if record
             .scopes
             .values()
-            .any(|scope| *scope == ServiceScope::Shared)
+            .any(|scope| *scope != ServiceScope::Run)
         {
-            let shared = deployment_key(&validated, ServiceScope::Shared).operation_lock();
+            let shared = deployment_key(&validated, ServiceScope::Repository).operation_lock();
             acquire_op_lock_with_notice(&mut client, &shared, "restart", START_LOCK_WAIT_MS, false)
                 .await?;
         }
@@ -1450,10 +1450,11 @@ fn build_start_service_request(
     cli_passthrough: &[String],
 ) -> StartServiceRequest {
     let eff_dep_id = match svc.scope {
-        ServiceScope::Shared => {
+        ServiceScope::Repository => {
             runtree_core::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
         }
-        ServiceScope::Worktree => resolved.deployment_id.clone(),
+        ServiceScope::Run => resolved.deployment_id.clone(),
+            ServiceScope::Worktree => runtree_core::composition::run_id(&resolved.repo_root, &resolved.worktree.path, &svc.environment),
     };
 
     let splits: Vec<SplitLaunchSpec> = svc

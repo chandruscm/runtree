@@ -177,11 +177,12 @@ fn launch_action(
                         })?;
                     let (caller_path, caller_env) = collect_caller_env(svc, &[]);
                     let deployment_id = match svc.scope {
-                        ServiceScope::Shared => runtree_core::resolver::make_shared_deployment_id(
+                        ServiceScope::Repository => runtree_core::resolver::make_shared_deployment_id(
                             &resolved.project,
                             &svc.environment,
                         ),
-                        ServiceScope::Worktree => resolved.deployment_id.clone(),
+                        ServiceScope::Run => resolved.deployment_id.clone(),
+            ServiceScope::Worktree => runtree_core::composition::run_id(&resolved.repo_root, &resolved.worktree.path, &svc.environment),
                     };
                     let mut client = DaemonClient::connect_or_spawn().await?;
                     let mut sensitive = resolved

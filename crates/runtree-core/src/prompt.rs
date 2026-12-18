@@ -69,8 +69,8 @@ pub fn build_onboard_prompt_with_runtime(
                 continue;
             }
             match svc.scope {
-                ServiceScope::Shared => shared_svcs.push(id.as_str()),
-                ServiceScope::Worktree => app_svcs.push(id.as_str()),
+                ServiceScope::Repository => shared_svcs.push(id.as_str()),
+                ServiceScope::Run | ServiceScope::Worktree => app_svcs.push(id.as_str()),
             }
         }
     }

@@ -45,7 +45,7 @@ pub fn contains_unallocated_port(value: &str) -> bool {
 
 /// Extracts currently allocated HTTP/direct route ports and named TCP ports from live daemon
 /// `panes` and `routes` for a single `(repo_root, worktree_path, env_name)` deployment,
-/// respecting `ServiceScope::Shared` vs `ServiceScope::Worktree`.
+/// respecting `ServiceScope::Repository` vs `ServiceScope::Run`.
 pub fn extract_live_allocated_ports(
     config: &RuntreeConfig,
     repo_root: &str,
@@ -63,13 +63,12 @@ pub fn extract_live_allocated_ports(
     let key = selection.key();
     let matches = |id: &str, owner: &str, path: &str| {
         let env = selection.selections.get(id)?;
-        let shared = config.services[id].environments[env].scope == ServiceScope::Shared;
-        (if shared {
-            owner == env
-        } else {
-            owner == key && path == worktree_path
-        })
-        .then_some(shared)
+        let scope = config.services[id].environments[env].scope;
+        (match scope {
+            ServiceScope::Repository => owner == env,
+            ServiceScope::Worktree => owner == env && path == worktree_path,
+            ServiceScope::Run => owner == key && path == worktree_path,
+        }).then_some(scope)
     };
     for r in routes {
         if let Some(pane) = panes
@@ -89,7 +88,7 @@ pub fn extract_live_allocated_ports(
             && p.kind == PaneKind::Runner
             && p.repo_root == repo_root
             && matches(&p.service_id, &p.env_name, &p.worktree_path)
-                == Some(p.scope == ServiceScope::Shared)
+                == Some(p.scope)
         {
             if let Some(rp) = p.route_port {
                 route_ports.entry(p.service_id.clone()).or_insert(rp);
@@ -1322,7 +1321,7 @@ pub fn resolve_deployment_with_preview(
             }
             _ => false,
         };
-        let shared = base_svc.scope == ServiceScope::Shared;
+        let shared = base_svc.scope == ServiceScope::Repository;
         // A shared route must not depend on which worktree or consumer acquired it.
         // The proxy rejects ambiguous fallback hosts across concurrent compositions.
         let is_default_fallback = is_primary_host && (shared || is_default_wt);
@@ -1331,7 +1330,7 @@ pub fn resolve_deployment_with_preview(
                 config,
                 svc_id,
                 worktree,
-                if shared {
+                if base_svc.scope != ServiceScope::Run {
                     &selection.selections[svc_id]
                 } else {
                     &run_id
@@ -1596,8 +1595,8 @@ pub fn resolve_deployment_with_preview(
         let route_spec = service_routes.get(svc_id).cloned().flatten();
 
         let service_base_root = match base_svc.scope {
-            ServiceScope::Shared => root_path,
-            ServiceScope::Worktree => wt_path,
+            ServiceScope::Repository => root_path,
+            ServiceScope::Run | ServiceScope::Worktree => wt_path,
         };
         let svc_cwd_path = if base_svc.dir == "." {
             service_base_root.to_path_buf()
@@ -1609,7 +1608,7 @@ pub fn resolve_deployment_with_preview(
         // Resolve only the selected environment; no service inheritance.
         let mut svc_env = env_resolved.clone();
         let mut svc_explicit_keys = base_explicit_keys.clone();
-        if base_svc.scope == ServiceScope::Shared {
+        if base_svc.scope != ServiceScope::Run {
             // A repository provider must not inherit the first consumer's worktree
             // or unrelated endpoint variables. Bind dependencies explicitly via env.
             svc_env.retain(|key, _| !runtree_env.contains_key(key) || key == "RUNTREE_PROJECT");
@@ -2070,7 +2069,7 @@ pub fn resolve_deployment_with_preview(
         let detect = base_svc.detect.as_ref().map(|d| ResolvedDetectRule {
             port: d.port,
             process: d.process.clone(),
-            match_cwd: d.match_cwd.unwrap_or(base_svc.scope != ServiceScope::Shared || d.port.is_none()),
+            match_cwd: d.match_cwd.unwrap_or(base_svc.scope != ServiceScope::Repository || d.port.is_none()),
         });
 
         if detect.as_ref().is_some_and(|d| d.process.is_some() && d.port.is_none() && !d.match_cwd) {

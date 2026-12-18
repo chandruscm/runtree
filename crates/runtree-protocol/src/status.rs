@@ -131,7 +131,7 @@ impl ServiceOrigin {
             Self::Remote => "remote",
             Self::Configuration => "configuration",
             Self::External => "external",
-            Self::Runtree if scope == ServiceScope::Shared => "shared",
+            Self::Runtree if scope != ServiceScope::Run => "shared",
             Self::Runtree => "managed",
             Self::None => "none",
         }

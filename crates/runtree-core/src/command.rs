@@ -289,7 +289,7 @@ pub fn check_service_binary_preflight(
     check_service_binary_preflight_with_external(service, command, cwd, env, caller_path, None)
 }
 
-/// Same as `check_service_binary_preflight`, but if a `scope: shared` service is already satisfied
+/// Same as `check_service_binary_preflight`, but if a `scope: repository` service is already satisfied
 /// by an externally running process/port (`externally_satisfied = Some(...)`), avoids flagging a
 /// configured executable that will not be used.
 pub fn check_service_binary_preflight_with_external(
