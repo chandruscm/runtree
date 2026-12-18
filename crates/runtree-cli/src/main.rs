@@ -2408,7 +2408,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                 }
                 for t in &res.tasks_ran {
-                    println!("  ✓ task {} ({}ms)", t.task_id, t.duration_ms);
+                    println!("  ✓ task {} {} ({}ms)", t.task_id, t.status, t.duration_ms);
                 }
                 for s in &res.services {
                     let endpoint_str = match (s.url.as_deref(), s.allocated_port) {
@@ -2822,6 +2822,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         json!({
                             "dryRun": true,
                             "task": resolved_task.id,
+                            "check": resolved_task.check.as_ref().map(|c| json!({"command":resolved_task.sensitive.scrub(&c.command),"skipOn":c.skip_on,"runOn":c.run_on})),
                             "cwd": resolved_task.cwd,
                             "command": resolved_task.sensitive.scrub(&resolved_task.command),
                             "shell": resolved_task.shell,
@@ -2857,7 +2858,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if should_emit_json(g_json) {
                 print_json_ok(serde_json::to_value(&res).unwrap(), &[]);
             } else if !g_quiet {
-                println!("✓ Task `{}` completed in {}ms", res.task_id, res.duration_ms);
+                println!("✓ Task `{}` {} in {}ms", res.task_id, res.status, res.duration_ms);
                 if !res.output.is_empty() {
                     println!("{}", res.output);
                 }

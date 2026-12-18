@@ -476,6 +476,8 @@ impl ResolvedService {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedTask {
+    #[serde(default)]
+    pub check: Option<crate::TaskCheck>,
     #[serde(skip)]
     pub sensitive: crate::SensitiveValues,
     pub id: String,

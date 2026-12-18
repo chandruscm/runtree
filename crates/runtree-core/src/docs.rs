@@ -179,6 +179,7 @@ const VERIFY_SECTION: &str = r#"## Post-Start Smoke Verification & Prerequisites
 const TASKS_SECTION: &str = r#"## One-Shot Tasks, Inline `shell:` Scripts & Escaping (`tasks`)
 
 - **Tasks (`tasks:` + `beforeStart` + `afterReady` + `runtree run <task>`):**
+  - Optional `check: make -q` or `check: { command: ./inspect, skipOn: [0], runOn: [1], timeout: 10s }` observes current state. Inline checks default to `/bin/sh -c` and the task timeout. Arrays replace defaults. Unmapped codes, signals, timeouts and shell errors (126/127) fail. After a successful command the check must return a skip code; no retry loop. Map ambiguous tool failures explicitly in an inline script.
   - Use `beforeStart` to run a task after dependencies are ready, immediately before launch. `afterReady` runs after this service becomes ready, before dependents start. Reused processes skip both.
   - A full restart runs the lifecycle again. Restarting a named managed service keeps its ports and skips lifecycle tasks and verification.
   - Run any task manually with `runtree run <task> [--set 'KEY=VAL']`, or inspect its resolved command & redacted env without running via `runtree run <task> --dry-run --json`.

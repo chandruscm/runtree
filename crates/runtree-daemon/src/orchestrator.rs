@@ -47,6 +47,7 @@ pub struct ServiceActionResult {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskExecutionResult {
+    pub status: &'static str,
     pub task_id: String,
     pub cwd: String,
     pub command: String,
@@ -302,9 +303,40 @@ fn validate_requested_services(
     Ok(())
 }
 
-/// Executes a resolved one-shot task (`runtree run <task>` or `beforeStart`) to completion.
+async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
+    let Some(check) = &task.check else { return Ok(false) };
+    let mut cmd = build_interpreter_command(check.shell.as_deref(), &check.command)?;
+    cmd.current_dir(&task.cwd).envs(&task.env);
+    let timeout = check.timeout.as_deref().map(runtree_protocol::parse_duration_ms)
+        .transpose()?.unwrap_or(task.timeout_ms);
+    let failure = |why: &str| RuntreeError::new("TASK_CHECK_FAILED",
+        format!("Task `{}` check failed: {why}",task.id),ExitCode::ServiceExited)
+        .with_detail("task",serde_json::json!(task.id))
+        .with_hint("Check the command and its skipOn/runOn exit codes in runtree.yaml.");
+    let output = run_command_with_timeout(cmd, Duration::from_millis(timeout)).await
+        .map_err(|e| failure(match e {
+            CommandTimeoutError::Spawn(_) => "could not start",
+            CommandTimeoutError::Wait(_) => "could not wait for command",
+            CommandTimeoutError::TimedOut => "timed out",
+        }))?;
+    let code = output.status.code().ok_or_else(||failure("terminated by signal"))? as u8;
+    if check.skip_on.contains(&code) { return Ok(true); }
+    if check.run_on.contains(&code) { return Ok(false); }
+    Err(failure(&format!("unexpected exit code {code}"))
+        .with_detail("processExitCode",serde_json::json!(code))
+        .with_detail("stderr",task.sensitive.scrub(&String::from_utf8_lossy(&output.stderr)).into()))
+}
+
+/// Evaluate the application check before and once after a successful command.
 pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionResult> {
     let started = std::time::Instant::now();
+    if task_satisfied(task).await? {
+        return Ok(TaskExecutionResult {
+            status: "skipped", task_id: task.id.clone(), cwd: task.cwd.clone(),
+            command: task.sensitive.scrub(&task.command), exit_code: 0,
+            duration_ms: started.elapsed().as_millis() as u64, output: String::new(),
+        });
+    }
     let mut cmd = if let Some(ref file_path) = task.file {
         let p = Path::new(file_path);
         if !p.is_file() {
@@ -354,8 +386,6 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
     );
     let scrubbed = task.sensitive.scrub(combined.trim());
     let code = output.status.code().unwrap_or(1);
-    let duration_ms = started.elapsed().as_millis() as u64;
-
     if !output.status.success() {
         return Err(RuntreeError::new(
             "TASK_FAILED",
@@ -367,12 +397,20 @@ pub async fn execute_task(task: &ResolvedTask) -> RuntreeResult<TaskExecutionRes
         .with_detail("output", serde_json::json!(scrubbed)));
     }
 
+    if task.check.is_some() && !task_satisfied(task).await? {
+        return Err(RuntreeError::new("TASK_VALIDATION_FAILED",
+            format!("Task `{}` completed but its check still requests execution",task.id),
+            ExitCode::ServiceExited)
+            .with_detail("task",serde_json::json!(task.id))
+            .with_hint("Review the task output and check command; the task was not retried."));
+    }
     Ok(TaskExecutionResult {
+        status: "completed",
         task_id: task.id.clone(),
         cwd: task.cwd.clone(),
         command: task.sensitive.scrub(&task.command),
         exit_code: code,
-        duration_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
         output: scrubbed,
     })
 }

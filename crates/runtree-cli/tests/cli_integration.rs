@@ -452,6 +452,44 @@ defaultPreset: ui
 }
 
 #[test]
+fn task_checks_observe_external_changes_and_recheck_only_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: checks
+services: {app: {environments: {dev: {command: sleep 40}}}}
+presets: {dev: {app: dev}}
+defaultPreset: dev
+tasks:
+  materialize:
+    check:
+      command: |
+        test -f supplied && exit 3
+        exit 8
+      skipOn: [3]
+      runOn: [8]
+    command: touch supplied
+  broken: {check: "exit 2", command: touch unexpected}
+  timeout: {check: {command: sleep 5, timeout: 50ms}, command: touch unexpected}
+  unsatisfied: {check: "false", command: echo trial >> attempts}
+"#).unwrap();
+    let run = |task: &str, code| cli_json(repo, &state, &["run",task],code);
+    fs::write(repo.join("supplied"),"external").unwrap();
+    assert_eq!(run("materialize",0)["status"],"skipped");
+    fs::remove_file(repo.join("supplied")).unwrap();
+    assert_eq!(run("materialize",0)["status"],"completed");
+    for task in ["broken","timeout"] {
+        assert_eq!(run(task,7)["error"]["code"],"TASK_CHECK_FAILED");
+    }
+    assert!(!repo.join("unexpected").exists());
+    assert_eq!(run("unsatisfied",7)["error"]["code"],"TASK_VALIDATION_FAILED");
+    assert_eq!(fs::read_to_string(repo.join("attempts")).unwrap(),"trial\n");
+}
+
+#[test]
 fn scopes_follow_run_checkout_and_repository_with_last_owner_cleanup() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");

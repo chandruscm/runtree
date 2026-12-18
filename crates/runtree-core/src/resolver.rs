@@ -2699,8 +2699,13 @@ pub fn resolve_task_with_overrides(
     };
     let timeout_ms = parse_duration_ms(&task_cfg.timeout)?;
 
+    let mut check = task_cfg.check.as_ref().map(|c| c.expanded());
+    if let Some(c) = &mut check && task_cfg.interpolate {
+        c.command = interpolate_string(&c.command, &tctx)?;
+    }
     sensitive.borrow_mut().record_env(&env_map);
     Ok(ResolvedTask {
+        check,
         sensitive: sensitive.into_inner(),
         id: task_id.to_string(),
         dir: task_cfg.dir.clone(),

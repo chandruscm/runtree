@@ -124,7 +124,7 @@ fn launch_action(
                 RunAction::Task(id) => {
                     let task = resolve_task(&config, &resolved, &id)?;
                     let result = execute_task(&task).await?;
-                    Ok(format!("Task `{id}` completed ({}ms)", result.duration_ms))
+                    Ok(format!("Task `{id}` {} ({}ms)", result.status, result.duration_ms))
                 }
                 RunAction::Open(id) => {
                     use runtree_core::opener::OpenOutcome;

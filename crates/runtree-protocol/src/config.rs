@@ -863,10 +863,49 @@ pub struct EnvironmentConfig {
     pub max_restarts: u32,
 }
 
+fn skip_codes() -> Vec<u8> { vec![0] }
+fn run_codes() -> Vec<u8> { vec![1] }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskCheck {
+    pub command: String,
+    #[serde(default = "skip_codes")]
+    pub skip_on: Vec<u8>,
+    #[serde(default = "run_codes")]
+    pub run_on: Vec<u8>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskCheckConfig {
+    Command(String),
+    Detailed(TaskCheck),
+}
+
+impl TaskCheckConfig {
+    pub fn expanded(&self) -> TaskCheck {
+        match self {
+            Self::Command(command) => TaskCheck {
+                command: command.clone(), skip_on: skip_codes(), run_on: run_codes(),
+                shell: None, timeout: None,
+            },
+            Self::Detailed(check) => check.clone(),
+        }
+    }
+}
+
 /// One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfig {
+    /// Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<TaskCheckConfig>,
     /// Working directory relative to the worktree root.
     #[serde(default = "default_dot")]
     pub dir: String,
@@ -1661,6 +1700,17 @@ impl RuntreeConfig {
         }
 
         for (task_id, task) in &self.tasks {
+            if let Some(check) = task.check.as_ref().map(TaskCheckConfig::expanded) {
+                if check.command.trim().is_empty() || check.skip_on.is_empty()
+                    || check.skip_on.iter().any(|code| check.run_on.contains(code))
+                    || check.skip_on.iter().chain(&check.run_on).any(|c| matches!(c, 126 | 127))
+                {
+                    return Err(RuntreeError::new("CONFIG_INVALID",
+                        format!("tasks.{task_id}.check needs a command, nonempty skipOn and disjoint skipOn/runOn codes (126 and 127 reserved for shell errors)"),
+                        ExitCode::InvalidArgs));
+                }
+                if let Some(timeout) = check.timeout { parse_duration_ms(&timeout)?; }
+            }
             if !is_valid_identifier(task_id) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",

@@ -345,7 +345,7 @@ pub fn lifecycle_json(
     for task in &result.tasks_ran {
         tasks.insert(
             task.task_id.clone(),
-            json!({ "exitCode": task.exit_code, "durationMs": task.duration_ms }),
+            json!({ "status": task.status, "exitCode": task.exit_code, "durationMs": task.duration_ms }),
         );
     }
     let verify = if !result.verify_results.is_empty() {

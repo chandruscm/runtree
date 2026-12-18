@@ -1239,9 +1239,80 @@
       ],
       "description": "Accepts either a single string or a list of strings in YAML/JSON."
     },
+    "TaskCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "runOn": {
+          "default": [
+            1
+          ],
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "shell": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skipOn": {
+          "default": [
+            0
+          ],
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "timeout": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "TaskCheckConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/TaskCheck"
+        }
+      ]
+    },
     "TaskConfig": {
       "description": "One-shot lifecycle task runnable via `runtree run <task>` or `services.<id>.environments.<name>.beforeStart`.",
       "properties": {
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskCheckConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail."
+        },
         "command": {
           "description": "One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.",
           "type": [

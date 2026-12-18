@@ -396,6 +396,9 @@ impl Catalog<'_> {
         {
             task_requires.extend(task.depends_on.iter().cloned());
             reads.extend(task.env_from.clone());
+            if task.interpolate && let Some(check) = &task.check {
+                references(&Value::String(check.expanded().command), &mut reads, &mut BTreeSet::new());
+            }
             let mut fields = serde_json::to_value(task).unwrap();
             template_fields(&mut fields);
             references(&fields, &mut reads, &mut BTreeSet::new());

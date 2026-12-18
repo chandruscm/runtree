@@ -1401,6 +1401,7 @@ print(msg)
         let tmp = tempfile::TempDir::new().unwrap();
         let pid_file = tmp.path().join("task_gc.pid");
         let task = runtree_protocol::ResolvedTask {
+            check: None,
             sensitive: Default::default(),
             id: "hang".into(),
             dir: ".".into(),
