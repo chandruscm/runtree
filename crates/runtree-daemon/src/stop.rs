@@ -121,13 +121,13 @@ pub(crate) async fn stop_locked(
     }
     let waves = stop_waves(&run, &opts.services);
     if !opts.force
-        && let Some(id) = waves
+        && waves
             .iter()
             .flatten()
-            .find(|id| run.scopes[*id] != ServiceScope::Run)
+            .any(|id| run.scopes[id] != ServiceScope::Run)
     {
         client
-            .acquire_op_lock(&run.service_key(id).operation_lock(), "stop", 0)
+            .acquire_op_lock(&runtree_protocol::DeploymentKey::shared_operation_lock(&run.key.repo_root), "stop", 0)
             .await?;
     }
     let panes = client.list_panes().await?;

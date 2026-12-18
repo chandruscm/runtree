@@ -368,8 +368,13 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
             p.repo_root == repo_root
                 && (p.scope == ServiceScope::Repository || p.worktree_path == wt_path)
         }) {
+            let lock = if pane.scope == ServiceScope::Run {
+                pane.deployment_key().lock_key()
+            } else {
+                runtree_protocol::DeploymentKey::shared_operation_lock(&repo_root)
+            };
             if locks
-                .acquire(0, &pane.deployment_key().operation_lock(), "reconcile", 0)
+                .acquire(0, &lock, "reconcile", 0)
                 .await
                 .is_err()
             {

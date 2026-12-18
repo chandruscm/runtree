@@ -30,7 +30,7 @@ impl DeploymentKey {
     }
 
     pub fn operation_lock(&self) -> String {
-        if self.worktree_path.is_none() || !self.env_name.contains('=') {
+        if self.worktree_path.is_none() {
             // Serialize acquisition of multiple shared providers without lock ordering cycles.
             Self::shared_operation_lock(&self.repo_root)
         } else {
