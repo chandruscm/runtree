@@ -3052,9 +3052,23 @@ defaultPreset: local
 
         let test_home = tmp.path().join("runtree_home");
         paths::with_test_home(&test_home, || {
-            let preview = worktrees::hydrate_worktree(&ctx, &cfg, None, &wt_s,
-                &worktrees::HydrateOptions { dry_run: true, ..Default::default() }).unwrap();
-            assert!(preview.would_clone.iter().any(|c| c == "backend/node_modules"));
+            let preview = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_s,
+                &worktrees::HydrateOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                preview
+                    .would_clone
+                    .iter()
+                    .any(|c| c == "backend/node_modules")
+            );
             let res_same = worktrees::hydrate_worktree(
                 &ctx,
                 &cfg,
@@ -3064,7 +3078,11 @@ defaultPreset: local
             )
             .unwrap();
             if outcome == cow::CowOutcome::Cloned {
-                assert!(res_same.cloned.contains(&"backend/node_modules".to_string()));
+                assert!(
+                    res_same
+                        .cloned
+                        .contains(&"backend/node_modules".to_string())
+                );
                 assert!(
                     wt_same.join("backend/node_modules/pkg/index.js").is_file(),
                     "cloned node_modules must exist in wt_same"
@@ -3797,10 +3815,14 @@ services:
         let parsed_urls: serde_json::Value = serde_json::from_str(&web.env["URLS_STR"]).unwrap();
         assert_eq!(parsed_urls["eu"], "http://local.example.test:4444");
         assert_eq!(parsed_urls["us"], "https://us.example.test");
-        assert_eq!(parsed_urls["client"],42);
-        let backend = resolved.services.iter().find(|s|s.id=="backend").unwrap();
-        let peer:serde_json::Value = serde_json::from_str(&backend.env["PEER"]).unwrap();
-        assert_eq!(peer["region"],"eu");
+        assert_eq!(parsed_urls["client"], 42);
+        let backend = resolved
+            .services
+            .iter()
+            .find(|s| s.id == "backend")
+            .unwrap();
+        let peer: serde_json::Value = serde_json::from_str(&backend.env["PEER"]).unwrap();
+        assert_eq!(peer["region"], "eu");
 
         // Native JSON embedding in envJson (no double-encoded string!)
         let app_cfg: serde_json::Value = serde_json::from_str(&web.env["APP_CONFIG"]).unwrap();

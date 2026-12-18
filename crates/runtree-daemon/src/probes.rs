@@ -836,7 +836,9 @@ pub(crate) async fn run_command_with_timeout(
     struct GroupGuard(Option<u32>);
     impl Drop for GroupGuard {
         fn drop(&mut self) {
-            if let Some(pid) = self.0 { kill_child_process_group(pid,Signal::SIGKILL); }
+            if let Some(pid) = self.0 {
+                kill_child_process_group(pid, Signal::SIGKILL);
+            }
         }
     }
     let mut group = GroupGuard(child_pid);

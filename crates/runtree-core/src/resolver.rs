@@ -68,7 +68,8 @@ pub fn extract_live_allocated_ports(
             ServiceScope::Repository => owner == env,
             ServiceScope::Worktree => owner == env && path == worktree_path,
             ServiceScope::Run => owner == key && path == worktree_path,
-        }).then_some(scope)
+        })
+        .then_some(scope)
     };
     for r in routes {
         if let Some(pane) = panes
@@ -87,8 +88,7 @@ pub fn extract_live_allocated_ports(
         if p.running
             && p.kind == PaneKind::Runner
             && p.repo_root == repo_root
-            && matches(&p.service_id, &p.env_name, &p.worktree_path)
-                == Some(p.scope)
+            && matches(&p.service_id, &p.env_name, &p.worktree_path) == Some(p.scope)
         {
             if let Some(rp) = p.route_port {
                 route_ports.entry(p.service_id.clone()).or_insert(rp);
@@ -1057,11 +1057,10 @@ impl EnvFilePreview<'_> {
         let path = normalize_lexical_path(candidate);
         let rel = path.strip_prefix(worktree).ok();
         let label = sensitive.hide(&rel.unwrap_or(&path).to_string_lossy());
-        let uncertain = self.preparation_pending || self.setup.is_some_and(|plan| {
-            rel.is_some_and(|rel| {
-                plan.would_clone.iter().any(|p| rel.starts_with(p))
-            })
-        });
+        let uncertain = self.preparation_pending
+            || self.setup.is_some_and(|plan| {
+                rel.is_some_and(|rel| plan.would_clone.iter().any(|p| rel.starts_with(p)))
+            });
         if uncertain {
             self.unverified.insert(label);
         } else {
@@ -1599,12 +1598,21 @@ pub fn resolve_deployment_with_preview(
     }
 
     use crate::composition::ValueStep;
-    let mut environments: BTreeMap<String,(_,BTreeSet<String>,_,_)> = BTreeMap::new();
-    let steps = selection.values.iter().map(|step| match step {
-        ValueStep::Environment(id) | ValueStep::Export(id, _, _) | ValueStep::Variable(id,_,_) => (id, Some(step)),
-    }).chain(selection.value_order.iter().map(|id| (id, None)));
+    let mut environments: BTreeMap<String, (_, BTreeSet<String>, _, _)> = BTreeMap::new();
+    let steps = selection
+        .values
+        .iter()
+        .map(|step| match step {
+            ValueStep::Environment(id)
+            | ValueStep::Export(id, _, _)
+            | ValueStep::Variable(id, _, _) => (id, Some(step)),
+        })
+        .chain(selection.value_order.iter().map(|id| (id, None)));
     for (svc_id, step) in steps {
-        let svc_scope = format!("services.{svc_id}.environments.{}", selection.selections[svc_id]);
+        let svc_scope = format!(
+            "services.{svc_id}.environments.{}",
+            selection.selections[svc_id]
+        );
         let base_svc = selection.environment(&config.services, svc_id);
         let selected_env = &selection.selections[svc_id];
         let route_spec = service_routes.get(svc_id).cloned().flatten();
@@ -1657,29 +1665,46 @@ pub fn resolve_deployment_with_preview(
         };
 
         if let Some(ValueStep::Export(_, key, pointer)) = step {
-            let env = environments.get(svc_id).map(|(env, _, _, _)| env).unwrap_or(&empty_tctx_env);
+            let env = environments
+                .get(svc_id)
+                .map(|(env, _, _, _)| env)
+                .unwrap_or(&empty_tctx_env);
             let source = &base_svc.exports[key];
-            let value = interpolate_json_value(source.pointer(pointer).unwrap(), &base_svc_tctx.with_env(env))?;
+            let value = interpolate_json_value(
+                source.pointer(pointer).unwrap(),
+                &base_svc_tctx.with_env(env),
+            )?;
             let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
-            let target = exports.entry(key.clone()).or_insert_with(||source.clone());
+            let target = exports.entry(key.clone()).or_insert_with(|| source.clone());
             *target.pointer_mut(pointer).unwrap() = value;
             sensitive.borrow_mut().record_exports(exports);
             continue;
         }
         if let Some(ValueStep::Variable(_, phase, key)) = step {
             let (env, explicit, _, _) = environments.get_mut(svc_id).unwrap();
-            if *phase=="env" {
-                let value = interpolate_string(&base_svc.env[key],&base_svc_tctx.with_env(env))?;
-                env.insert(key.clone(),value);
+            if *phase == "env" {
+                let value = interpolate_string(&base_svc.env[key], &base_svc_tctx.with_env(env))?;
+                env.insert(key.clone(), value);
                 explicit.insert(key.clone());
             } else {
                 let empty = BTreeMap::new();
-                let json = *phase=="envJson";
-                let source = if json {&base_svc.env_json} else {&base_svc.env_json_patch};
-                let field = BTreeMap::from([(key.clone(),source[key].clone())]);
+                let json = *phase == "envJson";
+                let source = if json {
+                    &base_svc.env_json
+                } else {
+                    &base_svc.env_json_patch
+                };
+                let field = BTreeMap::from([(key.clone(), source[key].clone())]);
                 apply_env_json_and_patch(
-                    if json {&field} else {&empty},if json {&empty} else {&field},env,explicit,
-                    &mut env_warnings,&mut applied_json_patches,&mut assumed_json_patch_targets,svc_id,&base_svc_tctx,
+                    if json { &field } else { &empty },
+                    if json { &empty } else { &field },
+                    env,
+                    explicit,
+                    &mut env_warnings,
+                    &mut applied_json_patches,
+                    &mut assumed_json_patch_targets,
+                    svc_id,
+                    &base_svc_tctx,
                 )?;
             }
             sensitive.borrow_mut().record_env(env);
@@ -1785,10 +1810,14 @@ pub fn resolve_deployment_with_preview(
             }
 
             sensitive.borrow_mut().record_env(&svc_env);
-            environments.insert(svc_id.clone(), (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes));
+            environments.insert(
+                svc_id.clone(),
+                (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes),
+            );
             continue;
         }
-        let (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes) = environments.remove(svc_id).unwrap();
+        let (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes) =
+            environments.remove(svc_id).unwrap();
         let tctx = base_svc_tctx.with_env(&svc_env);
         let exports = service_endpoints[svc_id].exports.clone();
         let managed = !base_svc.command.trim().is_empty();
@@ -2096,10 +2125,15 @@ pub fn resolve_deployment_with_preview(
         let detect = base_svc.detect.as_ref().map(|d| ResolvedDetectRule {
             port: d.port,
             process: d.process.clone(),
-            match_cwd: d.match_cwd.unwrap_or(base_svc.scope != ServiceScope::Repository || d.port.is_none()),
+            match_cwd: d
+                .match_cwd
+                .unwrap_or(base_svc.scope != ServiceScope::Repository || d.port.is_none()),
         });
 
-        if detect.as_ref().is_some_and(|d| d.process.is_some() && d.port.is_none() && !d.match_cwd) {
+        if detect
+            .as_ref()
+            .is_some_and(|d| d.process.is_some() && d.port.is_none() && !d.match_cwd)
+        {
             detect_warnings.push(format!(
                 "Service \"{svc_id}\" matches processes across all directories without a port constraint."
             ));
@@ -2538,20 +2572,42 @@ pub fn resolve_task_with_overrides(
     task_id: &str,
     env_overrides: &BTreeMap<String, String>,
 ) -> RuntreeResult<ResolvedTask> {
-    resolve_task_context(config, &deployment.repo_root, &deployment.worktree,
-        &deployment.env_name, Some(deployment), task_id, env_overrides)
+    resolve_task_context(
+        config,
+        &deployment.repo_root,
+        &deployment.worktree,
+        &deployment.env_name,
+        Some(deployment),
+        task_id,
+        env_overrides,
+    )
 }
 
 pub fn resolve_preparation(
-    config: &RuntreeConfig, repo_root: &str, worktree: &WorktreeInfo,
-    selection: &str, task_id: &str,
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    selection: &str,
+    task_id: &str,
 ) -> RuntreeResult<ResolvedTask> {
-    resolve_task_context(config, repo_root, worktree, selection, None, task_id, &BTreeMap::new())
+    resolve_task_context(
+        config,
+        repo_root,
+        worktree,
+        selection,
+        None,
+        task_id,
+        &BTreeMap::new(),
+    )
 }
 
 fn resolve_task_context(
-    config: &RuntreeConfig, repo_root: &str, worktree: &WorktreeInfo,
-    selection: &str, deployment: Option<&ResolvedDeployment>, task_id: &str,
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    selection: &str,
+    deployment: Option<&ResolvedDeployment>,
+    task_id: &str,
     env_overrides: &BTreeMap<String, String>,
 ) -> RuntreeResult<ResolvedTask> {
     let task_cfg = config.tasks.get(task_id).ok_or_else(|| {
@@ -2570,7 +2626,11 @@ fn resolve_task_context(
 
     let run_id = crate::composition::run_id(repo_root, &worktree.path, selection);
     let root_path = Path::new(repo_root);
-    let wt_path = if task_cfg.scope == ServiceScope::Repository { root_path } else { Path::new(&worktree.path) };
+    let wt_path = if task_cfg.scope == ServiceScope::Repository {
+        root_path
+    } else {
+        Path::new(&worktree.path)
+    };
     let owner = match task_cfg.scope {
         ServiceScope::Run => run_id.as_str(),
         ServiceScope::Worktree => &worktree.path,
@@ -2590,7 +2650,10 @@ fn resolve_task_context(
                 format!("Task `{task_id}` requires `{env_from}` through envFrom"), ExitCode::InvalidArgs)
                 .with_hint(format!("Choose a run containing `{env_from}` or pass --select {env_from}=<environment>.")))?.env.clone()
     } else {
-        deployment.filter(|_| task_cfg.scope == ServiceScope::Run).map(|d| d.env.clone()).unwrap_or_default()
+        deployment
+            .filter(|_| task_cfg.scope == ServiceScope::Run)
+            .map(|d| d.env.clone())
+            .unwrap_or_default()
     };
 
     let task_db_slug = db_slug(&worktree.slug);
@@ -2598,10 +2661,7 @@ fn resolve_task_context(
         .get("RUNTREE_WORKTREE_SLOT")
         .cloned()
         .unwrap_or_else(|| {
-            get_or_assign_worktree_slot(
-                repo_root, &worktree.slug, worktree.is_main,
-            )
-            .to_string()
+            get_or_assign_worktree_slot(repo_root, &worktree.slug, worktree.is_main).to_string()
         });
 
     if task_cfg.env_from.is_none() {
@@ -2639,7 +2699,8 @@ fn resolve_task_context(
     }
 
     let empty_task_env = BTreeMap::new();
-    let sensitive = std::cell::RefCell::new(deployment.map(|d| d.sensitive.clone()).unwrap_or_default());
+    let sensitive =
+        std::cell::RefCell::new(deployment.map(|d| d.sensitive.clone()).unwrap_or_default());
     let source = task_cfg
         .env_from
         .as_ref()
@@ -2748,7 +2809,9 @@ fn resolve_task_context(
     let timeout_ms = parse_duration_ms(&task_cfg.timeout)?;
 
     let mut check = task_cfg.check.as_ref().map(|c| c.expanded());
-    if let Some(c) = &mut check && task_cfg.interpolate {
+    if let Some(c) = &mut check
+        && task_cfg.interpolate
+    {
         c.command = interpolate_string(&c.command, &tctx)?;
     }
     sensitive.borrow_mut().record_env(&env_map);

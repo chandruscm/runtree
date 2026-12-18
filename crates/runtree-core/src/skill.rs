@@ -305,7 +305,11 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                         "managed"
                     };
                     let protected = if env.confirm { ", protected" } else { "" };
-                    let preparation = if env.prepare.is_empty() {String::new()} else {format!(", prepare: {}",env.prepare.join(", "))};
+                    let preparation = if env.prepare.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", prepare: {}", env.prepare.join(", "))
+                    };
                     format!("`{id}={name}` ({kind}{protected}{preparation})")
                 })
                 .collect::<Vec<_>>();
@@ -368,11 +372,24 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                     .as_deref()
                     .map(|d| format!(" — {d}"))
                     .unwrap_or_default();
-                let mut labels = vec![format!("{:?}",t.scope).to_lowercase()];
-                if t.check.is_some() {labels.push("checked".into());}
-                if let Some(w) = &t.watch {labels.push(if w.options().notify_only {"notify only"} else {"watched"}.into());}
-                if let Some(i) = &t.interval {labels.push(format!("every {i}"));}
-                format!("- `runtree run {id}`{desc} ({})",labels.join(", "))
+                let mut labels = vec![format!("{:?}", t.scope).to_lowercase()];
+                if t.check.is_some() {
+                    labels.push("checked".into());
+                }
+                if let Some(w) = &t.watch {
+                    labels.push(
+                        if w.options().notify_only {
+                            "notify only"
+                        } else {
+                            "watched"
+                        }
+                        .into(),
+                    );
+                }
+                if let Some(i) = &t.interval {
+                    labels.push(format!("every {i}"));
+                }
+                format!("- `runtree run {id}`{desc} ({})", labels.join(", "))
             })
             .collect();
         sections.push(format!("## Configured Tasks\n\n{}\n\nUse `runtree wt setup {start_target} --json` to evaluate preparation without launching. Checks observe current state. Watch and interval triggers live only while a consumer is active; inspect `runtree status --active --compact --json`.", task_lines.join("\n")));
@@ -438,10 +455,10 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         ));
         next_num += 1;
     }
-        onboard_steps.push(format!(
+    onboard_steps.push(format!(
             "{next_num}. Start the stack with `runtree start {start_target} --compact --json` and inspect live URLs via `runtree status -w current --compact --json`."
         ));
-        next_num += 1;
+    next_num += 1;
     onboard_steps.push(format!(
         "{next_num}. **Do NOT edit committed `runtree.yaml` for personal preferences** — place machine-wide prefs in **`~/.runtree/config.yaml`** or per-repo overrides in **`~/.runtree/projects/<hash>/config.yaml`** (zero `.gitignore` changes required)."
     ));

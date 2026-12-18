@@ -561,7 +561,11 @@ pub fn evaluate_deployment_status(
                 crate::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
             }
             ServiceScope::Run => resolved.deployment_id.clone(),
-            ServiceScope::Worktree => crate::composition::run_id(&resolved.repo_root, &resolved.worktree.path, &svc.environment),
+            ServiceScope::Worktree => crate::composition::run_id(
+                &resolved.repo_root,
+                &resolved.worktree.path,
+                &svc.environment,
+            ),
         };
         let status = evaluate_service_status(
             resolved,
@@ -836,10 +840,13 @@ pub fn detect_external_service(
         }
 
         // A TCP connection alone cannot prove identity or disprove managed ownership.
-        if svc.scope != ServiceScope::Run && detect_proc.is_none() && !match_cwd
+        if svc.scope != ServiceScope::Run
+            && detect_proc.is_none()
+            && !match_cwd
             && managed_pid_tree.is_empty()
             && !sys_snap.listeners.iter().any(|l| l.port == port)
-            && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120) {
+            && tcp_probe_sync(&format!("127.0.0.1:{port}"), 120)
+        {
             return Some((None, Some(port), Some(format!("external listener :{port}"))));
         }
         return None;

@@ -374,11 +374,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
             } else {
                 runtree_protocol::DeploymentKey::shared_operation_lock(&repo_root)
             };
-            if locks
-                .acquire(0, &lock, "reconcile", 0)
-                .await
-                .is_err()
-            {
+            if locks.acquire(0, &lock, "reconcile", 0).await.is_err() {
                 busy = true;
                 break;
             }
@@ -911,7 +907,10 @@ async fn process_client_line(
                 runs: {
                     let runs = ctx.runs.lock().unwrap();
                     let workers = ctx.workers.lock().unwrap();
-                    runs.values().cloned().map(|r|workers.snapshot(r)).collect()
+                    runs.values()
+                        .cloned()
+                        .map(|r| workers.snapshot(r))
+                        .collect()
                 },
                 protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -927,7 +926,10 @@ async fn process_client_line(
                 proxy_settings: settings,
             }))
         }
-        RpcMethod::RecordRun {mut run, subscriptions} => {
+        RpcMethod::RecordRun {
+            mut run,
+            subscriptions,
+        } => {
             let mut runs = ctx.runs.lock().unwrap();
             if runs.values().any(|r| r.id == run.id && r.key != run.key) {
                 Err(RuntreeError::new(
@@ -937,10 +939,14 @@ async fn process_client_line(
                 ))
             } else {
                 run.tasks.clear();
-                ctx.workers.lock().unwrap().update(&run,subscriptions).map(|()|{
-                    runs.insert(run.key.clone(), run);
-                    RpcResultData::Ok
-                })
+                ctx.workers
+                    .lock()
+                    .unwrap()
+                    .update(&run, subscriptions)
+                    .map(|()| {
+                        runs.insert(run.key.clone(), run);
+                        RpcResultData::Ok
+                    })
             }
         }
         RpcMethod::ForgetRun(key) => {

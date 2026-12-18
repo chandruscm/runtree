@@ -7,8 +7,8 @@ pub mod proxy;
 pub mod pty_manager;
 pub mod server;
 mod stop;
-mod triggers;
 pub mod tls;
+mod triggers;
 
 #[cfg(test)]
 mod tests {
@@ -346,7 +346,8 @@ mod tests {
                 service_id: "broken-shim".into(),
                 scope: ServiceScope::Run,
                 cwd: tmp.path().to_string_lossy().to_string(),
-                command: "echo 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' && exit 1".into(),
+                command: "echo 'Error: Cannot find module corepack (MODULE_NOT_FOUND)' && exit 1"
+                    .into(),
                 env: BTreeMap::new(),
                 caller_path: None,
                 caller_env: BTreeMap::new(),
@@ -1151,7 +1152,12 @@ print(msg)
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t0 = std::time::Instant::now();
         mgr.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new("/tmp", "local", "/tmp", ServiceScope::Run),
+            deployment: runtree_protocol::DeploymentKey::new(
+                "/tmp",
+                "local",
+                "/tmp",
+                ServiceScope::Run,
+            ),
             service_id: "web".into(),
             force: false,
         })
@@ -2016,7 +2022,12 @@ print(msg)
         for slug in ["wt-a", "wt-b"] {
             let _ = pty
                 .stop_service(&runtree_protocol::StopServiceRequest {
-                    deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &format!("{cwd}/{slug}"), ServiceScope::Run),
+                    deployment: runtree_protocol::DeploymentKey::new(
+                        &cwd,
+                        "local",
+                        &format!("{cwd}/{slug}"),
+                        ServiceScope::Run,
+                    ),
                     service_id: "webapp".into(),
                     force: true,
                 })
@@ -2155,7 +2166,12 @@ print(msg)
         assert!(recovered, "expected warn-svc to recover back to Healthy");
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Run),
+            deployment: runtree_protocol::DeploymentKey::new(
+                &cwd,
+                "local",
+                &cwd,
+                ServiceScope::Run,
+            ),
             service_id: "warn-svc".into(),
             force: true,
         })
@@ -2270,7 +2286,12 @@ print(msg)
         );
 
         pty.stop_service(&runtree_protocol::StopServiceRequest {
-            deployment: runtree_protocol::DeploymentKey::new(&cwd, "local", &cwd, ServiceScope::Run),
+            deployment: runtree_protocol::DeploymentKey::new(
+                &cwd,
+                "local",
+                &cwd,
+                ServiceScope::Run,
+            ),
             service_id: "restart-svc".into(),
             force: true,
         })

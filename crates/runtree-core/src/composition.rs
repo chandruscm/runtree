@@ -186,10 +186,12 @@ pub fn run_id(repo: &str, path: &str, key: &str) -> String {
 impl Composition {
     pub fn preparation<'a>(&self, config: &'a runtree_protocol::RuntreeConfig) -> Vec<&'a str> {
         let mut seen = BTreeSet::new();
-        self.startup_order.iter()
+        self.startup_order
+            .iter()
             .flat_map(|id| &config.services[id].environments[&self.selections[id]].prepare)
             .filter(|id| seen.insert(id.as_str()))
-            .map(String::as_str).collect()
+            .map(String::as_str)
+            .collect()
     }
 
     pub fn key(&self) -> String {
@@ -351,66 +353,123 @@ impl Catalog<'_> {
         let mut nodes = BTreeMap::new();
         let mut graph = BTreeMap::new();
         let mut references = Vec::new();
-        let mut published = BTreeMap::<(&str,&str),Vec<(String,String)>>::new();
+        let mut published = BTreeMap::<(&str, &str), Vec<(String, String)>>::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
             let prefix = format!("services.{id}.environments.{name}");
             let base = format!("{prefix}.envFiles");
-            let mut last = BTreeMap::<&str,String>::new();
-            let mut add = |path:String, step:ValueStep, text:String, prior:Option<String>, vars:&BTreeMap<&str,String>| {
+            let mut last = BTreeMap::<&str, String>::new();
+            let mut add = |path: String,
+                           step: ValueStep,
+                           text: String,
+                           prior: Option<String>,
+                           vars: &BTreeMap<&str, String>| {
                 let mut deps = BTreeSet::from_iter(prior);
                 for cap in VARIABLE.captures_iter(&text) {
-                    if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$') {continue;}
+                    if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$')
+                    {
+                        continue;
+                    }
                     if path != base {
                         deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
                     }
                 }
                 for cap in REFERENCE.captures_iter(&text) {
-                    if cap.get(2).is_some_and(|m|m.as_str()=="exports") {
-                        references.push((path.clone(),cap[1].to_owned(),cap[3].to_owned()));
+                    if cap.get(2).is_some_and(|m| m.as_str() == "exports") {
+                        references.push((path.clone(), cap[1].to_owned(), cap[3].to_owned()));
                     }
                 }
                 graph.insert(path.clone(), deps);
                 nodes.insert(path, step);
             };
-            add(base.clone(),ValueStep::Environment(id.clone()),serde_json::json!(env.env_files).to_string(),None,&last);
+            add(
+                base.clone(),
+                ValueStep::Environment(id.clone()),
+                serde_json::json!(env.env_files).to_string(),
+                None,
+                &last,
+            );
             // Same-key writes stay ordered; other keys only depend on values
             // visible at the point of interpolation in the original sequence.
-            for (phase,key,text) in env.env.iter().map(|(k,v)|("env",k,v.clone()))
-                .chain(env.env_json.iter().map(|(k,v)|("envJson",k,v.to_string())))
-                .chain(env.env_json_patch.iter().map(|(k,v)|("envJsonPatch",k,v.to_string()))) {
+            for (phase, key, text) in env
+                .env
+                .iter()
+                .map(|(k, v)| ("env", k, v.clone()))
+                .chain(
+                    env.env_json
+                        .iter()
+                        .map(|(k, v)| ("envJson", k, v.to_string())),
+                )
+                .chain(
+                    env.env_json_patch
+                        .iter()
+                        .map(|(k, v)| ("envJsonPatch", k, v.to_string())),
+                )
+            {
                 let path = format!("{prefix}.{phase}.{key}");
-                add(path.clone(),ValueStep::Variable(id.clone(),phase,key.clone()),text,
-                    Some(last.get(key.as_str()).unwrap_or(&base).clone()),&last);
-                last.insert(key,path);
+                add(
+                    path.clone(),
+                    ValueStep::Variable(id.clone(), phase, key.clone()),
+                    text,
+                    Some(last.get(key.as_str()).unwrap_or(&base).clone()),
+                    &last,
+                );
+                last.insert(key, path);
             }
-            for (key,value) in &env.exports {
+            for (key, value) in &env.exports {
                 let mut parts = vec![];
-                leaves(value,String::new(),&mut parts);
-                for (pointer,leaf) in parts {
+                leaves(value, String::new(), &mut parts);
+                for (pointer, leaf) in parts {
                     let path = format!("{prefix}.exports.{key}{pointer}");
-                    let suffix = pointer.replace('/',".").replace("~1","/").replace("~0","~");
-                    published.entry((id,key)).or_default().push((suffix,path.clone()));
-                    add(path,ValueStep::Export(id.clone(),key.clone(),pointer),leaf.to_string(),None,&last);
+                    let suffix = pointer
+                        .replace('/', ".")
+                        .replace("~1", "/")
+                        .replace("~0", "~");
+                    published
+                        .entry((id, key))
+                        .or_default()
+                        .push((suffix, path.clone()));
+                    add(
+                        path,
+                        ValueStep::Export(id.clone(), key.clone(), pointer),
+                        leaf.to_string(),
+                        None,
+                        &last,
+                    );
                 }
             }
         }
-        for (path,peer,field) in references {
-            let Some(name) = selections.get(&peer) else {continue};
-            let provider = self.environment(&peer,name)?;
-            let Some(key) = provider.exports.keys().filter(|k| {
-                field == **k || field.strip_prefix(k.as_str()).is_some_and(|s|s.starts_with('.'))
-            }).max_by_key(|k|k.len()) else {continue};
+        for (path, peer, field) in references {
+            let Some(name) = selections.get(&peer) else {
+                continue;
+            };
+            let provider = self.environment(&peer, name)?;
+            let Some(key) = provider
+                .exports
+                .keys()
+                .filter(|k| {
+                    field == **k
+                        || field
+                            .strip_prefix(k.as_str())
+                            .is_some_and(|s| s.starts_with('.'))
+                })
+                .max_by_key(|k| k.len())
+            else {
+                continue;
+            };
             let tail = &field[key.len()..];
-            let covers = |a:&str,b:&str| a==b || b.strip_prefix(a).is_some_and(|s|s.starts_with('.'));
-            for (suffix,dep) in &published[&(peer.as_str(),key.as_str())] {
-                if covers(tail,suffix) || covers(suffix,tail) {
+            let covers =
+                |a: &str, b: &str| a == b || b.strip_prefix(a).is_some_and(|s| s.starts_with('.'));
+            for (suffix, dep) in &published[&(peer.as_str(), key.as_str())] {
+                if covers(tail, suffix) || covers(suffix, tail) {
                     graph.get_mut(&path).unwrap().insert(dep.clone());
                 }
             }
         }
-        Ok(ordered(&graph, "export", |edges| edges)?.into_iter()
-            .map(|path| nodes.remove(&path).unwrap()).collect())
+        Ok(ordered(&graph, "export", |edges| edges)?
+            .into_iter()
+            .map(|path| nodes.remove(&path).unwrap())
+            .collect())
     }
 
     /// Also available to the editor while the selection is incomplete.
@@ -457,8 +516,14 @@ impl Catalog<'_> {
         {
             task_requires.extend(task.depends_on.iter().cloned());
             reads.extend(task.env_from.clone());
-            if task.interpolate && let Some(check) = &task.check {
-                references(&Value::String(check.expanded().command), &mut reads, &mut BTreeSet::new());
+            if task.interpolate
+                && let Some(check) = &task.check
+            {
+                references(
+                    &Value::String(check.expanded().command),
+                    &mut reads,
+                    &mut BTreeSet::new(),
+                );
             }
             let mut fields = serde_json::to_value(task).unwrap();
             template_fields(&mut fields);
@@ -602,10 +667,13 @@ impl Catalog<'_> {
         }
         let startup_order = ordered(&services, "startup", |s| &s.waits_for)?;
         let values = self.value_steps(selections)?;
-        let value_order = values.iter().filter_map(|step| match step {
-            ValueStep::Environment(id) => Some(id.clone()),
-            _ => None,
-        }).collect();
+        let value_order = values
+            .iter()
+            .filter_map(|step| match step {
+                ValueStep::Environment(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
         let conflicts = self.compatibility_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));

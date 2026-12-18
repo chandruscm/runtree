@@ -125,7 +125,10 @@ fn launch_action(
                 RunAction::Task(id) => {
                     let task = resolve_task(&config, &resolved, &id)?;
                     let result = execute_task(&task).await?;
-                    Ok(format!("Task `{id}` {} ({}ms)", result.status, result.duration_ms))
+                    Ok(format!(
+                        "Task `{id}` {} ({}ms)",
+                        result.status, result.duration_ms
+                    ))
                 }
                 RunAction::Open(id) => {
                     use runtree_core::opener::OpenOutcome;
@@ -178,12 +181,18 @@ fn launch_action(
                         })?;
                     let (caller_path, caller_env) = collect_caller_env(svc, &[]);
                     let deployment_id = match svc.scope {
-                        ServiceScope::Repository => runtree_core::resolver::make_shared_deployment_id(
-                            &resolved.project,
+                        ServiceScope::Repository => {
+                            runtree_core::resolver::make_shared_deployment_id(
+                                &resolved.project,
+                                &svc.environment,
+                            )
+                        }
+                        ServiceScope::Run => resolved.deployment_id.clone(),
+                        ServiceScope::Worktree => runtree_core::composition::run_id(
+                            &resolved.repo_root,
+                            &resolved.worktree.path,
                             &svc.environment,
                         ),
-                        ServiceScope::Run => resolved.deployment_id.clone(),
-            ServiceScope::Worktree => runtree_core::composition::run_id(&resolved.repo_root, &resolved.worktree.path, &svc.environment),
                     };
                     let mut client = DaemonClient::connect_or_spawn().await?;
                     let mut sensitive = resolved
@@ -1363,16 +1372,24 @@ fn launch_start(
             register_worktree_metadata(&ctx_c, &cfg_c, Some(path_c.as_path()), &wt_c);
         }
 
-        let prepared = match runtree_daemon::orchestrator::prepare_with_progress(&ctx_c,&cfg_c,&wt_c,&plan,|id,status|{
-            let _ = tx.send(BgOutcome::TaskProgress(format!("{id} · {status}")));
-        }).await {
+        let prepared = match runtree_daemon::orchestrator::prepare_with_progress(
+            &ctx_c,
+            &cfg_c,
+            &wt_c,
+            &plan,
+            |id, status| {
+                let _ = tx.send(BgOutcome::TaskProgress(format!("{id} · {status}")));
+            },
+        )
+        .await
+        {
             Ok(tasks) => tasks,
             Err(e) => {
                 let _ = tx.send(BgOutcome::ActionError(e.message));
                 return;
             }
         };
-        let _ = tx.send(BgOutcome::TaskProgress(format!("Starting {}",wt_c.slug)));
+        let _ = tx.send(BgOutcome::TaskProgress(format!("Starting {}", wt_c.slug)));
         match start_deployment(
             &ctx_c,
             &cfg_c,
@@ -1401,7 +1418,11 @@ fn launch_start(
                         res.worktree_slug,
                         res.deployment_id,
                         res.services.len(),
-                        prepared.iter().chain(&res.tasks_ran).map(|t|format!(" · {} {}",t.task_id,t.status)).collect::<String>()
+                        prepared
+                            .iter()
+                            .chain(&res.tasks_ran)
+                            .map(|t| format!(" · {} {}", t.task_id, t.status))
+                            .collect::<String>()
                     ),
                     id: res.deployment_id,
                 });

@@ -41,7 +41,6 @@ pub struct WorktreeStateRecord {
     pub origin: Option<AgentOrigin>,
 }
 
-
 /// RAII exclusive OS file lock for serializing concurrent hydration on a single worktree path.
 pub struct WorktreeLockGuard {
     _flock: Flock<File>,

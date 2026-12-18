@@ -119,12 +119,16 @@ pub(crate) async fn stop_locked(
     }
     let waves = stop_waves(&run, &opts.services);
     if waves
-            .iter()
-            .flatten()
-            .any(|id| run.scopes[id] != ServiceScope::Run)
+        .iter()
+        .flatten()
+        .any(|id| run.scopes[id] != ServiceScope::Run)
     {
         client
-            .acquire_op_lock(&runtree_protocol::DeploymentKey::shared_operation_lock(&run.key.repo_root), "stop", 0)
+            .acquire_op_lock(
+                &runtree_protocol::DeploymentKey::shared_operation_lock(&run.key.repo_root),
+                "stop",
+                0,
+            )
             .await?;
     }
     let panes = client.list_panes().await?;
@@ -154,8 +158,12 @@ pub(crate) async fn stop_locked(
             } else if origin != ServiceOrigin::Runtree {
                 continue;
             } else if scope != ServiceScope::Run {
-                let owners =
-                    release_shared_owner(&run.key.repo_root, &deployment.owner_environment(), &id, &run.id)?;
+                let owners = release_shared_owner(
+                    &run.key.repo_root,
+                    &deployment.owner_environment(),
+                    &id,
+                    &run.id,
+                )?;
                 if !owners.is_empty() {
                     action.action = "kept-shared".into();
                 }
@@ -212,7 +220,12 @@ pub(crate) async fn stop_locked(
     if run.origins.is_empty() {
         client.call(RpcMethod::ForgetRun(run.key.clone())).await?;
     } else {
-        client.call(RpcMethod::RecordRun {run: run.clone(), subscriptions: None}).await?;
+        client
+            .call(RpcMethod::RecordRun {
+                run: run.clone(),
+                subscriptions: None,
+            })
+            .await?;
     }
     Ok(StopDeploymentResult {
         deployment_id: run.id,

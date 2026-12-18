@@ -21,8 +21,7 @@ use crate::cow::{
 };
 use crate::state::{get_or_assign_worktree_slot, release_worktree_slot};
 use crate::worktree_state::{
-    WorktreeStateRecord, acquire_worktree_lock,
-    remove_worktree_state, save_worktree_state,
+    WorktreeStateRecord, acquire_worktree_lock, remove_worktree_state, save_worktree_state,
 };
 
 static HOOK_TEMPLATE_RE: LazyLock<Regex> =
@@ -1158,14 +1157,14 @@ pub fn hydrate_worktree(
     let wt_dir = Path::new(&wt.path);
 
     let copy_entries = config.worktree.copy.clone();
-    let copy_source = if copy_entries.is_empty() { "none" } else { "config" };
+    let copy_source = if copy_entries.is_empty() {
+        "none"
+    } else {
+        "config"
+    };
 
     // Never copy/clone/symlink `main` onto itself; on `main` we run optional `--from-example`.
-    let effective_copy_entries: Vec<String> = if wt.is_main {
-        Vec::new()
-    } else {
-        copy_entries
-    };
+    let effective_copy_entries: Vec<String> = if wt.is_main { Vec::new() } else { copy_entries };
     let effective_clone_entries: Vec<String> = if wt.is_main {
         Vec::new()
     } else {
@@ -1217,7 +1216,6 @@ pub fn hydrate_worktree(
         });
     }
 
-
     let run_copy = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Copy);
     let run_clone = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Clone);
     let run_symlink = opts.only.is_none() || opts.only == Some(HydrateStepFilter::Symlink);
@@ -1228,55 +1226,58 @@ pub fn hydrate_worktree(
         let mut would_symlink = Vec::new();
         let mut skipped_existing = Vec::new();
         let mut missing_sources = Vec::new();
-            if run_copy {
-                for (target_rel, tpl_rel) in &missing_example_pairs {
-                    would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
-                }
-                for rel in &effective_copy_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if dst.symlink_metadata().is_ok() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else {
-                        would_copy.push(rel.clone());
-                    }
+        if run_copy {
+            for (target_rel, tpl_rel) in &missing_example_pairs {
+                would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
+            }
+            for rel in &effective_copy_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if dst.symlink_metadata().is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else {
+                    would_copy.push(rel.clone());
                 }
             }
-            if run_clone {
-                for rel in &effective_clone_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if dst.symlink_metadata().is_ok() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else if is_same_filesystem(&src, wt_dir) {
-                        would_clone.push(rel.clone());
-                    }
+        }
+        if run_clone {
+            for rel in &effective_clone_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if dst.symlink_metadata().is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else if is_same_filesystem(&src, wt_dir) {
+                    would_clone.push(rel.clone());
                 }
             }
-            if run_symlink {
-                for rel in &effective_symlink_entries {
-                    let src = resolve_confined_path(main_repo_root, rel)?;
-                    let dst = resolve_confined_path(wt_dir, rel)?;
-                    if !src.exists() {
-                        missing_sources.push(rel.clone());
-                    } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
-                        skipped_existing.push(rel.clone());
-                    } else {
-                        would_symlink.push(rel.clone());
-                    }
+        }
+        if run_symlink {
+            for rel in &effective_symlink_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                if !src.exists() {
+                    missing_sources.push(rel.clone());
+                } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else {
+                    would_symlink.push(rel.clone());
                 }
             }
+        }
 
         return Ok(WorktreeHydrateResult {
             status: "dry-run".into(),
             worktree_slug: wt.slug.clone(),
             worktree_path: wt.path.clone(),
             copy_source: copy_source.into(),
-            hydrated: would_copy.is_empty() && would_clone.is_empty() && would_symlink.is_empty() && would_init_from_example.is_empty(),
+            hydrated: would_copy.is_empty()
+                && would_clone.is_empty()
+                && would_symlink.is_empty()
+                && would_init_from_example.is_empty(),
             copied: vec![],
             cloned: vec![],
             clone_skipped_unsupported: vec![],
@@ -1294,7 +1295,7 @@ pub fn hydrate_worktree(
     }
 
     let _lock = acquire_worktree_lock(&wt.path)?;
-    register_worktree_metadata(ctx,config,config_path,wt);
+    register_worktree_metadata(ctx, config, config_path, wt);
 
     // Re-check after acquiring lock in case a concurrent caller just finished hydration
     let missing_example_pairs = if opts.from_example {
@@ -1509,10 +1510,18 @@ pub fn hydrate_worktree(
     let duration_ms = started.elapsed().as_millis() as u64;
 
     Ok(WorktreeHydrateResult {
-        status: if copied.is_empty() && cloned.is_empty() && symlinked.is_empty()
-            && initialized_from_example.is_empty() && warnings.is_empty() && missing_sources.is_empty() {
+        status: if copied.is_empty()
+            && cloned.is_empty()
+            && symlinked.is_empty()
+            && initialized_from_example.is_empty()
+            && warnings.is_empty()
+            && missing_sources.is_empty()
+        {
             "already-hydrated"
-        } else { "hydrated" }.into(),
+        } else {
+            "hydrated"
+        }
+        .into(),
         worktree_slug: wt.slug.clone(),
         worktree_path: wt.path.clone(),
         copy_source: copy_source.into(),

@@ -25,7 +25,11 @@ impl DeploymentKey {
     pub fn owner_environment(&self) -> String {
         match &self.worktree_path {
             None => self.env_name.clone(),
-            Some(path) => format!("{}:{}", self.env_name, path.replace('%', "%25").replace(':', "%3A")),
+            Some(path) => format!(
+                "{}:{}",
+                self.env_name,
+                path.replace('%', "%25").replace(':', "%3A")
+            ),
         }
     }
 
@@ -82,7 +86,10 @@ impl RunRecord {
                 ServiceScope::Repository,
             ),
             ServiceScope::Run => self.key.clone(),
-            ServiceScope::Worktree => DeploymentKey { env_name: self.selections[id].clone(), ..self.key.clone() },
+            ServiceScope::Worktree => DeploymentKey {
+                env_name: self.selections[id].clone(),
+                ..self.key.clone()
+            },
         }
     }
 }
@@ -305,7 +312,10 @@ pub struct TaskStatus {
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
-    RecordRun {run: RunRecord, subscriptions: Option<Vec<TaskSubscription>>},
+    RecordRun {
+        run: RunRecord,
+        subscriptions: Option<Vec<TaskSubscription>>,
+    },
     ForgetRun(DeploymentKey),
     CheckLaunch(Box<StartServiceRequest>),
     ListPanes,

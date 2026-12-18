@@ -866,8 +866,12 @@ pub struct EnvironmentConfig {
     pub max_restarts: u32,
 }
 
-fn skip_codes() -> Vec<u8> { vec![0] }
-fn run_codes() -> Vec<u8> { vec![1] }
+fn skip_codes() -> Vec<u8> {
+    vec![0]
+}
+fn run_codes() -> Vec<u8> {
+    vec![1]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -894,8 +898,11 @@ impl TaskCheckConfig {
     pub fn expanded(&self) -> TaskCheck {
         match self {
             Self::Command(command) => TaskCheck {
-                command: command.clone(), skip_on: skip_codes(), run_on: run_codes(),
-                shell: None, timeout: None,
+                command: command.clone(),
+                skip_on: skip_codes(),
+                run_on: run_codes(),
+                shell: None,
+                timeout: None,
             },
             Self::Detailed(check) => check.clone(),
         }
@@ -924,7 +931,11 @@ pub enum TaskWatch {
 impl TaskWatch {
     pub fn options(&self) -> TaskWatchOptions {
         match self {
-            Self::Paths(paths) => TaskWatchOptions {paths: paths.clone(), debounce: None, notify_only: false},
+            Self::Paths(paths) => TaskWatchOptions {
+                paths: paths.clone(),
+                debounce: None,
+                notify_only: false,
+            },
             Self::Detailed(opts) => opts.clone(),
         }
     }
@@ -1617,10 +1628,15 @@ impl RuntreeConfig {
                     }
                 }
                 for task_id in &svc.prepare {
-                    let task = self.tasks.get(task_id).ok_or_else(||invalid(format!(
-                        "{svc_id} prepare references unknown task `{task_id}`")))?;
+                    let task = self.tasks.get(task_id).ok_or_else(|| {
+                        invalid(format!(
+                            "{svc_id} prepare references unknown task `{task_id}`"
+                        ))
+                    })?;
                     if task.env_from.is_some() || !task.depends_on.is_empty() {
-                        return Err(invalid(format!("tasks.{task_id}: prepare runs before services; move envFrom or dependsOn work to beforeStart")));
+                        return Err(invalid(format!(
+                            "tasks.{task_id}: prepare runs before services; move envFrom or dependsOn work to beforeStart"
+                        )));
                     }
                 }
                 for task_id in &svc.before_start {
@@ -1649,29 +1665,54 @@ impl RuntreeConfig {
         }
 
         for (task_id, task) in &self.tasks {
-            if let Some(interval) = &task.interval && parse_duration_ms(interval)? == 0 {
-                return Err(invalid(format!("tasks.{task_id}.interval must be positive")));
+            if let Some(interval) = &task.interval
+                && parse_duration_ms(interval)? == 0
+            {
+                return Err(invalid(format!(
+                    "tasks.{task_id}.interval must be positive"
+                )));
             }
             if let Some(watch) = &task.watch {
                 let opts = watch.options();
                 let paths = opts.paths.to_vec();
-                if paths.is_empty() || paths.iter().any(|p| p.trim().is_empty()
-                    || std::path::Path::new(p).is_absolute()
-                    || std::path::Path::new(p).components().any(|c|matches!(c,std::path::Component::ParentDir))) {
-                    return Err(invalid(format!("tasks.{task_id}.watch requires relative paths inside the task directory")));
+                if paths.is_empty()
+                    || paths.iter().any(|p| {
+                        p.trim().is_empty()
+                            || std::path::Path::new(p).is_absolute()
+                            || std::path::Path::new(p)
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                    })
+                {
+                    return Err(invalid(format!(
+                        "tasks.{task_id}.watch requires relative paths inside the task directory"
+                    )));
                 }
-                if let Some(d) = opts.debounce { parse_duration_ms(&d)?; }
+                if let Some(d) = opts.debounce {
+                    parse_duration_ms(&d)?;
+                }
             }
             if let Some(check) = task.check.as_ref().map(TaskCheckConfig::expanded) {
-                if check.command.trim().is_empty() || check.skip_on.is_empty()
+                if check.command.trim().is_empty()
+                    || check.skip_on.is_empty()
                     || check.skip_on.iter().any(|code| check.run_on.contains(code))
-                    || check.skip_on.iter().chain(&check.run_on).any(|c| matches!(c, 126 | 127))
+                    || check
+                        .skip_on
+                        .iter()
+                        .chain(&check.run_on)
+                        .any(|c| matches!(c, 126 | 127))
                 {
-                    return Err(RuntreeError::new("CONFIG_INVALID",
-                        format!("tasks.{task_id}.check needs a command, nonempty skipOn and disjoint skipOn/runOn codes (126 and 127 reserved for shell errors)"),
-                        ExitCode::InvalidArgs));
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!(
+                            "tasks.{task_id}.check needs a command, nonempty skipOn and disjoint skipOn/runOn codes (126 and 127 reserved for shell errors)"
+                        ),
+                        ExitCode::InvalidArgs,
+                    ));
                 }
-                if let Some(timeout) = check.timeout { parse_duration_ms(&timeout)?; }
+                if let Some(timeout) = check.timeout {
+                    parse_duration_ms(&timeout)?;
+                }
             }
             if !is_valid_identifier(task_id) {
                 return Err(RuntreeError::new(

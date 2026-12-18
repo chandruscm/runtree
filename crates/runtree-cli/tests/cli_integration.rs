@@ -459,9 +459,11 @@ fn live_tasks_watch_recover_share_schedule_and_stop_with_their_consumers() {
     let _guard = DaemonGuard::for_state_dir(&state);
     fs::create_dir_all(repo.join("input/nested")).unwrap();
     let source = repo.join("input/nested/item");
-    fs::write(&source,"initial").unwrap();
-    fs::write(repo.join("manifest"),"initial").unwrap();
-    fs::write(repo.join("runtree.yaml"),r#"
+    fs::write(&source, "initial").unwrap();
+    fs::write(repo.join("manifest"), "initial").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: triggers
 services:
@@ -492,44 +494,48 @@ tasks:
     watch: {paths: manifest, notifyOnly: true}
     check: cmp -s manifest baseline || exit 1
     command: cp manifest baseline
-"#).unwrap();
-    let run = |args: &[&str]|cli_json(repo,&state,args,0);
-    let status = || run(&["status","--active","--compact"])["deployments"][0]["tasks"].clone();
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| cli_json(repo, &state, args, 0);
+    let status = || run(&["status", "--active", "--compact"])["deployments"][0]["tasks"].clone();
     let read = |file: &str| fs::read_to_string(repo.join(file)).unwrap_or_default();
-    let wait = |test: &dyn Fn()->bool| {
+    let wait = |test: &dyn Fn() -> bool| {
         let start = std::time::Instant::now();
         while !test() {
-            assert!(start.elapsed().as_secs()<6,"{}",status());
+            assert!(start.elapsed().as_secs() < 6, "{}", status());
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
     };
-    let a = run(&["start","app=dev"]);
-    let b = run(&["start","app=dev","extra=dev"]);
-    assert_eq!(status()["sync"]["owners"],2);
-    assert_eq!(status()["refresh"]["scheduled"],true);
-    fs::write(repo.join("blocked"),"").unwrap();
-    fs::write(&source,"blocked").unwrap();
-    wait(&||status()["sync"]["status"]=="failed");
+    let a = run(&["start", "app=dev"]);
+    let b = run(&["start", "app=dev", "extra=dev"]);
+    assert_eq!(status()["sync"]["owners"], 2);
+    assert_eq!(status()["refresh"]["scheduled"], true);
+    fs::write(repo.join("blocked"), "").unwrap();
+    fs::write(&source, "blocked").unwrap();
+    wait(&|| status()["sync"]["status"] == "failed");
     fs::remove_file(repo.join("blocked")).unwrap();
-    fs::write(repo.join("next"),"changed").unwrap();
-    fs::rename(repo.join("next"),repo.join("manifest")).unwrap();
-    for i in 0..15 { fs::write(&source,i.to_string()).unwrap(); }
-    wait(&|| read("output")=="14" && read("ticks").lines().count()>2);
-    wait(&||status()["alert"]["status"]=="pending");
-    assert_eq!(read("baseline"),"initial");
-    assert_eq!(read("log").lines().count(),2);
-    run(&["stop","--id",a["id"].as_str().unwrap()]);
-    assert_eq!(status()["sync"]["owners"],1);
-    fs::write(&source,"survived").unwrap();
-    wait(&||read("output")=="survived");
+    fs::write(repo.join("next"), "changed").unwrap();
+    fs::rename(repo.join("next"), repo.join("manifest")).unwrap();
+    for i in 0..15 {
+        fs::write(&source, i.to_string()).unwrap();
+    }
+    wait(&|| read("output") == "14" && read("ticks").lines().count() > 2);
+    wait(&|| status()["alert"]["status"] == "pending");
+    assert_eq!(read("baseline"), "initial");
+    assert_eq!(read("log").lines().count(), 2);
+    run(&["stop", "--id", a["id"].as_str().unwrap()]);
+    assert_eq!(status()["sync"]["owners"], 1);
+    fs::write(&source, "survived").unwrap();
+    wait(&|| read("output") == "survived");
     assert!(!repo.join("overlap").exists());
     fs::remove_file(repo.join("runtree.yaml")).unwrap();
-    run(&["stop","--id",b["id"].as_str().unwrap()]);
+    run(&["stop", "--id", b["id"].as_str().unwrap()]);
     let ticks = read("ticks");
-    fs::write(&source,"stopped").unwrap();
+    fs::write(&source, "stopped").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
-    assert_eq!(read("output"),"survived");
-    assert_eq!(read("ticks"),ticks);
+    assert_eq!(read("output"), "survived");
+    assert_eq!(read("ticks"), ticks);
 }
 
 #[test]
@@ -537,10 +543,24 @@ fn selected_preparation_serializes_checks_before_env_files_without_history() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
     run_git(repo, &["init", "-b", "main"]);
-    run_git(repo,&["-c","user.name=Dev","-c","user.email=d@example.org","commit","--allow-empty","-m","fixture"]);
+    run_git(
+        repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=d@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.join("runtree.yaml"),r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: preparation
 tasks:
@@ -561,27 +581,35 @@ services:
   second:
     environments:
       dev: {prepare: [materialize], exports: {label: test}}
-"#).unwrap();
-    let run = |args: &[&str], code| cli_json(repo,&state,args,code);
-    run(&["wt","setup","app=protected"],4);
-    let dry = run(&["wt","setup","app=local","second=dev","--dry-run"],0);
-    assert_eq!(dry["prepare"].as_array().unwrap().len(),1);
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    run(&["wt", "setup", "app=protected"], 4);
+    let dry = run(&["wt", "setup", "app=local", "second=dev", "--dry-run"], 0);
+    assert_eq!(dry["prepare"].as_array().unwrap().len(), 1);
     assert!(!repo.join("checks").exists() && !repo.join("unexpected").exists());
     std::thread::scope(|s| {
-        s.spawn(||run(&["wt","setup","app=local"],0));
-        s.spawn(||run(&["wt","setup","second=dev"],0));
+        s.spawn(|| run(&["wt", "setup", "app=local"], 0));
+        s.spawn(|| run(&["wt", "setup", "second=dev"], 0));
     });
-    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(),"ran\n");
-    assert_eq!(fs::read_to_string(repo.join("checks")).unwrap().lines().count(),3);
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(), "ran\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("checks"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
     let clean_state = repo.join("empty");
     let _guard2 = DaemonGuard::for_state_dir(&clean_state);
-    let fresh = cli_json(repo,&clean_state,&["wt","setup","app=local"],0);
-    assert_eq!(fresh["prepare"][0]["status"],"skipped");
+    let fresh = cli_json(repo, &clean_state, &["wt", "setup", "app=local"], 0);
+    assert_eq!(fresh["prepare"][0]["status"], "skipped");
     fs::remove_file(repo.join("generated")).unwrap();
-    let start = run(&["start","app=local","second=dev","--compact"],0);
-    assert_eq!(start["tasks"]["materialize"]["status"],"completed");
-    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(),"ran\nran\n");
-    run(&["stop","--id",start["id"].as_str().unwrap()],0);
+    let start = run(&["start", "app=local", "second=dev", "--compact"], 0);
+    assert_eq!(start["tasks"]["materialize"]["status"], "completed");
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(), "ran\nran\n");
+    run(&["stop", "--id", start["id"].as_str().unwrap()], 0);
 }
 
 #[test]
@@ -590,7 +618,9 @@ fn task_checks_observe_external_changes_and_recheck_only_once() {
     let repo = tmp.path();
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: checks
 services: {app: {environments: {dev: {command: sleep 40}}}}
@@ -608,18 +638,26 @@ tasks:
   broken: {check: "exit 2", command: touch unexpected}
   timeout: {check: {command: sleep 5, timeout: 50ms}, command: touch unexpected}
   unsatisfied: {check: "false", command: echo trial >> attempts}
-"#).unwrap();
-    let run = |task: &str, code| cli_json(repo, &state, &["run",task],code);
-    fs::write(repo.join("supplied"),"external").unwrap();
-    assert_eq!(run("materialize",0)["status"],"skipped");
+"#,
+    )
+    .unwrap();
+    let run = |task: &str, code| cli_json(repo, &state, &["run", task], code);
+    fs::write(repo.join("supplied"), "external").unwrap();
+    assert_eq!(run("materialize", 0)["status"], "skipped");
     fs::remove_file(repo.join("supplied")).unwrap();
-    assert_eq!(run("materialize",0)["status"],"completed");
-    for task in ["broken","timeout"] {
-        assert_eq!(run(task,7)["error"]["code"],"TASK_CHECK_FAILED");
+    assert_eq!(run("materialize", 0)["status"], "completed");
+    for task in ["broken", "timeout"] {
+        assert_eq!(run(task, 7)["error"]["code"], "TASK_CHECK_FAILED");
     }
     assert!(!repo.join("unexpected").exists());
-    assert_eq!(run("unsatisfied",7)["error"]["code"],"TASK_VALIDATION_FAILED");
-    assert_eq!(fs::read_to_string(repo.join("attempts")).unwrap(),"trial\n");
+    assert_eq!(
+        run("unsatisfied", 7)["error"]["code"],
+        "TASK_VALIDATION_FAILED"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("attempts")).unwrap(),
+        "trial\n"
+    );
 }
 
 #[test]
@@ -631,7 +669,9 @@ fn scopes_follow_run_checkout_and_repository_with_last_owner_cleanup() {
     let _guard = DaemonGuard::for_state_dir(&state);
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: scopes
 services:
@@ -645,23 +685,51 @@ services:
   tunnel:
     environments:
       dev: {command: sleep 40, scope: repository}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     run_git(&repo, &["add", "."]);
-    run_git(&repo, &["-c","user.name=Dev","-c","user.email=d@example.org","commit","-m","fixture"]);
-    run_git(&repo, &["worktree","add","--detach",linked.to_str().unwrap()]);
-    let start = |dir: &Path, app: &str| cli_json(dir, &state, &["start",app,"builder=dev","tunnel=dev"],0);
-    let a = start(&repo,"app=a");
-    let b = start(&repo,"app=b");
-    let c = start(&linked,"app=a");
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=d@example.org",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    );
+    run_git(
+        &repo,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let start = |dir: &Path, app: &str| {
+        cli_json(dir, &state, &["start", app, "builder=dev", "tunnel=dev"], 0)
+    };
+    let a = start(&repo, "app=a");
+    let b = start(&repo, "app=b");
+    let c = start(&linked, "app=a");
     let pid = |v: &Value, id: &str| v["services"][id]["pid"].as_u64().unwrap();
-    assert_ne!(pid(&a,"app"),pid(&b,"app"));
-    assert_eq!(pid(&a,"builder"),pid(&b,"builder"));
-    assert_ne!(pid(&a,"builder"),pid(&c,"builder"));
-    assert_eq!(pid(&a,"tunnel"),pid(&c,"tunnel"));
-    let stop = |dir: &Path, v: &Value| cli_json(dir,&state,&["stop","--force","--id",v["id"].as_str().unwrap()],0);
-    assert_eq!(stop(&repo,&a)["services"]["builder"]["action"],"kept-shared");
-    assert_eq!(stop(&repo,&b)["services"]["builder"]["action"],"stopped");
-    assert_eq!(stop(&linked,&c)["services"]["tunnel"]["action"],"stopped");
+    assert_ne!(pid(&a, "app"), pid(&b, "app"));
+    assert_eq!(pid(&a, "builder"), pid(&b, "builder"));
+    assert_ne!(pid(&a, "builder"), pid(&c, "builder"));
+    assert_eq!(pid(&a, "tunnel"), pid(&c, "tunnel"));
+    let stop = |dir: &Path, v: &Value| {
+        cli_json(
+            dir,
+            &state,
+            &["stop", "--force", "--id", v["id"].as_str().unwrap()],
+            0,
+        )
+    };
+    assert_eq!(
+        stop(&repo, &a)["services"]["builder"]["action"],
+        "kept-shared"
+    );
+    assert_eq!(stop(&repo, &b)["services"]["builder"]["action"], "stopped");
+    assert_eq!(stop(&linked, &c)["services"]["tunnel"]["action"], "stopped");
 }
 
 #[test]
@@ -1128,12 +1196,7 @@ defaultPreset: local
             ),
         )
         .unwrap();
-        let hook = cli_json(
-            repo.path(),
-            &state,
-            &["wt", "setup", "worker=local"],
-            code,
-        );
+        let hook = cli_json(repo.path(), &state, &["wt", "setup", "worker=local"], code);
         assert!(!hook.to_string().contains("private-value"), "{hook}");
         assert!(
             fs::read_to_string(repo.path().join("marker"))
@@ -1858,7 +1921,7 @@ defaultPreset: local
     .unwrap();
     fs::create_dir(repo.join("api/deps")).unwrap();
     let run = |args: &[&str], code| cli_json(&linked, &state, args, code);
-    let plan = || run(&["wt", "setup", "api=local","--dry-run"], 0);
+    let plan = || run(&["wt", "setup", "api=local", "--dry-run"], 0);
     fs::create_dir(linked.join("api/deps")).unwrap();
     let dry = run(&["start", "--dry-run"], 0);
     assert_eq!(dry["validation"]["status"], "deferred");
@@ -1877,7 +1940,7 @@ defaultPreset: local
         0,
     );
     assert_eq!(tolerant["validation"]["status"], "unverified");
-    let skipped = run(&["start", "--dry-run", "--no-setup","--no-tasks"], 2);
+    let skipped = run(&["start", "--dry-run", "--no-setup", "--no-tasks"], 2);
     assert_eq!(
         skipped["error"]["details"]["validation"]["status"],
         "missing"
@@ -2309,7 +2372,7 @@ defaultPreset: local
     assert_eq!(start["ok"], true);
     assert_eq!(start["worktree"], "linked");
     assert_eq!(start["preset"], "local");
-    assert_eq!(start["tasks"]["seed"]["status"],"completed");
+    assert_eq!(start["tasks"]["seed"]["status"], "completed");
     assert_eq!(start["services"]["app"]["action"], "started");
     assert_eq!(start["verify"]["status"], "passed");
     assert_eq!(start["verify"]["passed"], 1);
@@ -2319,7 +2382,7 @@ defaultPreset: local
     let again = run(&["start", "--compact", "--no-verify"], 0);
     assert_eq!(again["services"]["app"]["action"], "reused");
     assert_eq!(again["verify"]["status"], "skipped");
-    assert_eq!(again["tasks"]["seed"]["status"],"skipped");
+    assert_eq!(again["tasks"]["seed"]["status"], "skipped");
     let status = run(&["status", "-w", "current", "--compact"], 0);
     for key in ["ownership", "port", "url", "pid"] {
         let value = &start["services"]["app"][key];
@@ -2331,7 +2394,12 @@ defaultPreset: local
     assert_eq!(hot["services"]["app"]["action"], "restarted");
     assert_eq!(hot["verify"]["status"], "skipped");
     let full = run(&["restart"], 0);
-    let sync = full["tasksRan"].as_array().unwrap().iter().find(|t|t["taskId"]=="sync").unwrap();
+    let sync = full["tasksRan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["taskId"] == "sync")
+        .unwrap();
     assert!(sync["output"].as_str().unwrap().len() > 10_000);
     assert_eq!(full["verifyResults"][0]["id"], "app.check");
     let compact = run(&["restart", "--compact"], 0);
@@ -3909,9 +3977,15 @@ defaultPreset: local
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    let conflict = cli_json(&repo,&state_dir,&["start","runner=local"],5);
+    let conflict = cli_json(&repo, &state_dir, &["start", "runner=local"], 5);
     assert_eq!(conflict["error"]["code"], "SERVICE_CONFIG_CHANGED");
-    assert!(conflict["error"]["details"]["changedFields"].as_array().unwrap().iter().any(|k|k=="callerPath"));
+    assert!(
+        conflict["error"]["details"]["changedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "callerPath")
+    );
     assert!(!conflict.to_string().contains("hello_from_cli"));
 
     // 3. Start `crasher` (restart: on-failure, maxRestarts: 5) -> must fail fast (< 4s) with exit 7 + doctor hint!
@@ -5756,8 +5830,10 @@ defaultPreset: local
     // An ordinary shell hook gets no package manager defaults.
     let marker = fs::read_to_string(ext_wt.join("hydrated.marker")).unwrap();
     assert!(
-        marker.contains(&format!("PIN={} ", std::env::var("COREPACK_ENABLE_AUTO_PIN").unwrap_or_default()))
-            && marker.contains("SLUG=feat-external"),
+        marker.contains(&format!(
+            "PIN={} ",
+            std::env::var("COREPACK_ENABLE_AUTO_PIN").unwrap_or_default()
+        )) && marker.contains("SLUG=feat-external"),
         "unexpected task marker: {marker}"
     );
     // Verify out-of-tree stamp leaves zero untracked stamp files in `git status`
@@ -6326,7 +6402,8 @@ defaultPreset: local
             state_dir.to_str().unwrap(),
             "wt",
             "setup",
-            "--from-example", "app=local",
+            "--from-example",
+            "app=local",
             "--json",
         ])
         .current_dir(&repo)
@@ -7367,7 +7444,11 @@ worktree:
     let cloned_list = clean_v["cloned"].as_array().unwrap();
     if !cloned_list.is_empty() {
         assert_eq!(cloned_list[0], "backend/node_modules");
-        assert!(wt_clean_path.join("backend/node_modules/pkg/index.js").is_file());
+        assert!(
+            wt_clean_path
+                .join("backend/node_modules/pkg/index.js")
+                .is_file()
+        );
     }
 
     // 2. Create dirty linked worktree (must be protected by `wt gc --stale`)
@@ -7398,8 +7479,17 @@ worktree:
         .unwrap();
     assert!(list_disk.status.success());
     let list_v: Value = serde_json::from_slice(&list_disk.stdout).unwrap();
-    assert!(list_v["diskBySlug"]["feat-clean"]["apparentBytes"].as_u64().unwrap() > 0);
-    assert!(list_v["diskBySlug"]["feat-clean"].get("lastHydratedAt").is_none());
+    assert!(
+        list_v["diskBySlug"]["feat-clean"]["apparentBytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        list_v["diskBySlug"]["feat-clean"]
+            .get("lastHydratedAt")
+            .is_none()
+    );
     assert!(list_v["totalApparentBytes"].as_u64().unwrap() > 0);
 
     // 4. `wt gc --stale 0s --dry-run --json` selects feat-clean and protects feat-dirty
