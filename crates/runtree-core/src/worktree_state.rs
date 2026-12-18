@@ -58,6 +58,7 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
     let lock_path = worktree_lock_path(&hash)?;
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)

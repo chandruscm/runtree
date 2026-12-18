@@ -19,6 +19,10 @@ Start with independently selectable services. The example uses arbitrary executa
 
 A **service** is a capability. Each **environment** completely defines how to provide it. A **preset** names a complete set of service=environment choices.
 
+Use a service for long-running infrastructure (including tunnels), a task for work, and `prerequisites` for machine access such as authentication. Default `scope: run` isolates combinations. Share a compatible provider within one checkout via `scope: worktree` or across linked checkouts via `scope: repository` (main checkout directory). Keep independent choices in separate providers, including `exports`-only providers.
+
+For fresh checkouts, `worktree.copy` and `worktree.clone` seed missing paths. Reference named `tasks` in each relevant environment's `prepare: [install, sync]`. A task `check` observes current state before work and once afterward; it also respects manual changes. `watch` paths and `interval` can keep synchronization active. See `runtree docs --section tasks`. Use `runtree wt setup web=local api=staging` to prepare without launching. Ask which workflows the user wants before writing presets.
+
 ```yaml
 version: 1
 project: sample
@@ -67,7 +71,7 @@ For repeated YAML fields, anchor an existing environment (`local: &app`) and mer
 const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`concepts`)
 
 - **Built-in PTY Split Panes:** Every managed service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
-- **Shared vs Worktree Scope & External Detection:**
+- **Run, Worktree and Repository Scopes & External Detection:**
   - `scope: run` (default) starts an isolated instance per run.
   - `SERVICE_CONFIG_CHANGED` names conflicting `changedFields` without printing values. `callerPath` means the requesting shell's PATH differs; use the original PATH or restart the owner by ID.
   - `scope: worktree` shares a compatible process for the same service and environment within one exact checkout.

@@ -1670,15 +1670,18 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     "id": id, "worktree": wt.slug, "preset": plan.preset,
                     "selections": plan.selections, "services": plan.services,
                     "startupOrder": plan.startup_order, "valueOrder": plan.value_order,
+                    "prepare": task_preview(&loaded.config,&plan.preparation(&loaded.config)),
                     "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                     "userConfigWarnings": loaded.user_config_warnings,
                 });
                 for (id, name) in &plan.selections {
                     payload["services"][id]["environment"] = json!(name);
+                    payload["services"][id]["scope"] = json!(plan.environment(&loaded.config.services,id).scope);
                 }
                 print_json_ok(payload, &[]);
             } else if !g_quiet {
                 output::print_explanation(&wt.slug, &id, &plan);
+                for id in plan.preparation(&loaded.config) {println!("Prepare: {id}");}
                 for warning in loaded.user_config_warnings {
                     eprintln!("Warning: {warning}");
                 }
@@ -1798,7 +1801,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             let preparation = if no_tasks { vec![] } else { plan.preparation(&loaded.config) };
             let prepared = if !dry_run && !preparation.is_empty() {
-                runtree_daemon::orchestrator::prepare_selection(&ctx,&loaded.config,&wt,&plan).await?
+                runtree_daemon::orchestrator::prepare_with_progress(&ctx,&loaded.config,&wt,&plan,|id,status|{
+                    if !should_emit_json(g_json) && !g_quiet && matches!(status,"checking"|"running") {
+                        eprintln!("  {status} task {id}");
+                    }
+                }).await?
             } else { vec![] };
             let (env_cmd_values, missing_env_cmds) = if dry_run {
                 eval_env_commands_cli(
@@ -2330,13 +2337,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             "SERVICE_EXITED" | "TASK_FAILED" | "SERVICE_READY_TIMEOUT"
                         )
                     {
-                        let needs_bootstrap = !resolved.missing_env_templates.is_empty();
-                        if needs_bootstrap {
-                            let bootstrap_cmd = if !resolved.missing_env_templates.is_empty() {
-                                "runtree wt setup --from-example"
-                            } else {
-                                "runtree wt setup"
-                            };
+                        if !resolved.missing_env_templates.is_empty() {
+                            let bootstrap_cmd = "runtree wt setup --from-example";
                             let extra = format!(
                                 "Fresh clone? Run `{bootstrap_cmd}` (or `runtree init` to copy the AI onboarding prompt) before `runtree start`."
                             );

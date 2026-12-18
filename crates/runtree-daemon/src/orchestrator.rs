@@ -331,10 +331,20 @@ pub async fn prepare_selection(
     ctx: &RepoContext, config: &RuntreeConfig, wt: &WorktreeInfo,
     plan: &runtree_core::composition::Composition,
 ) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    prepare_with_progress(ctx,config,wt,plan,|_,_|{}).await
+}
+
+pub async fn prepare_with_progress(
+    ctx: &RepoContext, config: &RuntreeConfig, wt: &WorktreeInfo,
+    plan: &runtree_core::composition::Composition,
+    progress: impl Fn(&str,&str),
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
     let mut results = Vec::new();
     for id in plan.preparation(config) {
         let task = runtree_core::resolver::resolve_preparation(config,&ctx.repo_root,wt,&plan.key(),id)?;
-        results.push(execute_task(&task).await?);
+        let result = evaluate_task(&task,false,|status|progress(id,status)).await?;
+        progress(id,result.status);
+        results.push(result);
     }
     Ok(results)
 }
@@ -1211,6 +1221,12 @@ pub async fn restart_service_or_deployment(
     services: &[String],
     wait_ready: bool,
 ) -> RuntreeResult<StartDeploymentResult> {
+    if services.is_empty() && config.worktree.auto_hydrate {
+        let args = (ctx.clone(), config.clone(), config_path.to_owned(),worktree.clone());
+        tokio::task::spawn_blocking(move ||runtree_core::worktrees::hydrate_worktree(
+            &args.0,&args.1,Some(&args.2),&args.3,&Default::default()
+        )).await.map_err(|e|RuntreeError::new("SETUP_FAILED",e.to_string(),ExitCode::GeneralError))??;
+    }
     restart_service_or_deployment_with_refresh(
         ctx,
         config,

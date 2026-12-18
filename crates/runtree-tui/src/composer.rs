@@ -179,7 +179,13 @@ impl Composer {
                             relationships.push(format!("{label}: {names}"));
                         }
                     }
-                    let protected = if env.confirm { " · protected" } else { "" };
+                    if !env.prepare.is_empty() {
+                        relationships.push(format!("Prepare: {}",env.prepare.join(", ")));
+                    }
+                    let protected = if env.confirm || env.prepare.iter().chain(&env.before_start)
+                        .chain(&env.after_ready).any(|k|config.tasks.get(k).is_some_and(|t|t.confirm==Some(true))) {
+                        " · protected"
+                    } else { "" };
                     let conflict_tag = if has_conflict {
                         row_state = RowState::Conflict;
                         " · incompatible"

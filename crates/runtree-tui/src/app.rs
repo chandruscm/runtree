@@ -63,6 +63,7 @@ pub struct TuiLaunchOptions {
 }
 
 enum BgOutcome {
+    TaskProgress(String),
     Snapshot(WorkspaceSnapshot, RepoContext),
     Started {
         path: String,
@@ -868,6 +869,11 @@ pub async fn run_tui(
                         dirty = true;
                         render_deadline = None;
                     }
+                    BgOutcome::TaskProgress(label) => {
+                        busy_label = Some(label);
+                        dirty = true;
+                        render_deadline = None;
+                    }
                     BgOutcome::Started { path, id, message } => {
                         busy_label = None;
                         status_message = message;
@@ -1357,13 +1363,16 @@ fn launch_start(
             register_worktree_metadata(&ctx_c, &cfg_c, Some(path_c.as_path()), &wt_c);
         }
 
-        let prepared = match runtree_daemon::orchestrator::prepare_selection(&ctx_c,&cfg_c,&wt_c,&plan).await {
+        let prepared = match runtree_daemon::orchestrator::prepare_with_progress(&ctx_c,&cfg_c,&wt_c,&plan,|id,status|{
+            let _ = tx.send(BgOutcome::TaskProgress(format!("{id} · {status}")));
+        }).await {
             Ok(tasks) => tasks,
             Err(e) => {
                 let _ = tx.send(BgOutcome::ActionError(e.message));
                 return;
             }
         };
+        let _ = tx.send(BgOutcome::TaskProgress(format!("Starting {}",wt_c.slug)));
         match start_deployment(
             &ctx_c,
             &cfg_c,
