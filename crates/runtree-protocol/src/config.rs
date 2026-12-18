@@ -385,10 +385,11 @@ pub struct ServiceRouteObject {
 }
 
 /// Accepts either a plain `.env` file path (`".env"`) or an object with `required: true` (`{ path: ".env.staging", required: true }`).
+/// Relative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: shared`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvFileEntry {
-    /// Path to an optional `.env` file relative to worktree/service directory.
+    /// Path to an optional `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root.
     Path(String),
     /// Structured `.env` file entry allowing `required: true` fail-fast enforcement.
     Detailed(EnvFileObject),
@@ -397,7 +398,7 @@ pub enum EnvFileEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvFileObject {
-    /// Path to the `.env` file relative to worktree/service directory (e.g. `".env.staging"`).
+    /// Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `".env.staging"`).
     pub path: String,
     /// When `true`, missing file fails resolution with `REQUIRED_ENV_FILE_MISSING` instead of silently falling back (recommended for remote envs like `staging`/`production`).
     #[serde(default)]
@@ -816,7 +817,7 @@ pub struct EnvironmentConfig {
     /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.
+    /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: shared`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
     /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.

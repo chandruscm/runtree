@@ -3903,4 +3903,106 @@ services:
         let redacted = resolved.sensitive.env(&web.env, false);
         assert_eq!(redacted["RENAMED_BUNDLE"], runtree_protocol::REDACTED);
     }
+
+    #[test]
+    fn env_file_missing_detects_doubled_service_dir_prefix_and_tracks_loaded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("backend")).unwrap();
+        std::fs::write(
+            tmp.path().join("backend/.env.base"),
+            "EXISTING_JSON={\"us\":\"https://us.example.test\"}\n",
+        )
+        .unwrap();
+        let wt = runtree_protocol::WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let bad_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: backend/.env.base
+            required: true
+"#,
+        )
+        .unwrap();
+        // Wait: fallback finds repo_root/backend/.env.base when it exists! Test with a missing file:
+        let missing_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: backend/.env.missing
+            required: true
+"#,
+        )
+        .unwrap();
+        let err = resolver::resolve_deployment(
+            &missing_cfg,
+            &wt,
+            "api=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "REQUIRED_ENV_FILE_MISSING");
+        let hint = err.hint.unwrap_or_default();
+        assert!(
+            hint.contains("did you mean \".env.missing\""),
+            "expected doubled-prefix hint, got: {hint}"
+        );
+
+        // And with the proper relative path + real envJsonPatch, loaded_env_files & applied_json_patches track cleanly.
+        let _ = bad_cfg;
+        let ok_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: envpaths
+services:
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve-api
+        envFiles:
+          - path: .env.base
+            required: true
+        envJsonPatch:
+          EXISTING_JSON:
+            eu: "https://eu.example.test"
+"#,
+        )
+        .unwrap();
+        let resolved = resolver::resolve_deployment(
+            &ok_cfg,
+            &wt,
+            "api=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.loaded_env_files, vec!["backend/.env.base"]);
+        assert_eq!(resolved.applied_json_patches, 1);
+        assert!(resolved.assumed_json_patch_targets.is_empty());
+    }
 }

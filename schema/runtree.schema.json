@@ -111,7 +111,7 @@
     "EnvFileEntry": {
       "anyOf": [
         {
-          "description": "Path to an optional `.env` file relative to worktree/service directory.",
+          "description": "Path to an optional `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root.",
           "type": "string"
         },
         {
@@ -119,12 +119,12 @@
           "description": "Structured `.env` file entry allowing `required: true` fail-fast enforcement."
         }
       ],
-      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`)."
+      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: shared`)."
     },
     "EnvFileObject": {
       "properties": {
         "path": {
-          "description": "Path to the `.env` file relative to worktree/service directory (e.g. `\".env.staging\"`).",
+          "description": "Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `\".env.staging\"`).",
           "type": "string"
         },
         "required": {
@@ -215,7 +215,7 @@
         },
         "envFiles": {
           "default": [],
-          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Paths can reference `{{ services.<id>.environment }}`.",
+          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: shared`). Paths can reference `{{ services.<id>.environment }}`.",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },

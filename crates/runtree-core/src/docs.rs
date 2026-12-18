@@ -100,9 +100,27 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
 
 const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
-  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths support templates such as `backend/.env.{{ services.db.environment }}`.
+  1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths resolve **relative to the service `dir` first**, falling back to the worktree root (or repo root for `scope: shared`), and support templates such as `.env.{{ services.db.environment }}`:
+     ```yaml
+     services:
+       api:
+         environments:
+           local:
+             dir: backend
+             command: ./serve-api --port {{ port }}
+             envFiles:
+               - path: .env.base # checks backend/.env.base first, then ./.env.base
+                 required: true
+               - .env.{{ services.db.environment }}
+     ```
   2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` (scalar or structured YAML/JSON) to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
   3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
+- **Relative path resolution summary:**
+  - `dir`: relative to the worktree root (or repo root for `scope: shared`).
+  - `envFiles`: relative to `dir` first, falling back to worktree/repo root (do not repeat `dir/` in `envFiles` paths).
+  - `worktree.copy`, `worktree.clone`, `worktree.symlink`, `postCreate[].inputs` / `outputs`: repo-relative paths.
+  - `tasks.<id>.file`: relative to `tasks.<id>.dir` first, then worktree root.
+  - `prerequisites.<id>.file`: supports `~/` expansion or worktree/repo-relative paths.
 - **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
 - **Dynamic Secret & Config Fetch (`envCommand:`, RAM-Only Cache):**
   - Use a command string or `{ command, shell, format: auto|json|dotenv, ttl: 15m, timeout: 15s, required: true, hint }` on a service environment.

@@ -1075,6 +1075,7 @@ impl EnvFilePreview<'_> {
 fn resolve_env_files(
     base_dir: &Path,
     fallback_dir: &Path,
+    service_dir: &str,
     allowed_roots: &[&Path; 2],
     files: &[EnvFileEntry],
     allow_missing_required: bool,
@@ -1133,7 +1134,34 @@ fn resolve_env_files(
                 if allow_missing_required {
                     missing_required_out.insert(sensitive.hide(rel));
                 } else {
-                    let hint = match sibling_template {
+                    let mut paths = [p1, p2]
+                        .map(|p| normalize_lexical_path(&std::path::absolute(&p).unwrap_or(p)))
+                        .to_vec();
+                    paths.dedup();
+                    let norm_dir = service_dir
+                        .trim()
+                        .trim_start_matches("./")
+                        .trim_end_matches('/');
+                    let path_note = if !norm_dir.is_empty() && norm_dir != "." {
+                        let rel_clean = rel.trim_start_matches("./");
+                        if let Some(stripped) = rel_clean
+                            .strip_prefix(&format!("{norm_dir}/"))
+                            .filter(|s| !s.is_empty())
+                        {
+                            format!(
+                                "`envFiles` paths resolve relative to service dir \"{norm_dir}\" first (then worktree/repo root); did you mean \"{stripped}\"? "
+                            )
+                        } else if paths.len() > 1 {
+                            format!(
+                                "`envFiles` resolves relative to service dir \"{norm_dir}\" first, then worktree/repo root. "
+                            )
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let base_hint = match sibling_template {
                         Some(tpl) => format!(
                             "Found template \"{tpl}\" — run `cp {tpl} {rel}` (or `runtree wt setup --from-example`) and fill local values. Pass `--dry-run --allow-missing-env` to preview structure without local secrets."
                         ),
@@ -1141,10 +1169,7 @@ fn resolve_env_files(
                             "Create \"{rel}\" before running against this environment (or pass `--dry-run --allow-missing-env` to preview structure without local secrets)."
                         ),
                     };
-                    let mut paths = [p1, p2].map(|p| {
-                        normalize_lexical_path(&std::path::absolute(&p).unwrap_or(p))
-                    }).to_vec();
-                    paths.dedup();
+                    let hint = format!("{path_note}{base_hint}");
                     return Err(RuntreeError::new(
                         "REQUIRED_ENV_FILE_MISSING",
                         format!("Required envFile \"{rel}\" not found at {}", paths[0].display()),
@@ -1623,6 +1648,7 @@ pub fn resolve_deployment_with_preview(
         let (base_file_vars, base_missing) = resolve_env_files(
             &svc_cwd_path,
             service_base_root,
+            &base_svc.dir,
             &allowed_roots,
             &files,
             options.allow_missing_required_env,
@@ -2593,6 +2619,7 @@ pub fn resolve_task_with_overrides(
     let (task_file_vars, _) = resolve_env_files(
         &task_cwd_path,
         wt_path,
+        &task_cfg.dir,
         &[wt_path, root_path],
         &files,
         false,
