@@ -420,4 +420,40 @@ mod tests {
         .unwrap();
         assert!(bad_env_cmd_timeout.validate().is_err());
     }
+
+    #[test]
+    fn redacts_secrets_through_structured_exports() {
+        let mut sensitive = SensitiveValues::default();
+        let mut exports = BTreeMap::new();
+        exports.insert(
+            "config".into(),
+            serde_json::json!({
+                "public": "visible-val",
+                "apiToken": "nested-secret-xyz",
+                "apiTokenExpiresIn": "3600s",
+                "authUrl": "https://auth.example.test",
+                "nested": [{ "password": "array-secret-456" }]
+            }),
+        );
+        exports.insert(
+            "authSecret".into(),
+            serde_json::json!({ "value": "outer-key-secret-789" }),
+        );
+        sensitive.record_exports(&exports);
+
+        let mut env = BTreeMap::new();
+        env.insert("PUBLIC_LABEL".into(), "visible-val".into());
+        env.insert("EXPIRY".into(), "3600s".into());
+        env.insert("PUBLIC_LOGIN_LINK".into(), "https://auth.example.test".into());
+        env.insert("RENAMED_NESTED".into(), "nested-secret-xyz".into());
+        env.insert("RENAMED_ARRAY".into(), "array-secret-456".into());
+        env.insert("RENAMED_OUTER".into(), "outer-key-secret-789".into());
+        let redacted = sensitive.env(&env, false);
+        assert_eq!(redacted["PUBLIC_LABEL"], "visible-val");
+        assert_eq!(redacted["EXPIRY"], "3600s");
+        assert_eq!(redacted["PUBLIC_LOGIN_LINK"], "https://auth.example.test");
+        assert_eq!(redacted["RENAMED_NESTED"], REDACTED);
+        assert_eq!(redacted["RENAMED_ARRAY"], REDACTED);
+        assert_eq!(redacted["RENAMED_OUTER"], REDACTED);
+    }
 }

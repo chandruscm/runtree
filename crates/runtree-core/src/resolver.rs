@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -428,7 +429,7 @@ pub fn compute_route_spec(
 #[derive(Debug, Clone)]
 struct ServiceEndpointRef {
     environment: String,
-    exports: BTreeMap<String, String>,
+    exports: BTreeMap<String, serde_json::Value>,
     origin: Option<String>,
     ws_origin: Option<String>,
     url: Option<String>,
@@ -438,6 +439,18 @@ struct ServiceEndpointRef {
     port: Option<String>,
     internal_url: Option<String>,
     ports: BTreeMap<String, String>,
+}
+
+fn export_value_to_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            serde_json::to_string(value).unwrap_or_default()
+        }
+    }
 }
 
 impl ServiceEndpointRef {
@@ -462,19 +475,28 @@ impl ServiceEndpointRef {
         Ok(self)
     }
 
-    fn property(&self, field: &str) -> Option<&str> {
+    fn export_value(&self, path: &str) -> Option<&serde_json::Value> {
+        crate::composition::lookup_export_path(&self.exports, path)
+    }
+
+    fn property(&self, field: &str) -> Option<Cow<'_, str>> {
         match field {
-            "environment" => Some(self.environment.as_str()),
-            "origin" => self.origin.as_deref(),
-            "wsOrigin" => self.ws_origin.as_deref(),
-            "url" => self.url.as_deref(),
-            "localUrl" => self.local_url.as_deref(),
-            "publicUrl" => self.public_url.as_deref(),
-            "hostname" => self.hostname.as_deref(),
-            "port" => self.port.as_deref(),
-            "internalUrl" => self.internal_url.as_deref(),
-            _ if field.starts_with("ports.") => self.ports.get(&field[6..]).map(String::as_str),
-            _ if field.starts_with("exports.") => self.exports.get(&field[8..]).map(String::as_str),
+            "environment" => Some(Cow::Borrowed(self.environment.as_str())),
+            "origin" => self.origin.as_deref().map(Cow::Borrowed),
+            "wsOrigin" => self.ws_origin.as_deref().map(Cow::Borrowed),
+            "url" => self.url.as_deref().map(Cow::Borrowed),
+            "localUrl" => self.local_url.as_deref().map(Cow::Borrowed),
+            "publicUrl" => self.public_url.as_deref().map(Cow::Borrowed),
+            "hostname" => self.hostname.as_deref().map(Cow::Borrowed),
+            "port" => self.port.as_deref().map(Cow::Borrowed),
+            "internalUrl" => self.internal_url.as_deref().map(Cow::Borrowed),
+            _ if field.starts_with("ports.") => {
+                self.ports.get(&field[6..]).map(|s| Cow::Borrowed(s.as_str()))
+            }
+            _ if field.starts_with("exports.") => self.export_value(&field[8..]).map(|v| match v {
+                serde_json::Value::String(s) => Cow::Borrowed(s.as_str()),
+                other => Cow::Owned(export_value_to_string(other)),
+            }),
             _ => None,
         }
     }
@@ -704,7 +726,7 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                                 if let Some(ep) = ctx.service_endpoints.get(&rest[..i])
                                     && let Some(val) = ep.property(&rest[i + 1..])
                                 {
-                                    return val.to_owned();
+                                    return val.into_owned();
                                 }
                             }
                             missing = Some(other.to_string());
@@ -748,12 +770,56 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
     Ok(current.replace(ESCAPED_DOLLAR_BRACE, "${"))
 }
 
+fn lookup_standalone_export(
+    input: &str,
+    ctx: &TemplateCtx<'_>,
+) -> RuntreeResult<Option<serde_json::Value>> {
+    if !(input.starts_with("{{") && input.ends_with("}}")) {
+        return Ok(None);
+    }
+    let inner = &input[2..input.len() - 2];
+    if inner.contains("{{") || inner.contains("}}") {
+        return Ok(None);
+    }
+    let expr = inner.trim();
+    let Some(rest) = expr.strip_prefix("services.") else {
+        return Ok(None);
+    };
+    for (i, _) in rest.rmatch_indices('.') {
+        if let Some(ep) = ctx.service_endpoints.get(&rest[..i]) {
+            if let Some(export_path) = rest[i + 1..].strip_prefix("exports.") {
+                if let Some(val) = ep.export_value(export_path) {
+                    return Ok(Some(val.clone()));
+                }
+                return Err(ctx.error(
+                    RuntreeError::new(
+                        "SERVICE_PROPERTY_UNAVAILABLE",
+                        format!("Selected configuration does not provide `{expr}`"),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("property", expr.into())
+                    .with_hint(
+                        "Check the selected environment's url, route, ports and exports. For multiple TCP ports use {{ ports.<name> }} or {{ services.<id>.ports.<name> }}.",
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
 fn interpolate_json_value(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<serde_json::Value> {
     match val {
-        serde_json::Value::String(s) => Ok(serde_json::Value::String(interpolate_string(s, ctx)?)),
+        serde_json::Value::String(s) => {
+            if let Some(structured) = lookup_standalone_export(s, ctx)? {
+                return Ok(structured);
+            }
+            Ok(serde_json::Value::String(interpolate_string(s, ctx)?))
+        }
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for v in arr {
@@ -1645,10 +1711,10 @@ pub fn resolve_deployment_with_preview(
         let exports = base_svc
             .exports
             .iter()
-            .map(|(key, value)| Ok((key.clone(), interpolate_string(value, &tctx)?)))
+            .map(|(key, value)| Ok((key.clone(), interpolate_json_value(value, &tctx)?)))
             .collect::<RuntreeResult<BTreeMap<_, _>>>()?;
         sensitive.borrow_mut().record_env(&svc_env);
-        sensitive.borrow_mut().record_env(&exports);
+        sensitive.borrow_mut().record_exports(&exports);
         let managed = !base_svc.command.trim().is_empty();
         let command = interpolate_string(&base_svc.command, &tctx)?;
         if managed && command.trim().is_empty() && !options.allow_missing_required_env {

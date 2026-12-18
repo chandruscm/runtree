@@ -37,9 +37,13 @@ services:
         ready: { http: "{{ internalUrl }}/health" }
       staging:
         url: https://api.staging.example.test/v1
+        exports:
+          urls: { eu: "{{ origin }}", us: https://api-us.staging.example.test }
 ```
 
 For repeated YAML fields, anchor an existing environment (`local: &app`) and merge it into another (`test: { <<: *app, env: { MODE: test } }`). Explicit keys win regardless of position; in `<<: [*first, *second]` the first mapping wins ties. Merges are shallow: `env` replaces the whole map unless you also merge within it. Anchors are local to one YAML document and expand before validation. Each resulting environment stands alone; JSON/JSONC have no merge syntax.
+
+- **Structured exports (`exports`):** Export strings, numbers, booleans, arrays, or nested objects (`exports: { urls: { eu: "{{ origin }}", us: "https://..." } }`). Read whole maps (`{{ services.api.exports.urls }}`) or nested fields (`{{ services.api.exports.urls.eu }}`). String `env:` serializes objects/arrays as compact JSON; standalone references inside `envJson:` / `envJsonPatch:` / `verify.body` embed the native JSON value without double-encoding.
 
 - Check the selection offline: `runtree explain web=local api=staging --json`. This does not hydrate, read secrets, allocate ports, inspect processes or contact the daemon. `waitsFor` orders startup, `readsFrom` includes templates and `envFrom`, `exportInputs` orders value resolution, and `taskRequires` describes hook requirements.
 - Run `runtree doctor --services --select web=local,api=staging --compact --json`, then `runtree start web=local api=staging --dry-run --compact --json`. Launch with `runtree start web=local api=staging --compact --json`. Check the returned URLs and verification results. Validate one representative selection for basic setup; exhaustive combination testing is separate.
@@ -89,7 +93,7 @@ const ROUTING_SECTION: &str = r#"## Built-In Reverse Proxy & Direct HTTP/HTTPS R
 const ENV_SECTION: &str = r#"## Process environment resolution (`env`)
 
   1. Within each selected environment, `envFiles` are read in order, then `envCommand` supplies additional or replacement values. File paths support templates such as `backend/.env.{{ services.db.environment }}`.
-  2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
+  2. `env` overrides loaded values, then `envJson` and `envJsonPatch` build structured values. Use `exports` (scalar or structured YAML/JSON) to publish specific values to consumers. Switching selections changes process inputs without rewriting application `.env` files.
   3. At launch, routed services receive their allocated or fixed `appPort` via `PORT` (or `portVar`). Proxy mode also sets `HOST` (or `hostVar`); direct mode preserves the host unless `bindHost` or `hostVar` is explicit.
 - **Inspecting a service:** `runtree env <service>`, `shell <service>` and `exec -s <service>` resolve current configuration with live managed route overrides. `--configured` skips that final injection but still resolves live `RUNTREE_*` variables and templates. `exec --set` wins last. This does not read arbitrary process environments or changes an app makes after launch.
 - **Dynamic Secret & Config Fetch (`envCommand:`, RAM-Only Cache):**
@@ -197,7 +201,7 @@ const TEMPLATES_SECTION: &str = r#"## Template Variables (`templates`)
 | `{{ worktree.mainPath }}` | `/repo` (main checkout root) | `worktree` hooks (`postCreate`, `preRemove`, `postRemove`) |
 | `{{ environment }}` | `local` | selected service environment |
 | `{{ services.<id>.environment }}` | `staging` | including `envFiles` paths |
-| `{{ services.<id>.exports.<name> }}` | a declared value | including `env`, JSON, tasks, checks |
+| `{{ services.<id>.exports.<name> }}` | scalar or structured export (nested paths like `exports.urls.eu`; native JSON inside `envJson`/`envJsonPatch`, compact JSON in string `env`) | including `env`, JSON, tasks, checks |
 | `{{ run.id }}` | `f78f408f9b37` | templates in a resolved run |
 | `{{ env.<VAR> }}` | `example` | `env`, `command`, `ready`, `verify`, `links`, `tasks` |
 | `{{ origin }}` | `https://local.example.io:4342` (scheme + host + port, no path) | routed service `env`, `envJson`, `command`, `ready`, `links` |

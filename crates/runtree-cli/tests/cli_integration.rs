@@ -4605,7 +4605,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert_eq!(summary["definition"], "EnvironmentConfig");
     let props = &summary["fields"];
     assert_eq!(props["command"]["type"], "string");
-    assert_eq!(props["exports"]["type"], "map<string>");
+    assert_eq!(props["exports"]["type"], "map<any>");
     assert_eq!(props["scope"]["default"], "worktree");
     assert_eq!(props["inheritEnv"]["default"], false);
     assert_eq!(props["env"]["type"], "map<string>");

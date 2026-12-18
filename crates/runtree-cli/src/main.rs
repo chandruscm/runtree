@@ -955,8 +955,12 @@ fn schema_type_label(schema: &serde_json::Value) -> String {
     });
     match kind {
         Some("array") => format!("{}[]", schema_type_label(&schema["items"])),
-        Some("object") if schema["additionalProperties"].is_object() =>
-            format!("map<{}>", schema_type_label(&schema["additionalProperties"])),
+        Some("object") if schema["additionalProperties"].is_object() => {
+            format!("map<{}>", schema_type_label(&schema["additionalProperties"]))
+        }
+        Some("object") if schema["additionalProperties"] == serde_json::Value::Bool(true) => {
+            "map<any>".into()
+        }
         Some(t) => t.to_string(),
         None => "any".into(),
     }

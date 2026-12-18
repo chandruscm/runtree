@@ -408,7 +408,7 @@ pub struct ResolvedService {
     /// Based on the declaration, even during observation before envCommand runs.
     pub managed: bool,
     #[serde(skip)]
-    pub exports: BTreeMap<String, String>,
+    pub exports: BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub dir: String,
     pub cwd: String,

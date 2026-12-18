@@ -3802,4 +3802,100 @@ defaultPreset: local
         .unwrap_err();
         assert_eq!(err_cmd.code, "INVALID_ARGS");
     }
+
+    #[test]
+    fn resolves_structured_exports_dotted_paths_and_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = runtree_protocol::WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: structured-exports
+services:
+  backend:
+    environments:
+      local:
+        command: ./serve-backend --port {{ port }}
+        route: { mode: direct, host: local.example.test, appPort: 4444 }
+        env:
+          INTERNAL_TOKEN: "super-secret-export-token"
+        exports:
+          urls:
+            eu: "{{ origin }}"
+            us: "https://us.example.test"
+          flags:
+            retries: 3
+            tls: true
+          authBundle:
+            apiToken: "{{ env.INTERNAL_TOKEN }}"
+  relay:
+    environments:
+      local:
+        exports:
+          backendUrls: "{{ services.backend.exports.urls }}"
+  webapp:
+    environments:
+      local:
+        command: ./serve-web
+        env:
+          URLS_STR: "{{ services.backend.exports.urls }}"
+          EU_URL: "{{ services.backend.exports.urls.eu }}"
+          RELAY_US: "{{ services.relay.exports.backendUrls.us }}"
+          RETRIES: "{{ services.backend.exports.flags.retries }}"
+          RENAMED_BUNDLE: "{{ services.backend.exports.authBundle.apiToken }}"
+        envJson:
+          APP_CONFIG:
+            backends: "{{ services.backend.exports.urls }}"
+            flags: "{{ services.backend.exports.flags }}"
+            nestedUs: "{{ services.backend.exports.urls.us }}"
+        envJsonPatch:
+          PATCH_BASE_MISSING:
+            backends: "{{ services.backend.exports.urls }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "webapp=local,backend=local,relay=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        let web = resolved.services.iter().find(|s| s.id == "webapp").unwrap();
+        assert_eq!(web.env["EU_URL"], "http://local.example.test:4444");
+        assert_eq!(web.env["RELAY_US"], "https://us.example.test");
+        assert_eq!(web.env["RETRIES"], "3");
+        let parsed_urls: serde_json::Value = serde_json::from_str(&web.env["URLS_STR"]).unwrap();
+        assert_eq!(parsed_urls["eu"], "http://local.example.test:4444");
+        assert_eq!(parsed_urls["us"], "https://us.example.test");
+
+        // Native JSON embedding in envJson (no double-encoded string!)
+        let app_cfg: serde_json::Value = serde_json::from_str(&web.env["APP_CONFIG"]).unwrap();
+        assert!(app_cfg["backends"].is_object());
+        assert_eq!(app_cfg["backends"]["eu"], "http://local.example.test:4444");
+        assert_eq!(app_cfg["flags"]["retries"], 3);
+        assert_eq!(app_cfg["flags"]["tls"], true);
+        assert_eq!(app_cfg["nestedUs"], "https://us.example.test");
+
+        // Native JSON embedding in envJsonPatch
+        let patched: serde_json::Value =
+            serde_json::from_str(&web.env["PATCH_BASE_MISSING"]).unwrap();
+        assert_eq!(patched["backends"]["us"], "https://us.example.test");
+
+        // Secret redaction preserved through structured export and renamed variable
+        let redacted = resolved.sensitive.env(&web.env, false);
+        assert_eq!(redacted["RENAMED_BUNDLE"], runtree_protocol::REDACTED);
+    }
 }

@@ -73,6 +73,52 @@ pub struct ServicePlan {
     pub task_requires: BTreeSet<String>,
 }
 
+/// Resolves an export reference path such as `urls` or `urls.eu`, preferring exact
+/// top-level keys (preserving flat dotted names like `region.bucket`) before walking
+/// nested JSON objects and numeric array indices.
+pub fn lookup_export_path<'a>(exports: &'a BTreeMap<String, Value>, path: &str) -> Option<&'a Value> {
+    if let Some(val) = exports.get(path) {
+        return Some(val);
+    }
+    let mut best: Option<(&Value, &str)> = None;
+    for (k, v) in exports {
+        if let Some(rest) = path
+            .strip_prefix(k.as_str())
+            .and_then(|s| s.strip_prefix('.'))
+            && best.is_none_or(|(_, prev)| rest.len() < prev.len())
+        {
+            best = Some((v, rest));
+        }
+    }
+    let (mut current, mut rest) = best?;
+    while !rest.is_empty() {
+        match current {
+            Value::Object(map) => {
+                if let Some(exact) = map.get(rest) {
+                    return Some(exact);
+                }
+                let (seg, next_rest) = match rest.split_once('.') {
+                    Some((head, tail)) => (head, tail),
+                    None => (rest, ""),
+                };
+                current = map.get(seg)?;
+                rest = next_rest;
+            }
+            Value::Array(items) => {
+                let (seg, next_rest) = match rest.split_once('.') {
+                    Some((head, tail)) => (head, tail),
+                    None => (rest, ""),
+                };
+                let idx: usize = seg.parse().ok()?;
+                current = items.get(idx)?;
+                rest = next_rest;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
 impl ServicePlan {
     fn required(&self) -> impl Iterator<Item = &String> {
         self.waits_for
@@ -644,5 +690,31 @@ db:
                 "SELECTION_CONFLICT"
             );
         }
+    }
+
+    #[test]
+    fn lookup_export_path_preserves_flat_dotted_keys_and_walks_nested_values() {
+        let mut exports = BTreeMap::new();
+        exports.insert("region.bucket".into(), serde_json::json!("flat-bucket"));
+        exports.insert(
+            "urls".into(),
+            serde_json::json!({
+                "eu": "https://eu.example.test",
+                "regions": ["eu", "us"]
+            }),
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "region.bucket"),
+            Some(&serde_json::json!("flat-bucket"))
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "urls.eu"),
+            Some(&serde_json::json!("https://eu.example.test"))
+        );
+        assert_eq!(
+            lookup_export_path(&exports, "urls.regions.1"),
+            Some(&serde_json::json!("us"))
+        );
+        assert_eq!(lookup_export_path(&exports, "urls.missing"), None);
     }
 }

@@ -232,10 +232,8 @@
           "type": "array"
         },
         "exports": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.",
+          "additionalProperties": true,
+          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.\nSupports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.\nWithout `command` or `url`, this defines a configuration-only environment.",
           "type": "object"
         },
         "health": {

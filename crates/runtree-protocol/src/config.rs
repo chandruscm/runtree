@@ -758,9 +758,11 @@ pub struct EnvironmentConfig {
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Values exposed through `{{ services.<id>.exports.<name> }}` before startup. Without command or url this is a configuration-only environment.
+    /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
+    /// Supports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.
+    /// Without `command` or `url`, this defines a configuration-only environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub exports: BTreeMap<String, String>,
+    pub exports: BTreeMap<String, Value>,
     /// Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verify: BTreeMap<String, VerifyCheckConfig>,
