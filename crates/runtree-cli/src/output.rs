@@ -330,6 +330,7 @@ pub fn lifecycle_json(
             svc.pid,
         );
         entry.insert("action".into(), json!(svc.action));
+        entry.insert("scope".into(), json!(svc.scope));
         entry.insert(
             "environment".into(),
             json!(plan.selections[&svc.service_id]),

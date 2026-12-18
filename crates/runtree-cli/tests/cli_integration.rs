@@ -3909,6 +3909,11 @@ defaultPreset: local
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
+    let conflict = cli_json(&repo,&state_dir,&["start","runner=local"],5);
+    assert_eq!(conflict["error"]["code"], "SERVICE_CONFIG_CHANGED");
+    assert!(conflict["error"]["details"]["changedFields"].as_array().unwrap().iter().any(|k|k=="callerPath"));
+    assert!(!conflict.to_string().contains("hello_from_cli"));
+
     // 3. Start `crasher` (restart: on-failure, maxRestarts: 5) -> must fail fast (< 4s) with exit 7 + doctor hint!
     let t0 = std::time::Instant::now();
     let start_crasher = Command::new(runtree_bin())

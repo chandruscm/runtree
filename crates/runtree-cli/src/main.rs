@@ -1994,6 +1994,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             );
                             obj.insert("environment".into(), json!(s.environment));
                             obj.insert("ownership".into(), json!(ownership));
+                            obj.insert("scope".into(), json!(s.scope));
                             if let Some(wr) = would_reuse {
                                 obj.insert("wouldReuse".into(), wr);
                             }
@@ -3446,6 +3447,7 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         s_obj.insert("state".into(), json!(svc.state));
         s_obj.insert("environment".into(), json!(svc.environment));
         s_obj.insert("ownership".into(), json!(svc.ownership));
+        s_obj.insert("scope".into(), json!(svc.scope));
         if let Some(health) = svc.health {
             s_obj.insert("health".into(), json!(health));
         }

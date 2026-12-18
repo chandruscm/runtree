@@ -69,6 +69,7 @@ const CONCEPTS_SECTION: &str = r#"## Built-In PTY Panes & Service Scopes (`conce
 - **Built-in PTY Split Panes:** Every managed service runs inside a real OS PTY (`runner`) paired with an interactive debug `$SHELL` PTY (`shell`) pre-loaded with the service's directory and resolved environment variables (configurable via `layout` & `splits`).
 - **Shared vs Worktree Scope & External Detection:**
   - `scope: run` (default) starts an isolated instance per run.
+  - `SERVICE_CONFIG_CHANGED` names conflicting `changedFields` without printing values. `callerPath` means the requesting shell's PATH differs; use the original PATH or restart the owner by ID.
   - `scope: worktree` shares a compatible process for the same service and environment within one exact checkout.
   - `scope: repository` starts one compatible process per repository, service and selected environment. Each run owns one reference. Stopping a run releases its reference; the last owner stops the service. Incompatible commands, bindings or process settings cause a conflict.
   - `reuseExternal: { port: 8080, matchCwd: false }` opts into using an existing listener. `reuseExternal.process` strictly filters listeners when a port is given. Set `ready` separately. External processes are never stopped by Runtree, even with `--force`. Disable external reuse with `--no-external-reuse` or `runtime: { allowExternalReuse: false }` in personal config. Declared `url` endpoints do not depend on detection.

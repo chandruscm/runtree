@@ -30,7 +30,7 @@ const SCROLLBACK_LINES: usize = 5_000;
 struct ManagedPane {
     sensitive: runtree_protocol::SensitiveValues,
     // Private to the daemon; never serialize a digest of credentials into status or state.
-    launch: Option<u64>,
+    launch: Option<LaunchFingerprint>,
     info: PaneInfo,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
@@ -44,30 +44,29 @@ struct ManagedPane {
     health_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-fn launch_fingerprint(req: &StartServiceRequest) -> u64 {
+type LaunchFingerprint = BTreeMap<&'static str, u64>;
+
+fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    // Ignore caller presentation (checkout label, terminal dimensions). All effective
-    // commands, dependency bindings, port assignments and process policies must agree.
-    let data = (
-        &req.cwd,
-        &req.command,
-        &req.splits,
-        &req.route,
-        &req.allocated_ports,
-        &req.env,
-        &req.caller_env,
-        &req.caller_path,
-        req.stop_signal,
-        req.stop_timeout_ms,
-        req.restart,
-        req.max_restarts,
-        &req.health,
-    );
-    serde_json::to_vec(&data)
-        .expect("launch request is serializable")
-        .hash(&mut hasher);
-    hasher.finish()
+    fn digest(data: impl serde::Serialize) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        serde_json::to_vec(&data).expect("serializable launch field").hash(&mut hasher);
+        hasher.finish()
+    }
+    // Keep only hashes on the live pane. Expose categories, never values.
+    BTreeMap::from([
+        ("cwd",digest(&req.cwd)),
+        ("command",digest(&req.command)),
+        ("splits",digest(&req.splits)),
+        ("route",digest(&req.route)),
+        ("ports",digest(&req.allocated_ports)),
+        ("env",digest(&req.env)),
+        ("callerEnv",digest(&req.caller_env)),
+        ("callerPath",digest(&req.caller_path)),
+        ("stop",digest((req.stop_signal,req.stop_timeout_ms))),
+        ("restart",digest((req.restart,req.max_restarts))),
+        ("health",digest(&req.health)),
+    ])
 }
 
 type SpawnedPtyTuple = (
@@ -509,13 +508,22 @@ impl PtyManager {
                 && pane.info.running
                 && pane.info.deployment_key() == key
                 && pane.info.service_id == req.service_id
-                && pane.launch != Some(expected)
+                && pane.launch.as_ref() != Some(&expected)
             {
+                let changed: Vec<_> = expected.iter()
+                    .filter(|(k,v)|pane.launch.as_ref().and_then(|p|p.get(**k)) != Some(*v))
+                    .map(|(k,_)|*k).collect();
+                let hint = if changed.contains(&"callerPath") {
+                    "The caller PATH affects executable resolution. Retry from the original shell with the same PATH or restart the owning run by ID."
+                } else {
+                    "Inspect `runtree status --active --compact --json` and restart the owning run by ID or select a different environment."
+                };
                 return Err(RuntreeError::new("SERVICE_CONFIG_CHANGED",
-                    format!("Running service `{}` has different launch settings", req.service_id),
+                    format!("Running service `{}` has different launch settings: {}", req.service_id,changed.join(", ")),
                     ExitCode::Conflict)
                     .with_detail("service", req.service_id.clone().into())
-                    .with_hint("Inspect `runtree status --json` and restart the service or select a different environment."));
+                    .with_detail("changedFields",serde_json::json!(changed))
+                    .with_hint(hint));
             }
         }
         Ok(())
