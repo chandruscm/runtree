@@ -25,7 +25,14 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
   Never infer behavior from tool names, manifests or repository layout, or rewrite commands for a particular stack.
   Put technology-specific examples in optional recipes. Before adding a primitive, try the existing ones and explain how an unrelated application would use it.
 - One config file should normally suffice. Pass values through process environments without rewriting application sources or `.env` files.
+  Support inline commands, checks and multiline scripts; reuse existing scripts without requiring Runtree-specific files.
   Keep runtime state and personal presets outside the checkout. Ship one native binary with no external runtime dependencies.
+- **Stateless between runs.** Observe the current filesystem, live processes and explicitly configured checks.
+  Never persist input fingerprints, task completion records or historical timestamps to decide whether preparation is needed.
+  Active orchestration and cleanup may require bookkeeping. Clearing caches after stopping all runs must not affect startup correctness.
+- Respect work performed outside Runtree by developers, agents, IDEs, Git hooks and other tools. Recheck current conditions regardless of who produced them.
+- Services provide capabilities; tasks perform work. Scopes define ownership and triggers define when to evaluate a task.
+  Keep advanced configuration optional so simple applications stay simple.
 - A **service** is a capability. Each **environment** fully defines how to provide it.
   A **preset** selects environments. Never inherit runtime settings or infer behavior from names.
 - Start a complete preset **or** explicit `service=environment` pairs. Dependencies validate and order selections; they never add services.
@@ -34,7 +41,7 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
   Ask users which workflows they want before creating presets. Omit `presets` and `defaultPreset` unless requested.
 - Identify runs by repository, exact worktree path and resolved selections, independent of argument order or preset name.
   Require `--id` when an active target is ambiguous.
-- Reuse compatible managed processes. Share by repository, service and selected environment.
+- Isolate resources by run by default. Share compatible resources within an exact worktree or repository only when explicitly scoped.
   Stop a shared process only when its last owner leaves. External reuse is opt-in; never stop external processes, even with `--force`.
 
 ## Build and test
