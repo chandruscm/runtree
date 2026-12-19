@@ -142,6 +142,7 @@ Examples:
   runtree                               Open the full-screen 60fps TUI (or run init if unconfigured)
   runtree start                         Start a default preset if configured
   runtree start -i                      Compose a run interactively
+  runtree start -i web=local            Complete a partial selection interactively
   runtree start -p ui                   Start a complete preset
   runtree start api=local db=testing    Start a custom combination
   runtree start -i -p ui -w feat-auth   Customize a copy of `ui` in worktree `feat-auth`
@@ -226,7 +227,7 @@ impl Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Show providers, value references and startup order without setup, credentials or a daemon
+    /// Explain provider requirements, field references and startup order offline
     Explain {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
@@ -238,7 +239,7 @@ enum Commands {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
         services: Vec<String>,
-        /// Pick environments and preview the equivalent command in a terminal
+        /// Pick or complete selections and preview the command, e.g. start -i web=local
         #[arg(short = 'i', long)]
         interactive: bool,
         /// Save this selection as a personal preset outside the checkout
@@ -1670,15 +1671,33 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     "userConfigWarnings": loaded.user_config_warnings,
                 });
                 for (id, name) in &plan.selections {
+                    let env = plan.environment(&loaded.config.services, id);
                     payload["services"][id]["environment"] = json!(name);
-                    payload["services"][id]["scope"] =
-                        json!(plan.environment(&loaded.config.services, id).scope);
+                    for (phase, tasks) in task_phases(env) {
+                        if !tasks.is_empty() {
+                            let ids = tasks.iter().map(String::as_str).collect::<Vec<_>>();
+                            payload["services"][id][phase] =
+                                json!(task_preview(&loaded.config, &ids));
+                        }
+                    }
                 }
                 print_json_ok(payload, &[]);
             } else if !g_quiet {
                 output::print_explanation(&wt.slug, &id, &plan);
-                for id in plan.preparation(&loaded.config) {
-                    println!("Prepare: {id}");
+                for id in &plan.startup_order {
+                    let env = plan.environment(&loaded.config.services, id);
+                    for (phase, tasks) in task_phases(env) {
+                        for task in tasks {
+                            let t = &loaded.config.tasks[task];
+                            let watch = if t.watch.is_some() { ", watch" } else { "" };
+                            let interval = t
+                                .interval
+                                .as_ref()
+                                .map(|value| format!(", every {value}"))
+                                .unwrap_or_default();
+                            println!("{id} {phase}: {task} ({:?}{watch}{interval})", t.scope);
+                        }
+                    }
                 }
                 for warning in loaded.user_config_warnings {
                     eprintln!("Warning: {warning}");
@@ -5830,6 +5849,14 @@ async fn handle_doctor_cmd(
     } else {
         ExitCode::GeneralError
     })
+}
+
+fn task_phases(env: &runtree_protocol::EnvironmentConfig) -> [(&'static str, &[String]); 3] {
+    [
+        ("prepare", &env.prepare),
+        ("beforeStart", &env.before_start),
+        ("afterReady", &env.after_ready),
+    ]
 }
 
 fn task_preview(config: &RuntreeConfig, ids: &[&str]) -> Vec<serde_json::Value> {

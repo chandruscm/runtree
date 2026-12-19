@@ -8684,6 +8684,159 @@ defaultPreset: local
 }
 
 #[test]
+fn explain_reports_declared_reuse_and_task_sites_passively() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: sample
+services:
+  app:
+    environments:
+      dev:
+        command: arbitrary
+        envCommand: touch secret-command
+        dependsOn: [cache]
+        beforeStart: [setup]
+        prepare: [sync]
+  cache:
+    environments:
+      local:
+        command: arbitrary
+        scope: repository
+        reuseExternal: {port: 4356, process: private-canary}
+tasks:
+  setup: {command: command-canary, envFrom: cache, interval: 5m}
+  sync: {command: touch synced, scope: worktree, watch: [src]}
+"#,
+    )
+    .unwrap();
+    let out = cli_json(root, &state, &["explain", "app=dev", "cache=local"], 0);
+    let app = &out["services"]["app"];
+    assert_eq!(
+        app["requirements"]["cache"]["readsFrom"][0],
+        "tasks.setup.envFrom"
+    );
+    assert_eq!(
+        app["requirements"]["cache"]["waitsFor"][0],
+        "services.app.environments.dev.dependsOn[0]"
+    );
+    assert_eq!(app["beforeStart"][0]["interval"], "5m");
+    assert_eq!(app["prepare"][0]["scope"], "worktree");
+    assert_eq!(out["services"]["cache"]["reuseExternalDeclared"], true);
+    assert_eq!(out["services"]["cache"]["scope"], "repository");
+    assert!(!out.to_string().contains("canary"));
+    assert!(!root.join("secret-command").exists());
+    assert!(!root.join("synced").exists());
+    assert!(!state.join("daemon.sock").exists());
+}
+
+#[test]
+fn incomplete_selections_explain_options_without_resolving_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: choices
+services:
+  app:
+    environments:
+      dev:
+        command: arbitrary
+        envCommand: touch secret-command
+        env: {API: "{{ services.api.origin }}"}
+        compatibleWith: {api: [local, shared]}
+  api:
+    environments:
+      remote: {url: https://example.test}
+      shared: {url: https://other.test, compatibleWith: {mode: open}}
+      local:
+        command: arbitrary
+        route: true
+        dependsOn: [db]
+        confirm: true
+        compatibleWith: {mode: [open, limited]}
+  mode:
+    environments:
+      open: {exports: {value: open}}
+      limited: {exports: {value: limited}}
+      closed: {exports: {value: closed}, compatibleWith: {app: dev}}
+  db:
+    environments:
+      dev: {command: arbitrary}
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["explain", "app=dev", "mode=limited"][..],
+        &["start", "mode=limited", "app=dev"],
+        &["start", "--dry-run", "app=dev", "mode=limited"],
+        &[
+            "doctor",
+            "--services",
+            "--select",
+            "app=dev",
+            "--select",
+            "mode=limited",
+        ],
+    ] {
+        let out = cli_json(root, &state, args, 2);
+        assert_eq!(out["error"]["code"], "INCOMPLETE_SELECTION");
+        let m = &out["error"]["details"]["missing"]["api"];
+        assert_eq!(m["compatible"], serde_json::json!(["local"]));
+        assert_eq!(m["protected"][0], "local");
+        assert_eq!(m["additionalRequirements"]["local"][0], "db");
+        assert_eq!(m["incompatible"][0]["conflicts"][0]["service"], "app");
+        assert_eq!(m["incompatible"][1]["conflicts"][0]["service"], "api");
+        assert_eq!(
+            m["reasons"]["app"]["readsFrom"][0],
+            "services.app.environments.dev.env.API"
+        );
+        assert!(
+            out["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("start -i app=dev mode=limited")
+        );
+    }
+    let explain = |mode: &str| cli_json(root, &state, &["explain", "app=dev", mode], 2);
+    let blocked = explain("mode=closed");
+    assert_eq!(
+        blocked["error"]["details"]["missing"]["api"]["compatible"],
+        serde_json::json!([])
+    );
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No compatible")
+    );
+    assert_eq!(
+        explain("mode=open")["error"]["details"]["missing"]["api"]["compatible"],
+        serde_json::json!(["local", "shared"])
+    );
+    let mixed = cli_json(
+        root,
+        &state,
+        &["explain", "app=dev", "mode=closed", "api=local"],
+        2,
+    );
+    assert_eq!(mixed["error"]["details"]["conflicts"][0]["service"], "api");
+    assert_eq!(
+        mixed["error"]["details"]["missing"]["db"]["compatible"][0],
+        "dev"
+    );
+    assert!(!root.join("secret-command").exists());
+    assert!(!state.join("daemon.sock").exists());
+}
+
+#[test]
 fn compatible_with_enforces_selection_rules_and_repairs_across_commands() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("compat-repo");

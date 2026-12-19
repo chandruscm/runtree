@@ -13,6 +13,7 @@ use runtree_core::{
 };
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     io::{self, IsTerminal},
     path::Path,
@@ -33,6 +34,7 @@ pub struct Composer {
     rows: Vec<String>,
     row_states: Vec<RowState>,
     relationships: Vec<String>,
+    detail_offset: Cell<u16>,
     preview: String,
     message: String,
     save_name: Option<String>,
@@ -65,6 +67,7 @@ impl Composer {
             rows: vec![],
             row_states: vec![],
             relationships: vec![],
+            detail_offset: Cell::new(0),
             preview: String::new(),
             message: String::new(),
             save_name: None,
@@ -122,6 +125,14 @@ impl Composer {
                     format!("{conflict_line}\nTry: {}", suggestions.join(", "))
                 }
             }
+            Err(err) if err.code == "INCOMPLETE_SELECTION" => {
+                let mut summary =
+                    "Missing required services: choose the highlighted rows.".to_owned();
+                if let Some(conflict) = active_conflicts.first() {
+                    summary.push_str(&format!("\nIncompatible: {}", conflict.describe()));
+                }
+                summary
+            }
             Err(err) => err.message.clone(),
         };
         self.rows = vec![format!("Preset: {label}")];
@@ -161,7 +172,7 @@ impl Composer {
                     let service = match &result {
                         Ok(plan) => &plan.services[id],
                         Err(_) => {
-                            partial = cat.service_plan(env);
+                            partial = cat.service_plan(id, name, env);
                             &partial
                         }
                     };
@@ -182,14 +193,10 @@ impl Composer {
                     if !env.prepare.is_empty() {
                         relationships.push(format!("Prepare: {}", env.prepare.join(", ")));
                     }
-                    let protected = if env.confirm
-                        || env
-                            .prepare
-                            .iter()
-                            .chain(&env.before_start)
-                            .chain(&env.after_ready)
-                            .any(|k| config.tasks.get(k).is_some_and(|t| t.confirm == Some(true)))
-                    {
+                    if service.reuse_external_declared {
+                        relationships.push("External reuse declared".into());
+                    }
+                    let protected = if cat.protected(env) {
                         " · protected"
                     } else {
                         ""
@@ -200,15 +207,20 @@ impl Composer {
                     } else {
                         ""
                     };
-                    format!("{name} · {}{protected}{conflict_tag}", service.ownership)
+                    let provider = if service.ownership == "shared" {
+                        format!("shared ({:?})", service.scope).to_lowercase()
+                    } else {
+                        service.ownership.into()
+                    };
+                    format!("{name} · {provider}{protected}{conflict_tag}")
                 }
             };
             let option_compat = cat.service_option_compatibility(active_choices, id);
-            if option_compat.iter().any(|opt| !opt.conflicts.is_empty()) {
-                let compat_names: Vec<&str> = option_compat
+            if !option_compat.is_empty() {
+                let compat_names: Vec<_> = option_compat
                     .iter()
                     .filter(|opt| opt.conflicts.is_empty())
-                    .map(|opt| opt.environment.as_str())
+                    .map(|opt| opt.label())
                     .collect();
                 let incompat_parts: Vec<String> = option_compat
                     .iter()
@@ -227,13 +239,18 @@ impl Composer {
                             .collect();
                         format!(
                             "{} ({})",
-                            opt.environment,
+                            opt.label(),
                             peers.into_iter().collect::<Vec<_>>().join(", ")
                         )
                     })
                     .collect();
-                let compat_line = if compat_names.is_empty() {
-                    format!("Incompatible: {}", incompat_parts.join(", "))
+                let compat_line = if incompat_parts.is_empty() {
+                    format!("Options: {}", compat_names.join(", "))
+                } else if compat_names.is_empty() {
+                    format!(
+                        "No compatible choice · Incompatible: {}",
+                        incompat_parts.join(", ")
+                    )
                 } else {
                     format!(
                         "Compatible: {} · Incompatible: {}",
@@ -241,7 +258,7 @@ impl Composer {
                         incompat_parts.join(", ")
                     )
                 };
-                relationships.push(compat_line);
+                relationships.insert(0, compat_line);
             }
             self.rows.push(format!("{id}: {label}"));
             self.row_states.push(row_state);
@@ -276,6 +293,15 @@ impl Composer {
         }
         self.message.clear();
         self.cursor = self.cursor.min(config.services.len());
+        match key.code {
+            KeyCode::PageUp => self
+                .detail_offset
+                .set(self.detail_offset.get().saturating_sub(2)),
+            KeyCode::PageDown => self
+                .detail_offset
+                .set(self.detail_offset.get().saturating_add(2)),
+            _ => self.detail_offset.set(0),
+        }
         match key.code {
             KeyCode::Esc => return Action::Cancel,
             KeyCode::Char('s') => match self.plan(config) {
@@ -368,10 +394,16 @@ impl Composer {
             list,
             &mut ListState::default().with_selected(Some(self.cursor)),
         );
+        let paragraph = Paragraph::new(detail.as_str())
+            .style(Style::default().fg(Color::Cyan))
+            .wrap(Wrap { trim: true });
+        let limit = paragraph
+            .line_count(relationships.width)
+            .saturating_sub(relationships.height as usize)
+            .min(u16::MAX as usize) as u16;
+        self.detail_offset.set(self.detail_offset.get().min(limit));
         frame.render_widget(
-            Paragraph::new(detail.as_str())
-                .style(Style::default().fg(Color::Cyan))
-                .wrap(Wrap { trim: true }),
+            paragraph.scroll((self.detail_offset.get(), 0)),
             relationships,
         );
         frame.render_widget(
@@ -381,7 +413,12 @@ impl Composer {
         let hint = if let Some(name) = &self.save_name {
             format!("Save personal preset: {name}▏")
         } else if self.message.is_empty() {
-            "↑↓ move · ←→ change · s save · Enter continue · Esc cancel".into()
+            let scroll = if limit > 0 && detail_height > 0 {
+                " · PgUp/PgDn details"
+            } else {
+                ""
+            };
+            format!("↑↓ move · ←→ change · s save · Enter continue · Esc cancel{scroll}")
         } else {
             self.message.clone()
         };
@@ -485,7 +522,12 @@ mod tests {
         press(&mut editor, KeyCode::Right);
         assert!(editor.rows[0].contains("Custom"));
         assert!(editor.rows[2].contains("Required by app=test"));
-        assert_eq!(editor.relationships[1], "Waits for: db · Reads from: db");
+        assert_eq!(
+            editor.relationships[1],
+            "Options: local, test (protected) (requires db) · Waits for: db · Reads from: db"
+        );
+        press(&mut editor, KeyCode::PageDown);
+        assert_eq!(editor.detail_offset.get(), 2);
         assert!(editor.relationships[0].is_empty());
         assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
         press(&mut editor, KeyCode::Char('s'));
@@ -493,7 +535,11 @@ mod tests {
         press(&mut editor, KeyCode::Down);
         press(&mut editor, KeyCode::Right);
         assert_eq!(editor.relationships[0], "Startup order: db → app");
-        assert_eq!(editor.relationships[1], "Waits for: db · Reads from: db");
+        assert_eq!(editor.detail_offset.get(), 0);
+        assert_eq!(
+            editor.relationships[1],
+            "Options: local, test (protected) · Waits for: db · Reads from: db"
+        );
         let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
             panic!("complete selection did not launch");
         };
@@ -627,7 +673,7 @@ mod tests {
         assert_eq!(editor.row_states[3], RowState::Conflict);
         assert!(editor.rows[1].contains("incompatible"));
         assert!(editor.rows[3].contains("incompatible"));
-        assert!(editor.relationships[3].contains("Compatible: local, staging"));
+        assert!(editor.relationships[3].contains("Compatible: local (requires db), staging"));
         assert!(editor.relationships[3].contains("Incompatible: testing (backend=staging)"));
         assert!(editor.preview.contains("Incompatible:"));
         assert!(editor.preview.contains("Try:"));
@@ -643,6 +689,13 @@ mod tests {
         assert_eq!(editor2.row_states[2], RowState::Missing);
         assert!(editor2.relationships[2].contains("Compatible: staging"));
         assert!(editor2.relationships[2].contains("Incompatible: testing (functions=staging)"));
+        assert!(editor2.relationships[1].contains("local (requires db)"));
+        assert!(matches!(
+            press(&mut editor2, KeyCode::Char('s')),
+            Action::Edit
+        ));
+        assert!(editor2.save_name.is_none());
+        assert!(matches!(press(&mut editor2, KeyCode::Enter), Action::Edit));
 
         // Move to db (row 2) and pick first option (`staging`)
         press(&mut editor2, KeyCode::Down);

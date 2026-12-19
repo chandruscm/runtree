@@ -156,7 +156,10 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
         rows.push([
             service.clone(),
             plan.selections[service].clone(),
-            s.ownership.into(),
+            match s.ownership {
+                "shared" | "managed" => format!("{} · {:?}", s.ownership, s.scope).to_lowercase(),
+                other => other.into(),
+            },
             names(&s.waits_for),
             names(&s.reads_from),
         ]);
@@ -175,8 +178,19 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
         println!("Value order:   {}", plan.value_order.join(" → "));
     }
     for (service, s) in &plan.services {
-        if !s.task_requires.is_empty() {
-            println!("{service} tasks require: {}", names(&s.task_requires));
+        if s.reuse_external_declared {
+            println!("{service}: external reuse declared; checked at launch");
+        }
+        for (peer, fields) in &s.requirements {
+            for (relation, paths) in [
+                ("waits for", &fields.waits_for),
+                ("reads from", &fields.reads_from),
+                ("tasks require", &fields.task_requires),
+            ] {
+                if !paths.is_empty() {
+                    println!("{service} {relation} {peer}: {}", names(paths));
+                }
+            }
         }
     }
     let compat_rows: Vec<(String, String)> = plan

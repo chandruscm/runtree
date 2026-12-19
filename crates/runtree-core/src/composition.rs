@@ -93,17 +93,41 @@ impl ValueStep {
 
 /// Static relationships only. A declared managed process may be reused at
 /// launch; determining that requires runtime inspection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicePlan {
     pub ownership: &'static str,
+    pub scope: runtree_protocol::ServiceScope,
+    pub reuse_external_declared: bool,
     pub waits_for: BTreeSet<String>,
     pub reads_from: BTreeSet<String>,
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
     pub task_requires: BTreeSet<String>,
+    /// Peer -> declaration sites, without resolved values or command text.
+    pub requirements: BTreeMap<String, RequirementFields>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compatible_with: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequirementFields {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reads_from: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub waits_for: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub task_requires: BTreeSet<String>,
+}
+
+impl RequirementFields {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.reads_from
+            .iter()
+            .chain(&self.waits_for)
+            .chain(&self.task_requires)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -135,6 +159,28 @@ impl CompatibilityConflict {
 pub struct OptionCompatibility {
     pub environment: String,
     pub conflicts: Vec<CompatibilityConflict>,
+    pub additionally_requires: BTreeSet<String>,
+    pub protected: bool,
+}
+
+impl OptionCompatibility {
+    pub fn label(&self) -> String {
+        let mut label = self.environment.clone();
+        if self.protected {
+            label.push_str(" (protected)");
+        }
+        if !self.additionally_requires.is_empty() {
+            label.push_str(&format!(
+                " (requires {})",
+                self.additionally_requires
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        label
+    }
 }
 
 /// Resolves an export reference path such as `urls` or `urls.eu`, preferring exact
@@ -185,10 +231,77 @@ pub fn lookup_export_path<'a>(exports: &'a BTreeMap<String, Value>, path: &str) 
 
 impl ServicePlan {
     fn required(&self) -> impl Iterator<Item = &String> {
-        self.waits_for
-            .iter()
-            .chain(&self.reads_from)
-            .chain(&self.task_requires)
+        self.requirements.keys()
+    }
+
+    fn read(&mut self, peer: &str, path: &str) {
+        self.reads_from.insert(peer.into());
+        self.requirements
+            .entry(peer.into())
+            .or_default()
+            .reads_from
+            .insert(path.into());
+    }
+
+    fn references(&mut self, text: &str, path: &str, before_launch: bool) {
+        for caps in REFERENCE.captures_iter(text) {
+            self.read(&caps[1], path);
+            if before_launch && caps.get(2).is_some_and(|v| v.as_str() == "exports") {
+                self.export_inputs.insert(caps[1].into());
+            }
+        }
+    }
+
+    // Visit only fields with template support. Application payload keys may
+    // themselves be sensitive, so identify nested members by position.
+    fn scan(&mut self, value: &Value, path: &str, before_launch: bool, keys: bool) {
+        match value {
+            Value::String(text) => self.references(text, path, before_launch),
+            Value::Array(values) => {
+                for (i, child) in values.iter().enumerate() {
+                    self.scan(child, &format!("{path}[{i}]"), before_launch, keys);
+                }
+            }
+            Value::Object(map) => {
+                for (i, (key, child)) in map.iter().enumerate() {
+                    let member = format!("{path}/~k{i}");
+                    if keys {
+                        self.references(key, &format!("{member}/~name"), before_launch);
+                    }
+                    self.scan(child, &member, before_launch, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn field(&mut self, name: &str, value: &Value, prefix: &str, before_launch: bool) {
+        let path = format!("{prefix}.{name}");
+        let keys = matches!(
+            name,
+            "exports" | "exportsPatch" | "envJson" | "envJsonPatch"
+        );
+        if (keys || name == "env" || name == "links")
+            && let Some(map) = value.as_object()
+        {
+            for (key, child) in map {
+                self.scan(child, &format!("{path}.{key}"), before_launch, keys);
+            }
+        } else {
+            self.scan(value, &path, before_launch, false);
+        }
+    }
+
+    fn probe(&mut self, value: &mut Value, prefix: &str, before_launch: bool) {
+        if let Some(peer) = value.get("envFrom").and_then(Value::as_str) {
+            self.read(peer, &format!("{prefix}.envFrom"));
+        }
+        template_fields(value);
+        if let Some(fields) = value.as_object() {
+            for (name, field) in fields {
+                self.field(name, field, prefix, before_launch);
+            }
+        }
     }
 }
 
@@ -252,78 +365,6 @@ static SELF_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*(?:origin|wsOrigin|url|localUrl|publicUrl|hostname|port)\s*\}\}").unwrap()
 });
 
-/// Keep structured values intact, but order their leaves independently. JSON
-/// pointers preserve keys containing dots, slashes, and numeric array indices.
-fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String, &'a Value)>) {
-    match value {
-        Value::Object(map) if !map.is_empty() => {
-            for (key, child) in map {
-                let part = key.replace('~', "~0").replace('/', "~1");
-                leaves(child, format!("{pointer}/{part}"), out);
-            }
-        }
-        Value::Array(values) if !values.is_empty() => {
-            for (idx, child) in values.iter().enumerate() {
-                leaves(child, format!("{pointer}/{idx}"), out);
-            }
-        }
-        _ => out.push((pointer, value)),
-    }
-}
-
-fn key_references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
-    match value {
-        Value::Array(items) => items.iter().for_each(|v| key_references(v, out, exports)),
-        Value::Object(map) => for (key, child) in map {
-            if runtree_protocol::has_interpolation(key) {
-                references(&Value::String(key.clone()), out, exports);
-            }
-            key_references(child, out, exports);
-        },
-        _ => {}
-    }
-}
-
-/// Visit only template-bearing config values, never application source or the contents of .env files.
-fn references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
-    match value {
-        Value::String(s) => {
-            for caps in REFERENCE.captures_iter(s) {
-                out.insert(caps[1].into());
-                if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
-                    exports.insert(caps[1].into());
-                }
-            }
-        }
-        Value::Array(values) => values.iter().for_each(|v| references(v, out, exports)),
-        Value::Object(obj) => obj.values().for_each(|v| references(v, out, exports)),
-        _ => {}
-    }
-}
-
-// Only walk the document again on an error. Reuse the same leaf paths that
-// identify value graph nodes and never include the field's contents.
-fn reference_field(env: &EnvironmentConfig, prefix: &str, peer: &str) -> Option<String> {
-    let fields = serde_json::to_value(env).ok()?;
-    for key in ["url", "exports", "exportsPatch", "env", "envJson", "envJsonPatch", "envFiles", "command", "links"] {
-        let Some(value) = fields.get(key) else { continue };
-        let mut parts = Vec::new();
-        leaves(value, String::new(), &mut parts);
-        for (pointer, leaf) in parts {
-            let dynamic = pointer.split('/').position(runtree_protocol::has_interpolation);
-            if leaf.as_str().is_some_and(|s| REFERENCE.captures_iter(s).any(|cap| &cap[1] == peer))
-                || (dynamic.is_some() && REFERENCE.captures_iter(&pointer).any(|cap| &cap[1] == peer)) {
-                let suffix = match dynamic {
-                    Some(index) => format!("{}/<key>", pointer.split('/').take(index).collect::<Vec<_>>().join("/")),
-                    None => pointer,
-                }.replacen('/', ".", 1);
-                return Some(format!("{prefix}.{key}{suffix}"));
-            }
-        }
-    }
-    env.depends_on.iter().position(|id| id == peer).map(|i| format!("{prefix}.dependsOn[{i}]"))
-}
-
 // Inspect only interpolated fields of a task or probe. Descriptions, working
 // directories and literal script payloads do not declare providers.
 fn template_fields(fields: &mut Value) {
@@ -339,12 +380,9 @@ fn template_fields(fields: &mut Value) {
 }
 
 pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    ids.extend(check.env_from.clone());
-    let mut fields = serde_json::to_value(check).unwrap();
-    template_fields(&mut fields);
-    references(&fields, &mut ids, &mut BTreeSet::new());
-    ids
+    let mut plan = ServicePlan::default();
+    plan.probe(&mut serde_json::to_value(check).unwrap(), "verify", false);
+    plan.reads_from
 }
 
 fn ordered<T>(
@@ -564,7 +602,7 @@ impl Catalog<'_> {
     }
 
     /// Also available to the editor while the selection is incomplete.
-    pub fn service_plan(&self, env: &EnvironmentConfig) -> ServicePlan {
+    pub fn service_plan(&self, id: &str, name: &str, env: &EnvironmentConfig) -> ServicePlan {
         let origin = if env.url.is_some() {
             ServiceOrigin::Remote
         } else if env.command.is_empty() {
@@ -572,61 +610,71 @@ impl Catalog<'_> {
         } else {
             ServiceOrigin::Runtree
         };
-        let mut reads = BTreeSet::new();
-        // Only schema fields can choose an envFrom provider. An application
-        // JSON payload may contain an unrelated property with the same name.
-        reads.extend(env.ready.iter().filter_map(|r| r.env_from.clone()));
-        if let Some(runtree_protocol::ServiceHealthConfig::Detailed(health)) = &env.health {
-            reads.extend(health.env_from.clone());
+        let prefix = format!("services.{id}.environments.{name}");
+        let mut plan = ServicePlan {
+            ownership: origin.ownership(env.scope),
+            scope: env.scope,
+            reuse_external_declared: env.detect.is_some(),
+            ..Default::default()
+        };
+        for (i, peer) in env.depends_on.iter().enumerate() {
+            plan.waits_for.insert(peer.clone());
+            plan.requirements
+                .entry(peer.clone())
+                .or_default()
+                .waits_for
+                .insert(format!("{prefix}.dependsOn[{i}]"));
         }
-        reads.extend(env.verify.values().flat_map(check_services));
-        let mut export_refs = BTreeSet::new();
         let mut fields = serde_json::to_value(env).unwrap();
         for (name, field) in fields.as_object_mut().unwrap() {
             match name.as_str() {
-                "ready" | "health" => template_fields(field),
+                "ready" | "health" => plan.probe(field, &format!("{prefix}.{name}"), true),
+                "verify" => {
+                    for (check, body) in field.as_object_mut().unwrap() {
+                        plan.probe(body, &format!("{prefix}.verify.{check}"), false);
+                    }
+                }
                 "splits" => {
-                    for split in field.as_array_mut().into_iter().flatten() {
-                        template_fields(split);
+                    for (i, split) in field.as_array_mut().into_iter().flatten().enumerate() {
+                        plan.probe(split, &format!("{prefix}.splits[{i}]"), true);
                     }
                 }
                 "command" | "env" | "envFiles" | "envJson" | "envJsonPatch" | "exports" | "url"
-                | "exportsPatch" | "links" => {}
+                | "exportsPatch" | "links" => plan.field(name, field, &prefix, true),
                 _ => continue,
-            }
-            references(field, &mut reads, &mut export_refs);
-            if matches!(name.as_str(), "envJson" | "envJsonPatch" | "exports" | "exportsPatch") {
-                key_references(field, &mut reads, &mut export_refs);
             }
         }
         // Checks and tasks run after resolution, so cannot form a cycle in
         // computed exports.
-        let mut task_requires = BTreeSet::new();
-        for task in env
-            .before_start
-            .iter()
-            .chain(&env.after_ready)
-            .filter_map(|t| self.tasks.get(t))
-        {
-            task_requires.extend(task.depends_on.iter().cloned());
-            reads.extend(task.env_from.clone());
+        for task_id in env.before_start.iter().chain(&env.after_ready) {
+            let Some(task) = self.tasks.get(task_id) else {
+                continue;
+            };
+            let prefix = format!("tasks.{task_id}");
+            for (i, peer) in task.depends_on.iter().enumerate() {
+                plan.task_requires.insert(peer.clone());
+                plan.requirements
+                    .entry(peer.clone())
+                    .or_default()
+                    .task_requires
+                    .insert(format!("{prefix}.dependsOn[{i}]"));
+            }
             if task.interpolate
                 && let Some(check) = &task.check
             {
-                references(
-                    &Value::String(check.expanded().command),
-                    &mut reads,
-                    &mut BTreeSet::new(),
+                let path = match check {
+                    runtree_protocol::TaskCheckConfig::Command(_) => "check",
+                    _ => "check.command",
+                };
+                plan.references(
+                    &check.expanded().command,
+                    &format!("{prefix}.{path}"),
+                    false,
                 );
             }
-            let mut fields = serde_json::to_value(task).unwrap();
-            template_fields(&mut fields);
-            references(&fields, &mut reads, &mut BTreeSet::new());
-            for name in ["envJson", "envJsonPatch"] {
-                key_references(&fields[name], &mut reads, &mut BTreeSet::new());
-            }
+            plan.probe(&mut serde_json::to_value(task).unwrap(), &prefix, false);
         }
-        let compatible_with = env
+        plan.compatible_with = env
             .compatible_with
             .iter()
             .map(|(target, rule)| {
@@ -634,14 +682,7 @@ impl Catalog<'_> {
                 (target.clone(), allowed.into_iter().collect())
             })
             .collect();
-        ServicePlan {
-            ownership: origin.ownership(env.scope),
-            waits_for: env.depends_on.iter().cloned().collect(),
-            reads_from: reads,
-            export_inputs: export_refs,
-            task_requires,
-            compatible_with,
-        }
+        plan
     }
 
     pub fn default_request(&self) -> Request {
@@ -686,6 +727,16 @@ impl Catalog<'_> {
         self.compose(&req)
     }
 
+    pub fn protected(&self, env: &EnvironmentConfig) -> bool {
+        env.confirm
+            || env
+                .prepare
+                .iter()
+                .chain(&env.before_start)
+                .chain(&env.after_ready)
+                .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
+    }
+
     pub fn compose(&self, request: &Request) -> RuntreeResult<Composition> {
         let (preset, selections) = match request {
             Request::Explicit(map) => (None, map),
@@ -716,14 +767,7 @@ impl Catalog<'_> {
         let mut missing_fields = BTreeSet::new();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
-            if env.confirm
-                || env
-                    .prepare
-                    .iter()
-                    .chain(&env.before_start)
-                    .chain(&env.after_ready)
-                    .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
-            {
+            if self.protected(env) {
                 protected.push(format!("{id}={name}"));
             }
             for task_id in &env.prepare {
@@ -743,28 +787,33 @@ impl Catalog<'_> {
                     .with_hint("Use beforeStart to consume service endpoints or exports."));
                 }
             }
-            let service = self.service_plan(env);
+            let service = self.service_plan(id, name, env);
             for dep in service.required() {
                 if selections.contains_key(dep) && self.services.contains_key(dep) {
                     continue;
                 }
-                let prefix = format!("services.{id}.environments.{name}");
-                let field = reference_field(env, &prefix, dep).unwrap_or(prefix);
+                let reasons = &service.requirements[dep];
                 if !self.services.contains_key(dep) {
+                    let field = reasons.paths().next().unwrap();
                     return Err(invalid(
                         "SERVICE_NOT_FOUND",
                         format!("{field} references unknown service `{dep}`"),
-                    ).with_detail("field", field.into())
-                        .with_detail("service", dep.clone().into())
-                        .with_hint("Correct the service ID or declare the provider under services."));
+                    )
+                    .with_detail("field", field.clone().into())
+                    .with_detail("service", dep.clone().into())
+                    .with_hint("Correct the service ID or declare the provider under services."));
                 }
-                missing_fields.insert(field);
-                missing.entry(dep.clone()).or_default().insert(format!("{id}={name}"));
+                missing_fields.extend(reasons.paths().cloned());
+                missing
+                    .entry(dep.clone())
+                    .or_default()
+                    .insert(format!("{id}={name}"));
             }
             services.insert(id.clone(), service);
         }
         if !missing.is_empty() {
-            return Err(self.incomplete(selections, &missing)
+            return Err(self
+                .incomplete(selections, &missing, &services)
                 .with_detail("field", serde_json::json!(missing_fields.first()))
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
@@ -817,8 +866,8 @@ impl Catalog<'_> {
         conflicts
     }
 
-    /// Checks each available environment of `service_id` against the other currently selected
-    /// services for interactive compatibility hints in the Composer.
+    /// Evaluate only declared peer constraints and direct requirements. A
+    /// candidate can pass these checks and still fail complete composition.
     pub fn service_option_compatibility(
         &self,
         choices: &Selections,
@@ -829,8 +878,8 @@ impl Catalog<'_> {
         };
         service
             .environments
-            .keys()
-            .map(|env_name| {
+            .iter()
+            .map(|(env_name, env)| {
                 let mut trial = choices.clone();
                 trial.insert(service_id.to_owned(), env_name.clone());
                 let conflicts = self
@@ -841,6 +890,13 @@ impl Catalog<'_> {
                 OptionCompatibility {
                     environment: env_name.clone(),
                     conflicts,
+                    additionally_requires: self
+                        .service_plan(service_id, env_name, env)
+                        .requirements
+                        .into_keys()
+                        .filter(|id| !trial.contains_key(id))
+                        .collect(),
+                    protected: self.protected(env),
                 }
             })
             .collect()
@@ -855,7 +911,7 @@ impl Catalog<'_> {
             let Ok(env) = self.environment(id, name) else {
                 return false;
             };
-            let plan = self.service_plan(env);
+            let plan = self.service_plan(id, name, env);
             if plan.required().any(|dep| !selections.contains_key(dep)) {
                 return false;
             }
@@ -918,29 +974,88 @@ impl Catalog<'_> {
         &self,
         selections: &Selections,
         missing: &BTreeMap<String, BTreeSet<String>>,
+        services: &BTreeMap<String, ServicePlan>,
     ) -> RuntreeError {
         let mut details = BTreeMap::new();
         let mut message = String::from("Missing required services:");
+        let conflicts = self.compatibility_conflicts(selections);
+        let mut blocked = !conflicts.is_empty();
         for (id, required_by) in missing {
             let available: Vec<_> = self.services[id].environments.keys().collect();
-            let choices = available
-                .iter()
-                .map(|name| format!("{id}={name}"))
-                .collect::<Vec<_>>();
+            let options = self.service_option_compatibility(selections, id);
+            let mut compatible = vec![];
+            let mut incompatible = vec![];
+            let mut additional = BTreeMap::new();
+            let mut protected = vec![];
+            let mut choices = vec![];
+            let mut rejected = vec![];
+            for option in &options {
+                let name = &option.environment;
+                if option.protected {
+                    protected.push(name);
+                }
+                if !option.additionally_requires.is_empty() {
+                    additional.insert(name, &option.additionally_requires);
+                }
+                if option.conflicts.is_empty() {
+                    compatible.push(name);
+                    choices.push(format!("{id}={}", option.label()));
+                } else {
+                    incompatible.push(
+                        serde_json::json!({"environment": name, "conflicts": option.conflicts}),
+                    );
+                    let why = option
+                        .conflicts
+                        .iter()
+                        .map(CompatibilityConflict::describe)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    rejected.push(format!("    Incompatible: {id}={name} — {why}"));
+                }
+            }
             message.push_str(&format!(
-                "\n  {} (required by {})",
-                choices.join(" or "),
+                "\n  {id} (required by {})",
                 required_by.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
+            if choices.is_empty() {
+                blocked = true;
+                message.push_str("\n    No compatible environment with current selections.");
+            } else {
+                message.push_str(&format!(
+                    "\n    Compatible with selected peers: {}",
+                    choices.join(" or ")
+                ));
+            }
+            for line in rejected {
+                message.push('\n');
+                message.push_str(&line);
+            }
+            let reasons: BTreeMap<_, _> = services
+                .iter()
+                .filter_map(|(consumer, plan)| {
+                    plan.requirements.get(id).map(|sites| (consumer, sites))
+                })
+                .collect();
             details.insert(
                 id,
-                serde_json::json!({"requiredBy": required_by, "available": available}),
+                serde_json::json!({"requiredBy": required_by, "available": available,
+                    "reasons": reasons, "compatible": compatible, "incompatible": incompatible,
+                    "additionalRequirements": additional, "protected": protected}),
             );
         }
+        for conflict in &conflicts {
+            message.push_str(&format!("\n  Current conflict: {}", conflict.describe()));
+        }
+        let action = if blocked {
+            "Revise conflicting choices"
+        } else {
+            "Add the missing selections"
+        };
         invalid("INCOMPLETE_SELECTION", message)
             .with_detail("missing", serde_json::json!(details))
+            .with_detail("conflicts", serde_json::json!(conflicts))
             .with_hint(format!(
-                "Add the missing selections or run `runtree start -i {}`.",
+                "{action} or run `runtree start -i {}`.",
                 selection_key(selections).replace(',', " ")
             ))
     }
@@ -949,6 +1064,63 @@ impl Catalog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requirements_track_distinct_sites_and_hide_payloads() {
+        let config = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: sample
+services:
+  app:
+    environments:
+      dev:
+        command: ./go
+        dependsOn: [api]
+        beforeStart: [setup]
+        ready: {command: ok, envFrom: api}
+        verify:
+          inspect: {command: "inspect {{ services.api.environment }}"}
+        env: {HOST: "{{ services.api.origin }}"}
+        envJson:
+          DATA:
+            "canary-{{ services.api.environment }}": "{{ services.api.origin }}"
+  api:
+    environments:
+      dev: {url: https://example.test}
+tasks:
+  setup:
+    dependsOn: [api]
+    check: "ok {{ services.api.origin }}"
+    command: run
+"#,
+        )
+        .unwrap();
+        let plan = catalog(&config).resolve("app=dev,api=dev").unwrap();
+        let sites = &plan.services["app"].requirements["api"];
+        assert_eq!(sites.paths().count(), 8);
+        for field in [
+            "env.HOST",
+            "envJson.DATA/~k0/~name",
+            "envJson.DATA/~k0",
+            "ready.envFrom",
+            "verify.inspect.command",
+        ] {
+            assert!(
+                sites
+                    .reads_from
+                    .contains(&format!("services.app.environments.dev.{field}"))
+            );
+        }
+        assert!(sites.reads_from.contains("tasks.setup.check"));
+        assert!(sites.task_requires.contains("tasks.setup.dependsOn[0]"));
+        assert!(
+            sites
+                .waits_for
+                .contains("services.app.environments.dev.dependsOn[0]")
+        );
+        assert!(!serde_json::to_string(sites).unwrap().contains("canary"));
+    }
 
     #[test]
     fn literal_payloads_do_not_require_providers() {
