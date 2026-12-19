@@ -52,7 +52,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:7\n{}",
+        "guide:8\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -205,9 +205,9 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     }
     sections.push(format!(r#"## Run
 
-Replace PAIRS with every required `service=environment` pair. Combine explicit choices or use a complete preset. Review the whole setup with `runtree inspect --text`. Inspect one selection with `runtree explain PAIRS --text` (or `--compact --json`; full `--json` exposes `services.<id>.requirements` and `error.details.missing`). Pass `--text` on any command for readable text in non-TTY shells. Use `runtree start -i <service>=<environment>` to complete a selection (`Tab` cycles compatible options). Save a personal copy with `--save-preset NAME` on start.
+Replace PAIRS with every required `service=environment` pair. Combine explicit choices or use a complete preset. Review the whole setup with `runtree inspect --text` and compare resolved inputs across selections with `runtree inspect diff A --vs B --text`. Inspect one selection with `runtree explain PAIRS --text` (or `--compact --json`; full `--json` exposes `launchWaves`, `prerequisitesCount`, `verifyCount`, `services.<id>.requirements` and `error.details.missing`). Pass `--text` on any command for readable text in non-TTY shells. Use `runtree start -i <service>=<environment>` to complete a selection (`Tab` cycles compatible options). Save a personal copy with `--save-preset NAME` on start.
 
-Check `runtree status --active --compact --json` first (read `deployments[].lastVerify`, `deployments[].services.<id>.startupReadiness`, and service `url` — plus `originUrl` when it differs from `url`, or always in full `status --json` under `worktrees[].deployments[]`). Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Use `runtree start {start_target} --compact --json` when authorized. Protected choices require confirmation. Leave application `.env` files intact. Inspect state, readiness and verification separately; confirm application behavior.
+Check `runtree status --active --compact --json` first (read `deployments[].lastVerify`, `deployments[].services.<id>.startupReadiness` — named `readiness` in `start --json` — and `services.<id>.url`, plus `services.<id>.originUrl` when it differs from `url` or always in full `status --json` under `worktrees[].deployments[]`). Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Use `runtree start {start_target} --compact --json` when authorized. Protected choices require confirmation. Leave application `.env` files intact. Inspect state, readiness and verification separately; confirm application behavior.
 
 Target the returned ID: `runtree status --id ID --compact --logs 25 --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
 

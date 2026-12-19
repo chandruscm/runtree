@@ -1253,8 +1253,10 @@ services:
             "protected",
             "runtree run seed --id ID",
             "runtree start PAIRS",
+            "runtree inspect diff A --vs B --text",
             "deployments[].lastVerify",
-            "originUrl",
+            "services.<id>.originUrl",
+            "startupReadiness",
         ] {
             assert!(guide.contains(expected), "{expected}");
         }
@@ -1269,25 +1271,30 @@ services:
     fn setup_and_debug_prompts_give_actionable_instructions() {
         let dir = TempDir::new().unwrap();
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
+        let word_count = setup.split_whitespace().count();
+        assert!(
+            word_count <= 320,
+            "setup prompt should stay concise and progressive, got {word_count} words"
+        );
         for expected in [
+            "Stage 1",
+            "Stage 2",
+            "Stage 3",
             "only `runtree.yaml`",
             "--section authoring",
-            "fast path for simple setups",
-            "--section model",
-            "--section patterns",
+            "skip straight to Stage 3",
             "what can run together",
             "what must agree",
-            "dependsOn",
-            "{{ services.<id>.* }}",
-            "without serializing startup",
+            "`requires`",
+            "`dependsOn`",
             "runtree inspect --text",
             "runtree wt setup --dry-run --text",
-            "runtree explain PAIRS",
-            "runtree start PAIRS",
-            "validation.inputs",
-            "deployments[].lastVerify",
-            "proves versus what it misses",
-            "dry-run/preview-only",
+            "runtree inspect diff A --vs B --text",
+            "runtree start PAIRS --dry-run --text",
+            "runtree start PAIRS --compact --json",
+            "Verified live",
+            "Preparation-check limits",
+            "Fixed choices & exclusions",
             "service=environment",
             "repository evidence",
             "Omit `presets` and `defaultPreset`",

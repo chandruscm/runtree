@@ -68,11 +68,16 @@ Two services can legitimately use the same environment name. Each pair can ident
 different endpoint. For a shared process, check that simultaneous consumers of the same
 pair would request compatible launches (`concepts`).
 
-- **Selection vs. startup order:** Template references (`{{ services.<id>.* }}`) require selecting
-  a peer without serializing startup; mutual endpoint references work because addresses resolve
-  before launch. `dependsOn` both requires the peer and waits for it to start and pass `ready` —
-  use it only when startup order is genuinely required by the application, not to group workflows
-  or require a peer that can start in parallel.
+- **Selection vs. startup order:** Use `requires: [peer]` when a peer must be selected alongside
+  this environment without waiting for startup or readiness (parallel launch allowed). Template
+  references (`{{ services.<id>.* }}`) also require selecting a peer without serializing startup;
+  mutual endpoint references work because addresses resolve before launch. Use `dependsOn: [peer]`
+  only when startup order and `ready` are genuinely required — never abuse `dependsOn` or `verify`
+  checks to enforce a selection rule (`runtree inspect --text` flags `verifyOnlyCoupling`).
+- **Independent choices (configuration-only services):** When an operator makes an independent
+  choice not determined by another provider, declare a **configuration-only service** whose
+  environments set `exports:` with no `command` or `url` (no process starts; peers read
+  `{{ services.<id>.exports.* }}`).
 - **Avoid redundant choices:** Avoid adding alias environments that resolve to identical behavior
   unless operators genuinely need separate choices, because extra options expand run identities
   and interactive menus.
@@ -83,11 +88,11 @@ pair would request compatible launches (`concepts`).
   exclusions clearly.
 - Values that follow from a choice can use its endpoint, environment name or declared exports.
   Sharing a value between consumers doesn't by itself require another selection.
-- If an operator has to decide the same thing twice, try deriving the second value.
-  Once the concrete providers are fixed, what can the operator still change independently?
-  A separate configuration provider is useful for such a choice.
 - When several providers can establish the same public settings and must agree, consider
   `contexts` and `bind` (`composition`). Check combinations with each provider alone and together.
+- Review resolved process inputs with `runtree start PAIRS --dry-run --text` and compare two
+  selections side-by-side with `runtree inspect diff A --vs B --text` to confirm env-file defaults,
+  credentials and overrides before launching.
 
 ### Deeper topics (read only when needed)
 
@@ -170,10 +175,10 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | Choice | Use the first when… | Use the second when… |
 |---|---|---|
 | `service` vs `environment` | Naming a capability consumers select or replace | Defining one complete way to provide that capability |
-| `contexts` + `bind` vs config-only service | Several providers establish the same public settings and must agree | An operator makes an independent choice not determined by another provider |
+| `contexts` + `bind` vs config-only service (`exports:`) | Several providers establish the same public settings and must agree | An operator makes an independent choice not determined by another provider (no process starts) |
 | `exports` vs `env` | Publishing values for peer services to read | Supplying private inputs to one service process |
 | `exportsPatch` vs `envJsonPatch` | Updating a shared structured export once for every consumer | Adjusting a JSON environment variable for one consumer only |
-| Template ref vs `dependsOn` | Reading a peer's value or pre-allocated endpoint (allows mutual refs) | Requiring the peer to start and pass `ready` first |
+| `requires` / template ref vs `dependsOn` | Requiring selection (or reading a peer's value/endpoint) while launching in parallel | Requiring the peer to start and pass `ready` before this service launches |
 | `bind` vs `compatibleWith` | Enforcing equality agreement on a shared context record | Expressing other pairwise environment restrictions |
 | `worktree.{copy,clone,symlink}` vs `prepare` | Seeding missing checkout files once from the main checkout | Running repeatable or conditional work, or live directory sync |
 | `prepare` vs `beforeStart`/`afterReady` | Work runs before service inputs resolve (and even on reuse) | Work needs resolved service inputs and runs around managed launch |
@@ -182,7 +187,8 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | `--configured` vs effective launch env | Inspecting values produced by config layers before launch | Inspecting final values after launch-time route `PORT`/`HOST` overrides |
 
 Use `runtree inspect --text` to audit the whole configuration, `runtree inspect config --service SVC --env ENV --text`
-to expand YAML anchors, and `runtree explain PAIRS --text` to inspect one selection."#;
+to expand YAML anchors, `runtree inspect diff A --vs B --text` to compare resolved inputs between
+two selections, and `runtree explain PAIRS --text` to inspect one selection."#;
 
 const COMPOSITION_SECTION: &str = r#"## Selections and relationships (`composition`)
 
@@ -192,22 +198,25 @@ In the `walkthrough`, `client=local api=hosted` and `client=local api=local` are
 
 | Relationship | Effect |
 |---|---|
-| `{{ services.api.origin }}`, `{{ services.api.environment }}` or `{{ services.api.exports.name }}` | Requires `api` to be selected. Reads a value before launch. |
+| `requires: [api]` | Requires `api` to be selected without waiting for startup or readiness (parallel launch allowed). |
+| `{{ services.api.origin }}`, `{{ services.api.environment }}` or `{{ services.api.exports.name }}` | Requires `api` to be selected. Reads a value before launch without serializing startup. |
 | `dependsOn: [api]` | Requires `api` and waits for startup and any configured readiness check. |
 | `compatibleWith: {api: [local, hosted]}` | Limits allowed environments **if** `api` is selected. A single name also works. |
 
-Endpoint references may be mutual. Circular computed values and circular readiness waits are
-separate errors. Restrict peers only where the application requires it. Rules are checked in both
-directions; declaring a restriction on one side suffices.
+Endpoint references and `requires` may be mutual. Circular computed values and circular readiness
+waits are separate errors. Restrict peers only where the application requires it. Rules are checked
+in both directions; declaring a restriction on one side suffices.
 
 `runtree explain client=local api=hosted --text` prints a readable summary of contexts, providers,
-endpoints and relationships. Use `--compact --json` for a concise single-line object or `--json` for
-full details. `explain` validates composition offline, including public exports used in declared URLs.
-It skips service inputs, machine checks, port allocation and daemon access. Inspect `startupOrder`
-and `services.<id>`:
+endpoints, parallel `Launch waves` (managed processes only) and `Non-process` providers. Use
+`--compact --json` for a concise single-line object or `--json` for full details (both include
+`launchWaves`, `prerequisitesCount` and `verifyCount`). `explain` validates composition offline,
+including public exports used in declared URLs. It skips service inputs, machine checks, port
+allocation and daemon access. Inspect `launchWaves`, `startupOrder` and `services.<id>`:
 
-- `waitsFor` orders launch, `readsFrom` includes templates and `envFrom`, `exportInputs` orders values,
-  `taskRequires` describes hook requirements and `compatibleWith` lists restrictions.
+- `waitsFor` orders launch, `requires` enforces selection without waiting, `readsFrom` includes
+  templates and `envFrom`, `exportInputs` orders values, `taskRequires` describes hook requirements
+  and `compatibleWith` lists restrictions.
 - `requirements` identifies which fields require each provider. For computed keys see `templates`.
 - `prepare`, `beforeStart` and `afterReady` list planned tasks and triggers.
   `reuseExternalDeclared` describes permission in configuration; actual reuse depends on live conditions.
@@ -443,7 +452,9 @@ and OS-observed `listeningPorts` where available. `portsMentionedInLogs` contain
 `timeout: 5s`, `failures: 3`, `action: warn`. A detailed `health` object can supply its own
 HTTP, TCP or command probe. Inspect `health`, `consecutiveFailures`, `lastHealthyAt`,
 `lastHealthError` and `restartCount` in status. `action: restart` can recycle an unhealthy
-runner up to `maxRestarts`, even with `restart: never`."#;
+runner up to `maxRestarts`, even with `restart: never`.
+In `start --json`, the startup readiness result is `services.<id>.readiness`; in `status --json`
+and `status --active --compact --json`, the recorded startup result is `services.<id>.startupReadiness`."#;
 
 const VERIFY_SECTION: &str = r#"## Application checks and machine prerequisites (`verify`)
 
@@ -872,24 +883,34 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
 (`doctor --compact` validates every preset identically to full `doctor`).
 
 - `runtree inspect --text` (alias for `inspect design`) summarizes contexts, providers, protection
-  coverage, sharing, representative valid commands and objective review observations (unreachable
-  environments, mixed context protection, shared-identity hazards, always-coupled services and
-  fixed-port collisions).
+  coverage (`coverage.bounded` is always `true` or `false`; process-running vs. config/remote-only
+  counts split when process-free selections exist), sharing, representative valid commands and
+  objective review observations (`unreachableEnvironment`, `mixedProtection`, `sharedIdentityHazard`,
+  `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`).
 - `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
   effective YAML definition for a service environment (or the whole config when omitted).
+- `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
+  resolved endpoints, public `exports` and process `env` between two selections side-by-side with
+  per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
+  by source (such as shared `envFiles`).
 
 ### Preview and launch
 
-`runtree start client=local api=hosted --dry-run --compact --json` shows selected providers,
-endpoints (`url`, plus top-level `originUrl` in full JSON and in `--compact` whenever it differs
-from `url`), reuse, planned launch override keys, protection, warnings and validation.
-Omit `--compact` for redacted effective launch inputs (`services.<id>.env`), `launchOverrides`
-(`configured`, `effective`, `source`, `provisional`), commands, startup order, routes and setup
-details. Pass `--dry-run --configured` to preview pre-override configured inputs instead. A preview
-can evaluate `envCommand` and inspect live bindings. It skips preparation checks, launch, readiness
-and verification. For offline selection inspection use `explain` (which also reports configured
-`prerequisites` and `verify` check counts and which command runs each phase). Use
-`doctor --services` for machine checks (`verify`).
+`runtree start client=local api=hosted --dry-run --text` renders pending worktree hydration files,
+parallel `Launch waves`, `Validation coverage`, per-service endpoints (`services.<id>.url` and
+`services.<id>.originUrl`), redacted `exports`, `launchOverrides`, loaded `envFiles`, provenance-tagged
+non-`RUNTREE_*` `env` entries and a runtime boundary note (add `--compact` to omit per-service env
+listings). In JSON, `start --dry-run --compact --json` shows selected providers, endpoints
+(`services.<id>.url`, plus `services.<id>.originUrl` in full JSON and in `--compact` whenever it
+differs from `url` — always per-service, never at the response root), reuse, planned launch override
+keys, protection, warnings and `validation.inputs` (`checked`, `configured`, `deferred`, `unchecked`).
+Omit `--compact` for redacted effective launch inputs (`services.<id>.env`, `envSources`, `exports`,
+`loadedEnvFiles`), `launchOverrides` (`configured`, `effective`, `source`, `provisional`), commands,
+startup order, routes and setup details. Pass `--dry-run --configured` to preview pre-override
+configured inputs instead. A preview can evaluate `envCommand` and inspect live bindings. It skips
+preparation checks, launch, readiness and verification. For offline selection inspection use `explain`
+(full `--json`, `--compact --json` and `--text` all report `launchWaves`, `prerequisitesCount` and
+`verifyCount`). Use `doctor --services` for machine checks (`verify`).
 
 `validation.status` describes input resolution: `complete` means no outstanding required input gaps,
 `deferred` uses pending file sources, `unverified` indicates uncertain setup outputs and `missing`
@@ -904,10 +925,11 @@ Remove `--dry-run` to start. Add `--foreground` to stream logs and stop on SIGIN
 With `--json`, `ok` describes the requested operation. Inspect:
 
 - `id`, `worktree`, `selections` and `services` keyed by ID. Each routed or remote service reports
-  `url` (display/routed URL) and top-level `originUrl` (scheme + authority origin or declared
-  endpoint; omitted in `--compact` when identical to `url`). `action` describes what Runtree did,
-  `state` what it observed, `readiness` the startup probe and `health` ongoing monitoring. A process
-  can exit after observation. There is no grace period or log-based success test.
+  `services.<id>.url` (display/routed URL) and `services.<id>.originUrl` (scheme + authority origin
+  or declared endpoint; omitted in `--compact` when identical to `url`, never at the response root).
+  `action` describes what Runtree did, `state` what it observed, `readiness` the startup probe
+  (reported as `services.<id>.startupReadiness` in `status`) and `health` ongoing monitoring. A
+  process can exit after observation. There is no grace period or log-based success test.
 - `passed` means the check succeeded, `not-configured` that no check was specified, and `skipped`
   that checks did not run. Inspect `verify.status` separately from readiness.
 - Compact starts and restarts summarize `tasks` by ID and `setup` when applicable. Full output
@@ -918,8 +940,8 @@ With `--json`, `ok` describes the requested operation. Inspect:
 
 `runtree status --active --compact --json` returns `deployments[]`, even for zero or one run.
 In compact status, read ephemeral RAM-only verification and startup-readiness state at
-`deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness`; in full
-`runtree status --json` (which groups runs under `worktrees[]`), read
+`deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness` (named `readiness` in
+`start --json`); in full `runtree status --json` (which groups runs under `worktrees[]`), read
 `worktrees[].deployments[].lastVerify` and `worktrees[].deployments[].services.<id>.startupReadiness`.
 `lastVerify` reports `status`, `passed`, `failed`, `configured`, `failedChecks`, `observedAt` plus
 `stale`/`staleReason` after targeted restarts, auto-restarts or runner exits, and clears on `stop`
@@ -1104,7 +1126,10 @@ mod tests {
 
         let commands = render_doc_section("commands").unwrap();
         for needle in [
-            "top-level `originUrl`",
+            "services.<id>.originUrl",
+            "inspect diff",
+            "coverage.bounded",
+            "verifyOnlyCoupling",
             "validation.inputs",
             "deployments[].lastVerify",
             "worktrees[].deployments[].lastVerify",

@@ -346,7 +346,7 @@ enum Commands {
         /// Also print the active reverse-proxy routing table
         #[arg(long)]
         routes: bool,
-        /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, environment, ownership, scope, port, url, startupReadiness } }`, plus `lastVerify` when active)
+        /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, environment, ownership, scope, port, url, startupReadiness } }`, where `startupReadiness` corresponds to `readiness` in `start --json`, plus `lastVerify` when active)
         #[arg(long)]
         compact: bool,
         /// Show active runs, including runs made up entirely of configured providers
