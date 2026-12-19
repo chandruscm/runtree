@@ -77,6 +77,8 @@ pub struct EnvironmentDesign {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits_for: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_contexts: Vec<String>,
@@ -143,13 +145,14 @@ pub struct CoverageSummary {
     pub environment_count: usize,
     pub preset_count: usize,
     pub exhaustive: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bounded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_space: Option<u64>,
     pub search_steps: usize,
     pub valid_compositions: usize,
     pub protected_compositions: usize,
+    pub process_running_compositions: usize,
+    pub process_free_compositions: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_environments: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -938,33 +941,42 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 })
                 .collect();
 
-            // Surface non-obvious couplings: e.g. reading a peer without waiting for it
-            // or always requiring peers via indirect/template links.
+            // Surface non-obvious couplings: distinguish verify-only coupling (which silently
+            // changes valid selections if a check is edited/removed) from other implicit links.
             if reachable && !always_requires.is_empty() {
-                let extra: Vec<String> = always_requires
-                    .iter()
-                    .filter(|dep| !plan.waits_for.contains(*dep))
-                    .cloned()
-                    .collect();
-                if !extra.is_empty() {
-                    let reasons: Vec<String> = extra
-                        .iter()
-                        .map(|dep| {
-                            if let Some(paths) = direct_requirements.get(dep)
-                                && let Some(first) = paths.first()
-                            {
-                                format!("{dep} (via {first})")
-                            } else {
-                                format!("{dep} (indirect)")
-                            }
-                        })
-                        .collect();
+                let verify_prefix = format!("services.{svc_id}.environments.{env_name}.verify.");
+                let mut regular_reasons = Vec::new();
+                for dep in &always_requires {
+                    if plan.waits_for.contains(dep) || plan.requires.contains(dep) {
+                        continue;
+                    }
+                    if let Some(paths) = direct_requirements.get(dep)
+                        && !paths.is_empty()
+                        && paths.iter().all(|p| p.starts_with(&verify_prefix))
+                    {
+                        observations.push(DesignObservation {
+                            kind: "verifyOnlyCoupling",
+                            subject: pair.clone(),
+                            message: format!(
+                                "Selecting `{pair}` requires `{dep}` exclusively via verify check ({}); editing or removing that check will change valid selections. Declare `requires: [{dep}]` if the selection rule should hold independently of verification.",
+                                paths[0]
+                            ),
+                        });
+                    } else if let Some(paths) = direct_requirements.get(dep)
+                        && let Some(first) = paths.first()
+                    {
+                        regular_reasons.push(format!("{dep} (via {first})"));
+                    } else {
+                        regular_reasons.push(format!("{dep} (indirect)"));
+                    }
+                }
+                if !regular_reasons.is_empty() {
                     observations.push(DesignObservation {
                         kind: "mandatoryCoupling",
                         subject: pair.clone(),
                         message: format!(
                             "Selecting `{pair}` always requires: {}.",
-                            reasons.join(", ")
+                            regular_reasons.join(", ")
                         ),
                     });
                 }
@@ -996,6 +1008,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     reuse_external_declared: env_cfg.detect.is_some(),
                     binds: env_cfg.bind.clone(),
                     waits_for: plan.waits_for.iter().cloned().collect(),
+                    requires: plan.requires.iter().cloned().collect(),
                     reads_from: plan
                         .reads_from
                         .iter()
@@ -1069,6 +1082,15 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
         .iter()
         .filter(|c| !c.protected.is_empty())
         .count();
+    let process_running_compositions = search
+        .valid_compositions
+        .iter()
+        .filter(|c| !c.launch_waves().is_empty())
+        .count();
+    let process_free_compositions = search
+        .valid_compositions
+        .len()
+        .saturating_sub(process_running_compositions);
     let representative_compositions = select_representatives(&search.valid_compositions);
     let unattached_tasks: Vec<String> = config
         .tasks
@@ -1093,6 +1115,8 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             search_steps: search.steps,
             valid_compositions: search.valid_compositions.len(),
             protected_compositions,
+            process_running_compositions,
+            process_free_compositions,
             unreachable_environments,
             representative_compositions,
             unattached_tasks,
@@ -1339,5 +1363,129 @@ services:
         assert!(tier.consumers_only.contains(&"backend=hosted".to_string()));
         assert!(tier.consumers_only.contains(&"backend=local".to_string()));
         assert!(!tier.consumers_only.contains(&"backend=staging".to_string()));
+    }
+
+    #[test]
+    fn flags_verify_only_coupling_emits_bounded_false_and_splits_process_free_counts() {
+        // 1. Verify-only coupling (Hemp pattern) vs explicit selection-only `requires`.
+        let verify_only: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: print-shop
+contexts:
+  stock:
+    small: { values: { width: 148 } }
+    large: { values: { width: 420 } }
+services:
+  editor:
+    environments:
+      local:
+        command: ./editor
+        route: true
+        env: { WIDTH: "{{ contexts.stock.values.width }}" }
+  cutter:
+    environments:
+      knife:
+        command: ./cutter
+        bind: { stock: small }
+        verify:
+          sheet: { command: "./check {{ services.editor.origin }}" }
+"#,
+        )
+        .unwrap();
+        verify_only.validate().unwrap();
+        let report = inspect_design(&verify_only);
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(serialized["coverage"]["exhaustive"], serde_json::json!(true));
+        assert_eq!(
+            serialized["coverage"]["bounded"],
+            serde_json::json!(false),
+            "bounded: false must be emitted explicitly"
+        );
+        assert!(
+            report.observations.iter().any(|o| o.kind == "verifyOnlyCoupling"
+                && o.subject == "cutter=knife"
+                && o.message.contains("services.cutter.environments.knife.verify.sheet.command")),
+            "expected verifyOnlyCoupling observation, got: {:?}",
+            report.observations
+        );
+
+        let with_requires: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: print-shop
+contexts:
+  stock:
+    small: { values: { width: 148 } }
+services:
+  editor:
+    environments:
+      local:
+        command: ./editor
+        route: true
+        env: { WIDTH: "{{ contexts.stock.values.width }}" }
+  cutter:
+    environments:
+      knife:
+        command: ./cutter
+        bind: { stock: small }
+        requires: [editor]
+        verify:
+          sheet: { command: "./check {{ services.editor.origin }}" }
+"#,
+        )
+        .unwrap();
+        with_requires.validate().unwrap();
+        let clean = inspect_design(&with_requires);
+        assert!(
+            !clean
+                .observations
+                .iter()
+                .any(|o| o.subject == "cutter=knife"
+                    && matches!(o.kind, "verifyOnlyCoupling" | "mandatoryCoupling")),
+            "explicit requires should satisfy coupling cleanly for cutter=knife: {:?}",
+            clean.observations
+        );
+        assert_eq!(
+            clean.services["cutter"].environments["knife"].requires,
+            vec!["editor".to_string()]
+        );
+
+        // 2. Process-running vs. process-free valid compositions (Quartz pattern).
+        let storefront: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: storefront
+services:
+  catalog:
+    environments:
+      local:
+        command: ./catalog
+        route: true
+        env:
+          CHECKOUT_URL: "{{ services.checkout.origin }}"
+          CURRENCY: "{{ services.currency.exports.code }}"
+      hosted: { url: "https://catalog.example.test" }
+  checkout:
+    environments:
+      local:
+        command: ./checkout
+        route: true
+        env:
+          CATALOG_URL: "{{ services.catalog.origin }}"
+          CURRENCY: "{{ services.currency.exports.code }}"
+      hosted: { url: "https://checkout.example.test" }
+  currency:
+    environments:
+      eur: { exports: { code: EUR } }
+      usd: { exports: { code: USD } }
+"#,
+        )
+        .unwrap();
+        storefront.validate().unwrap();
+        let sf = inspect_design(&storefront);
+        assert_eq!(sf.coverage.valid_compositions, 17);
+        assert_eq!(sf.coverage.process_running_compositions, 6);
+        assert_eq!(sf.coverage.process_free_compositions, 11);
     }
 }

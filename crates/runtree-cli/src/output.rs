@@ -443,9 +443,18 @@ pub fn print_explanation(
 }
 
 pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection) {
+    let process_split = if report.coverage.process_free_compositions > 0 {
+        format!(
+            "; {} launch processes, {} config/remote-only",
+            report.coverage.process_running_compositions,
+            report.coverage.process_free_compositions
+        )
+    } else {
+        String::new()
+    };
     let completeness = if report.coverage.exhaustive {
         format!(
-            "{} valid compositions ({} protected)",
+            "{} valid compositions ({} protected{process_split})",
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     } else {
@@ -455,7 +464,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             .map(|n| format!("; selection space {n}"))
             .unwrap_or_default();
         format!(
-            "at least {} valid, at least {} protected (lower bounds from bounded search{space})",
+            "at least {} valid, at least {} protected (lower bounds from bounded search{space}{process_split})",
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     };

@@ -2071,6 +2071,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "environmentCount": report.coverage.environment_count,
                                 "presetCount": report.coverage.preset_count,
                                 "exhaustive": report.coverage.exhaustive,
+                                "bounded": report.coverage.bounded,
                                 "validCompositions": report.coverage.valid_compositions,
                                 "protectedCompositions": report.coverage.protected_compositions,
                                 "representativeCommands": report
@@ -2080,8 +2081,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     .map(|r| r.command.as_str())
                                     .collect::<Vec<_>>(),
                             });
-                            if report.coverage.bounded {
-                                coverage["bounded"] = json!(true);
+                            if report.coverage.process_free_compositions > 0 {
+                                coverage["processRunningCompositions"] =
+                                    json!(report.coverage.process_running_compositions);
+                                coverage["processFreeCompositions"] =
+                                    json!(report.coverage.process_free_compositions);
                             }
                             if let Some(space) = report.coverage.search_space {
                                 coverage["searchSpace"] = json!(space);
