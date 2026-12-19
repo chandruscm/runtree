@@ -349,6 +349,7 @@ impl Diagnostics<'_> {
                         | "beforeStart"
                         | "afterReady"
                         | "compatibleWith"
+                        | "bind"
                         | "ports"
                         | "route"
                         | "reuseExternal"

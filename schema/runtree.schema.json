@@ -1,5 +1,21 @@
 {
   "$defs": {
+    "ContextRecord": {
+      "additionalProperties": false,
+      "description": "Public configuration established by explicit environment bindings.\nAn empty record (`{}`) establishes agreement alone.",
+      "properties": {
+        "values": {
+          "additionalProperties": true,
+          "description": "Literal public data. Read with `{{ contexts.<id>.values.<key> }}`.",
+          "type": "object",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        }
+      },
+      "type": "object"
+    },
     "DetectRuleConfig": {
       "additionalProperties": false,
       "description": "Hints for detecting processes started outside `runtree` (`origin: \"external\"`).",
@@ -213,6 +229,17 @@
             "type": "string"
           },
           "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
+        },
+        "bind": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Establish named context records for this selection. Bindings to the same context must agree.",
+          "type": "object",
           "x-runtree": {
             "phase": "selection",
             "templates": "no"
@@ -2401,6 +2428,21 @@
   "additionalProperties": false,
   "description": "Root configuration for `runtree` (`runtree.yaml` or `runtree.yml`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
   "properties": {
+    "contexts": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "$ref": "#/$defs/ContextRecord"
+        },
+        "type": "object"
+      },
+      "description": "Public static records by context and record name. Only explicitly selected environments bind records.",
+      "type": "object",
+      "x-runtree": {
+        "context": "See the referenced type for individual fields.",
+        "phase": "config",
+        "templates": "nested"
+      }
+    },
     "defaultPreset": {
       "description": "Preset used by `runtree start` with no selections or named preset.",
       "type": [

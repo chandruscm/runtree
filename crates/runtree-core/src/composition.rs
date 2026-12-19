@@ -1,4 +1,6 @@
 //! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
+mod contexts;
+pub use contexts::{Binding, BindingConflict, Bindings};
 mod endpoint;
 pub(crate) mod fields;
 pub(crate) use fields::{ExportBuffers, PublishedFields, ValueGraph};
@@ -53,6 +55,8 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Composition {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub contexts: Bindings,
     pub preset: Option<String>,
     pub selections: Selections,
     pub protected: Vec<String>,
@@ -143,6 +147,8 @@ impl RequirementFields {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompatibilityConflict {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingConflict>,
     pub service: String,
     pub environment: String,
     pub target_service: String,
@@ -152,6 +158,18 @@ pub struct CompatibilityConflict {
 
 impl CompatibilityConflict {
     pub fn describe(&self) -> String {
+        if let Some(b) = &self.binding {
+            return format!(
+                "{}={} binds {} to {}, but {}={} binds it to {}",
+                self.service,
+                self.environment,
+                b.context,
+                b.record,
+                self.target_service,
+                self.target_environment,
+                b.target_record
+            );
+        }
         let choices = self
             .allowed
             .iter()
@@ -1005,13 +1023,17 @@ impl Catalog<'_> {
                 .with_detail("field", serde_json::json!(missing_fields.first()))
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
+        let (contexts, binding_conflicts) = self.collect_bindings(selections);
+        if !binding_conflicts.is_empty() {
+            return Err(self.incompatible(selections, &self.compatibility_conflicts(selections)));
+        }
         let startup_order = ordered(&services, selections, "startup", |s| &s.waits_for)?;
         let ValuePlan {
             steps: values,
             value_order,
             endpoints,
         } = self.value_steps(selections)?;
-        let conflicts = self.compatibility_conflicts(selections);
+        let conflicts = self.peer_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));
         }
@@ -1019,6 +1041,7 @@ impl Catalog<'_> {
             self.check_references(service, Some(selections))?;
         }
         Ok(Composition {
+            contexts,
             preset,
             selections: selections.clone(),
             protected,
@@ -1030,9 +1053,15 @@ impl Catalog<'_> {
         })
     }
 
-    /// Evaluates declared `compatibleWith` rules across all currently selected services.
+    /// Evaluates peer restrictions and context agreement across selected services.
     /// Ignores unknown or unselected services so partial selections can be inspected live.
     pub fn compatibility_conflicts(&self, selections: &Selections) -> Vec<CompatibilityConflict> {
+        let mut conflicts = self.peer_conflicts(selections);
+        conflicts.extend(self.collect_bindings(selections).1);
+        conflicts
+    }
+
+    fn peer_conflicts(&self, selections: &Selections) -> Vec<CompatibilityConflict> {
         let mut conflicts = Vec::new();
         for (svc_id, env_name) in selections {
             let Some(env) = self
@@ -1049,6 +1078,7 @@ impl Catalog<'_> {
                 let allowed: BTreeSet<String> = allowed_rule.to_vec().into_iter().collect();
                 if !allowed.contains(target_env) {
                     conflicts.push(CompatibilityConflict {
+                        binding: None,
                         service: svc_id.clone(),
                         environment: env_name.clone(),
                         target_service: target_svc.clone(),

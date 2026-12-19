@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use crate::exit_code::{ExitCode, RuntreeError, RuntreeResult};
+mod contexts;
+pub use contexts::{ContextRecord, Contexts};
 
 pub const DEFAULT_HTTP_PROXY_PORT: u16 = 1356;
 pub const DEFAULT_HTTPS_PROXY_PORT: u16 = 1443;
@@ -794,6 +796,9 @@ pub type Selections = BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentConfig {
+    /// Establish named context records for this selection. Bindings to the same context must agree.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, String>,
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
     /// Accepts references to public string exports resolved from configuration before process environments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1264,6 +1269,9 @@ impl Default for WorktreeHooksConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntreeConfig {
+    /// Public static records by context and record name. Only explicitly selected environments bind records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contexts: Contexts,
     /// Schema version (must be `1`).
     pub version: u32,
     /// Short project slug used in routed hostnames and deployment identifiers.
@@ -1309,6 +1317,7 @@ impl RuntreeConfig {
 
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
+        contexts::validate(self)?;
         if self.open.as_ref().is_some_and(|p| {
             p.trusted_schemes
                 .iter()
@@ -2489,14 +2498,16 @@ pub fn build_runtree_json_schema() -> Value {
 
 fn template_metadata(definition: &str, field: &str) -> Value {
     let (mode, phase) = match (definition, field) {
-        ("RuntreeConfig", "services" | "worktree" | "tasks" | "verify") => ("nested", "config"),
+        ("RuntreeConfig", "services" | "worktree" | "tasks" | "verify" | "contexts") => {
+            ("nested", "config")
+        }
         ("WorktreeHooksConfig", "preRemove" | "postRemove") => ("restricted", "removal"),
         ("EnvironmentConfig", "url") => ("restricted", "endpoint"),
         ("EnvironmentConfig", "exports" | "exportsPatch") => ("recursive", "values"),
         ("EnvironmentConfig" | "SplitConfig", "command") => ("yes", "launch"),
         (
             "EnvironmentConfig",
-            "dependsOn" | "compatibleWith" | "prepare" | "beforeStart" | "afterReady",
+            "dependsOn" | "compatibleWith" | "bind" | "prepare" | "beforeStart" | "afterReady",
         ) => ("no", "selection"),
         ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => {
             ("nested", "launch")
