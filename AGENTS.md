@@ -6,6 +6,26 @@ development services across Git worktrees.
 This repository builds Runtree itself. Run Cargo commands from the workspace
 root. You don't need a `runtree.yaml` to work on Runtree.
 
+## Product philosophy
+
+Runtree is agent-first. Runtree understands infrastructure. Coding agents
+understand applications. Users define workflows.
+
+- Authoring `runtree.yaml` is usually a one-time investment, revisited when
+  infrastructure changes. Optimize setup for coding agents and everyday CLI
+  and TUI operation for both people and agents. Keep YAML easy to inspect,
+  review and edit without an agent.
+- Preserve composable primitives that solve distinct problems. Address
+  authoring complexity with precise offline documentation, schemas, prompts,
+  actionable diagnostics and feedback that lets agents recover independently.
+  Judge setups by correctness, reproducibility, flexibility and maintainability,
+  rather than file length, setup time or tool calls.
+- Teach agents to investigate what each provider supplies and consumes.
+  Distinguish independent decisions from derived values. Review repetition
+  for decisions encoded more than once. Require evidence for compatibility
+  constraints. Keep setup guidance neutral: don't prescribe a decomposition,
+  naming scheme, dependency graph or preferred workflow.
+
 ## Architecture
 
 The workspace has five crates under `crates/`. Dependencies flow from the CLI
@@ -23,7 +43,13 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 
 - Keep application, framework, package manager and provider decisions in `runtree.yaml`.
   Never infer behavior from tool names, manifests or repository layout, or rewrite commands for a particular stack.
-  Put technology-specific examples in optional recipes. Before adding a primitive, try the existing ones and explain how an unrelated application would use it.
+  Keep documentation, examples, prompts, help and diagnostics technology-agnostic.
+  Use generic executables to demonstrate Runtree behavior. Leave application-specific instructions to the application.
+  Before adding a primitive, try the existing ones and explain how an unrelated application would use it.
+- Teach the smallest useful example first. Give each concept one authoritative explanation
+  and point to it when more detail is needed. Review everyday commands: what capability
+  or independent choice does each selection provide? Distinguish repeated literals,
+  derived values and decisions the operator has to make twice.
 - One config file should normally suffice. Pass values through process environments without rewriting application sources or `.env` files.
   Support inline commands, checks and multiline scripts; reuse existing scripts without requiring Runtree-specific files.
   Keep runtime state and personal presets outside the checkout. Ship one native binary with no external runtime dependencies.
@@ -31,6 +57,9 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
   Never persist input fingerprints, task completion records or historical timestamps to decide whether preparation is needed.
   Active orchestration and cleanup may require bookkeeping. Clearing caches after stopping all runs must not affect startup correctness.
 - Respect work performed outside Runtree by developers, agents, IDEs, Git hooks and other tools. Recheck current conditions regardless of who produced them.
+- **Observe, don't infer.** Report process lifecycle events, exit codes, infrastructure conditions and explicitly configured checks.
+  Logs provide context for people and agents. Never classify application success or failure from log content or arbitrary startup delays.
+- Prefer existing repository tooling for application repairs. Automate recurring work with tasks where useful; avoid steering authors toward custom dependency validators.
 - Services provide capabilities; tasks perform work. Scopes define ownership and triggers define when to evaluate a task.
   Keep advanced configuration optional so simple applications stay simple.
 - A **service** is a capability. Each **environment** fully defines how to provide it.

@@ -4753,6 +4753,8 @@ async fn handle_prompt_cmd(
                 return Err(RuntreeError::new("SELECTION_REQUIRED", "Choose a run to debug.", ExitCode::InvalidArgs)
                     .with_hint("Use `runtree status --active` then `runtree prompt debug --id <id>` or supply --select service=environment."));
             }
+            let env = runtree_core::composition::catalog(&loaded.config).resolve(&env)?.key();
+            let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env);
             let (info, panes, routes) = match DaemonClient::try_connect().await? {
                 Some(mut c) => (
                     c.ping().await.ok(),
@@ -4796,8 +4798,9 @@ async fn handle_prompt_cmd(
 
             build_debug_prompt(
                 &ctx.repo_name,
-                &wt.slug,
+                &wt.path,
                 &env,
+                &run_id,
                 service,
                 &status_json,
                 recent_logs.as_deref(),

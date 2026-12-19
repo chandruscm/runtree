@@ -1068,6 +1068,15 @@ defaultPreset: local
 "#;
         let mut cfg: RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
         let first = skill::write_agent_docs(dir.path(), &cfg).unwrap();
+        let guide = fs::read_to_string(&first.skill_path).unwrap();
+        for expected in [
+            "start -i <service>=<environment>",
+            "error.details.missing",
+            "services.<id>.requirements",
+            "--save-preset",
+        ] {
+            assert!(guide.contains(expected));
+        }
         assert!(first.updated_skill);
         assert!(first.updated_agents_md);
         assert!(first.changes.iter().all(|c| c.status == "created"));
@@ -1095,10 +1104,51 @@ defaultPreset: local
             skill_change
                 .preview
                 .iter()
-                .any(|line| line.starts_with("+ ") && line.contains("`staging`")),
+                .any(|line| line.starts_with("+ ") && line.contains("start -p staging")),
             "expected staging diff line, got: {:?}",
             skill_change.preview
         );
+    }
+
+    #[test]
+    fn preset_free_guides_track_protection_and_project_choices() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: sample
+tasks:
+  seed: {command: ./seed, confirm: true}
+services:
+  app:
+    environments:
+      local:
+        command: ./serve
+        compatibleWith: {peer: hosted}
+        prepare: [seed]
+  peer:
+    environments:
+      hosted: {url: https://example.test}
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let written = skill::write_agent_docs(dir.path(), &cfg).unwrap();
+        let guide = fs::read_to_string(&written.skill_path).unwrap();
+        for expected in [
+            "app=local",
+            "peer=hosted",
+            "protected",
+            "runtree run seed --id ID",
+            "runtree start PAIRS",
+        ] {
+            assert!(guide.contains(expected), "{expected}");
+        }
+        assert!(!guide.contains("runtree start -p "));
+        assert!(skill::check_skill_sync(dir.path(), &cfg).in_sync);
+        cfg.tasks.get_mut("seed").unwrap().confirm = None;
+        assert!(!skill::check_skill_sync(dir.path(), &cfg).in_sync);
+        assert!(!skill::render_agent_skill(&cfg).contains(", protected"));
     }
 
     #[test]
@@ -1106,25 +1156,25 @@ defaultPreset: local
         let dir = TempDir::new().unwrap();
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
         for expected in ["only `runtree.yaml`", "runtree explain PAIRS", "runtree start PAIRS",
-            "Omit `presets` and `defaultPreset` unless explicitly requested", "runtree start -i"] {
+            "service=environment", "repository evidence", "Omit `presets` and `defaultPreset`",
+            "runtree start -i"] {
             assert!(setup.contains(expected), "missing {expected}");
         }
 
         let debug = prompt::build_debug_prompt(
             "my-app",
             "feat-auth",
-            "local",
+            "server=local",
+            "rt-example",
             Some("server"),
             r#"{"ok":true}"#,
             Some("ERROR db missing"),
         );
         for expected in [
-            "runtree doctor --services -p local --json",
-            "--plain --grep error",
-            "runtree verify",
+            "runtree status --id rt-example --compact --logs 25 --json",
+            "runtree verify --id rt-example --check",
             "details.lastFailure",
             "details.listeningPorts",
-            "--state-dir /tmp/runtree",
         ] {
             assert!(debug.contains(expected), "debug prompt missing `{expected}`");
         }
@@ -2313,14 +2363,14 @@ defaultPreset: local
         assert!(onboard.contains("runtree doctor --services --json"));
 
         let skill_md = skill::render_agent_skill(&cfg);
-        assert!(skill_md.contains("First-Time Machine Onboarding (Fresh Clone)"));
-        assert!(skill_md.contains("onboarding a new developer machine"));
-        assert!(skill_md.contains("~/.runtree/config.yaml"));
-        assert!(skill_md.contains("runtree wt setup --from-example --json"));
+        assert!(skill_md.contains("runtree prompt onboard"));
+        assert!(onboard.contains("--from-example"));
+        assert!(!skill_md.contains("--from-example"));
 
         let agents_snippet = skill::build_agents_md_snippet(&cfg);
-        assert!(agents_snippet.contains("First-time machine setup (fresh clone)"));
-        assert!(agents_snippet.contains("~/.runtree/config.yaml"));
+        assert!(agents_snippet.contains("runtree prompt onboard"));
+        assert!(agents_snippet.contains("runtree prompt operate"));
+        assert!(!agents_snippet.contains("--from-example"));
     }
 
     #[test]
@@ -2899,7 +2949,7 @@ defaultPreset: staging
 
         let operate = prompt::build_operate_prompt(&updated_cfg, &dir.path().join("runtree.yaml"));
         assert!(operate.contains("Authenticate with AWS SSO before starting."));
-        assert!(operate.contains("runtree status -w current --compact --json"));
+        assert!(operate.contains("runtree status --active --compact --json"));
         assert!(operate.contains("runtree url <service>"));
     }
 
@@ -2938,7 +2988,7 @@ worktree:
             origin: AgentOrigin::Git,
         };
         let onboard = prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path);
-        assert!(onboard.contains("Bootstrap Checkout"));
+        assert!(onboard.contains("runtree wt setup -p local --dry-run"));
         let operate = prompt::build_operate_prompt(&cfg, &cfg_path);
         assert!(operate.contains("`worktree.autoHydrate` is disabled"));
         for guide in [onboard, operate, skill::render_agent_skill(&cfg)] {
@@ -3514,7 +3564,7 @@ defaultPreset: local
         .unwrap();
         assert!(dresolved.services[0].route.as_ref().unwrap().cookie_domain.is_none());
         let dops = skill::render_operating_instructions(&dcfg);
-        assert!(dops.contains("Browser Cookie Scope (Direct Mode)"));
+        assert!(dops.contains("ports alone do not isolate cookies"));
         assert!(dops.contains("local.condens.io"));
     }
 

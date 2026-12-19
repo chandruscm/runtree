@@ -2642,6 +2642,9 @@ defaultPreset: dev
     assert!(!repo.join("prepared").exists());
     let start = run(&["start", "-w", "feat-app", "--compact"], 0);
     assert_eq!(preview["id"], start["id"]);
+    let id = start["id"].as_str().unwrap();
+    let debug = run(&["prompt", "debug", "--id", id], 0);
+    assert!(debug["prompt"].as_str().unwrap().contains(&format!("verify --id {id} --check")));
     assert_eq!(start["preset"], "dev");
     assert_eq!(start["services"]["api"]["action"], "started");
     let exec = run(
