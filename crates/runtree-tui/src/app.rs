@@ -1377,6 +1377,7 @@ fn launch_start(
             &cfg_c,
             &wt_c,
             &plan,
+            true,
             |id, status| {
                 let _ = tx.send(BgOutcome::TaskProgress(format!("{id} · {status}")));
             },
@@ -1393,7 +1394,7 @@ fn launch_start(
         match start_deployment(
             &ctx_c,
             &cfg_c,
-            &path_c,
+            prepared,
             &wt_c,
             &env_c,
             &StartOptions {
@@ -1418,9 +1419,8 @@ fn launch_start(
                         res.worktree_slug,
                         res.deployment_id,
                         res.services.len(),
-                        prepared
+                        res.tasks_ran
                             .iter()
-                            .chain(&res.tasks_ran)
                             .map(|t| format!(" · {} {}", t.task_id, t.status))
                             .collect::<String>()
                     ),

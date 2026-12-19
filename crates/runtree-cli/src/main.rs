@@ -1845,12 +1845,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else {
                 plan.preparation(&loaded.config)
             };
-            let prepared = if !dry_run && !preparation.is_empty() {
+            let prepared = if !dry_run && !no_tasks {
                 runtree_daemon::orchestrator::prepare_with_progress(
                     &ctx,
                     &loaded.config,
                     &wt,
                     &plan,
+                    true,
                     |id, status| {
                         if !should_emit_json(g_json)
                             && !g_quiet
@@ -1862,7 +1863,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )
                 .await?
             } else {
-                vec![]
+                Default::default()
             };
             let (env_cmd_values, missing_env_cmds) = if dry_run {
                 eval_env_commands_cli(
@@ -2370,7 +2371,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let res = match start_deployment(
                 &ctx,
                 &loaded.config,
-                &loaded.config_path,
+                prepared,
                 &wt,
                 &env,
                 &StartOptions {
@@ -2387,10 +2388,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             )
             .await
             {
-                Ok(mut r) => {
-                    r.tasks_ran.splice(0..0, prepared);
-                    r
-                }
+                Ok(r) => r,
                 Err(mut err) => {
                     if wt.is_main
                         && matches!(
@@ -3700,8 +3698,12 @@ async fn handle_status_cmd(
                 );
                 for (id, task) in &dep.tasks {
                     println!(
-                        "    task {id}: {} {}",
+                        "    task {id}: {}{} {}",
                         task.status,
+                        task.failure_phase
+                            .as_ref()
+                            .map(|p| format!(" ({p})"))
+                            .unwrap_or_default(),
                         task.error_code.as_deref().unwrap_or_default()
                     );
                 }

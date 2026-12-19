@@ -1136,6 +1136,7 @@ tasks:
     fs::write(repo.join("blocked"), "").unwrap();
     fs::write(&source, "blocked").unwrap();
     wait(&|| status()["sync"]["status"] == "failed");
+    assert_eq!(status()["sync"]["failurePhase"], "execution");
     fs::remove_file(repo.join("blocked")).unwrap();
     fs::write(repo.join("next"), "changed").unwrap();
     fs::rename(repo.join("next"), repo.join("manifest")).unwrap();
@@ -1161,9 +1162,116 @@ tasks:
 }
 
 #[test]
-fn selected_preparation_serializes_checks_before_env_files_without_history() {
+fn task_edits_preflight_shared_owners_and_swap_only_after_success() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
+    init_preparation_repo(repo);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = repo.join("runtree.yaml");
+    let original = r#"
+version: 1
+project: reconcile
+services:
+  app:
+    environments:
+      dev: {command: sleep 50, prepare: [first, sync]}
+  extra:
+    environments:
+      dev: {exports: {value: another}}
+tasks:
+  first: {command: touch evaluated}
+  sync:
+    scope: worktree
+    check: test -f output && cmp -s original output
+    watch: [original]
+    command: |
+      if test -f delay; then touch running; sleep 0.6; touch finished; fi
+      cp original output
+"#;
+    let edited = original
+        .replace("original", "updated")
+        .replace(
+            "cp updated",
+            "test ! -f running || test -f finished || exit 8\n      cp updated",
+        )
+        .replace(
+            "watch: [updated]",
+            "watch: [updated]\n    env: {API_TOKEN: secret-marker-9032}",
+        );
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    let start = |code| run(&["start", "app=dev", "--compact"], code);
+    let wait = |name: &str, value: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while fs::read_to_string(repo.join(name)).ok().as_deref() != Some(value) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {name}={value}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    };
+    fs::write(&config, original).unwrap();
+    fs::write(repo.join("original"), "one").unwrap();
+    fs::write(repo.join("updated"), "new").unwrap();
+    let a = start(0);
+    let b = run(&["start", "app=dev", "extra=dev"], 0);
+    fs::remove_file(repo.join("evaluated")).unwrap();
+    fs::write(&config, &edited).unwrap();
+    let conflict = start(5);
+    assert_eq!(conflict["error"]["code"], "TASK_CONFIG_CHANGED");
+    assert!(!conflict.to_string().contains("secret-marker"));
+    let details = &conflict["error"]["details"];
+    let owners = details["owners"].as_array().unwrap();
+    assert!(owners.contains(&a["id"]) && owners.contains(&b["id"]));
+    for field in ["check.command", "command", "watch.paths", "env"] {
+        assert!(
+            details["changedFields"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(field))
+        );
+    }
+    assert!(!repo.join("evaluated").exists());
+    run(&["stop", "--id", b["id"].as_str().unwrap()], 0);
+    run(&["wt", "setup", "app=dev"], 5);
+    assert!(!repo.join("evaluated").exists());
+    fs::write(
+        &config,
+        edited.replace("test -f output && cmp -s updated output", "exit 2"),
+    )
+    .unwrap();
+    assert_eq!(start(7)["error"]["code"], "TASK_CHECK_FAILED");
+    // A second watch fails to open *after* the replacement has been staged.
+    // Reused services skip the hook, so this fails at subscription commit.
+    let bad_watch = edited.replace(
+        "prepare: [first, sync]",
+        "prepare: [first, sync], afterReady: [zzz]",
+    );
+    fs::write(
+        &config,
+        format!("{bad_watch}\n  zzz: {{dir: absent, command: 'true', watch: [input]}}\n"),
+    )
+    .unwrap();
+    assert_eq!(start(1)["error"]["code"], "TASK_WATCH_FAILED");
+    wait("output", "new");
+    fs::write(repo.join("original"), "old still works").unwrap();
+    wait("output", "old still works");
+    fs::write(repo.join("delay"), "").unwrap();
+    fs::write(repo.join("original"), "in flight").unwrap();
+    wait("running", "");
+    fs::write(&config, edited).unwrap();
+    let same = start(0);
+    assert_eq!(same["id"], a["id"]);
+    assert!(a["services"]["app"]["pid"].is_number());
+    assert_eq!(same["services"]["app"]["pid"], a["services"]["app"]["pid"]);
+    wait("output", "new");
+    fs::write(repo.join("updated"), "replaced").unwrap();
+    wait("output", "replaced");
+    run(&["stop", "--id", a["id"].as_str().unwrap()], 0);
+}
+
+fn init_preparation_repo(repo: &Path) {
     run_git(repo, &["init", "-b", "main"]);
     run_git(
         repo,
@@ -1178,6 +1286,13 @@ fn selected_preparation_serializes_checks_before_env_files_without_history() {
             "fixture",
         ],
     );
+}
+
+#[test]
+fn selected_preparation_serializes_checks_before_env_files_without_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_preparation_repo(repo);
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
     fs::write(
@@ -1260,6 +1375,8 @@ tasks:
   broken: {check: "exit 2", command: touch unexpected}
   timeout: {check: {command: sleep 5, timeout: 50ms}, command: touch unexpected}
   unsatisfied: {check: "false", command: echo trial >> attempts}
+  posterror: {check: "test ! -f changed || exit 8; exit 1", command: touch changed}
+  badwork: {command: "echo wrong >&2; exit 8"}
 "#,
     )
     .unwrap();
@@ -1269,8 +1386,18 @@ tasks:
     fs::remove_file(repo.join("supplied")).unwrap();
     assert_eq!(run("materialize", 0)["status"], "completed");
     for task in ["broken", "timeout"] {
-        assert_eq!(run(task, 7)["error"]["code"], "TASK_CHECK_FAILED");
+        let failed = run(task, 7);
+        assert_eq!(failed["error"]["code"], "TASK_CHECK_FAILED");
+        assert_eq!(failed["error"]["details"]["phase"], "check");
+        assert_eq!(
+            failed["error"]["details"]["field"],
+            format!("tasks.{task}.check")
+        );
     }
+    let post = run("posterror", 7);
+    assert_eq!(post["error"]["details"]["phase"], "validation");
+    assert_eq!(post["error"]["details"]["processExitCode"], 8);
+    assert_eq!(run("badwork", 7)["error"]["details"]["phase"], "execution");
     assert!(!repo.join("unexpected").exists());
     assert_eq!(
         run("unsatisfied", 7)["error"]["code"],

@@ -2697,6 +2697,21 @@ pub fn resolve_preparation(
     )
 }
 
+pub fn task_lock_key(
+    scope: ServiceScope,
+    task_id: &str,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    run_id: &str,
+) -> String {
+    let owner = match scope {
+        ServiceScope::Run => run_id,
+        ServiceScope::Worktree => &worktree.path,
+        ServiceScope::Repository => repo_root,
+    };
+    format!("task:{scope:?}:{task_id}:{owner}")
+}
+
 fn resolve_task_context(
     config: &RuntreeConfig,
     repo_root: &str,
@@ -2726,11 +2741,6 @@ fn resolve_task_context(
         root_path
     } else {
         Path::new(&worktree.path)
-    };
-    let owner = match task_cfg.scope {
-        ServiceScope::Run => run_id.as_str(),
-        ServiceScope::Worktree => &worktree.path,
-        ServiceScope::Repository => repo_root,
     };
     let services = deployment.map_or(&[][..], |d| d.services.as_slice());
     let task_cwd_path = if task_cfg.dir == "." {
@@ -2915,7 +2925,7 @@ fn resolve_task_context(
     sensitive.borrow_mut().record_env(&env_map);
     Ok(ResolvedTask {
         scope: task_cfg.scope,
-        lock_key: format!("task:{:?}:{task_id}:{owner}", task_cfg.scope),
+        lock_key: task_lock_key(task_cfg.scope, task_id, repo_root, worktree, &run_id),
         check,
         sensitive: sensitive.into_inner(),
         id: task_id.to_string(),

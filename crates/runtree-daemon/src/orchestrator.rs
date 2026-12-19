@@ -302,12 +302,24 @@ fn validate_requested_services(
     Ok(())
 }
 
-async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
+fn task_error(task: &ResolvedTask, phase: &str, err: RuntreeError) -> RuntreeError {
+    let field = match phase {
+        "execution" if task.file.is_some() => "file",
+        "execution" => "command",
+        _ => "check",
+    };
+    task.sensitive
+        .error(err)
+        .with_detail("task", task.id.clone().into())
+        .with_detail("phase", phase.into())
+        .with_detail("field", format!("tasks.{}.{field}", task.id).into())
+        .with_detail("scope", serde_json::json!(task.scope))
+}
+
+async fn task_satisfied(task: &ResolvedTask, phase: &str) -> RuntreeResult<bool> {
     let Some(check) = &task.check else {
         return Ok(false);
     };
-    let mut cmd = build_interpreter_command(check.shell.as_deref(), &check.command)?;
-    cmd.current_dir(&task.cwd).envs(&task.env);
     let timeout = check
         .timeout
         .as_deref()
@@ -315,14 +327,19 @@ async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
         .transpose()?
         .unwrap_or(task.timeout_ms);
     let failure = |why: &str| {
-        RuntreeError::new(
+        task_error(task, phase, RuntreeError::new(
             "TASK_CHECK_FAILED",
-            format!("Task `{}` check failed: {why}", task.id),
+            format!("Task `{}` {phase} failed: {why}", task.id),
             ExitCode::ServiceExited,
-        )
-        .with_detail("task", serde_json::json!(task.id))
-        .with_hint("Check the command and its skipOn/runOn exit codes in runtree.yaml.")
+        ))
+        .with_detail("skipOn", serde_json::json!(check.skip_on))
+        .with_detail("runOn", serde_json::json!(check.run_on))
+        .with_detail("timeoutMs", timeout.into())
+        .with_hint("Inspect the check command, interpreter and skipOn/runOn mappings. Only map a known repairable condition to runOn.")
     };
+    let mut cmd = build_interpreter_command(check.shell.as_deref(), &check.command)
+        .map_err(|e| failure(&e.message))?;
+    cmd.current_dir(&task.cwd).envs(&task.env);
     let output = run_command_with_timeout(cmd, Duration::from_millis(timeout))
         .await
         .map_err(|e| {
@@ -348,6 +365,9 @@ async fn task_satisfied(task: &ResolvedTask) -> RuntreeResult<bool> {
             "stderr",
             task.sensitive
                 .scrub(&String::from_utf8_lossy(&output.stderr))
+                .chars()
+                .take(512)
+                .collect::<String>()
                 .into(),
         ))
 }
@@ -358,7 +378,20 @@ pub async fn prepare_selection(
     wt: &WorktreeInfo,
     plan: &runtree_core::composition::Composition,
 ) -> RuntreeResult<Vec<TaskExecutionResult>> {
-    prepare_with_progress(ctx, config, wt, plan, |_, _| {}).await
+    Ok(
+        prepare_with_progress(ctx, config, wt, plan, false, |_, _| {})
+            .await?
+            .results,
+    )
+}
+
+/// Keep the scoped locks until the daemon commits the run. A worker already
+/// executing finishes first; a queued worker cannot run obsolete commands in
+/// the gap between the new check and the subscription swap.
+#[derive(Default)]
+pub struct Preparation {
+    results: Vec<TaskExecutionResult>,
+    locks: BTreeMap<String, runtree_core::worktree_state::WorktreeLockGuard>,
 }
 
 pub async fn prepare_with_progress(
@@ -366,22 +399,71 @@ pub async fn prepare_with_progress(
     config: &RuntreeConfig,
     wt: &WorktreeInfo,
     plan: &runtree_core::composition::Composition,
+    launching: bool,
     progress: impl Fn(&str, &str),
-) -> RuntreeResult<Vec<TaskExecutionResult>> {
-    let mut results = Vec::new();
-    for id in plan.preparation(config) {
-        let task = runtree_core::resolver::resolve_preparation(
-            config,
-            &ctx.repo_root,
-            wt,
-            &plan.key(),
-            id,
-        )?;
-        let result = evaluate_task(&task, false, |status| progress(id, status)).await?;
-        progress(id, result.status);
-        results.push(result);
+) -> RuntreeResult<Preparation> {
+    let selection = plan.key();
+    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &selection);
+    let ids = plan.preparation(config);
+    let mut all = ids.clone();
+    if launching {
+        for id in &plan.startup_order {
+            let env = plan.environment(&config.services, id);
+            all.extend(
+                env.before_start
+                    .iter()
+                    .chain(&env.after_ready)
+                    .map(String::as_str),
+            );
+        }
     }
-    Ok(results)
+    // Acquire in canonical order, independent of the requested execution order.
+    let keys: BTreeSet<_> = all
+        .into_iter()
+        .map(|id| {
+            runtree_core::resolver::task_lock_key(
+                config.tasks[id].scope,
+                id,
+                &ctx.repo_root,
+                wt,
+                &run_id,
+            )
+        })
+        .collect();
+    let mut prepared = Preparation::default();
+    for key in keys {
+        prepared.locks.insert(key.clone(), lock_task(key).await?);
+    }
+    let resolve = |id: &str| {
+        runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, &selection, id)
+    };
+    let mut client = if ids.is_empty() {
+        None
+    } else {
+        DaemonClient::try_connect().await?
+    };
+    // Check the whole batch before the first mutation. Some tasks read files
+    // generated by earlier tasks, so resolve again just before execution.
+    if let Some(client) = &mut client {
+        for id in &ids {
+            if let Ok(task) = resolve(id) {
+                crate::triggers::preflight(client, &run_id, config, &task, launching).await?;
+            }
+        }
+    }
+    for id in ids {
+        let task = resolve(id)?;
+        if let Some(client) = &mut client {
+            crate::triggers::preflight(client, &run_id, config, &task, launching).await?;
+        }
+        let result = evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |status| {
+            progress(id, status)
+        })
+        .await?;
+        progress(id, result.status);
+        prepared.results.push(result);
+    }
+    Ok(prepared)
 }
 
 /// Hold the same OS lock across check, execution and validation, even across clients.
@@ -394,17 +476,27 @@ pub(crate) async fn evaluate_task(
     notify_only: bool,
     progress: impl Fn(&str),
 ) -> RuntreeResult<TaskExecutionResult> {
-    let key = task.lock_key.clone();
-    let _guard = tokio::task::spawn_blocking(move || {
-        runtree_core::worktree_state::acquire_worktree_lock(&key)
-    })
-    .await
-    .map_err(|e| RuntreeError::new("TASK_LOCK_FAILED", e.to_string(), ExitCode::GeneralError))??;
+    let guard = lock_task(task.lock_key.clone()).await?;
+    evaluate_locked(&guard, task, notify_only, progress).await
+}
+
+async fn lock_task(key: String) -> RuntreeResult<runtree_core::worktree_state::WorktreeLockGuard> {
+    tokio::task::spawn_blocking(move || runtree_core::worktree_state::acquire_worktree_lock(&key))
+        .await
+        .map_err(|e| RuntreeError::new("TASK_LOCK_FAILED", e.to_string(), ExitCode::GeneralError))?
+}
+
+async fn evaluate_locked(
+    _guard: &runtree_core::worktree_state::WorktreeLockGuard,
+    task: &ResolvedTask,
+    notify_only: bool,
+    progress: impl Fn(&str),
+) -> RuntreeResult<TaskExecutionResult> {
     let started = std::time::Instant::now();
     if task.check.is_some() {
         progress("checking");
     }
-    let satisfied = task_satisfied(task).await?;
+    let satisfied = task_satisfied(task, "check").await?;
     if satisfied || notify_only {
         return Ok(TaskExecutionResult {
             status: if satisfied { "skipped" } else { "pending" },
@@ -417,6 +509,48 @@ pub(crate) async fn evaluate_task(
         });
     }
     progress("running");
+    let (code, scrubbed) = run_task_command(task).await.map_err(|mut err| {
+        if err.hint.is_none() {
+            err = err.with_hint(
+                "Inspect the task command, working directory, inputs and timeout before retrying.",
+            );
+        }
+        task_error(task, "execution", err)
+    })?;
+    if task.check.is_some() {
+        progress("checking");
+        if !task_satisfied(task, "validation").await? {
+            return Err(task_error(
+                task,
+                "validation",
+                RuntreeError::new(
+                    "TASK_VALIDATION_FAILED",
+                    format!(
+                        "Task `{}` completed but its check still requests execution",
+                        task.id
+                    ),
+                    ExitCode::ServiceExited,
+                ),
+            )
+            .with_detail(
+                "output",
+                scrubbed.chars().take(512).collect::<String>().into(),
+            )
+            .with_hint("Compare the task output with its check. The task was not retried."));
+        }
+    }
+    Ok(TaskExecutionResult {
+        status: "completed",
+        task_id: task.id.clone(),
+        cwd: task.cwd.clone(),
+        command: task.sensitive.scrub(&task.command),
+        exit_code: code,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output: scrubbed,
+    })
+}
+
+async fn run_task_command(task: &ResolvedTask) -> RuntreeResult<(i32, String)> {
     let mut cmd = if let Some(ref file_path) = task.file {
         let p = Path::new(file_path);
         if !p.is_file() {
@@ -472,35 +606,13 @@ pub(crate) async fn evaluate_task(
             format!("Task \"{}\" exited with code {code}", task.id),
             ExitCode::ServiceExited,
         )
-        .with_detail("task", serde_json::json!(task.id))
         .with_detail("processExitCode", serde_json::json!(code))
-        .with_detail("output", serde_json::json!(scrubbed)));
+        .with_detail(
+            "output",
+            scrubbed.chars().take(512).collect::<String>().into(),
+        ));
     }
-
-    if task.check.is_some() {
-        progress("checking");
-    }
-    if task.check.is_some() && !task_satisfied(task).await? {
-        return Err(RuntreeError::new(
-            "TASK_VALIDATION_FAILED",
-            format!(
-                "Task `{}` completed but its check still requests execution",
-                task.id
-            ),
-            ExitCode::ServiceExited,
-        )
-        .with_detail("task", serde_json::json!(task.id))
-        .with_hint("Review the task output and check command; the task was not retried."));
-    }
-    Ok(TaskExecutionResult {
-        status: "completed",
-        task_id: task.id.clone(),
-        cwd: task.cwd.clone(),
-        command: task.sensitive.scrub(&task.command),
-        exit_code: code,
-        duration_ms: started.elapsed().as_millis() as u64,
-        output: scrubbed,
-    })
+    Ok((code, scrubbed))
 }
 
 fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
@@ -913,7 +1025,7 @@ impl<'a> LaunchBatch<'a> {
 pub async fn start_deployment(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    _config_path: &Path,
+    prepared: Preparation,
     worktree: &WorktreeInfo,
     env_name: &str,
     opts: &StartOptions,
@@ -935,6 +1047,7 @@ pub async fn start_deployment(
         config,
         &initial,
         opts,
+        prepared,
         None,
         DaemonClient::connect_or_spawn().await?,
     )
@@ -948,6 +1061,7 @@ async fn start_prepared(
     config: &RuntreeConfig,
     initial: &ResolvedDeployment,
     opts: &StartOptions,
+    prepared: Preparation,
     preflight: Option<ResolveOptions>,
     mut client: DaemonClient,
 ) -> RuntreeResult<StartDeploymentResult> {
@@ -1031,7 +1145,7 @@ async fn start_prepared(
     }
 
     let mut actions = Vec::new();
-    let mut tasks_ran = Vec::new();
+    let mut tasks_ran = prepared.results;
     let mut completed_tasks: BTreeSet<String> = resolved
         .services
         .iter()
@@ -1175,7 +1289,17 @@ async fn start_prepared(
                 for task_id in &svc.before_start {
                     if completed_tasks.insert(task_id.clone()) {
                         let task = resolve_task(config, &resolved, task_id)?;
-                        let res = execute_task(&task).await?;
+                        crate::triggers::preflight(
+                            &mut client,
+                            &resolved.deployment_id,
+                            config,
+                            &task,
+                            true,
+                        )
+                        .await?;
+                        let res =
+                            evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
+                                .await?;
                         tasks_ran.push(res);
                     }
                 }
@@ -1200,7 +1324,18 @@ async fn start_prepared(
                 for task_id in &svc.after_ready {
                     if completed_tasks.insert(task_id.clone()) {
                         let task = resolve_task(config, &resolved, task_id)?;
-                        tasks_ran.push(execute_task(&task).await?);
+                        crate::triggers::preflight(
+                            &mut client,
+                            &resolved.deployment_id,
+                            config,
+                            &task,
+                            true,
+                        )
+                        .await?;
+                        tasks_ran.push(
+                            evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
+                                .await?,
+                        );
                     }
                 }
             }
@@ -1237,6 +1372,7 @@ async fn start_prepared(
     }
     let _ = client.release_op_lock(&dep_lock).await;
 
+    drop(prepared.locks);
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
         let checks = run_verify_checks(&resolved).await;
         let failed_count = checks.iter().filter(|c| !c.ok).count();
@@ -1347,7 +1483,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             ));
         }
     }
-    let prepared = prepare_selection(ctx, config, worktree, &plan).await?;
+    let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
     let initial = resolve_deployment(
         config,
         worktree,
@@ -1541,7 +1677,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),
             env_name: env_name.to_string(),
-            tasks_ran: prepared,
+            tasks_ran: prepared.results,
             services: results,
             links: resolved.sensitive.links(&resolved.links),
             verify_results: vec![],
@@ -1580,7 +1716,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
 
-    let mut result = start_prepared(
+    start_prepared(
         ctx,
         config,
         &validated,
@@ -1595,12 +1731,11 @@ pub async fn restart_service_or_deployment_with_refresh(
             show_progress: false,
             refresh_env,
         },
+        prepared,
         Some(inputs),
         client,
     )
-    .await?;
-    result.tasks_ran.splice(0..0, prepared);
-    Ok(result)
+    .await
 }
 
 pub fn collect_caller_env(

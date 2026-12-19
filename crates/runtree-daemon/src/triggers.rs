@@ -1,14 +1,53 @@
 //! One in-memory worker per scoped task. Only active run records own workers.
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use runtree_protocol::{
-    ExitCode, ResolvedDeployment, RunRecord, RuntreeConfig, RuntreeError, RuntreeResult,
-    TaskStatus, TaskSubscription, parse_duration_ms,
+    ExitCode, ResolvedDeployment, ResolvedTask, RunRecord, RuntreeConfig, RuntreeError,
+    RuntreeResult, TaskStatus, TaskSubscription, parse_duration_ms,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+
+fn subscription(config: &RuntreeConfig, mut task: ResolvedTask) -> RuntreeResult<TaskSubscription> {
+    let cfg = &config.tasks[&task.id];
+    // A daemon may have started from a different terminal.
+    if let Ok(path) = std::env::var("PATH") {
+        task.env.entry("PATH".into()).or_insert(path);
+    }
+    let watch = cfg.watch.as_ref().map(|w| w.options());
+    Ok(TaskSubscription {
+        task,
+        consumers: Vec::new(),
+        paths: watch.as_ref().map(|w| w.paths.to_vec()).unwrap_or_default(),
+        debounce_ms: watch
+            .as_ref()
+            .and_then(|w| w.debounce.as_deref())
+            .map(parse_duration_ms)
+            .transpose()?
+            .unwrap_or(250),
+        notify_only: watch.is_some_and(|w| w.notify_only),
+        interval_ms: cfg.interval.as_deref().map(parse_duration_ms).transpose()?,
+    })
+}
+
+pub async fn preflight(
+    client: &mut crate::client::DaemonClient,
+    run_id: &str,
+    config: &RuntreeConfig,
+    task: &ResolvedTask,
+    reconcile: bool,
+) -> RuntreeResult<()> {
+    client
+        .call(runtree_protocol::RpcMethod::CheckTask {
+            run_id: run_id.to_owned(),
+            reconcile,
+            subscription: Box::new(subscription(config, task.clone())?),
+        })
+        .await?;
+    Ok(())
+}
 
 pub fn subscriptions(
     config: &RuntreeConfig,
@@ -32,7 +71,7 @@ pub fn subscriptions(
                 task.consumers.push(service.clone());
                 continue;
             }
-            let mut task = if env.prepare.contains(id) {
+            let task = if env.prepare.contains(id) {
                 runtree_core::resolver::resolve_preparation(
                     config,
                     &dep.repo_root,
@@ -43,27 +82,9 @@ pub fn subscriptions(
             } else {
                 runtree_core::resolver::resolve_task(config, dep, id)?
             };
-            // A daemon may have started from a different terminal.
-            if let Ok(path) = std::env::var("PATH") {
-                task.env.entry("PATH".into()).or_insert(path);
-            }
-            let watch = cfg.watch.as_ref().map(|w| w.options());
-            tasks.insert(
-                id.clone(),
-                TaskSubscription {
-                    task,
-                    consumers: vec![service.clone()],
-                    paths: watch.as_ref().map(|w| w.paths.to_vec()).unwrap_or_default(),
-                    debounce_ms: watch
-                        .as_ref()
-                        .and_then(|w| w.debounce.as_deref())
-                        .map(parse_duration_ms)
-                        .transpose()?
-                        .unwrap_or(250),
-                    notify_only: watch.is_some_and(|w| w.notify_only),
-                    interval_ms: cfg.interval.as_deref().map(parse_duration_ms).transpose()?,
-                },
-            );
+            let mut spec = subscription(config, task)?;
+            spec.consumers.push(service.clone());
+            tasks.insert(id.clone(), spec);
         }
     }
     Ok(tasks.into_values().collect())
@@ -86,6 +107,81 @@ impl Drop for Worker {
 }
 
 impl Workers {
+    /// Compare effective inputs, ignoring presentation and ownership metadata.
+    /// Only stable field names may leave the daemon, never environment values.
+    pub fn check(
+        &self,
+        run_id: &str,
+        spec: &TaskSubscription,
+        reconcile: bool,
+    ) -> RuntreeResult<bool> {
+        let Some(worker) = self.0.get(&spec.task.lock_key) else {
+            return Ok(true);
+        };
+        let old = &worker.spec;
+        let (a, b) = (&old.task, &spec.task);
+        let mut changed = Vec::new();
+        let mut compare = |field, differs| {
+            if differs {
+                changed.push(field);
+            }
+        };
+        compare("dir", a.cwd != b.cwd);
+        compare("command", a.command != b.command);
+        compare("file", a.file != b.file);
+        compare("shell", a.shell != b.shell);
+        compare("envFrom", a.env_from != b.env_from);
+        compare("dependsOn", a.depends_on != b.depends_on);
+        compare("timeout", a.timeout_ms != b.timeout_ms);
+        compare("confirm", a.confirm != b.confirm);
+        compare("env", a.env != b.env);
+        compare("env.PATH", a.env.get("PATH") != b.env.get("PATH"));
+        match (&a.check, &b.check) {
+            (Some(x), Some(y)) => {
+                compare("check.command", x.command != y.command);
+                compare("check.skipOn", x.skip_on != y.skip_on);
+                compare("check.runOn", x.run_on != y.run_on);
+                compare("check.shell", x.shell != y.shell);
+                compare("check.timeout", x.timeout != y.timeout);
+            }
+            (None, None) => {}
+            _ => compare("check", true),
+        }
+        compare("watch.paths", old.paths != spec.paths);
+        compare("watch.debounce", old.debounce_ms != spec.debounce_ms);
+        compare("watch.notifyOnly", old.notify_only != spec.notify_only);
+        compare("interval", old.interval_ms != spec.interval_ms);
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        let exclusive = worker.owners.len() == 1 && worker.owners.contains_key(run_id);
+        if reconcile && exclusive {
+            return Ok(true);
+        }
+        let owners: Vec<_> = worker.owners.keys().cloned().collect();
+        let hint = if exclusive {
+            "Repeat `runtree start` with the same selection to replace its subscription. `wt setup` alone cannot change an active subscription."
+        } else {
+            "Inspect `runtree status --active --compact --json`. Restore compatible settings and PATH or stop conflicting owners by ID."
+        };
+        Err(RuntreeError::new(
+            "TASK_CONFIG_CHANGED",
+            format!(
+                "Task `{}` conflicts with active run(s) {}: {}",
+                spec.task.id,
+                owners.join(", "),
+                changed.join(", ")
+            ),
+            ExitCode::Conflict,
+        )
+        .with_detail("runId", run_id.into())
+        .with_detail("scope", serde_json::json!(spec.task.scope))
+        .with_detail("task", spec.task.id.clone().into())
+        .with_detail("owners", serde_json::json!(owners))
+        .with_detail("changedFields", serde_json::json!(changed))
+        .with_hint(hint))
+    }
+
     pub fn snapshot(&self, mut run: RunRecord) -> RunRecord {
         run.tasks.clear();
         for w in self.0.values().filter(|w| w.owners.contains_key(&run.id)) {
@@ -127,16 +223,7 @@ impl Workers {
         for mut spec in specs {
             let key = spec.task.lock_key.clone();
             claims.insert(key.clone(), std::mem::take(&mut spec.consumers));
-            if let Some(worker) = self.0.get(&key) {
-                if serde_json::to_value(&spec).unwrap()
-                    != serde_json::to_value(&*worker.spec).unwrap()
-                {
-                    return Err(RuntreeError::new("TASK_CONFIG_CHANGED",
-                        format!("Task `{}` already has different active settings",spec.task.id),ExitCode::Conflict)
-                        .with_detail("task",spec.task.id.into())
-                        .with_hint("Use the original inputs and PATH, stop the owners, or isolate the task with scope: run."));
-                }
-            } else {
+            if self.check(&run.id, &spec, true)? {
                 let events = Arc::new(Events::default());
                 let watcher = subscribe(&spec, &events)?;
                 pending.push((key, spec, events, watcher));
@@ -155,6 +242,7 @@ impl Workers {
                 scheduled: spec.interval_ms.is_some(),
                 owners: 0,
                 error_code: None,
+                failure_phase: None,
             }));
             let spec = Arc::new(spec);
             let handle = tokio::spawn(drive(spec.clone(), events, watcher, state.clone()));
@@ -309,6 +397,7 @@ async fn drive(
                         let mut s = state.lock().unwrap();
                         s.status = "failed".into();
                         s.error_code = Some(e.code);
+                        s.failure_phase = Some("watch".into());
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     events
@@ -323,6 +412,7 @@ async fn drive(
             let mut s = state.lock().unwrap();
             s.status = status.into();
             s.error_code = None;
+            s.failure_phase = None;
         })
         .await;
         let mut s = state.lock().unwrap();
@@ -332,6 +422,11 @@ async fn drive(
             Err(error) => {
                 s.status = "failed".into();
                 s.error_code = Some(error.code);
+                s.failure_phase = error
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("phase")?.as_str())
+                    .map(str::to_owned);
             }
         }
     }

@@ -470,8 +470,15 @@ fn render_sidebar(
                 _ => Color::Cyan,
             };
             svc_items.push(
-                ListItem::new(format!("  ↻ {id} · {}", task.status))
-                    .style(Style::default().fg(color)),
+                ListItem::new(format!(
+                    "  ↻ {id} · {}{}",
+                    task.status,
+                    task.failure_phase
+                        .as_ref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default()
+                ))
+                .style(Style::default().fg(color)),
             );
         }
     }

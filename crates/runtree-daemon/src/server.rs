@@ -926,6 +926,16 @@ async fn process_client_line(
                 proxy_settings: settings,
             }))
         }
+        RpcMethod::CheckTask {
+            run_id,
+            reconcile,
+            subscription,
+        } => ctx
+            .workers
+            .lock()
+            .unwrap()
+            .check(&run_id, &subscription, reconcile)
+            .map(|_| RpcResultData::Ok),
         RpcMethod::RecordRun {
             mut run,
             subscriptions,

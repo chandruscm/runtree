@@ -306,12 +306,19 @@ pub struct TaskStatus {
     pub owners: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_phase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
+    CheckTask {
+        run_id: String,
+        reconcile: bool,
+        subscription: Box<TaskSubscription>,
+    },
     RecordRun {
         run: RunRecord,
         subscriptions: Option<Vec<TaskSubscription>>,
