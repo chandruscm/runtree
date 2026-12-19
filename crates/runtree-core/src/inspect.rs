@@ -8,7 +8,7 @@ use runtree_protocol::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-const EXHAUSTIVE_PRODUCT_LIMIT: usize = 4_096;
+const EXHAUSTIVE_PRODUCT_LIMIT: usize = 16_384;
 const MAX_SEARCH_STEPS: usize = 50_000;
 const PER_SEED_STEP_LIMIT: usize = 2_000;
 const MAX_REPRESENTATIVES: usize = 24;
@@ -36,6 +36,9 @@ pub struct ContextDesign {
     pub unbound_siblings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readers: Vec<String>,
+    /// Environments that read this context without binding any record of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumers_only: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbound_records: Vec<String>,
     pub unused: bool,
@@ -140,6 +143,10 @@ pub struct CoverageSummary {
     pub environment_count: usize,
     pub preset_count: usize,
     pub exhaustive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bounded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_space: Option<u64>,
     pub search_steps: usize,
     pub valid_compositions: usize,
     pub protected_compositions: usize,
@@ -248,6 +255,14 @@ struct SearchOutcome {
     exhaustive: bool,
     steps: usize,
     valid_compositions: Vec<Composition>,
+}
+
+fn total_search_space(config: &RuntreeConfig) -> Option<u64> {
+    let mut total: u64 = 1;
+    for svc in config.services.values() {
+        total = total.checked_mul((svc.environments.len() as u64).checked_add(1)?)?;
+    }
+    Some(total.saturating_sub(1))
 }
 
 fn cartesian_product_within_limit(config: &RuntreeConfig) -> Option<usize> {
@@ -623,11 +638,17 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
         let mut record_designs = BTreeMap::new();
         let mut unbound_siblings = BTreeSet::new();
         let mut readers = BTreeSet::new();
+        let mut consumers_only = BTreeSet::new();
         let mut unbound_records = Vec::new();
 
         for (svc_id, svc_cfg) in &config.services {
             for (env_name, env_cfg) in &svc_cfg.environments {
                 let pair = format!("{svc_id}={env_name}");
+                let binds_record = env_cfg
+                    .bind
+                    .get(ctx_id)
+                    .and_then(Option::as_deref)
+                    .is_some();
                 if let Some(None) = env_cfg.bind.get(ctx_id) {
                     unbound_siblings.insert(pair.clone());
                 }
@@ -637,6 +658,9 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                         .keys()
                         .any(|r| r.split('.').nth(1) == Some(ctx_id.as_str()))
                 {
+                    if !binds_record {
+                        consumers_only.insert(pair.clone());
+                    }
                     readers.insert(pair);
                 }
             }
@@ -715,6 +739,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 records: record_designs,
                 unbound_siblings: unbound_siblings.into_iter().collect(),
                 readers: readers.into_iter().collect(),
+                consumers_only: consumers_only.into_iter().collect(),
                 unbound_records,
                 unused,
             },
@@ -874,7 +899,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             };
 
             // Compute always_requires: intersection of peer services across all valid
-            // compositions when exhaustive; otherwise direct requirements.
+            // compositions when exhaustive; otherwise direct peer requirements (excluding self).
             let always_requires: Vec<String> = if search.exhaustive && !matching.is_empty() {
                 let mut iter = matching.iter().map(|&idx| {
                     search.valid_compositions[idx]
@@ -889,12 +914,17 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     .into_iter()
                     .collect()
             } else {
-                plan.requirements.keys().cloned().collect()
+                plan.requirements
+                    .keys()
+                    .filter(|k| *k != svc_id)
+                    .cloned()
+                    .collect()
             };
 
             let direct_requirements: BTreeMap<String, Vec<String>> = plan
                 .requirements
                 .iter()
+                .filter(|(peer, _)| *peer != svc_id)
                 .map(|(peer, rf)| {
                     let paths: Vec<String> = rf
                         .waits_for
@@ -965,7 +995,12 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     reuse_external_declared: env_cfg.detect.is_some(),
                     binds: env_cfg.bind.clone(),
                     waits_for: plan.waits_for.iter().cloned().collect(),
-                    reads_from: plan.reads_from.iter().cloned().collect(),
+                    reads_from: plan
+                        .reads_from
+                        .iter()
+                        .filter(|peer| *peer != svc_id)
+                        .cloned()
+                        .collect(),
                     reads_contexts,
                     task_requires: plan.task_requires.iter().cloned().collect(),
                     direct_requirements,
@@ -1052,6 +1087,8 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             environment_count: env_count,
             preset_count: config.presets.len(),
             exhaustive: search.exhaustive,
+            bounded: !search.exhaustive,
+            search_space: total_search_space(config),
             search_steps: search.steps,
             valid_compositions: search.valid_compositions.len(),
             protected_compositions,
@@ -1197,8 +1234,109 @@ services:
         config.validate().unwrap();
         let report = inspect_design(&config);
         assert!(!report.coverage.exhaustive);
+        assert!(report.coverage.bounded);
+        assert!(report.coverage.search_space.unwrap() > EXHAUSTIVE_PRODUCT_LIMIT as u64);
         assert!(report.coverage.search_steps <= MAX_SEARCH_STEPS);
         assert!(report.coverage.unreachable_environments.is_empty());
         assert!(!report.coverage.representative_compositions.is_empty());
+    }
+
+    #[test]
+    fn excludes_self_references_in_bounded_and_exhaustive_inspect_and_tracks_consumers_only() {
+        // Build a large config (> 16,384 space) with self-referencing exports on `backend=local`
+        let mut services = serde_json::Map::new();
+        services.insert(
+            "backend".into(),
+            serde_json::json!({
+                "environments": {
+                    "staging": {
+                        "url": "https://b-staging.example.test",
+                        "exports": { "urls": "{{ contexts.tier.values.urls }}" },
+                        "bind": { "tier": "staging" }
+                    },
+                    "hosted": {
+                        "url": "https://{{ contexts.tier.values.host }}",
+                        "exports": { "urls": "{{ contexts.tier.values.urls }}" },
+                        "bind": { "tier": null }
+                    },
+                    "local": {
+                        "command": "./backend",
+                        "route": true,
+                        "bind": { "tier": null },
+                        "exports": { "urls": "{{ contexts.tier.values.urls }}" },
+                        "exportsPatch": { "urls": { "eu": "{{ origin }}" } },
+                        "env": {
+                            "SELF_URLS": "{{ services.backend.exports.urls }}",
+                            "PEER_URL": "{{ services.peer.origin }}"
+                        }
+                    }
+                }
+            }),
+        );
+        services.insert(
+            "peer".into(),
+            serde_json::json!({
+                "environments": {
+                    "staging": {
+                        "url": "https://p-staging.example.test",
+                        "bind": { "tier": "staging" }
+                    }
+                }
+            }),
+        );
+        for s in 0..7 {
+            let mut envs = serde_json::Map::new();
+            for e in 0..4 {
+                envs.insert(format!("e{e}"), serde_json::json!({ "command": "./aux" }));
+            }
+            services.insert(format!("aux{s}"), serde_json::json!({ "environments": envs }));
+        }
+        let config: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "self-ref-bounded",
+            "contexts": {
+                "tier": {
+                    "staging": {
+                        "values": {
+                            "host": "b-staging.example.test",
+                            "urls": { "eu": "https://b-staging.example.test" }
+                        }
+                    }
+                }
+            },
+            "services": services,
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        let report = inspect_design(&config);
+        assert!(!report.coverage.exhaustive);
+        assert!(report.coverage.bounded);
+        let local = &report.services["backend"].environments["local"];
+        assert!(
+            !local.always_requires.contains(&"backend".to_string()),
+            "self-reference must not appear in always_requires: {:?}",
+            local.always_requires
+        );
+        assert!(
+            !local.direct_requirements.contains_key("backend"),
+            "self-reference must not appear in direct_requirements"
+        );
+        assert!(
+            !local.reads_from.contains(&"backend".to_string()),
+            "self-reference must not appear in reads_from"
+        );
+        assert!(local.always_requires.contains(&"peer".to_string()));
+        assert!(
+            !report
+                .observations
+                .iter()
+                .any(|o| o.subject == "backend=local" && o.message.contains("requires: backend")),
+            "self-reference leaked into observations: {:?}",
+            report.observations
+        );
+        let tier = &report.contexts["tier"];
+        assert!(tier.consumers_only.contains(&"backend=hosted".to_string()));
+        assert!(tier.consumers_only.contains(&"backend=local".to_string()));
+        assert!(!tier.consumers_only.contains(&"backend=staging".to_string()));
     }
 }

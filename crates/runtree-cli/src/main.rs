@@ -2007,27 +2007,39 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     let report = runtree_core::inspect::inspect_design(&loaded.config);
                     if should_emit_json(g_json) {
                         if compact {
+                            let mut coverage = json!({
+                                "serviceCount": report.coverage.service_count,
+                                "environmentCount": report.coverage.environment_count,
+                                "presetCount": report.coverage.preset_count,
+                                "exhaustive": report.coverage.exhaustive,
+                                "validCompositions": report.coverage.valid_compositions,
+                                "protectedCompositions": report.coverage.protected_compositions,
+                                "representativeCommands": report
+                                    .coverage
+                                    .representative_compositions
+                                    .iter()
+                                    .map(|r| r.command.as_str())
+                                    .collect::<Vec<_>>(),
+                            });
+                            if report.coverage.bounded {
+                                coverage["bounded"] = json!(true);
+                            }
+                            if let Some(space) = report.coverage.search_space {
+                                coverage["searchSpace"] = json!(space);
+                            }
+                            if !report.coverage.unreachable_environments.is_empty() {
+                                coverage["unreachableEnvironments"] =
+                                    json!(report.coverage.unreachable_environments);
+                            }
                             let mut payload = json!({
                                 "compact": true,
                                 "mode": "design",
                                 "project": report.project,
-                                "coverage": {
-                                    "serviceCount": report.coverage.service_count,
-                                    "environmentCount": report.coverage.environment_count,
-                                    "presetCount": report.coverage.preset_count,
-                                    "exhaustive": report.coverage.exhaustive,
-                                    "validCompositions": report.coverage.valid_compositions,
-                                    "protectedCompositions": report.coverage.protected_compositions,
-                                    "unreachableEnvironments": report.coverage.unreachable_environments,
-                                    "representativeCommands": report
-                                        .coverage
-                                        .representative_compositions
-                                        .iter()
-                                        .map(|r| r.command.as_str())
-                                        .collect::<Vec<_>>(),
-                                },
-                                "observations": report.observations,
+                                "coverage": coverage,
                             });
+                            if !report.observations.is_empty() {
+                                payload["observations"] = json!(report.observations);
+                            }
                             if !report.contexts.is_empty() {
                                 let ctx_summary: BTreeMap<_, _> = report
                                     .contexts
@@ -2047,7 +2059,17 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                                 )
                                             })
                                             .collect();
-                                        (id.as_str(), json!({ "records": recs, "readers": c.readers }))
+                                        let mut ctx_obj = json!({
+                                            "records": recs,
+                                            "readers": c.readers,
+                                        });
+                                        if !c.unbound_siblings.is_empty() {
+                                            ctx_obj["unboundSiblings"] = json!(c.unbound_siblings);
+                                        }
+                                        if !c.consumers_only.is_empty() {
+                                            ctx_obj["consumersOnly"] = json!(c.consumers_only);
+                                        }
+                                        (id.as_str(), ctx_obj)
                                     })
                                     .collect();
                                 payload["contexts"] = json!(ctx_summary);

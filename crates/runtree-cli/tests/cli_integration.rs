@@ -11474,6 +11474,8 @@ services:
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(text.contains("Contexts"));
+    assert!(text.contains("Establishes tier:"));
+    assert!(text.contains("binds tier=staging"));
     assert!(text.contains("[mixed protection]"));
     assert!(text.contains("Representative valid commands"));
 

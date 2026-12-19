@@ -403,9 +403,14 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     } else {
+        let space = report
+            .coverage
+            .search_space
+            .map(|n| format!("; selection space {n}"))
+            .unwrap_or_default();
         format!(
-            "at least {} valid compositions (bounded search)",
-            report.coverage.valid_compositions
+            "at least {} valid, at least {} protected (lower bounds from bounded search{space})",
+            report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     };
     println!(
@@ -421,6 +426,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
         for (ctx_id, ctx) in &report.contexts {
             let names: Vec<&str> = ctx.records.keys().map(String::as_str).collect();
             println!("  {ctx_id}: {}", names.join(" | "));
+            println!("    Establishes {ctx_id}:");
             for (rec_name, rec) in &ctx.records {
                 let binders = if rec.bound_by.is_empty() {
                     "(unbound)".to_string()
@@ -432,13 +438,21 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                     (false, true) => " [mixed protection]",
                     _ => "",
                 };
-                println!("    {rec_name}: {binders}{flags}");
+                println!("      {rec_name}: {binders}{flags}");
             }
             if !ctx.unbound_siblings.is_empty() {
-                println!("    unbound (null): {}", ctx.unbound_siblings.join(", "));
+                println!(
+                    "    Independent (bind: null): {}",
+                    ctx.unbound_siblings.join(", ")
+                );
             }
-            if !ctx.readers.is_empty() {
-                println!("    read by: {}", ctx.readers.join(", "));
+            if !ctx.consumers_only.is_empty() {
+                println!(
+                    "    Consumes {ctx_id} (without binding): {}",
+                    ctx.consumers_only.join(", ")
+                );
+            } else if !ctx.readers.is_empty() {
+                println!("    Read by: {}", ctx.readers.join(", "));
             }
         }
     }
@@ -450,6 +464,16 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             .iter()
             .map(|(name, e)| {
                 let mut tags = vec![e.ownership.to_string()];
+                let concrete_binds: Vec<String> = e
+                    .binds
+                    .iter()
+                    .filter_map(|(k, v)| v.as_ref().map(|rec| format!("{k}={rec}")))
+                    .collect();
+                if !concrete_binds.is_empty() {
+                    tags.push(format!("binds {}", concrete_binds.join(", ")));
+                } else if !e.reads_contexts.is_empty() {
+                    tags.push(format!("reads {}", e.reads_contexts.join(", ")));
+                }
                 if e.protected {
                     tags.push("protected".into());
                 } else if e.transitively_protected {
