@@ -17,15 +17,11 @@ use std::process::{Command, ExitCode as StdExitCode};
 
 use runtree_core::clipboard::copy_to_clipboard;
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
+use runtree_core::command::{ServicePreflightResult, inspect_service_executable, runner_command};
 use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
-use runtree_core::detector::{
-    RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot,
-};
+use runtree_core::detector::{RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot};
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
-use runtree_core::command::{
-    ServicePreflightResult, check_service_binary_preflight_with_external, runner_command,
-};
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_with_preferences};
 use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
 use runtree_core::process_probe::SystemProcessSnapshot;
@@ -5159,11 +5155,10 @@ async fn handle_doctor_cmd(
                                 .iter()
                                 .filter(|svc| svc.managed)
                                 .map(|svc| {
-                                    check_service_binary_preflight_with_external(
-                                        &svc.id,
-                                        runner_command(svc),
-                                        Path::new(&svc.cwd),
-                                        &svc.env,
+                                    inspect_service_executable(
+                                        &loaded.config,
+                                        dep,
+                                        svc,
                                         caller_path.as_deref(),
                                         reused.get(&svc.id).map(String::as_str),
                                     )
@@ -5513,7 +5508,7 @@ async fn handle_doctor_cmd(
                 !svc.sandbox_restricted,
                 "SERVICE_PREFLIGHT",
                 &format!("{}: {message}", svc.service),
-                None,
+                svc.hint.as_deref(),
             );
         }
         for check in prereq_checks.iter().flatten().filter(|p| !p.ok) {
@@ -5772,6 +5767,9 @@ async fn handle_doctor_cmd(
                         .unwrap_or_default();
                     let p = s.resolved_path.as_deref().unwrap_or(&s.binary);
                     println!("    ✓ {:<14} -> {p}{ver}", s.service);
+                    if let Some(hint) = &s.hint {
+                        println!("      {hint}");
+                    }
                 } else if s.sandbox_restricted {
                     println!(
                         "    ! {:<14} -> {}",
@@ -5784,6 +5782,9 @@ async fn handle_doctor_cmd(
                         s.service,
                         s.error.as_deref().unwrap_or("binary check failed")
                     );
+                    if let Some(hint) = &s.hint {
+                        println!("      {hint}");
+                    }
                 }
             }
         }

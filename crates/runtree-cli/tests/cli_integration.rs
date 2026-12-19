@@ -4400,6 +4400,141 @@ defaultPreset: dev
 }
 
 #[test]
+fn service_script_path_is_relative_to_the_service_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let script = root.join("nested/scripts/run preview");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$1\" > observed\nexec sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: sample
+services:
+  app:
+    environments:
+      local:
+        dir: nested
+        command: '"scripts/run preview" "two words"'
+        ready: {command: "test -s observed", timeout: 3s}
+"#,
+    )
+    .unwrap();
+    cli_json(
+        root,
+        &state,
+        &["doctor", "--services", "--select", "app=local"],
+        0,
+    );
+    let live = cli_json(root, &state, &["start", "app=local"], 0);
+    assert_eq!(
+        fs::read_to_string(root.join("nested/observed")).unwrap(),
+        "two words"
+    );
+    cli_json(
+        root,
+        &state,
+        &["stop", "--id", live["id"].as_str().unwrap()],
+        0,
+    );
+}
+
+#[test]
+fn doctor_explains_pending_preparation_without_running_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    run_git(root, &["init", "-q"]);
+    let state = root.join("state");
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
+version: 1
+project: sample
+tasks:
+  assemble: {command: "touch runner && chmod +x runner"}
+services:
+  app:
+    environments:
+      local: {command: "./runner", prepare: [assemble], dependsOn: [data]}
+  data:
+    environments:
+      remote: {exports: {value: example}}
+"#,
+    )
+    .unwrap();
+    let args = [
+        "doctor",
+        "--services",
+        "--select",
+        "app=local",
+        "--select",
+        "data=remote",
+        "--compact",
+    ];
+    let before = cli_json(root, &state, &args, 1);
+    let failure = &before["failures"][0];
+    assert_eq!(failure["code"], "SERVICE_PREFLIGHT");
+    let hint = failure["hint"].as_str().unwrap();
+    assert!(hint.contains("assemble") && hint.contains("runtree wt setup"));
+    assert!(hint.contains("app=local") && hint.contains("data=remote"));
+    assert!(!root.join("runner").exists());
+    cli_json(
+        root,
+        &state,
+        &["wt", "setup", "app=local", "data=remote"],
+        0,
+    );
+    assert!(root.join("runner").exists());
+    assert_eq!(cli_json(root, &state, &args, 0)["ok"], true);
+}
+
+#[test]
+fn doctor_inspects_the_actual_runner_and_leaves_shell_scripts_opaque() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    fs::create_dir(root.join("tools")).unwrap();
+    let tool = root.join("tools/runner");
+    fs::write(&tool, "#!/bin/sh\ntouch ../ran\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("runtree.yaml"), r#"version: 1
+project: inspection
+services:
+  app:
+    environments:
+      local:
+        command: |
+          if touch ran; then
+            ./missing
+          fi
+          exec ./serve
+  jobs:
+    environments:
+      local:
+        command: ./unused
+        splits: [{name: worker, dir: tools, command: ./runner, run: true}]
+"#).unwrap();
+    let result = cli_json(root, &state, &["doctor", "--services", "--select", "app=local,jobs=local"], 0);
+    let checks = result["checks"]["services"].as_array().unwrap();
+    let check = |id: &str| checks.iter().find(|s| s["service"] == id).unwrap();
+    assert_eq!(check("app")["binary"], "/bin/sh");
+    assert!(check("app")["hint"].as_str().unwrap().contains("interpreter only"));
+    assert_eq!(check("jobs")["binary"], "./runner");
+    assert!(!root.join("ran").exists());
+}
+
+#[test]
 fn doctor_services_checks_paths_without_running_tools() {
     use std::os::unix::fs::PermissionsExt;
 

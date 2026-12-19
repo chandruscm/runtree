@@ -85,6 +85,17 @@ pub enum LaunchCommand {
     Shell(String),
 }
 
+pub const SERVICE_SHELL: &str = "/bin/sh";
+
+impl LaunchCommand {
+    fn executable(&self) -> Option<&str> {
+        match self {
+            Self::Direct(argv) => argv.first().map(String::as_str).filter(|s| !s.is_empty()),
+            Self::Shell(script) => (!script.is_empty()).then_some(SERVICE_SHELL),
+        }
+    }
+}
+
 pub fn build_launch_command(command: &str) -> LaunchCommand {
     if !needs_shell_wrapper(command)
         && let Some(tokens) = tokenize_simple_command(command)
@@ -118,6 +129,41 @@ pub struct ServicePreflightResult {
     pub reuse: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Inspect the current filesystem. Preparation may supply a missing executable,
+/// but the check cannot establish what an arbitrary task will produce.
+pub fn inspect_service_executable(
+    config: &runtree_protocol::RuntreeConfig,
+    deployment: &runtree_protocol::ResolvedDeployment,
+    svc: &ResolvedService,
+    caller_path: Option<&str>,
+    externally_satisfied: Option<&str>,
+) -> ServicePreflightResult {
+    let mut check = check_service_binary_preflight_with_external(
+        &svc.id,
+        runner_command(svc),
+        Path::new(svc.splits.iter().find(|split| split.run).map_or(&svc.cwd, |s| &s.cwd)),
+        &svc.env,
+        caller_path,
+        externally_satisfied,
+    );
+    let prepare = &config.services[&svc.id].environments[&svc.environment].prepare;
+    if check.status == "missing" && !prepare.is_empty() {
+        let pairs = deployment
+            .services
+            .iter()
+            .map(|s| format!("{}={}", s.id, s.environment))
+            .collect::<Vec<_>>()
+            .join(" ");
+        check.hint = Some(format!(
+            "Checked before preparation. Review whether the configured tasks ({}) supply this executable. In a Git checkout, run `runtree wt setup {pairs}` to prepare without launching, then retry doctor.",
+            prepare.join(", ")
+        ));
+    }
+    check
 }
 
 pub fn looks_like_sandbox_permission_error(text: &str) -> bool {
@@ -131,46 +177,9 @@ pub fn looks_like_sandbox_permission_error(text: &str) -> bool {
         || lower.contains("sandbox")
 }
 
-/// Returns the first command segment before any unquoted `;`, `|`, or `&&` shell separator.
-fn first_unquoted_command_segment(command: &str) -> &str {
-    let bytes = command.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && !in_single && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if b == b'"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double {
-            if b == b';' || b == b'|' {
-                return command[..i].trim();
-            }
-            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
-                return command[..i].trim();
-            }
-        }
-        i += 1;
-    }
-    command.trim()
-}
-
-/// Look up the command itself, never a tool-specific subcommand.
+/// Inspect only the executable the launcher will invoke.
 pub fn extract_primary_executable(command: &str) -> Option<String> {
-    tokenize_simple_command(first_unquoted_command_segment(command))?
-        .into_iter()
-        .find(|token| !LEADING_ENV_ASSIGN_RE.is_match(token))
+    build_launch_command(command).executable().map(str::to_owned)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -300,16 +309,18 @@ pub fn check_service_binary_preflight_with_external(
     caller_path: Option<&str>,
     externally_satisfied: Option<&str>,
 ) -> ServicePreflightResult {
-    let Some(bin) = extract_primary_executable(command) else {
+    let launch = build_launch_command(command);
+    let Some(bin) = launch.executable().map(str::to_owned) else {
         return ServicePreflightResult {
             service: service.to_string(),
-            binary: command.to_string(),
+            binary: String::new(),
             resolved_path: None,
             status: "broken".to_string(),
             ok: false,
             sandbox_restricted: false,
             reuse: None,
             error: Some("Unable to parse primary executable from service command".to_string()),
+            hint: None,
         };
     };
 
@@ -323,6 +334,7 @@ pub fn check_service_binary_preflight_with_external(
             sandbox_restricted: false,
             reuse: Some(external.to_string()),
             error: None,
+            hint: None,
         };
     }
 
@@ -339,6 +351,7 @@ pub fn check_service_binary_preflight_with_external(
                 sandbox_restricted: true,
                 reuse: None,
                 error: Some(message),
+                hint: None,
             };
         }
         Err(ResolveBinError::Broken(msg)) => {
@@ -351,6 +364,7 @@ pub fn check_service_binary_preflight_with_external(
                 sandbox_restricted: false,
                 reuse: None,
                 error: Some(msg),
+                hint: None,
             };
         }
         Err(ResolveBinError::Missing(msg)) => {
@@ -363,6 +377,7 @@ pub fn check_service_binary_preflight_with_external(
                 sandbox_restricted: false,
                 reuse: None,
                 error: Some(msg),
+                hint: None,
             };
         }
     };
@@ -377,5 +392,8 @@ pub fn check_service_binary_preflight_with_external(
         sandbox_restricted: false,
         reuse: None,
         error: None,
+        hint: matches!(launch, LaunchCommand::Shell(_)).then(||
+            "Checked the shell interpreter only. Commands inside the script were not inspected or executed.".into()
+        ),
     }
 }

@@ -110,14 +110,21 @@ fn spawn_child_pty(
 
     let mut cmd = match launch {
         LaunchCommand::Direct(argv) => {
-            let mut cb = CommandBuilder::new(&argv[0]);
+            // portable-pty can search PATH for `scripts/example`. Match exec
+            // and doctor: a slash makes this a path relative to the pane cwd.
+            let program = std::path::Path::new(&argv[0]);
+            let mut cb = if program.is_relative() && argv[0].contains('/') {
+                CommandBuilder::new(std::path::Path::new(cwd).join(program))
+            } else {
+                CommandBuilder::new(program)
+            };
             if argv.len() > 1 {
                 cb.args(&argv[1..]);
             }
             cb
         }
         LaunchCommand::Shell(script) => {
-            let mut cb = CommandBuilder::new("/bin/sh");
+            let mut cb = CommandBuilder::new(runtree_core::command::SERVICE_SHELL);
             cb.args(["-c", script]);
             cb
         }

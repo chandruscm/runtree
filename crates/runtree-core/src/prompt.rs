@@ -2,9 +2,11 @@ use std::path::Path;
 
 use runtree_protocol::{RouteMode, RuntreeConfig, ServiceScope, WorktreeInfo};
 
+use crate::command::inspect_service_executable;
 use crate::detector::RuntimeSnapshot;
-use crate::command::check_service_binary_preflight_with_external;
-use crate::paths::{find_project_user_config_file, find_user_config_file, project_user_config_path_hint};
+use crate::paths::{
+    find_project_user_config_file, find_user_config_file, project_user_config_path_hint,
+};
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktrees::find_missing_env_template_pairs;
@@ -118,11 +120,10 @@ pub fn build_onboard_prompt_with_runtime(
             if svc.command.is_empty() {
                 continue;
             }
-            let check = check_service_binary_preflight_with_external(
-                &svc.id,
-                crate::command::runner_command(svc),
-                Path::new(&svc.cwd),
-                &svc.env,
+            let check = inspect_service_executable(
+                config,
+                &resolved,
+                svc,
                 caller_path.as_deref(),
                 reused.get(&svc.id).map(String::as_str),
             );
@@ -140,6 +141,9 @@ pub fn build_onboard_prompt_with_runtime(
                     check.status.to_uppercase(),
                     check.error.as_deref().unwrap_or("binary check failed")
                 ));
+            }
+            if let Some(hint) = check.hint {
+                preflight_lines.push(format!("    {hint}"));
             }
         }
     }
