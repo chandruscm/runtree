@@ -284,6 +284,38 @@ mod tests {
         .unwrap();
         assert!(bad_prereq_svc.validate().is_err());
 
+        // Selection-only requires validation: valid peer, rejects unknown and self-reference.
+        let valid_requires: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "editor": { "environments": { "local": { "command": "echo ed" } } },
+                "cutter": { "environments": { "knife": { "command": "echo cut", "requires": ["editor"] } } }
+            }
+        }))
+        .unwrap();
+        assert!(valid_requires.validate().is_ok());
+
+        let self_requires: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "cutter": { "environments": { "knife": { "command": "echo cut", "requires": ["cutter"] } } }
+            }
+        }))
+        .unwrap();
+        assert!(self_requires.validate().is_err());
+
+        let unknown_requires: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "cutter": { "environments": { "knife": { "command": "echo cut", "requires": ["missing"] } } }
+            }
+        }))
+        .unwrap();
+        assert!(unknown_requires.validate().is_err());
+
         // Valid & invalid worktree.clone paths
         let valid_clone: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,

@@ -308,7 +308,15 @@ pub fn print_explanation(
         line.push_str(&row[5]);
         outln!("{line}");
     }
-    outln!("\nStartup order: {}", plan.startup_order.join(" → "));
+    outln!("\nLaunch waves:  {}", plan.format_launch_waves());
+    let non_proc = plan.non_process_services();
+    if !non_proc.is_empty() {
+        let items: Vec<String> = non_proc
+            .into_iter()
+            .map(|(id, kind)| format!("{id} ({kind})"))
+            .collect();
+        outln!("Non-process:   {}", items.join(", "));
+    }
     if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
         outln!("Value order:   {}", plan.value_order.join(" → "));
     }
@@ -332,6 +340,12 @@ pub fn print_explanation(
             .keys()
             .filter_map(|r| r.split('.').nth(1))
             .collect();
+        if !s.requires.is_empty() {
+            flow_lines.push(format!(
+                "{service} requires: {} (selection only)",
+                names(&s.requires)
+            ));
+        }
         if !read_contexts.is_empty() {
             let list: Vec<&str> = read_contexts.into_iter().collect();
             flow_lines.push(format!("{service} reads context: {}", list.join(", ")));
@@ -366,6 +380,7 @@ pub fn print_explanation(
             for (peer, fields) in &s.requirements {
                 for (relation, paths) in [
                     ("waits for", &fields.waits_for),
+                    ("requires", &fields.requires),
                     ("reads from", &fields.reads_from),
                     ("tasks require", &fields.task_requires),
                 ] {

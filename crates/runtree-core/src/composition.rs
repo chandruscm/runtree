@@ -120,6 +120,8 @@ pub struct ServicePlan {
     pub scope: runtree_protocol::ServiceScope,
     pub reuse_external_declared: bool,
     pub waits_for: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub requires: BTreeSet<String>,
     pub reads_from: BTreeSet<String>,
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
@@ -142,6 +144,8 @@ pub struct RequirementFields {
     pub reads_from: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub waits_for: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub requires: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub task_requires: BTreeSet<String>,
 }
@@ -151,6 +155,7 @@ impl RequirementFields {
         self.reads_from
             .iter()
             .chain(&self.waits_for)
+            .chain(&self.requires)
             .chain(&self.task_requires)
     }
 }
@@ -442,6 +447,84 @@ impl Composition {
 
     pub fn resolved_endpoint(&self, id: &str) -> Option<&str> {
         self.endpoints.get(id).map(String::as_str)
+    }
+
+    /// Groups managed (process-launching) services into parallel topological launch waves
+    /// based on `waits_for` (`dependsOn`). Non-process providers (`remote`, `configuration`)
+    /// are excluded from launch waves.
+    pub fn launch_waves(&self) -> Vec<Vec<String>> {
+        let managed: BTreeSet<&str> = self
+            .services
+            .iter()
+            .filter(|(_, s)| !matches!(s.ownership, "remote" | "configuration"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if managed.is_empty() {
+            return Vec::new();
+        }
+        let mut remaining = managed.clone();
+        let mut placed: BTreeSet<&str> = BTreeSet::new();
+        let mut waves = Vec::new();
+        while !remaining.is_empty() {
+            let mut wave: Vec<String> = remaining
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.services[*id]
+                        .waits_for
+                        .iter()
+                        .filter(|dep| managed.contains(dep.as_str()))
+                        .all(|dep| placed.contains(dep.as_str()))
+                })
+                .map(str::to_owned)
+                .collect();
+            if wave.is_empty() {
+                wave = remaining.iter().map(|s| (*s).to_owned()).collect();
+            }
+            for id in &wave {
+                remaining.remove(id.as_str());
+                if let Some((key, _)) = self.services.get_key_value(id) {
+                    placed.insert(key.as_str());
+                }
+            }
+            waves.push(wave);
+        }
+        waves
+    }
+
+    pub fn non_process_services(&self) -> Vec<(&str, &str)> {
+        self.services
+            .iter()
+            .filter(|(_, s)| matches!(s.ownership, "remote" | "configuration"))
+            .map(|(id, s)| (id.as_str(), s.ownership))
+            .collect()
+    }
+
+    pub fn format_launch_waves(&self) -> String {
+        let waves = self.launch_waves();
+        if waves.is_empty() {
+            return "(none — no managed processes)".into();
+        }
+        if waves.len() == 1 {
+            let joined = waves[0].join(", ");
+            if waves[0].len() > 1 {
+                format!("{joined} (parallel)")
+            } else {
+                joined
+            }
+        } else {
+            waves
+                .iter()
+                .map(|w| {
+                    if w.len() > 1 {
+                        format!("[{}]", w.join(", "))
+                    } else {
+                        w[0].clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        }
     }
 }
 
@@ -936,6 +1019,14 @@ impl Catalog<'_> {
                 .or_default()
                 .waits_for
                 .insert(format!("{prefix}.dependsOn[{i}]"));
+        }
+        for (i, peer) in env.requires.iter().enumerate() {
+            plan.requires.insert(peer.clone());
+            plan.requirements
+                .entry(peer.clone())
+                .or_default()
+                .requires
+                .insert(format!("{prefix}.requires[{i}]"));
         }
         let mut fields = serde_json::to_value(env).unwrap();
         for (name, field) in fields.as_object_mut().unwrap() {
@@ -1897,5 +1988,87 @@ services:
             Some(&serde_json::json!("us"))
         );
         assert_eq!(lookup_export_path(&exports, "urls.missing"), None);
+    }
+
+    #[test]
+    fn selection_only_requires_enforces_selection_without_serializing_launch_waves() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: studio
+services:
+  editor:
+    environments:
+      local: { command: ./editor, requires: [cutter] }
+  cutter:
+    environments:
+      knife: { command: ./cutter, requires: [editor] }
+  db:
+    environments:
+      local: { command: ./db }
+  worker:
+    environments:
+      local: { command: ./worker, dependsOn: [db] }
+  currency:
+    environments:
+      eur: { exports: { code: EUR } }
+  gateway:
+    environments:
+      hosted: { url: https://gw.example.test }
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let cat = catalog(&config);
+
+        // Selecting cutter alone fails with INCOMPLETE_SELECTION citing requires[0].
+        let err = cat.resolve("cutter=knife").unwrap_err();
+        assert_eq!(err.code, "INCOMPLETE_SELECTION");
+        let details = err.details.unwrap();
+        assert!(details["missing"]["editor"].is_object(), "{details:?}");
+        let reasons = details["missing"]["editor"]["reasons"].to_string();
+        assert!(
+            reasons.contains("services.cutter.environments.knife.requires[0]"),
+            "{reasons}"
+        );
+
+        // Mutual requires succeeds (no startup cycle) and launches in parallel wave,
+        // excluding configuration and remote providers from launch waves.
+        let plan = cat
+            .resolve("cutter=knife,editor=local,currency=eur,gateway=hosted")
+            .unwrap();
+        assert!(plan.services["cutter"].waits_for.is_empty());
+        assert!(plan.services["cutter"].requires.contains("editor"));
+        assert!(plan.services["editor"].requires.contains("cutter"));
+        assert_eq!(
+            plan.launch_waves(),
+            vec![vec!["cutter".to_string(), "editor".to_string()]]
+        );
+        assert_eq!(plan.format_launch_waves(), "cutter, editor (parallel)");
+        assert_eq!(
+            plan.non_process_services(),
+            vec![("currency", "configuration"), ("gateway", "remote")]
+        );
+
+        // Mixed parallel + sequential waves: db, cutter, editor start first, then worker.
+        let mixed = cat
+            .resolve("cutter=knife,editor=local,db=local,worker=local,currency=eur")
+            .unwrap();
+        assert_eq!(
+            mixed.launch_waves(),
+            vec![
+                vec!["cutter".to_string(), "db".to_string(), "editor".to_string()],
+                vec!["worker".to_string()],
+            ]
+        );
+        assert_eq!(
+            mixed.format_launch_waves(),
+            "[cutter, db, editor] → worker"
+        );
+
+        // Process-free selection has zero launch waves.
+        let no_proc = cat.resolve("currency=eur,gateway=hosted").unwrap();
+        assert!(no_proc.launch_waves().is_empty());
+        assert_eq!(no_proc.format_launch_waves(), "(none — no managed processes)");
     }
 }

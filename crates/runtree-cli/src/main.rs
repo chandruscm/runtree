@@ -1862,6 +1862,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if !s.waits_for.is_empty() {
                             entry.insert("waitsFor".into(), json!(s.waits_for));
                         }
+                        if !s.requires.is_empty() {
+                            entry.insert("requires".into(), json!(s.requires));
+                        }
                         if !s.reads_from.is_empty() {
                             entry.insert("readsFrom".into(), json!(s.reads_from));
                         }
@@ -1904,6 +1907,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "selections": plan.selections,
                         "services": services_map,
                         "startupOrder": plan.startup_order,
+                        "launchWaves": plan.launch_waves(),
                         "confirmRequired": !plan.protected.is_empty(),
                     });
                     if let Some(preset) = &plan.preset {
@@ -1937,11 +1941,18 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     print_json_ok(payload, &[]);
                 } else {
+                    let prereq_count =
+                        runtree_core::composition::applicable_prerequisite_count(&loaded.config, &plan);
+                    let verify_count =
+                        runtree_core::composition::applicable_verify_count(&loaded.config, &plan);
                     let mut payload = json!({
                         "id": id, "worktree": wt.slug, "preset": plan.preset,
                         "selections": plan.selections, "services": plan.services,
-                        "startupOrder": plan.startup_order, "valueOrder": plan.value_order,
+                        "startupOrder": plan.startup_order, "launchWaves": plan.launch_waves(),
+                        "valueOrder": plan.value_order,
                         "prepare": task_preview(&loaded.config,&plan.preparation(&loaded.config)),
+                        "prerequisitesCount": prereq_count,
+                        "verifyCount": verify_count,
                         "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                         "userConfigWarnings": loaded.user_config_warnings,
                     });

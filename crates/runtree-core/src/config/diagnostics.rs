@@ -447,6 +447,7 @@ impl Diagnostics<'_> {
                     "dir"
                         | "scope"
                         | "dependsOn"
+                        | "requires"
                         | "prepare"
                         | "beforeStart"
                         | "afterReady"

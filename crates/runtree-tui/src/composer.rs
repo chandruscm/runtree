@@ -180,7 +180,7 @@ impl Composer {
         self.row_states = vec![RowState::Normal];
         self.relationships = vec![result.as_ref().map_or_else(
             |_| String::new(),
-            |plan| format!("Startup order: {}", plan.startup_order.join(" → ")),
+            |plan| format!("Launch waves: {}", plan.format_launch_waves()),
         )];
         for (id, binding) in &bindings {
             self.relationships[0].push_str(&format!(
@@ -346,6 +346,7 @@ impl Composer {
                     }
                     for (label, ids) in [
                         ("Waits for", &service.waits_for),
+                        ("Requires", &service.requires),
                         ("Reads from", &service.reads_from),
                         ("Tasks require", &service.task_requires),
                     ] {
@@ -1020,7 +1021,7 @@ mod tests {
         assert!(editor.save_name.is_none());
         press(&mut editor, KeyCode::Down);
         press(&mut editor, KeyCode::Right);
-        assert_eq!(editor.relationships[0], "Startup order: db → app");
+        assert_eq!(editor.relationships[0], "Launch waves: db → app");
         assert_eq!(editor.detail_offset.get(), 0);
         assert_eq!(
             editor.relationships[1],

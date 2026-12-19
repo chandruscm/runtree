@@ -528,6 +528,17 @@
             "templates": "nested"
           }
         },
+        "requires": {
+          "description": "Selected services that must also be selected alongside this environment without waiting for startup or readiness. Never adds services automatically.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
+        },
         "restart": {
           "$ref": "#/$defs/RestartPolicy",
           "default": "never",

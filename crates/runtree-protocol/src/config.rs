@@ -850,6 +850,9 @@ pub struct EnvironmentConfig {
     /// Selected services that must start (and pass `ready`) first. This never adds services to a run.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Selected services that must also be selected alongside this environment without waiting for startup or readiness. Never adds services automatically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     /// Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).
     /// Validates selected services only; never adds unselected services.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1688,6 +1691,30 @@ impl RuntreeConfig {
                             ExitCode::InvalidArgs,
                         )
                         .with_detail("field", format!("{path}.dependsOn").into())
+                        .with_detail(
+                            "available",
+                            serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint("Use a service ID declared under services."));
+                    }
+                }
+                for req in &svc.requires {
+                    if req == svc_id {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.requires cannot reference itself (\"{svc_id}\")"),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", format!("{path}.requires").into())
+                        .with_hint("Remove the self-reference from `requires`."));
+                    }
+                    if !self.services.contains_key(req) {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.requires references unknown service \"{req}\""),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", format!("{path}.requires").into())
                         .with_detail(
                             "available",
                             serde_json::json!(self.services.keys().collect::<Vec<_>>()),
@@ -2561,7 +2588,8 @@ fn template_metadata(definition: &str, field: &str) -> Value {
         ("EnvironmentConfig" | "SplitConfig", "command") => ("yes", "launch"),
         (
             "EnvironmentConfig",
-            "dependsOn" | "compatibleWith" | "bind" | "prepare" | "beforeStart" | "afterReady",
+            "dependsOn" | "requires" | "compatibleWith" | "bind" | "prepare" | "beforeStart"
+            | "afterReady",
         ) => ("no", "selection"),
         ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => {
             ("nested", "launch")

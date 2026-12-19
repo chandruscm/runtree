@@ -929,6 +929,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     let paths: Vec<String> = rf
                         .waits_for
                         .iter()
+                        .chain(&rf.requires)
                         .chain(&rf.reads_from)
                         .chain(&rf.task_requires)
                         .cloned()

@@ -12449,3 +12449,102 @@ services:
 
     cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
 }
+
+#[test]
+fn requires_and_launch_waves_are_aligned_across_explain_modes() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: waves-demo
+services:
+  editor:
+    environments:
+      local:
+        command: echo editor
+        prerequisites:
+          shell: { command: "true" }
+        verify:
+          ok: { command: "true" }
+  cutter:
+    environments:
+      knife:
+        command: echo cutter
+        requires: [editor]
+  currency:
+    environments:
+      eur:
+        exports: { code: EUR }
+"#,
+    )
+    .unwrap();
+
+    // Missing required peer fails with INCOMPLETE_SELECTION without auto-adding.
+    let missing = cli_json(&repo, &state, &["explain", "cutter=knife"], 2);
+    assert_eq!(missing["error"]["code"], "INCOMPLETE_SELECTION");
+    assert!(missing["error"]["details"]["missing"]["editor"].is_object());
+
+    // Full explain JSON includes launchWaves, prerequisitesCount, verifyCount, and requires.
+    let full = cli_json(
+        &repo,
+        &state,
+        &["explain", "cutter=knife", "editor=local", "currency=eur"],
+        0,
+    );
+    assert_eq!(full["launchWaves"], serde_json::json!([["cutter", "editor"]]));
+    assert_eq!(full["prerequisitesCount"], 1);
+    assert_eq!(full["verifyCount"], 1);
+    assert_eq!(full["services"]["cutter"]["requires"], serde_json::json!(["editor"]));
+
+    // Compact explain JSON agrees with full explain JSON.
+    let compact = cli_json(
+        &repo,
+        &state,
+        &[
+            "explain",
+            "cutter=knife",
+            "editor=local",
+            "currency=eur",
+            "--compact",
+        ],
+        0,
+    );
+    assert_eq!(compact["launchWaves"], full["launchWaves"]);
+    assert_eq!(compact["prerequisitesCount"], 1);
+    assert_eq!(compact["verifyCount"], 1);
+    assert_eq!(compact["services"]["cutter"]["requires"], serde_json::json!(["editor"]));
+
+    // Text explain renders parallel Launch waves and Non-process separately.
+    let text = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "cutter=knife",
+            "editor=local",
+            "currency=eur",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("Launch waves:  cutter, editor (parallel)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Non-process:   currency (configuration)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("cutter requires: editor (selection only)"),
+        "{stdout}"
+    );
+}
