@@ -179,8 +179,9 @@ and `boundBy` under `contexts`. The interactive editor shows bindings on the pre
 
 - Only explicit environment bindings establish a record. Each context needs agreement among
   its binders. An environment can bind several contexts or read one without binding it.
-  An omitted binding imposes no restriction, even on a sibling with a matching name.
-  Audit every alternative and test cases that must fail. Use `compatibleWith` for other limits.
+  If one environment binds `paper`, each sibling must name a record or declare
+  `bind: {paper: null}` to leave the choice open. A service that only reads `paper` can omit
+  `bind` entirely. Test cases that must fail. Use `compatibleWith` for other limits.
 - Use identifiers without dots for context IDs. `{}` is sufficient for agreement alone.
   `values` contains literal public data, including objects and arrays. Keep secrets and
   templates out. A referenced property must exist on the selected record.

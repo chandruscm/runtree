@@ -142,7 +142,9 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                     let bindings = env
                         .bind
                         .iter()
-                        .map(|(id, name)| format!(", binds {id}: {name}"))
+                        .filter_map(|(id, name)| {
+                            name.as_ref().map(|name| format!(", binds {id}: {name}"))
+                        })
                         .collect::<String>();
                     format!("`{id}={name}` ({kind}{protected}{preparation}{bindings})")
                 })

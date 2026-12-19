@@ -107,7 +107,11 @@ impl Catalog<'_> {
             let mut protected = Vec::new();
             for (svc, def) in self.services {
                 for (name, env) in &def.environments {
-                    let Some(record) = env.bind.get(id).and_then(|n| self.contexts[id].get(n))
+                    let Some(record) = env
+                        .bind
+                        .get(id)
+                        .and_then(Option::as_ref)
+                        .and_then(|n| self.contexts[id].get(n))
                     else {
                         continue;
                     };
@@ -158,6 +162,7 @@ impl Catalog<'_> {
                 continue;
             };
             for (context, record) in &env.bind {
+                let Some(record) = record else { continue };
                 let group = sources.entry(context).or_default();
                 for &(peer, option, other) in group.iter() {
                     if record != other {
@@ -215,7 +220,7 @@ services:
     environments:
       portable: {command: run, bind: {size: small}}
       studio: {command: run, bind: {size: large}, confirm: true}
-      virtual: {command: run}
+      virtual: {command: run, bind: {size: null}}
   template:
     environments:
       card: {exports: {type: a}, bind: {size: small, ink: blue}}

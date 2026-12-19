@@ -185,7 +185,9 @@ impl Composer {
                 },
                 Some((name, env)) => {
                     for (context, record) in &env.bind {
-                        relationships.push(format!("Binds {context}: {record}"));
+                        if let Some(record) = record {
+                            relationships.push(format!("Binds {context}: {record}"));
+                        }
                     }
                     let partial;
                     let service = match &result {
@@ -534,9 +536,9 @@ mod tests {
     fn contexts_are_read_only_and_conflicts_can_be_repaired() {
         let mut cfg = runtree_core::scaffolder::starter_config("sample");
         let mut small = cfg.services["app"].environments["local"].clone();
-        small.bind.insert("size".into(), "small".into());
+        small.bind.insert("size".into(), Some("small".into()));
         let mut large = small.clone();
-        large.bind.insert("size".into(), "large".into());
+        large.bind.insert("size".into(), Some("large".into()));
         large.confirm = true;
         cfg.contexts.insert(
             "size".into(),

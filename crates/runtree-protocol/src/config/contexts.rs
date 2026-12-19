@@ -63,6 +63,7 @@ pub(super) fn validate(config: &RuntreeConfig) -> RuntreeResult<()> {
         }
     }
     for (service, def) in &config.services {
+        let mut bound = std::collections::BTreeSet::new();
         for (env, provider) in &def.environments {
             for (id, name) in &provider.bind {
                 let field = format!("services.{service}.environments.{env}.bind.{id}");
@@ -72,11 +73,26 @@ pub(super) fn validate(config: &RuntreeConfig) -> RuntreeResult<()> {
                         serde_json::json!(config.contexts.keys().collect::<Vec<_>>()),
                     ));
                 };
+                let Some(name) = name else { continue };
+                bound.insert(id);
                 if !records.contains_key(name) {
                     return Err(invalid(field, "unknown context record").with_detail(
                         "available",
                         serde_json::json!(records.keys().collect::<Vec<_>>()),
                     ));
+                }
+            }
+        }
+        for (env, provider) in &def.environments {
+            for id in &bound {
+                if !provider.bind.contains_key(*id) {
+                    return Err(invalid(
+                        format!("services.{service}.environments.{env}"),
+                        &format!("another environment of `{service}` binds `{id}`; specify this environment's binding"),
+                    )
+                    .with_detail("context", (*id).clone().into())
+                    .with_detail("available", serde_json::json!(config.contexts[*id].keys().collect::<Vec<_>>()))
+                    .with_hint(format!("Set `bind.{id}` to a record name, or use `bind: {{{id}: null}}` to leave it unbound. See `runtree docs --section composition`.")));
                 }
             }
         }
@@ -87,6 +103,37 @@ pub(super) fn validate(config: &RuntreeConfig) -> RuntreeResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sibling_independence_is_explicit_per_context() {
+        let mut cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version":1,"project":"sample",
+            "contexts":{"palette":{"dark":{}},"size":{"large":{}}},
+            "services":{"view":{"environments":{
+                "one":{"command":"view","bind":{"palette":"dark","size":null}},
+                "two":{"command":"view","bind":{"size":"large"}}
+            }}}
+        }))
+        .unwrap();
+        let err = cfg.validate().unwrap_err();
+        let details = err.details.unwrap();
+        assert_eq!(details["field"], "services.view.environments.two");
+        assert_eq!(details["context"], "palette");
+        cfg.services
+            .get_mut("view")
+            .unwrap()
+            .environments
+            .get_mut("two")
+            .unwrap()
+            .bind
+            .insert("palette".into(), None);
+        cfg.validate().unwrap();
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized["services"]["view"]["environments"]["two"]["bind"],
+            serde_json::json!({"size":"large","palette":null})
+        );
+    }
+
     #[test]
     fn records_are_static_and_bindings_are_literal() {
         let mut cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({

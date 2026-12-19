@@ -797,8 +797,9 @@ pub type Selections = BTreeMap<String, String>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentConfig {
     /// Establish named context records for this selection. Bindings to the same context must agree.
+    /// If one environment binds a context, every sibling must name a record or use null to leave it unbound.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub bind: BTreeMap<String, String>,
+    pub bind: BTreeMap<String, Option<String>>,
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
     /// Accepts public string exports and bound context strings resolved before process environments.
     #[serde(default, skip_serializing_if = "Option::is_none")]

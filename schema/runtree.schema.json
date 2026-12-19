@@ -236,9 +236,12 @@
         },
         "bind": {
           "additionalProperties": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
-          "description": "Establish named context records for this selection. Bindings to the same context must agree.",
+          "description": "Establish named context records for this selection. Bindings to the same context must agree.\nIf one environment binds a context, every sibling must name a record or use null to leave it unbound.",
           "type": "object",
           "x-runtree": {
             "phase": "selection",

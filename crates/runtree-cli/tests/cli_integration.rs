@@ -158,6 +158,7 @@ services:
     environments:
       desk: {bind: {size: card}, url: "{{ contexts.size.values.url }}"}
       wall: {bind: {size: wide}, exports: {type: wall}}
+      free: {bind: {size: null}, exports: {type: any}}
   template:
     environments:
       one: {bind: {size: card}, exports: {type: fixed}}
@@ -183,7 +184,26 @@ services:
         verify:
           size: {command: 'test "$SIZE" = "{{ contexts.size.name }}"'}
 "#;
+    fs::write(&file, config.replace("bind: {size: null}, ", "")).unwrap();
+    let omitted = run(&["explain", "device=desk"], 2);
+    assert_eq!(omitted["error"]["code"], "CONFIG_INVALID");
+    assert_eq!(
+        omitted["error"]["details"]["field"],
+        "services.device.environments.free"
+    );
+    assert!(omitted["error"]["details"]["line"].is_number());
+    assert!(
+        omitted["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("size: null")
+    );
     fs::write(&file, config).unwrap();
+    let independent = run(&["explain", "device=free", "template=one"], 0);
+    assert_eq!(
+        independent["contexts"]["size"]["boundBy"],
+        serde_json::json!(["template=one"])
+    );
     for args in [
         &["explain", "view=local"][..],
         &["start", "view=local", "--dry-run"],
