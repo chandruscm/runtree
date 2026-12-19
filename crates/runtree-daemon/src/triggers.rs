@@ -134,7 +134,12 @@ impl Workers {
         compare("dependsOn", a.depends_on != b.depends_on);
         compare("timeout", a.timeout_ms != b.timeout_ms);
         compare("confirm", a.confirm != b.confirm);
-        compare("env", a.env != b.env);
+        let env_changed = a
+            .env
+            .iter()
+            .filter(|(k, _)| k.as_str() != "PATH")
+            .ne(b.env.iter().filter(|(k, _)| k.as_str() != "PATH"));
+        compare("env", env_changed);
         compare("env.PATH", a.env.get("PATH") != b.env.get("PATH"));
         match (&a.check, &b.check) {
             (Some(x), Some(y)) => {
@@ -433,5 +438,82 @@ async fn drive(
                 s.failure = Some(Box::new(error));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtree_protocol::ServiceScope;
+
+    fn sample_spec(path: &str, extra_env: Option<(&str, &str)>) -> TaskSubscription {
+        let mut env = BTreeMap::from([("PATH".to_string(), path.to_string())]);
+        if let Some((k, v)) = extra_env {
+            env.insert(k.to_string(), v.to_string());
+        }
+        TaskSubscription {
+            task: ResolvedTask {
+                id: "sync".into(),
+                description: None,
+                command: "true".into(),
+                file: None,
+                shell: None,
+                dir: ".".into(),
+                cwd: ".".into(),
+                env,
+                env_from: None,
+                depends_on: vec![],
+                timeout_ms: 1_000,
+                confirm: false,
+                scope: ServiceScope::Worktree,
+                lock_key: "task:Worktree:sync:/repo".into(),
+                check: None,
+                sensitive: Default::default(),
+            },
+            consumers: vec!["app".into()],
+            paths: vec![],
+            debounce_ms: 250,
+            notify_only: false,
+            interval_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn check_reports_env_and_path_independently() {
+        let base = sample_spec("/usr/bin", Some(("MODE", "one")));
+        let mut workers = Workers::default();
+        let state = Arc::new(Mutex::new(TaskStatus {
+            status: "watching".into(),
+            scope: ServiceScope::Worktree,
+            watching: false,
+            scheduled: false,
+            owners: 1,
+            error_code: None,
+            failure_phase: None,
+            failure: None,
+        }));
+        workers.0.insert(
+            base.task.lock_key.clone(),
+            Worker {
+                spec: Arc::new(base),
+                owners: BTreeMap::from([("run-a".into(), vec!["app".into()])]),
+                state,
+                handle: tokio::spawn(async {}),
+            },
+        );
+
+        let path_only = sample_spec("/custom/bin", Some(("MODE", "one")));
+        let err = workers.check("run-b", &path_only, true).unwrap_err();
+        assert_eq!(
+            err.details.unwrap()["changedFields"],
+            serde_json::json!(["env.PATH"])
+        );
+
+        let env_only = sample_spec("/usr/bin", Some(("MODE", "two")));
+        let err = workers.check("run-b", &env_only, true).unwrap_err();
+        assert_eq!(
+            err.details.unwrap()["changedFields"],
+            serde_json::json!(["env"])
+        );
     }
 }

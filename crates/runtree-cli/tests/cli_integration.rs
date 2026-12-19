@@ -1366,6 +1366,66 @@ tasks:
     run(&["stop", "--id", a["id"].as_str().unwrap()], 0);
 }
 
+#[test]
+fn targeted_restart_preflights_shared_after_ready_tasks_before_stopping_service() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_preparation_repo(repo);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = repo.join("runtree.yaml");
+    let base = r#"
+version: 1
+project: restart-preflight
+tasks:
+  watch_after:
+    scope: worktree
+    watch: [watched]
+    command: "true"
+services:
+  app:
+    environments:
+      dev:
+        command: "sleep 60"
+        afterReady: [watch_after]
+  extra:
+    environments:
+      dev:
+        exports: {flag: "1"}
+"#;
+    fs::write(repo.join("watched"), "v1").unwrap();
+    fs::write(&config, base).unwrap();
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+
+    let a = run(&["start", "app=dev", "--compact"], 0);
+    let b = run(&["start", "app=dev", "extra=dev", "--compact"], 0);
+    let pid_before = a["services"]["app"]["pid"].as_u64().unwrap();
+
+    // Mutate the shared afterReady subscription so a targeted restart conflicts with run `b`.
+    fs::write(
+        &config,
+        base.replace("command: \"true\"", "command: \"echo changed\""),
+    )
+    .unwrap();
+    let conflict = run(&["restart", "app", "--id", a["id"].as_str().unwrap()], 5);
+    assert_eq!(conflict["error"]["code"], "TASK_CONFIG_CHANGED");
+
+    let status = run(
+        &["status", "--id", a["id"].as_str().unwrap(), "--compact"],
+        0,
+    );
+    assert_eq!(
+        status["deployments"][0]["services"]["app"]["pid"]
+            .as_u64()
+            .unwrap(),
+        pid_before,
+        "conflicting targeted restart must not stop or replace the running service"
+    );
+
+    run(&["stop", "--id", b["id"].as_str().unwrap()], 0);
+    run(&["stop", "--id", a["id"].as_str().unwrap()], 0);
+}
+
 fn init_preparation_repo(repo: &Path) {
     run_git(repo, &["init", "-b", "main"]);
     run_git(

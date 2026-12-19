@@ -549,6 +549,17 @@ async fn lock_task(key: String) -> RuntreeResult<runtree_core::worktree_state::W
         .map_err(|e| RuntreeError::new("TASK_LOCK_FAILED", e.to_string(), ExitCode::GeneralError))?
 }
 
+async fn evaluate_maybe_locked(
+    locks: &BTreeMap<String, runtree_core::worktree_state::WorktreeLockGuard>,
+    task: &ResolvedTask,
+) -> RuntreeResult<TaskExecutionResult> {
+    if let Some(guard) = locks.get(&task.lock_key) {
+        evaluate_locked(guard, task, false, |_| {}).await
+    } else {
+        evaluate_task(task, false, |_| {}).await
+    }
+}
+
 async fn evaluate_locked(
     _guard: &runtree_core::worktree_state::WorktreeLockGuard,
     task: &ResolvedTask,
@@ -1432,13 +1443,12 @@ async fn start_prepared(
                             true,
                         )
                         .await?;
-                        let res =
-                            evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
-                                .await
-                                .map_err(|e| {
-                                    e.with_detail("service", svc.id.clone().into())
-                                        .with_detail("trigger", "beforeStart".into())
-                                })?;
+                        let res = evaluate_maybe_locked(&prepared.locks, &task)
+                            .await
+                            .map_err(|e| {
+                                e.with_detail("service", svc.id.clone().into())
+                                    .with_detail("trigger", "beforeStart".into())
+                            })?;
                         tasks_ran.push(res);
                     }
                 }
@@ -1472,7 +1482,7 @@ async fn start_prepared(
                         )
                         .await?;
                         tasks_ran.push(
-                            evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
+                            evaluate_maybe_locked(&prepared.locks, &task)
                                 .await
                                 .map_err(|e| {
                                     e.with_detail("service", svc.id.clone().into())
@@ -1761,6 +1771,27 @@ pub async fn restart_service_or_deployment_with_refresh(
             }
         }
 
+        let mut record = previous.unwrap_or_else(|| resolved.run_record());
+        let mut preview_record = record.clone();
+        for svc in &targets {
+            preview_record
+                .origins
+                .insert(svc.id.clone(), ServiceOrigin::Runtree);
+            preview_record.scopes.insert(svc.id.clone(), svc.scope);
+            preview_record
+                .dependencies
+                .insert(svc.id.clone(), svc.depends_on.clone());
+        }
+        // Preflight active subscriptions before stopping any targeted service.
+        for spec in crate::triggers::subscriptions(config, &resolved, &preview_record)? {
+            client
+                .call(RpcMethod::CheckTask {
+                    run_id: preview_record.id.clone(),
+                    reconcile: true,
+                    subscription: Box::new(spec),
+                })
+                .await?;
+        }
         if resolved.routing_enabled
             && targets.iter().any(|s| {
                 s.route
@@ -1774,7 +1805,6 @@ pub async fn restart_service_or_deployment_with_refresh(
                 .await?;
         }
 
-        let mut record = previous.unwrap_or_else(|| resolved.run_record());
         let mut results = Vec::new();
         let mut batch = LaunchBatch::default();
         let launch: RuntreeResult<()> = async {
