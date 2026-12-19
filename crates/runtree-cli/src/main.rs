@@ -713,6 +713,21 @@ enum TlsCommands {
 
 fn main() -> StdExitCode {
     let cli = Cli::parse_command();
+    if !matches!(cli.command, Some(Commands::InternalDaemon)) {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or_default();
+            if msg.contains("failed printing to stdout") && msg.contains("Broken pipe") {
+                std::process::exit(0);
+            }
+            default_hook(info);
+        }));
+    }
     if let Some(ref dir) = cli.state_dir {
         // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
         unsafe {
@@ -1995,10 +2010,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                         print_json_ok(payload, &[]);
                     } else if !g_quiet {
-                        println!("# Effective configuration (layers: {})", layers.join(" -> "));
+                        output::writeln_stdout(&format!(
+                            "# Effective configuration (layers: {})",
+                            layers.join(" -> ")
+                        ));
                         let yaml =
                             loaded.effective_config_yaml(service.as_deref(), env.as_deref())?;
-                        print!("{yaml}");
+                        output::write_stdout(&yaml);
                     }
                 }
                 None | Some(InspectAction::Design { .. }) => {

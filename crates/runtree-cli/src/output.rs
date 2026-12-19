@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use runtree_core::worktrees::WorktreeHydrateResult;
@@ -20,6 +20,38 @@ pub fn should_emit_json(json_flag: bool) -> bool {
     json_flag || (!FORCE_TEXT.load(Ordering::Relaxed) && !std::io::stdout().is_terminal())
 }
 
+/// Write to stdout without panicking when a downstream pipe reader (`head`, `jq`, etc.) closes early.
+pub fn write_stdout(text: &str) -> bool {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+pub fn writeln_stdout(text: &str) -> bool {
+    let mut out = io::stdout().lock();
+    match out
+        .write_all(text.as_bytes())
+        .and_then(|_| out.write_all(b"\n"))
+        .and_then(|_| out.flush())
+    {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+macro_rules! outln {
+    () => {
+        let _ = crate::output::writeln_stdout("");
+    };
+    ($($arg:tt)*) => {
+        let _ = crate::output::writeln_stdout(&format!($($arg)*));
+    };
+}
+
 pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) {
     if let Value::Object(ref mut map) = payload {
         map.insert("ok".to_string(), Value::Bool(ok));
@@ -27,9 +59,9 @@ pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) 
             map.insert("nextActions".to_string(), json!(next_actions));
         }
         if payload["compact"] == true {
-            println!("{payload}");
+            writeln_stdout(&format!("{payload}"));
         } else {
-            println!("{payload:#}");
+            writeln_stdout(&format!("{payload:#}"));
         }
     } else {
         let mut obj = Map::new();
@@ -38,10 +70,7 @@ pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) 
         if !next_actions.is_empty() {
             obj.insert("nextActions".into(), json!(next_actions));
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default()
-        );
+        writeln_stdout(&serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default());
     }
 }
 
@@ -130,12 +159,12 @@ impl DoctorSummary {
             } else {
                 target
             };
-            println!("{worktree} · {target} · {presets} valid preset(s) · {status}");
+            outln!("{worktree} · {target} · {presets} valid preset(s) · {status}");
             for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
                 for issue in issues {
-                    println!("  {icon} {}", issue.message);
+                    outln!("  {icon} {}", issue.message);
                     if let Some(hint) = &issue.hint {
-                        println!("    → {hint}");
+                        outln!("    → {hint}");
                     }
                 }
             }
@@ -145,7 +174,7 @@ impl DoctorSummary {
 
 pub fn print_contexts(plan: &runtree_core::composition::Composition) {
     for (id, binding) in &plan.contexts {
-        println!(
+        outln!(
             "Context {id}: {} (from {})",
             binding.name,
             binding.bound_by.join(", ")
@@ -234,13 +263,13 @@ pub fn print_explanation(
                 .join(", ")
         }
     }
-    println!(
+    outln!(
         "{worktree} · {} · {id}\n",
         plan.preset.as_deref().unwrap_or("Custom")
     );
     print_contexts(plan);
     if !plan.contexts.is_empty() {
-        println!();
+        outln!();
     }
     let mut rows = vec![
         [
@@ -272,14 +301,16 @@ pub fn print_explanation(
         rows.iter().map(|row| row[i].chars().count()).max().unwrap()
     });
     for row in rows {
+        let mut line = String::new();
         for (field, width) in row.iter().zip(widths).take(5) {
-            print!("{field:<width$}  ");
+            line.push_str(&format!("{field:<width$}  "));
         }
-        println!("{}", row[5]);
+        line.push_str(&row[5]);
+        outln!("{line}");
     }
-    println!("\nStartup order: {}", plan.startup_order.join(" → "));
+    outln!("\nStartup order: {}", plan.startup_order.join(" → "));
     if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
-        println!("Value order:   {}", plan.value_order.join(" → "));
+        outln!("Value order:   {}", plan.value_order.join(" → "));
     }
     // Generic export/patch flow (who publishes exports and which peers consume them).
     let mut export_consumers: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
@@ -328,7 +359,7 @@ pub fn print_explanation(
         }
     }
     for line in flow_lines {
-        println!("{line}");
+        outln!("{line}");
     }
     if verbose {
         for (service, s) in &plan.services {
@@ -339,7 +370,7 @@ pub fn print_explanation(
                     ("tasks require", &fields.task_requires),
                 ] {
                     if !paths.is_empty() {
-                        println!("{service} {relation} {peer}: {}", names(paths));
+                        outln!("{service} {relation} {peer}: {}", names(paths));
                     }
                 }
             }
@@ -361,14 +392,14 @@ pub fn print_explanation(
         })
         .collect();
     if !compat_rows.is_empty() {
-        println!("Compatibility:");
+        outln!("Compatibility:");
         let width = compat_rows
             .iter()
             .map(|(lhs, _)| lhs.chars().count())
             .max()
             .unwrap_or(0);
         for (lhs, rules) in compat_rows {
-            println!("  {lhs:<width$}  → {rules}");
+            outln!("  {lhs:<width$}  → {rules}");
         }
     }
     if !plan.protected.is_empty() {
@@ -392,7 +423,7 @@ pub fn print_explanation(
                 pair.clone()
             })
             .collect();
-        println!("Confirmation required: {}", labels.join(", "));
+        outln!("Confirmation required: {}", labels.join(", "));
     }
 }
 
@@ -413,7 +444,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     };
-    println!(
+    outln!(
         "{} · {} service(s) · {} environment(s) · {} preset(s) · {completeness}",
         report.project,
         report.coverage.service_count,
@@ -422,11 +453,11 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
     );
 
     if !report.contexts.is_empty() {
-        println!("\nContexts");
+        outln!("\nContexts");
         for (ctx_id, ctx) in &report.contexts {
             let names: Vec<&str> = ctx.records.keys().map(String::as_str).collect();
-            println!("  {ctx_id}: {}", names.join(" | "));
-            println!("    Establishes {ctx_id}:");
+            outln!("  {ctx_id}: {}", names.join(" | "));
+            outln!("    Establishes {ctx_id}:");
             for (rec_name, rec) in &ctx.records {
                 let binders = if rec.bound_by.is_empty() {
                     "(unbound)".to_string()
@@ -438,26 +469,26 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                     (false, true) => " [mixed protection]",
                     _ => "",
                 };
-                println!("      {rec_name}: {binders}{flags}");
+                outln!("      {rec_name}: {binders}{flags}");
             }
             if !ctx.unbound_siblings.is_empty() {
-                println!(
+                outln!(
                     "    Independent (bind: null): {}",
                     ctx.unbound_siblings.join(", ")
                 );
             }
             if !ctx.consumers_only.is_empty() {
-                println!(
+                outln!(
                     "    Consumes {ctx_id} (without binding): {}",
                     ctx.consumers_only.join(", ")
                 );
             } else if !ctx.readers.is_empty() {
-                println!("    Read by: {}", ctx.readers.join(", "));
+                outln!("    Read by: {}", ctx.readers.join(", "));
             }
         }
     }
 
-    println!("\nServices & choices");
+    outln!("\nServices & choices");
     for (svc_id, svc) in &report.services {
         let envs: Vec<String> = svc
             .environments
@@ -485,10 +516,10 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                 format!("{name} ({})", tags.join(", "))
             })
             .collect();
-        println!("  {svc_id}: {}", envs.join(" | "));
+        outln!("  {svc_id}: {}", envs.join(" | "));
         for (name, e) in &svc.environments {
             if !e.always_requires.is_empty() {
-                println!(
+                outln!(
                     "    {svc_id}={name} always requires: {}",
                     e.always_requires.join(", ")
                 );
@@ -500,18 +531,18 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
         || !report.sharing.repository_scoped.is_empty()
         || !report.sharing.external_reuse_declared.is_empty()
     {
-        println!("\nSharing");
+        outln!("\nSharing");
         if !report.sharing.repository_scoped.is_empty() {
-            println!(
+            outln!(
                 "  repository: {}",
                 report.sharing.repository_scoped.join(", ")
             );
         }
         if !report.sharing.worktree_scoped.is_empty() {
-            println!("  worktree:   {}", report.sharing.worktree_scoped.join(", "));
+            outln!("  worktree:   {}", report.sharing.worktree_scoped.join(", "));
         }
         if !report.sharing.external_reuse_declared.is_empty() {
-            println!(
+            outln!(
                 "  external reuse declared: {}",
                 report.sharing.external_reuse_declared.join(", ")
             );
@@ -519,28 +550,28 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
     }
 
     if !report.coverage.representative_compositions.is_empty() {
-        println!("\nRepresentative valid commands");
+        outln!("\nRepresentative valid commands");
         for rep in &report.coverage.representative_compositions {
             let prot = if rep.protected.is_empty() {
                 ""
             } else {
                 "  [protected]"
             };
-            println!("  {}{prot}", rep.command);
+            outln!("  {}{prot}", rep.command);
         }
     }
 
     if !report.coverage.unattached_tasks.is_empty() {
-        println!(
+        outln!(
             "\nManual / unattached tasks: {}",
             report.coverage.unattached_tasks.join(", ")
         );
     }
 
     if !report.observations.is_empty() {
-        println!("\nReview observations");
+        outln!("\nReview observations");
         for obs in &report.observations {
-            println!("  - [{}] {}", obs.kind, obs.message);
+            outln!("  - [{}] {}", obs.kind, obs.message);
         }
     }
 }
@@ -809,10 +840,7 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
                 "details": err.details,
             }),
         );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default()
-        );
+        writeln_stdout(&serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default());
     } else {
         eprintln!("Error [{}]: {}", err.code, err.message);
         if let Some(field) = err

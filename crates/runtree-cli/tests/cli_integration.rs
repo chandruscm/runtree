@@ -12261,3 +12261,60 @@ services:
         "must not echo raw command input: {tpl_err}"
     );
 }
+
+#[test]
+fn broken_stdout_pipe_exits_cleanly_across_cli_commands() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: pipe-test
+services:
+  app:
+    environments:
+      local:
+        command: ./serve
+        route: true
+"#,
+    )
+    .unwrap();
+
+    for args in [
+        &["wt", "setup", "--dry-run", "--json"][..],
+        &["status", "--active", "--compact", "--json"][..],
+        &["status", "--text"][..],
+        &["inspect", "--text"][..],
+        &["inspect", "config", "--text"][..],
+        &["explain", "app=local", "--text"][..],
+        &["start", "app=local", "--dry-run", "--json"][..],
+        &["doctor", "--compact", "--json"][..],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(runtree_bin())
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .args(["--state-dir", state.to_str().unwrap()])
+            .args(args)
+            .stdout(std::process::Stdio::from(writer))
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "closed stdout pipe panicked for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr on broken pipe for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
