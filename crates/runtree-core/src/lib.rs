@@ -1268,6 +1268,10 @@ services:
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
         for expected in [
             "only `runtree.yaml`",
+            "--section model",
+            "--section patterns",
+            "runtree inspect --text",
+            "runtree wt setup --dry-run --text",
             "runtree explain PAIRS",
             "runtree start PAIRS",
             "service=environment",
@@ -1433,6 +1437,12 @@ defaultPreset: local
         let sections = docs::list_doc_sections();
         assert!(sections.contains(&"routing"));
         assert!(sections.contains(&"tasks"));
+        assert!(sections.contains(&"model"));
+        assert!(sections.contains(&"patterns"));
+        let model_doc = docs::render_doc_section("model").unwrap();
+        assert!(model_doc.contains("Choosing between neighboring primitives"));
+        let patterns_doc = docs::render_doc_section("patterns").unwrap();
+        assert!(patterns_doc.contains("exportsPatch:"));
         let routing_doc = docs::render_doc_section("routing").unwrap();
         assert!(routing_doc.contains("route.paths"));
         assert!(routing_doc.len() < docs::render_built_in_docs().len() / 3);

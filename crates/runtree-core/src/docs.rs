@@ -6,12 +6,14 @@ Configure a repository once in `runtree.yaml`. Compose services from the CLI or 
 Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepare a machine,
 `prompt operate` for project-specific commands and `prompt debug --id ID` to investigate a run.
 
-- `runtree docs --section list` lists topics. Read one with `runtree docs --section authoring`.
+- `runtree docs --section list` lists topics. Read one with `runtree docs --section authoring`,
+  `--section model` (phases and primitive choices) or `--section patterns` (multi-feature example).
 - `runtree docs --schema list` lists definitions. Use `--schema EnvironmentConfig --fields-only`
   for required fields, types and defaults. Inspect nested objects directly, e.g.
   `runtree docs --schema ready --field http` or `runtree docs --schema task.watch --fields-only`.
   Use `--props` for descriptions and template support.
-  Add `--compact` for minified JSON. `runtree docs --schema` prints the full JSON Schema.
+  Add `--compact` for minified JSON or `--text` for concise human text in non-TTY shells.
+  `runtree docs --schema` prints the full JSON Schema.
 - Use `runtree <command> --help` for flags."#;
 
 const AUTHORING_SECTION: &str = r#"## Authoring runtree.yaml (`authoring`)
@@ -50,7 +52,11 @@ Two services can legitimately use the same environment name. Each pair can ident
 different endpoint. For a shared process, check that simultaneous consumers of the same
 pair would request compatible launches (`concepts`).
 
-- Repeated literals can use YAML anchors. Keep the expanded environments self-contained.
+- Repeated literals can use YAML anchors. Keep the expanded environments self-contained and
+  review any expanded definition with `runtree inspect config --service SVC --env ENV --text`.
+- Enumerate every operational variant present in repository scripts and docs (tiers, zones,
+  modes, fixed ports). Either declare each independently addressable variant or state deliberate
+  exclusions clearly.
 - Values that follow from a choice can use its endpoint, environment name or declared exports.
   Sharing a value between consumers doesn't by itself require another selection.
 - If an operator has to decide the same thing twice, try deriving the second value.
@@ -61,14 +67,17 @@ pair would request compatible launches (`concepts`).
 
 ### Follow the application's needs
 
+- Execution phases and choosing between neighboring primitives: `model`.
 - Connections and ordering: `composition`, `routing`. Isolation and sharing: `concepts`.
-- Process inputs and structured values: `env`, `templates`. Leave application `.env` files intact.
+- Process inputs and structured values: `env`, `templates`. Multi-feature example: `patterns`.
 - Missing checkout files: `worktrees`. Recurring work or synchronization: `tasks`.
 - Availability: `ready`. Machine prerequisites and application checks: `verify`.
-- Previews, live observations and recovery: `commands`.
+- Whole-config review, previews, live observations and recovery: `commands`.
 
-Verify a safe selection early. Extend coverage to representative cases that exercise different
-assumptions. Ask which workflows the user wants before adding presets or choosing a default."#;
+Review the whole configuration with `runtree inspect --text` (or `inspect design --compact --json`)
+to inspect contexts, protection coverage, coupling, unreachable environments and representative
+commands. Verify a safe selection early. Extend coverage to representative cases that exercise
+different assumptions. Ask which workflows the user wants before adding presets or choosing a default."#;
 
 const WALKTHROUGH_SECTION: &str = r#"## Connect a client to an API (`walkthrough`)
 
@@ -112,6 +121,42 @@ services:
    `runtree env client --id ID --explain API_URL --json` or `runtree verify --id ID --check client.settings`.
    Repeat `runtree stop --id ID` for each run you started."#;
 
+const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
+
+### Resolution and execution phases
+
+| Phase | When | What happens |
+|---|---|---|
+| 1. Selection | Offline (`explain`, `start`) | Validate explicit `service=environment` pairs or a complete preset. Never auto-add services. |
+| 2. Compatibility | Offline | Check `compatibleWith` rules in both directions among selected peers. |
+| 3. Context agreement | Offline | Collect explicit `bind:` declarations; require agreement per context and verify every read context is bound. |
+| 4. Static exports & URLs | Offline | Resolve static `exports`/`exportsPatch` and declared `url` templates. Export cycles fail independently of `dependsOn`. |
+| 5. Endpoint & port allocation | Preview / launch | Resolve `proxy`/`direct` routes, named TCP `ports` and symbolic preview ports (`<svc-port>`). Because addresses resolve before launch, mutual endpoint references are valid. |
+| 6. Process inputs | Preview / launch | Apply `envFiles` → `envCommand` → `env` → `envJson` → `envJsonPatch`, then plan launch-time route overrides (`PORT`/`HOST` or custom `portVar`/`hostVar`). |
+| 7. Hydration & preparation | Setup / launch | Seed missing `worktree.{copy,clone,symlink}` paths, then evaluate `prepare` tasks before service inputs resolve (checkout and context templates only). |
+| 8. Startup & readiness | Launch | Start `dependsOn` waves in topological order: `beforeStart` → launch managed runner → wait for `ready` → `afterReady` before dependents start. |
+| 9. Verification | Post-start / on demand | Run `verify` checks against the running application; record ephemeral observations (`lastVerify`) on the active run and retain the run on `VERIFY_FAILED`. |
+| 10. Steady state & stop | Active run | Monitor optional `health` and `watch`/`interval` tasks; mark `lastVerify` stale on restarts or exits; release shared ownership on `stop` and stop shared processes only when the last owner leaves. |
+
+### Choosing between neighboring primitives
+
+| Choice | Use the first when… | Use the second when… |
+|---|---|---|
+| `service` vs `environment` | Naming a capability consumers select or replace | Defining one complete way to provide that capability |
+| `contexts` + `bind` vs config-only service | Several providers establish the same public settings and must agree | An operator makes an independent choice not determined by another provider |
+| `exports` vs `env` | Publishing values for peer services to read | Supplying private inputs to one service process |
+| `exportsPatch` vs `envJsonPatch` | Updating a shared structured export once for every consumer | Adjusting a JSON environment variable for one consumer only |
+| Template ref vs `dependsOn` | Reading a peer's value or pre-allocated endpoint (allows mutual refs) | Requiring the peer to start and pass `ready` first |
+| `bind` vs `compatibleWith` | Enforcing equality agreement on a shared context record | Expressing other pairwise environment restrictions |
+| `worktree.{copy,clone,symlink}` vs `prepare` | Seeding missing checkout files once from the main checkout | Running repeatable or conditional work, or live directory sync |
+| `prepare` vs `beforeStart`/`afterReady` | Work runs before service inputs resolve (and even on reuse) | Work needs resolved service inputs and runs around managed launch |
+| `scope: run` vs `worktree` vs `repository` | Isolating a process per composition run | Sharing compatible launches within one checkout or across linked checkouts |
+| `ready` vs `verify` vs `health` | Checking startup availability before dependents start | Checking post-start application behavior (`verify`) or ongoing runtime liveness (`health`) |
+| `--configured` vs effective launch env | Inspecting values produced by config layers before launch | Inspecting final values after launch-time route `PORT`/`HOST` overrides |
+
+Use `runtree inspect --text` to audit the whole configuration, `runtree inspect config --service SVC --env ENV --text`
+to expand YAML anchors, and `runtree explain PAIRS --text` to inspect one selection."#;
+
 const COMPOSITION_SECTION: &str = r#"## Selections and relationships (`composition`)
 
 Choose a complete preset **or** explicit pairs. Select each required service exactly once,
@@ -128,9 +173,11 @@ Endpoint references may be mutual. Circular computed values and circular readine
 separate errors. Restrict peers only where the application requires it. Rules are checked in both
 directions; declaring a restriction on one side suffices.
 
-`runtree explain client=local api=hosted --json` validates composition offline, including public
-exports used in declared URLs. It skips service inputs, machine checks, port allocation and daemon access.
-Inspect `startupOrder` and `services.<id>`:
+`runtree explain client=local api=hosted --text` prints a readable summary of contexts, providers,
+endpoints and relationships. Use `--compact --json` for a concise single-line object or `--json` for
+full details. `explain` validates composition offline, including public exports used in declared URLs.
+It skips service inputs, machine checks, port allocation and daemon access. Inspect `startupOrder`
+and `services.<id>`:
 
 - `waitsFor` orders launch, `readsFrom` includes templates and `envFrom`, `exportInputs` orders values,
   `taskRequires` describes hook requirements and `compatibleWith` lists restrictions.
@@ -187,13 +234,17 @@ and `boundBy` under `contexts`. The interactive editor shows bindings on the pre
   templates out. A referenced property must exist on the selected record.
 - Contexts add no selection, launch, wait or ownership. Keep independently selectable
   settings in a service. Give concurrently needed shared processes distinct environments.
-  Put `confirm` on each environment or task that needs protection, including alternative providers.
+  Set `confirm: true` on a context record (for example `contexts.tier.live: {confirm: true}`)
+  to protect every environment bound to that record, or on individual environments and tasks.
+  Run `runtree inspect --text` to check for mixed protection across binders.
 
 ### Interactive choices and presets
 
 `runtree start -i client=local` and Start in the TUI use the same editor. Use ↑↓ to select a row,
-←→ to change it, Enter to accept and Esc to cancel. Inspect startup order on the preset row or
-relationships on each service. Editing a preset makes a custom copy.
+←→ to cycle all options, `Tab`/`Shift+Tab` to cycle only compatible options, Enter to accept and
+Esc to cancel. A persistent top context bar displays agreed, missing or conflicting bindings across
+all rows, and unselected providers that can bind a missing context highlight as `Can bind <context>`.
+Inspect color-coded options and relationships on each service. Editing a preset makes a custom copy.
 
 Save a complete personal selection with `s` or `runtree start client=local api=hosted --save-preset mine`.
 Personal selections live in `~/.runtree/projects/<hash>/presets/` outside the checkout.
@@ -316,11 +367,17 @@ specific to one process. See `templates` for computed keys and merge order.
 
 ### Inspect the current configuration
 
+`runtree start PAIRS --dry-run` previews effective launch inputs in `services.<id>.env` (including
+planned launch-time route overrides for `PORT`/`HOST` or custom `portVar`/`hostVar`), alongside
+`launchOverrides` showing `configured`, `effective`, `source` and `provisional`. Pass `--dry-run --configured`
+to inspect pre-override configured inputs instead.
+
 `runtree env SERVICE --id ID --json`, `shell SERVICE` and `exec -s SERVICE` use available live route
 bindings. `--configured` skips launch-time route overrides. `exec --set KEY=VALUE` applies last.
-`runtree env SERVICE --id ID --explain KEY --json` traces a redacted value, inputs and previous
-writes. This reconstructs current inputs, including normal command resolution. Edited files and
-refreshed commands can differ from launch. Traces are ephemeral. `--reveal` conflicts with `--explain`.
+`runtree env SERVICE --id ID --explain KEY --json` (or `--select PAIRS` before launch) traces a
+redacted value, inputs, previous writes and any planned or live route override. This reconstructs
+current inputs, including normal command resolution. Edited files and refreshed commands can differ
+from launch. Traces are ephemeral. `--reveal` conflicts with `--explain`.
 
 The daemon caches fetched values in memory by repository, directory, selection, service, command,
 interpreter, format, TTL and caller environment. Use `--refresh-env` with `start`, `restart`, `env`,
@@ -374,20 +431,28 @@ services (including `envFrom`) are selected. Skipped project checks appear in co
 Normal startup runs checks after readiness. Use `--no-verify` to skip them or `runtree verify --id ID`
 to run them on demand.
 
-- `http` supports `method`, `headers`, `body`, `status`, `bodyContains`, `bodyNotContains` and `json`.
-  Structured request bodies are serialized as JSON. JSON assertions use dot paths with exact values
-  or matchers such as `{"$exists": true}`, `{"$nonEmpty": true}`, `{"$ne": null}` and `{"$contains": "ok"}`.
+- `http` supports `method`, `headers`, `body`, `status`, `responseHeaders` (case-insensitive header
+  names matched against exact trimmed values), `bodyContains` (single string or list),
+  `bodyNotContains` (single string or list) and `json`. Structured request bodies are serialized
+  as JSON. JSON assertions use dot paths with exact values or matchers such as `{"$exists": true}`,
+  `{"$nonEmpty": true}`, `{"$ne": null}` and `{"$contains": "ok"}`.
+  HTTP verification results include staged `timing` (`timeoutMs`, `totalMs`, `reachedPhase`,
+  `dnsMs`, `tcpConnectMs`, `tlsHandshakeMs`, `ttfbMs`, `bodyReadMs`, `resolvedAddresses`,
+  `connectedAddress`, `alpn`). `runtree verify --compact --json` omits timing on passing checks
+  while preserving full timing on failures.
 - `command` must exit 0. Use `command: |` with indented source for multiline scripts or YAML
-  punctuation. Set `dir` relative to the checkout root, `shell` and `timeout` as needed.
+  punctuation. Set `dir` relative to the checkout root, `shell` (for example `shell: /bin/sh -c`
+  or an explicit interpreter) and `timeout` as needed.
   `envFrom` defaults to the owning service for environment checks. Checks receive configured variables
   and live endpoint templates. Forward launch-time route values explicitly, for example
   `command: APP_PORT={{ port }} ./check`. Compare `env SERVICE --configured` with `env SERVICE`.
 
-`VERIFY_FAILED` (exit 6) retains the run. Inspect `error.details.checks[]` for the failing `id`,
-`failure.kind`, `failure.field`, `httpStatus` or `failure.processExitCode`. `error.details.serviceLogs`
-contains available excerpts from related managed services. Give short, non-secret explanations on
-stderr. After repair, retry `runtree verify --id ID --check SERVICE.CHECK --json` using the exact
-returned ID (project checks have no service prefix).
+`VERIFY_FAILED` (exit 6) retains the run and records `lastVerify` on the active run. Inspect
+`error.details.checks[]` for the failing `id`, `failure.kind`, `failure.field`, `httpStatus`,
+`timing` or `failure.processExitCode`. `error.details.serviceLogs` contains available excerpts
+from related managed services. Give short, non-secret explanations on stderr. After repair, retry
+`runtree verify --id ID --check SERVICE.CHECK --compact --json` using the exact returned ID
+(project checks have no service prefix).
 
 ### Machine access
 
@@ -441,7 +506,11 @@ as an executable or as an interpreter argument. See `templates` for escaping.
 ### Conditional work
 
 Add a read-only `check` when current state reliably identifies a remedy. Respect work done outside
-Runtree. Prefer repository tooling over custom dependency validators. For unexpected failures,
+Runtree. Prefer repository tooling over custom dependency validators, and never persist completion
+markers or input fingerprints between runs. Distinguish **availability checks** (confirming a
+required directory or artifact exists) from **consistency checks** (confirming installed artifacts
+match current repository declarations): when only an availability check is practical, report its
+scope honestly so users know when to re-run repository tooling manually. For unexpected failures,
 inspect diagnostics and repair the actual cause before retrying.
 
 `check: ./inspect` defaults to `skipOn: [0]` and `runOn: [1]`. If exit 1 can also mean an inspection
@@ -485,7 +554,10 @@ lifecycle tasks and new subscriptions. Each operation observes the current files
   Missing sources or unsupported cloning can leave work for repository tooling.
 - `worktree.symlink`: use for read-only assets.
 
-`runtree wt setup --dry-run --json` previews file operations. Supply a complete selection, for example
+`runtree wt setup --dry-run --text` (or `--compact --json`) previews file operations and checks
+Git visibility (`gitVisibility`): advisory notices flag planned copies, clones or symlinks that
+would become untracked in Git (for example symlinking a whole directory whose individual files are
+ignored) or would overwrite a tracked file. Supply a complete selection, for example
 `runtree wt setup reader=local --dry-run --json`, to include planned preparation. Omit `--dry-run`
 to apply. `--only copy|clone|symlink` limits setup to one file operation. Existing destinations
 are preserved unless forced. `--from-example` explicitly initializes missing env files from templates.
@@ -607,6 +679,153 @@ services:
 replaces `secondary` with the API origin. After launch, inspect
 `runtree env client --id ID --explain ENDPOINTS --json` and the client's `/settings` response."#;
 
+const PATTERNS_SECTION: &str = r#"## Multi-feature composition pattern (`patterns`)
+
+This optional example combines shared contexts, record-level confirmation, multi-variant shared
+infrastructure, dynamic `exportsPatch`, per-file worktree symlinks, watched preparation and
+application verification in one configuration.
+
+This is **one** valid decomposition, not a prescribed architecture. Names (`client`, `api`, `worker`,
+`relay`, `tier`, `zone`) are arbitrary placeholders. When an operator needs an independent toggle
+that no other provider already establishes (for example a standalone build or logging mode), declare
+a configuration-only service with `exports:` instead of a context.
+
+```yaml
+version: 1
+project: multi-tier
+routing: {mode: direct, host: 127.0.0.1}
+worktree:
+  copy: [.env.shared]
+  symlink: [certs/local.crt, certs/local.key]
+contexts:
+  tier:
+    alpha:
+      values:
+        apiUrls: {west: https://api-alpha.example.test}
+        workerUrls: {west: https://worker-alpha.example.test}
+    beta:
+      values:
+        apiUrls: {west: https://api-beta-w.example.test, east: https://api-beta-e.example.test}
+        workerUrls: {west: https://worker-beta-w.example.test, east: https://worker-beta-e.example.test}
+    live:
+      confirm: true
+      values:
+        apiUrls: {west: https://api-live-w.example.test, east: https://api-live-e.example.test}
+        workerUrls: {west: https://worker-live-w.example.test, east: https://worker-live-e.example.test}
+tasks:
+  deps:
+    scope: worktree
+    check: ./check-deps
+    command: ./install-deps
+  sync:
+    scope: worktree
+    command: ./sync-shared
+    watch: [shared]
+services:
+  relay:
+    environments:
+      alpha-west: &relay_base
+        scope: repository
+        command: ./relay --tier alpha --zone west --port 5501
+        ports: {relay: 5501}
+        reuseExternal: {port: 5501}
+        exports: {zone: west}
+        bind: {tier: alpha}
+      beta-west:
+        <<: *relay_base
+        command: ./relay --tier beta --zone west --port 5502
+        ports: {relay: 5502}
+        reuseExternal: {port: 5502}
+        exports: {zone: west}
+        bind: {tier: beta}
+      beta-east:
+        <<: *relay_base
+        command: ./relay --tier beta --zone east --port 5503
+        ports: {relay: 5503}
+        reuseExternal: {port: 5503}
+        exports: {zone: east}
+        bind: {tier: beta}
+      live-west:
+        <<: *relay_base
+        command: ./relay --tier live --zone west --port 5504
+        ports: {relay: 5504}
+        reuseExternal: {port: 5504}
+        exports: {zone: west}
+        bind: {tier: live}
+      live-east:
+        <<: *relay_base
+        command: ./relay --tier live --zone east --port 5505
+        ports: {relay: 5505}
+        reuseExternal: {port: 5505}
+        exports: {zone: east}
+        bind: {tier: live}
+  api:
+    environments:
+      alpha: {url: https://api-alpha.example.test, exports: {urls: "{{ contexts.tier.values.apiUrls }}"}, bind: {tier: alpha}}
+      beta: {url: https://api-beta-w.example.test, exports: {urls: "{{ contexts.tier.values.apiUrls }}"}, bind: {tier: beta}}
+      live: {url: https://api-live-w.example.test, exports: {urls: "{{ contexts.tier.values.apiUrls }}"}, bind: {tier: live}}
+      local:
+        command: ./serve-api --port {{ port }}
+        route: true
+        prepare: [deps, sync]
+        dependsOn: [relay]
+        bind: {tier: null}
+        env: {RELAY_PORT: "{{ services.relay.ports.relay }}", TIER: "{{ contexts.tier.name }}"}
+        exports: {urls: "{{ contexts.tier.values.apiUrls }}"}
+        exportsPatch:
+          urls:
+            "{{ services.relay.exports.zone }}": "{{ origin }}"
+        ready: {http: "{{ origin }}/health"}
+  worker:
+    environments:
+      alpha: {url: https://worker-alpha.example.test, exports: {urls: "{{ contexts.tier.values.workerUrls }}"}, bind: {tier: alpha}}
+      beta: {url: https://worker-beta-w.example.test, exports: {urls: "{{ contexts.tier.values.workerUrls }}"}, bind: {tier: beta}}
+      live: {url: https://worker-live-w.example.test, exports: {urls: "{{ contexts.tier.values.workerUrls }}"}, bind: {tier: live}}
+      local:
+        command: ./serve-worker --port {{ port }}
+        route: true
+        prepare: [deps, sync]
+        dependsOn: [relay]
+        bind: {tier: null}
+        env: {RELAY_PORT: "{{ services.relay.ports.relay }}", TIER: "{{ contexts.tier.name }}"}
+        exports: {urls: "{{ contexts.tier.values.workerUrls }}"}
+        exportsPatch:
+          urls:
+            "{{ services.relay.exports.zone }}": "{{ origin }}"
+        ready: {http: "{{ origin }}/health"}
+  client:
+    environments:
+      local:
+        command: ./serve-client --port {{ port }}
+        route: true
+        prepare: [deps, sync]
+        env:
+          TIER: "{{ contexts.tier.name }}"
+          API_URLS: "{{ services.api.exports.urls }}"
+          WORKER_URLS: "{{ services.worker.exports.urls }}"
+        ready: {http: "{{ origin }}/health"}
+        verify:
+          settings:
+            http: "{{ origin }}/settings"
+            responseHeaders: {x-tier: "{{ contexts.tier.name }}"}
+            json:
+              tier: "{{ contexts.tier.name }}"
+              api: "{{ services.api.exports.urls }}"
+```
+
+How these choices compose:
+
+- **Hosted**: `runtree start client=local api=beta worker=beta` — `api=beta` and `worker=beta`
+  agree on `tier: beta`; no `relay` process starts.
+- **Hybrid with zone override**: `runtree start client=local api=local worker=beta relay=beta-east` —
+  `api=local` patches only the `east` entry of `api.exports.urls` with its local origin while keeping
+  `west` hosted.
+- **Full local**: `runtree start client=local api=local worker=local relay=beta-west` — `relay=beta-west`
+  establishes `tier: beta`, shares across compatible repository runs and satisfies both local servers.
+- **Unified protection**: `confirm: true` on `contexts.tier.live` protects `api=live`, `worker=live`,
+  `relay=live-west` and `relay=live-east` together.
+- **Whole-config audit**: `runtree inspect --text` verifies coverage, contexts, sharing and anchors."#;
+
 const COMMANDS_SECTION: &str = r#"## Operate and investigate a run (`commands`)
 
 Use `runtree` for the workspace or `runtree start -i` to compose a selection (`composition`).
@@ -614,13 +833,29 @@ Use `runtree` for the workspace or `runtree start -i` to compose a selection (`c
 `init` offers an editable starter; replace its placeholder command. `--agents` and `--gitignore`
 are opt-in. `init --agents-only --dry-run` previews guide generation for an existing configuration.
 
+### Whole-config review and output modes
+
+Pass `--text` on any command for concise human-readable text even in non-TTY pipes (mutually
+exclusive with `--json`). Pass `--compact` for concise single-line JSON consistently across
+`explain`, `inspect`, `wt setup`, `start`, `status`, `verify`, `restart`, `stop` and `doctor`
+(`doctor --compact` validates every preset identically to full `doctor`).
+
+- `runtree inspect --text` (alias for `inspect design`) summarizes contexts, providers, protection
+  coverage, sharing, representative valid commands and objective review observations (unreachable
+  environments, mixed context protection, shared-identity hazards, always-coupled services and
+  fixed-port collisions).
+- `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
+  effective YAML definition for a service environment (or the whole config when omitted).
+
 ### Preview and launch
 
 `runtree start client=local api=hosted --dry-run --compact --json` shows selected providers,
-endpoints, reuse, protection, warnings and validation. Omit `--compact` for redacted inputs,
-commands, startup order, routes and setup details. A preview can evaluate `envCommand` and inspect
-live bindings. It skips preparation checks, launch, readiness and verification. For offline selection
-inspection use `explain`. Use `doctor --services` for machine checks (`verify`).
+endpoints, reuse, planned launch override keys, protection, warnings and validation. Omit `--compact`
+for redacted effective launch inputs (`services.<id>.env`), `launchOverrides` (`configured`,
+`effective`, `source`, `provisional`), commands, startup order, routes and setup details. Pass
+`--dry-run --configured` to preview pre-override configured inputs instead. A preview can evaluate
+`envCommand` and inspect live bindings. It skips preparation checks, launch, readiness and verification.
+For offline selection inspection use `explain`. Use `doctor --services` for machine checks (`verify`).
 
 `validation.status` describes input resolution: `complete` means no outstanding required input gaps,
 `deferred` uses pending file sources, `unverified` indicates uncertain setup outputs and `missing`
@@ -644,17 +879,21 @@ With `--json`, `ok` describes the requested operation. Inspect:
 ### Target an existing run
 
 `runtree status --active --compact --json` returns `deployments[]`, even for zero or one run.
-Full status groups runs under `worktrees[]`. Omit `--active` to include retained exited runners.
-Passive status never evaluates secret commands. Use `--id` whenever several runs could match.
+Each active run includes ephemeral RAM-only `startupReadiness` per service and `lastVerify`
+(`status`, `passed`, `failed`, `configured`, `failedChecks`, `observedAt`, plus `stale`/`staleReason`
+after targeted restarts, auto-restarts or runner exits). `lastVerify` clears on `stop` or daemon
+shutdown. Full status groups runs under `worktrees[]`. Omit `--active` to include retained exited
+runners. Passive status never evaluates secret commands. Use `--id` whenever several runs could match.
 
 | Command | Purpose |
 |---|---|
 | `runtree url SERVICE --id ID` | Print a live URL. Use `open --list` to inspect links. |
-| `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live bindings. |
+| `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live or planned route bindings. |
 | `runtree exec -s SERVICE --id ID -- ./inspect` | Run in service context; `--json` captures redacted output. |
 | `runtree shell SERVICE --id ID` | Open an interactive shell. `attach` focuses a pane; `--raw` attaches directly. |
-| `runtree restart SERVICE --id ID` | Restart a managed service. Omit SERVICE for a full restart (`tasks`). |
-| `runtree stop --id ID` | Release one run. `stop --all` uses recorded ownership across this repository. |
+| `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check). |
+| `runtree restart SERVICE --id ID --compact --json` | Restart a managed service. Omit SERVICE for a full restart (`tasks`). |
+| `runtree stop --id ID --compact --json` | Release one run. `stop --all` uses recorded ownership across this repository. |
 
 ### Recover
 
@@ -678,6 +917,7 @@ or verification failure; 7 early service exit or task failure.
 const DOC_SECTIONS: &[(&str, &str)] = &[
     ("authoring", AUTHORING_SECTION),
     ("walkthrough", WALKTHROUGH_SECTION),
+    ("model", MODEL_SECTION),
     ("composition", COMPOSITION_SECTION),
     ("concepts", CONCEPTS_SECTION),
     ("routing", ROUTING_SECTION),
@@ -687,6 +927,7 @@ const DOC_SECTIONS: &[(&str, &str)] = &[
     ("tasks", TASKS_SECTION),
     ("worktrees", WORKTREES_SECTION),
     ("templates", TEMPLATES_SECTION),
+    ("patterns", PATTERNS_SECTION),
     ("commands", COMMANDS_SECTION),
     ("exit-codes", EXIT_CODES_SECTION),
 ];
@@ -746,6 +987,15 @@ mod tests {
                     "client=local,api=local,slot=second",
                 ],
             ),
+            (
+                "patterns",
+                &[
+                    "client=local,api=beta,worker=beta",
+                    "client=local,api=local,worker=beta,relay=beta-east",
+                    "client=local,api=local,worker=local,relay=beta-west",
+                    "client=local,api=live,worker=live",
+                ],
+            ),
         ] {
             let doc = render_doc_section(section).unwrap();
             let yaml = doc
@@ -755,13 +1005,37 @@ mod tests {
                 .split_once("```")
                 .unwrap()
                 .0;
-            let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            let mut raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+            raw.apply_merge().unwrap();
+            let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_value(raw).unwrap();
             cfg.validate().unwrap();
             assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
+            if section == "patterns" {
+                let design = crate::inspect::inspect_design(&cfg);
+                assert!(
+                    !design.observations.iter().any(|o| matches!(
+                        o.kind,
+                        "unreachable-environment"
+                            | "mixed-context-protection"
+                            | "shared-identity-hazard"
+                            | "fixed-port-collision"
+                    )),
+                    "patterns example should be clean of design hazards: {:?}",
+                    design.observations
+                );
+            }
             for selection in selections {
-                crate::composition::catalog(&cfg)
+                let plan = crate::composition::catalog(&cfg)
                     .resolve(selection)
                     .unwrap();
+                if section == "patterns" && selection.contains("live") {
+                    assert!(
+                        plan.protected.contains(&"api=live".to_string())
+                            && plan.protected.contains(&"worker=live".to_string()),
+                        "expected contexts.tier.live confirm:true to protect binders: {:?}",
+                        plan.protected
+                    );
+                }
             }
         }
     }
