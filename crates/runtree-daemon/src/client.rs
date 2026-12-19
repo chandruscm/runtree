@@ -8,7 +8,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use runtree_core::paths::{daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir};
+use runtree_core::paths::{
+    daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
+};
 use runtree_protocol::{
     CreateSplitRequest, DaemonInfo, EnsureProxyRequest, ExitCode, PaneInfo, PaneSnapshot,
     RouteInfo, RpcMethod, RpcPushEvent, RpcRequest, RpcResultData, RuntreeError, RuntreeResult,
@@ -97,11 +99,9 @@ impl DaemonClient {
         let meta_path = daemon_meta_path()?;
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(meta) = serde_json::from_str::<DaemonMetaFile>(&raw) {
-                let pid_alive = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(meta.pid as i32),
-                    None,
-                )
-                .is_ok();
+                let pid_alive =
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(meta.pid as i32), None)
+                        .is_ok();
                 if !pid_alive {
                     let _ = fs::remove_file(&sock_path);
                     let _ = fs::remove_file(&meta_path);
@@ -161,7 +161,8 @@ impl DaemonClient {
     pub async fn ensure_compatible(&mut self) -> RuntreeResult<()> {
         if !self.protocol_checked {
             let pong = self.send(RpcMethod::Ping).await?;
-            if !matches!(pong, RpcResultData::Pong(info) if info.protocol_version == runtree_protocol::PROTOCOL_VERSION) {
+            if !matches!(pong, RpcResultData::Pong(info) if info.protocol_version == runtree_protocol::PROTOCOL_VERSION)
+            {
                 return Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH",
                     "Running daemon uses an incompatible lifecycle protocol", ExitCode::Conflict)
                     .with_hint("Run `runtree daemon stop` before switching versions, or use a separate --state-dir."));
@@ -180,7 +181,11 @@ impl DaemonClient {
 
     async fn send(&mut self, method: RpcMethod) -> RuntreeResult<RpcResultData> {
         let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        let req = RpcRequest { id, method, protocol_version: runtree_protocol::PROTOCOL_VERSION };
+        let req = RpcRequest {
+            id,
+            method,
+            protocol_version: runtree_protocol::PROTOCOL_VERSION,
+        };
         let mut line = serde_json::to_string(&req).map_err(|e| {
             RuntreeError::new("RPC_ENCODE_ERROR", e.to_string(), ExitCode::GeneralError)
         })?;
@@ -228,7 +233,11 @@ impl DaemonClient {
                         return Ok(resp.result.unwrap_or(RpcResultData::Ok));
                     }
                     return Err(resp.error.unwrap_or_else(|| {
-                        RuntreeError::new("DAEMON_ERROR", "Unknown daemon error", ExitCode::GeneralError)
+                        RuntreeError::new(
+                            "DAEMON_ERROR",
+                            "Unknown daemon error",
+                            ExitCode::GeneralError,
+                        )
                     }));
                 }
                 ServerFrame::Event(_) | ServerFrame::Response(_) => continue,
@@ -261,21 +270,33 @@ impl DaemonClient {
     pub async fn ping(&mut self) -> RuntreeResult<DaemonInfo> {
         match self.call(RpcMethod::Ping).await? {
             RpcResultData::Pong(info) => Ok(info),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected ping reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected ping reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
     pub async fn list_panes(&mut self) -> RuntreeResult<Vec<PaneInfo>> {
         match self.call(RpcMethod::ListPanes).await? {
             RpcResultData::Panes(panes) => Ok(panes),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected listPanes reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected listPanes reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
     pub async fn list_routes(&mut self) -> RuntreeResult<Vec<RouteInfo>> {
         match self.call(RpcMethod::ListRoutes).await? {
             RpcResultData::Routes(routes) => Ok(routes),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected listRoutes reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected listRoutes reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
@@ -290,21 +311,35 @@ impl DaemonClient {
         }
     }
 
-    pub async fn ensure_proxy(&mut self, req: EnsureProxyRequest) -> RuntreeResult<(bool, bool, u16)> {
+    pub async fn ensure_proxy(
+        &mut self,
+        req: EnsureProxyRequest,
+    ) -> RuntreeResult<(bool, bool, u16)> {
         match self.call(RpcMethod::EnsureProxy(req)).await? {
             RpcResultData::ProxyReady {
                 listening,
                 https,
                 port,
             } => Ok((listening, https, port)),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected ensureProxy reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected ensureProxy reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
-    pub async fn start_service(&mut self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
+    pub async fn start_service(
+        &mut self,
+        req: StartServiceRequest,
+    ) -> RuntreeResult<StartServiceResponse> {
         match self.call(RpcMethod::StartService(Box::new(req))).await? {
             RpcResultData::Started(res) => Ok(res),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected startService reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected startService reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
@@ -316,7 +351,11 @@ impl DaemonClient {
     pub async fn create_split(&mut self, req: CreateSplitRequest) -> RuntreeResult<PaneInfo> {
         match self.call(RpcMethod::CreateSplit(Box::new(req))).await? {
             RpcResultData::Pane(pane) => Ok(pane),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected createSplit reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected createSplit reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
@@ -382,7 +421,11 @@ impl DaemonClient {
             .await?
         {
             RpcResultData::Logs { content, .. } => Ok(content),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected readLogs reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected readLogs reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
@@ -409,7 +452,11 @@ impl DaemonClient {
             .await?
         {
             RpcResultData::Snapshot(snap) => Ok(snap),
-            _ => Err(RuntreeError::new("RPC_UNEXPECTED", "Unexpected snapshotPane reply", ExitCode::GeneralError)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected snapshotPane reply",
+                ExitCode::GeneralError,
+            )),
         }
     }
 
@@ -537,8 +584,17 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
 
     let mut cmd = Command::new(exe);
     cmd.env_clear();
-    for key in ["HOME", "PATH", "SHELL", "TMPDIR", "LANG", "RUNTREE_HOME",
-        "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "RUNTREE_DAEMON_WATCHDOG_MS", "RUNTREE_DAEMON_RECONCILE_MS"] {
+    for key in [
+        "HOME",
+        "PATH",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "RUNTREE_HOME",
+        "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS",
+        "RUNTREE_DAEMON_WATCHDOG_MS",
+        "RUNTREE_DAEMON_RECONCILE_MS",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }

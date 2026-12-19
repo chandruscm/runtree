@@ -688,12 +688,20 @@ mod tests {
             ),
         ] {
             let doc = render_doc_section(section).unwrap();
-            let yaml = doc.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
+            let yaml = doc
+                .split_once("```yaml\n")
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0;
             let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
             cfg.validate().unwrap();
             assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
             for selection in selections {
-                crate::composition::catalog(&cfg).resolve(selection).unwrap();
+                crate::composition::catalog(&cfg)
+                    .resolve(selection)
+                    .unwrap();
             }
         }
     }

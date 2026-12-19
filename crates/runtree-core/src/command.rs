@@ -76,7 +76,6 @@ pub fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCommand {
     /// Execute directly with argv (no intermediate shell process).
@@ -108,7 +107,10 @@ pub fn build_launch_command(command: &str) -> LaunchCommand {
 
 /// A custom runner split may supply its own command.
 pub fn runner_command(service: &ResolvedService) -> &str {
-    service.splits.iter().find(|s| s.run)
+    service
+        .splits
+        .iter()
+        .find(|s| s.run)
         .and_then(|s| s.command.as_deref())
         .unwrap_or(&service.command)
 }
@@ -154,7 +156,12 @@ pub fn inspect_service_executable(
     let mut check = check_service_binary_preflight_with_external(
         &svc.id,
         runner_command(svc),
-        Path::new(svc.splits.iter().find(|split| split.run).map_or(&svc.cwd, |s| &s.cwd)),
+        Path::new(
+            svc.splits
+                .iter()
+                .find(|split| split.run)
+                .map_or(&svc.cwd, |s| &s.cwd),
+        ),
         &svc.env,
         caller_path,
         externally_satisfied,
@@ -169,7 +176,8 @@ pub fn inspect_service_executable(
             .join(" ");
         check.hint = Some(format!(
             "Checked before preparation. Review whether the configured tasks ({}) supply this executable. In a Git checkout, run `runtree wt setup {pairs} {}` to prepare without launching, then retry doctor.",
-            prepare.join(", "), worktree_arg(&deployment.worktree.path)
+            prepare.join(", "),
+            worktree_arg(&deployment.worktree.path)
         ));
     }
     check
@@ -188,7 +196,9 @@ pub fn looks_like_sandbox_permission_error(text: &str) -> bool {
 
 /// Inspect only the executable the launcher will invoke.
 pub fn extract_primary_executable(command: &str) -> Option<String> {
-    build_launch_command(command).executable().map(str::to_owned)
+    build_launch_command(command)
+        .executable()
+        .map(str::to_owned)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -199,12 +209,18 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 enum ResolveBinError {
-    PermissionDenied { path: std::path::PathBuf, message: String },
+    PermissionDenied {
+        path: std::path::PathBuf,
+        message: String,
+    },
     Missing(String),
     Broken(String),
 }
 
-fn check_candidate_binary(bin: &str, candidate: &Path) -> Option<Result<std::path::PathBuf, ResolveBinError>> {
+fn check_candidate_binary(
+    bin: &str,
+    candidate: &Path,
+) -> Option<Result<std::path::PathBuf, ResolveBinError>> {
     match fs::symlink_metadata(candidate) {
         Ok(sym) => {
             if sym.file_type().is_symlink() {

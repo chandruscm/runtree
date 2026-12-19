@@ -44,7 +44,9 @@ impl RuntimeSnapshot {
     /// Use the same ownership and detection rules as start. Never include a
     /// process command line in diagnostics: argv can contain credentials.
     pub fn external_services(&self, resolved: &ResolvedDeployment) -> BTreeMap<String, String> {
-        self.evaluate(resolved).services.into_iter()
+        self.evaluate(resolved)
+            .services
+            .into_iter()
             .filter(|s| s.origin == ServiceOrigin::External)
             .map(|s| {
                 let description = match (s.pid, s.port) {
@@ -54,7 +56,8 @@ impl RuntimeSnapshot {
                     _ => "external process".into(),
                 };
                 (s.id, description)
-            }).collect()
+            })
+            .collect()
     }
 
     pub fn capture(
@@ -161,12 +164,20 @@ impl RuntimeSnapshot {
             } else if !dynamic.is_empty() {
                 let port = port.ok_or_else(|| conflict("no unique listening port"))?;
                 if svc.named_ports.len() != 1 {
-                    return Err(conflict("cannot infer a dynamic port among multiple named ports"));
+                    return Err(conflict(
+                        "cannot infer a dynamic port among multiple named ports",
+                    ));
                 }
-                inputs.allocated_named_ports.insert((svc.id.clone(), dynamic[0].0.clone()), port);
-            } else if !svc.named_ports.is_empty() && port.is_some()
-                && !svc.named_ports.values().any(|fixed| *fixed == port) {
-                return Err(conflict("the detected listener does not match the declared ports"));
+                inputs
+                    .allocated_named_ports
+                    .insert((svc.id.clone(), dynamic[0].0.clone()), port);
+            } else if !svc.named_ports.is_empty()
+                && port.is_some()
+                && !svc.named_ports.values().any(|fixed| *fixed == port)
+            {
+                return Err(conflict(
+                    "the detected listener does not match the declared ports",
+                ));
             }
         }
         Ok(())
@@ -211,7 +222,11 @@ pub fn build_workspace_snapshot(
             deployments: vec![],
             has_active_deployments: false,
         };
-        match load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), explicit_config) {
+        match load_config(
+            Path::new(&wt.path),
+            Path::new(&ctx.repo_root),
+            explicit_config,
+        ) {
             Ok(loaded) => {
                 group.config_path = Some(loaded.config_path.to_string_lossy().into_owned());
                 group.project = Some(loaded.config.project.clone());
@@ -434,7 +449,10 @@ pub fn build_workspace_snapshot(
             err.message = if err.code == "CONFIG_NOT_FOUND" {
                 "Not configured".into()
             } else {
-                format!("{}: run `runtree status -w {}` for details", err.code, group.worktree.slug)
+                format!(
+                    "{}: run `runtree status -w {}` for details",
+                    err.code, group.worktree.slug
+                )
             };
             err.hint = None;
             err.details = None;
@@ -679,13 +697,14 @@ fn evaluate_service_status(
             } else {
                 svc.allocated_ports.clone()
             };
-            let port = route_info.map(|r| r.target_port).or(rp.route_port).or_else(|| {
-                match live_named_ports.len() {
+            let port = route_info
+                .map(|r| r.target_port)
+                .or(rp.route_port)
+                .or_else(|| match live_named_ports.len() {
                     0 => sys_snap.find_listening_port_for_tree(rp.pid?),
                     1 => live_named_ports.values().next().copied(),
                     _ => None,
-                }
-            });
+                });
 
             let state = if rp.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
                 ServiceState::Unhealthy

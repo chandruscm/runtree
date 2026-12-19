@@ -137,7 +137,12 @@ impl crate::ResolvedDeployment {
 
 impl PaneInfo {
     pub fn deployment_key(&self) -> DeploymentKey {
-        DeploymentKey::new(&self.repo_root, &self.env_name, &self.worktree_path, self.scope)
+        DeploymentKey::new(
+            &self.repo_root,
+            &self.env_name,
+            &self.worktree_path,
+            self.scope,
+        )
     }
 }
 
@@ -409,8 +414,16 @@ pub enum RpcMethod {
 
 impl RpcMethod {
     pub fn requires_current_protocol(&self) -> bool {
-        !matches!(self, Self::Ping | Self::ListPanes | Self::ListRoutes | Self::ReadLogs { .. }
-            | Self::SnapshotPane { .. } | Self::Subscribe { .. } | Self::Shutdown)
+        !matches!(
+            self,
+            Self::Ping
+                | Self::ListPanes
+                | Self::ListRoutes
+                | Self::ReadLogs { .. }
+                | Self::SnapshotPane { .. }
+                | Self::Subscribe { .. }
+                | Self::Shutdown
+        )
     }
 }
 

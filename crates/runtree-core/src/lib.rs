@@ -1,16 +1,16 @@
 pub mod clipboard;
-pub mod runtime;
+pub mod command;
 pub mod composition;
 pub mod config;
 pub mod cow;
 pub mod detector;
 pub mod docs;
-pub mod command;
 pub mod opener;
 pub mod paths;
 pub mod process_probe;
 pub mod prompt;
 pub mod resolver;
+pub mod runtime;
 pub mod scaffolder;
 pub mod skill;
 pub mod state;
@@ -26,13 +26,18 @@ mod tests {
 
     #[test]
     fn launch_preserves_arguments_for_any_executable() {
-        use command::{build_launch_command, LaunchCommand};
+        use command::{LaunchCommand, build_launch_command};
         for bin in ["vite", "unknown-server"] {
-            assert_eq!(build_launch_command(&format!("{bin} 'two words' \"\"")),
-                LaunchCommand::Direct(vec![bin.into(), "two words".into(), String::new()]));
+            assert_eq!(
+                build_launch_command(&format!("{bin} 'two words' \"\"")),
+                LaunchCommand::Direct(vec![bin.into(), "two words".into(), String::new()])
+            );
         }
         let script = "FOO=bar app && echo done";
-        assert_eq!(build_launch_command(script), LaunchCommand::Shell(script.into()));
+        assert_eq!(
+            build_launch_command(script),
+            LaunchCommand::Shell(script.into())
+        );
     }
 
     #[test]
@@ -52,7 +57,10 @@ mod tests {
     fn classifies_agent_origins_and_slugs() {
         assert_eq!(worktrees::slugify("feat/Auth_Login!"), "feat-auth-login");
         assert_eq!(
-            worktrees::classify_agent_origin("/Users/dev/.gemini/antigravity/worktrees/repo/abc", false),
+            worktrees::classify_agent_origin(
+                "/Users/dev/.gemini/antigravity/worktrees/repo/abc",
+                false
+            ),
             AgentOrigin::Antigravity
         );
         assert_eq!(
@@ -178,11 +186,17 @@ defaultPreset: local
         let web = local_dep.services.iter().find(|s| s.id == "web").unwrap();
         assert_eq!(
             web.route.as_ref().unwrap().url,
-            format!("http://{}.feat-ui.sample.localhost:1356", local_dep.deployment_id)
+            format!(
+                "http://{}.feat-ui.sample.localhost:1356",
+                local_dep.deployment_id
+            )
         );
         assert_eq!(
             web.env.get("VITE_API").unwrap(),
-            &format!("http://{}.feat-ui.api.sample.localhost:1356", local_dep.deployment_id)
+            &format!(
+                "http://{}.feat-ui.api.sample.localhost:1356",
+                local_dep.deployment_id
+            )
         );
         assert!(!web.runtime_notes.is_empty());
 
@@ -307,7 +321,9 @@ defaultPreset: local
     fn only_personal_layers_authorize_custom_link_schemes() {
         let repo = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
-        fs::write(repo.path().join("runtree.yaml"), r#"
+        fs::write(
+            repo.path().join("runtree.yaml"),
+            r#"
 version: 1
 project: links
 open: { trustedSchemes: [committed] }
@@ -336,8 +352,15 @@ defaultPreset: local
             };
             assert!(check("committed://target").is_err());
             assert!(check("local://target").is_err());
-            fs::write(home.path().join("config.yaml"), "open: { trustedSchemes: [my-editor] }").unwrap();
-            assert_eq!(check("My-Editor://target").unwrap(), opener::OpenOutcome::PrintOnly);
+            fs::write(
+                home.path().join("config.yaml"),
+                "open: { trustedSchemes: [my-editor] }",
+            )
+            .unwrap();
+            assert_eq!(
+                check("My-Editor://target").unwrap(),
+                opener::OpenOutcome::PrintOnly
+            );
             assert!(check("my-editor://bad target").is_err());
             let project = paths::project_user_config_path_hint(repo.path()).unwrap();
             fs::create_dir_all(project.parent().unwrap()).unwrap();
@@ -350,18 +373,33 @@ defaultPreset: local
         fs::remove_file(repo.path().join("runtree.local.yaml")).unwrap();
         let inside = repo.path().join("state");
         fs::create_dir(&inside).unwrap();
-        fs::write(inside.join("config.yaml"), "open: { trustedSchemes: [editor] }").unwrap();
+        fs::write(
+            inside.join("config.yaml"),
+            "open: { trustedSchemes: [editor] }",
+        )
+        .unwrap();
         paths::with_test_home(&inside, || {
             let load = || config::load_config(repo.path(), repo.path(), None);
-            assert!(load().unwrap().config.open.unwrap().trusted_schemes.is_empty());
+            assert!(
+                load()
+                    .unwrap()
+                    .config
+                    .open
+                    .unwrap()
+                    .trusted_schemes
+                    .is_empty()
+            );
             for ext in ["yaml", "yml", "json", "jsonc"] {
                 let local = repo.path().join(format!("runtree.local.{ext}"));
                 fs::write(&local, r#"{"open":[["editor"],{},{}]}"#).unwrap();
-                assert_eq!(load().unwrap_err().code, if ext.starts_with('y') {
-                    "CONFIG_INVALID"
-                } else {
-                    "UNSUPPORTED_CONFIG_FORMAT"
-                });
+                assert_eq!(
+                    load().unwrap_err().code,
+                    if ext.starts_with('y') {
+                        "CONFIG_INVALID"
+                    } else {
+                        "UNSUPPORTED_CONFIG_FORMAT"
+                    }
+                );
                 fs::remove_file(local).unwrap();
             }
         });
@@ -370,7 +408,11 @@ defaultPreset: local
     #[test]
     fn starter_is_minimal_and_preset_free_even_with_manifests() {
         let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - apps/*\n",
+        )
+        .unwrap();
         fs::write(
             dir.path().join("docker-compose.yml"),
             "services:\n  storage:\n    image: postgres:17\n    ports: ['12345:5432']\n# redis\n",
@@ -383,7 +425,11 @@ defaultPreset: local
         )
         .unwrap();
         fs::create_dir_all(dir.path().join("apps/api")).unwrap();
-        fs::write(dir.path().join("apps/api/pyproject.toml"), "[project]\nname='api'\n").unwrap();
+        fs::write(
+            dir.path().join("apps/api/pyproject.toml"),
+            "[project]\nname='api'\n",
+        )
+        .unwrap();
 
         let cfg = scaffolder::starter_config("Demo App");
         assert_eq!(cfg.services.len(), 1);
@@ -392,16 +438,30 @@ defaultPreset: local
         let c_yaml = scaffolder::render_starter_yaml(&cfg.project);
         assert!(c_yaml.contains("yaml-language-server"));
 
-        let (upd1, added1) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.yml"]);
+        let (upd1, added1) = scaffolder::ensure_gitignore_entries(
+            dir.path(),
+            &["runtree.local.yaml", "runtree.local.yml"],
+        );
         assert!(upd1);
         assert_eq!(added1.len(), 2);
-        let (upd2, added2) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.yml"]);
+        let (upd2, added2) = scaffolder::ensure_gitignore_entries(
+            dir.path(),
+            &["runtree.local.yaml", "runtree.local.yml"],
+        );
         assert!(!upd2);
         assert!(added2.is_empty());
 
-        fs::write(dir.path().join("AGENTS.md"), "# Team Rules\nKeep commits clean.\n").unwrap();
+        fs::write(
+            dir.path().join("AGENTS.md"),
+            "# Team Rules\nKeep commits clean.\n",
+        )
+        .unwrap();
         let docs1 = skill::write_agent_docs(dir.path(), &cfg).unwrap();
-        assert!(docs1.skill_path.ends_with(".agents/skills/runtree/SKILL.md"));
+        assert!(
+            docs1
+                .skill_path
+                .ends_with(".agents/skills/runtree/SKILL.md")
+        );
         assert!(docs1.updated_agents_md);
         let agents_txt = fs::read_to_string(&docs1.agents_md_path).unwrap();
         assert!(agents_txt.contains("# Team Rules"));
@@ -497,14 +557,28 @@ defaultPreset: local
         );
         assert_eq!(dry_fe.env.get("API_PORT").unwrap(), "<backend-port>");
         assert_eq!(dry_fe.env["SELF_PORT"], "<frontend-port>");
-        assert_eq!(dry_be.ready.as_ref().unwrap().http.as_deref(), Some("http://127.0.0.1:<backend-port>/health"));
+        assert_eq!(
+            dry_be.ready.as_ref().unwrap().http.as_deref(),
+            Some("http://127.0.0.1:<backend-port>/health")
+        );
         assert!(dry_fe.env["ENDPOINTS"].contains("<backend-metrics-port>"));
-        assert!(dry_fe.links.iter().any(|l| l.url.contains("<backend-metrics-port>")));
+        assert!(
+            dry_fe
+                .links
+                .iter()
+                .any(|l| l.url.contains("<backend-metrics-port>"))
+        );
         let task = resolver::resolve_task(&loaded.config, &dry, "show").unwrap();
         assert_eq!(task.command, "echo <backend-port> <backend-metrics-port>");
-        assert!(resolver::contains_unallocated_port("https://x:<backend-metrics-port>/"));
-        assert!(resolver::contains_unallocated_port("https://x:<allocated-port>/"));
-        assert!(!resolver::contains_unallocated_port("https://x:1234/a-port"));
+        assert!(resolver::contains_unallocated_port(
+            "https://x:<backend-metrics-port>/"
+        ));
+        assert!(resolver::contains_unallocated_port(
+            "https://x:<allocated-port>/"
+        ));
+        assert!(!resolver::contains_unallocated_port(
+            "https://x:1234/a-port"
+        ));
 
         // Live start with pre-allocated ports resolves concrete loopback URLs and env vars
         let mut alloc = std::collections::BTreeMap::new();
@@ -554,10 +628,17 @@ defaultPreset: local
             "RUNTREE_PUBLIC_URL" => Some("https://preview.example.com/".into()),
             _ => None,
         };
-        let remote = runtime::detect_runtime_environment_from(overrides, false,
-            Some("https://other.example.com"), Some("0.0.0.0"));
+        let remote = runtime::detect_runtime_environment_from(
+            overrides,
+            false,
+            Some("https://other.example.com"),
+            Some("0.0.0.0"),
+        );
         assert_eq!(remote.effective_bind, "127.0.0.1");
-        assert_eq!(remote.public_url.as_deref(), Some("https://preview.example.com"));
+        assert_eq!(
+            remote.public_url.as_deref(),
+            Some("https://preview.example.com")
+        );
         assert!(remote.is_headless);
     }
 
@@ -641,7 +722,10 @@ defaultPreset: local
             Some("https://1356-demo.e2b.app")
         );
         let web = dep.services.iter().find(|s| s.id == "web").unwrap();
-        assert_eq!(web.env.get("PUBLIC_ORIGIN").unwrap(), "https://1356-demo.e2b.app");
+        assert_eq!(
+            web.env.get("PUBLIC_ORIGIN").unwrap(),
+            "https://1356-demo.e2b.app"
+        );
         assert_eq!(
             web.env.get("LOCAL_ORIGIN").unwrap(),
             &format!("http://{}.cloudapp.localhost:1356", dep.deployment_id)
@@ -725,8 +809,14 @@ defaultPreset: local
 
         let pg = dep.services.iter().find(|s| s.id == "postgres").unwrap();
         assert_eq!(pg.command, "echo pg on 4555");
-        assert_eq!(pg.env.get("COMPOSE_PROJECT_NAME").unwrap(), "dbiso_feat_auth_v2");
-        assert_eq!(pg.env.get("RUNTREE_WORKTREE_DB_SLUG").unwrap(), "feat_auth_v2");
+        assert_eq!(
+            pg.env.get("COMPOSE_PROJECT_NAME").unwrap(),
+            "dbiso_feat_auth_v2"
+        );
+        assert_eq!(
+            pg.env.get("RUNTREE_WORKTREE_DB_SLUG").unwrap(),
+            "feat_auth_v2"
+        );
         assert_eq!(pg.env.get("RUNTREE_WORKTREE_SLOT").unwrap(), "2");
         assert_eq!(pg.env.get("RUNTREE_PORT_POSTGRES_DB").unwrap(), "4555");
         assert_eq!(pg.env.get("RUNTREE_PORT_POSTGRES_METRICS").unwrap(), "9187");
@@ -749,7 +839,10 @@ defaultPreset: local
             rendered_hook,
             "neonctl branches delete feat-auth-v2 --db feat_auth_v2 --slot 2"
         );
-        assert_eq!(hook_env.get("RUNTREE_WORKTREE_DB_SLUG").unwrap(), "feat_auth_v2");
+        assert_eq!(
+            hook_env.get("RUNTREE_WORKTREE_DB_SLUG").unwrap(),
+            "feat_auth_v2"
+        );
         assert_eq!(hook_env.get("RUNTREE_WORKTREE_SLOT").unwrap(), "2");
     }
 
@@ -814,12 +907,18 @@ defaultPreset: local
 
         // `api` auto-links to its first mounted path (`/api`), NOT frontend `/`
         let api_link = dep.links.iter().find(|l| l.id == "api").unwrap();
-        assert_eq!(api_link.url, format!("http://{}.linkapp.localhost:1356/api", dep.deployment_id));
+        assert_eq!(
+            api_link.url,
+            format!("http://{}.linkapp.localhost:1356/api", dep.deployment_id)
+        );
         // `hidden` opted out via `route.link: false`
         assert!(dep.links.iter().all(|l| l.id != "hidden"));
         // `web` auto-links to root
         let web_link = dep.links.iter().find(|l| l.id == "web").unwrap();
-        assert_eq!(web_link.url, format!("http://{}.linkapp.localhost:1356", dep.deployment_id));
+        assert_eq!(
+            web_link.url,
+            format!("http://{}.linkapp.localhost:1356", dep.deployment_id)
+        );
         // Merged `envPassthrough`
         let api_svc = dep.services.iter().find(|s| s.id == "api").unwrap();
         assert_eq!(
@@ -836,11 +935,7 @@ defaultPreset: local
         fs::create_dir_all(&bin_dir).unwrap();
 
         let fake_pnpm = bin_dir.join("pnpm");
-        fs::write(
-            &fake_pnpm,
-            "#!/bin/sh\ntouch ran\nexit 1\n",
-        )
-        .unwrap();
+        fs::write(&fake_pnpm, "#!/bin/sh\ntouch ran\nexit 1\n").unwrap();
         fs::set_permissions(&fake_pnpm, fs::Permissions::from_mode(0o755)).unwrap();
 
         let empty_env = std::collections::BTreeMap::new();
@@ -853,7 +948,10 @@ defaultPreset: local
         );
         assert!(broken.ok);
         assert!(!dir.path().join("ran").exists());
-        assert_eq!(command::extract_primary_executable("dotenv -- app").as_deref(), Some("dotenv"));
+        assert_eq!(
+            command::extract_primary_executable("dotenv -- app").as_deref(),
+            Some("dotenv")
+        );
 
         let missing = command::check_service_binary_preflight(
             "api",
@@ -890,7 +988,9 @@ defaultPreset: local
 
         assert_eq!(err.code, "SANDBOX_PERMISSION_DENIED");
         assert_eq!(
-            err.details.as_ref().and_then(|d| d.get("sandboxRestricted")),
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("sandboxRestricted")),
             Some(&serde_json::json!(true))
         );
         assert!(err.hint.as_deref().unwrap_or("").contains("--state-dir"));
@@ -981,8 +1081,14 @@ defaultPreset: local
         let ready = resolved.services[0].ready.as_ref().unwrap();
         assert_eq!(ready.headers.get("X-Check-Env").unwrap(), "local");
         assert_eq!(ready.body_contains, vec!["\"status\":\"ok\""]);
-        assert_eq!(ready.body_not_contains, vec!["Something went wrong", "degraded"]);
-        assert_eq!(ready.json.get("meta.project").unwrap(), &serde_json::json!("v4app"));
+        assert_eq!(
+            ready.body_not_contains,
+            vec!["Something went wrong", "degraded"]
+        );
+        assert_eq!(
+            ready.json.get("meta.project").unwrap(),
+            &serde_json::json!("v4app")
+        );
         // interpolate: false preserves `${x}` verbatim!
         assert!(ready.command.as_deref().unwrap().contains("${x}"));
 
@@ -1017,7 +1123,11 @@ defaultPreset: local
 
         // interpolate: false on task keeps `${process.env...}` and `{{ untouched }}` verbatim
         let raw_task = resolver::resolve_task(&cfg, &resolved, "raw-script").unwrap();
-        assert!(raw_task.command.contains("${process.env.RUNTREE_PROJECT} {{ untouched }}"));
+        assert!(
+            raw_task
+                .command
+                .contains("${process.env.RUNTREE_PROJECT} {{ untouched }}")
+        );
 
         // file: task resolves to script path inside worktree
         let file_task = resolver::resolve_task(&cfg, &resolved, "file-task").unwrap();
@@ -1155,9 +1265,15 @@ services:
     fn setup_and_debug_prompts_give_actionable_instructions() {
         let dir = TempDir::new().unwrap();
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
-        for expected in ["only `runtree.yaml`", "runtree explain PAIRS", "runtree start PAIRS",
-            "service=environment", "repository evidence", "Omit `presets` and `defaultPreset`",
-            "runtree start -i"] {
+        for expected in [
+            "only `runtree.yaml`",
+            "runtree explain PAIRS",
+            "runtree start PAIRS",
+            "service=environment",
+            "repository evidence",
+            "Omit `presets` and `defaultPreset`",
+            "runtree start -i",
+        ] {
             assert!(setup.contains(expected), "missing {expected}");
         }
 
@@ -1176,7 +1292,10 @@ services:
             "details.lastFailure",
             "details.listeningPorts",
         ] {
-            assert!(debug.contains(expected), "debug prompt missing `{expected}`");
+            assert!(
+                debug.contains(expected),
+                "debug prompt missing `{expected}`"
+            );
         }
     }
 
@@ -1262,7 +1381,10 @@ defaultPreset: local
         assert_eq!(web.env.get("ROOT_SHARED").unwrap(), "from_local");
         assert_eq!(
             web.env.get("APP_URL").unwrap(),
-            &format!("http://{}.feat-slot-17.v5demo.localhost:1356", local.deployment_id)
+            &format!(
+                "http://{}.feat-slot-17.v5demo.localhost:1356",
+                local.deployment_id
+            )
         );
         // Modulo 16 wraps slot 17 -> 1!
         assert_eq!(web.env.get("REDIS_DB").unwrap(), "1");
@@ -1290,7 +1412,10 @@ defaultPreset: local
         )
         .unwrap();
         assert!(staging.services[0].before_start.is_empty());
-        assert_eq!(staging.services[0].env.get("ROOT_SHARED").unwrap(), "from_root");
+        assert_eq!(
+            staging.services[0].env.get("ROOT_SHARED").unwrap(),
+            "from_root"
+        );
 
         // Task resolve_task_with_overrides applies --set KEY=VAL and propagates shell
         let task = resolver::resolve_task_with_overrides(
@@ -1319,8 +1444,13 @@ defaultPreset: local
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let snap = process_probe::SystemProcessSnapshot::capture();
-        assert!(snap.listeners.iter().any(|s| s.pid == std::process::id() && s.port == port),
-            "missing native listener: {:?}", snap.probe_warning);
+        assert!(
+            snap.listeners
+                .iter()
+                .any(|s| s.pid == std::process::id() && s.port == port),
+            "missing native listener: {:?}",
+            snap.probe_warning
+        );
     }
 
     #[test]
@@ -1572,11 +1702,25 @@ defaultPreset: local
         assert_eq!(server.after_ready, vec!["seed".to_string()]);
 
         // 2. Non-HTTP services (`postgres`, `redis`) have `RUNTREE_PORT_*` but NOT `RUNTREE_INTERNAL_URL_*`!
-        assert_eq!(local.runtree_env.get("RUNTREE_PORT_POSTGRES").map(String::as_str), Some("5432"));
-        assert!(!local.runtree_env.contains_key("RUNTREE_INTERNAL_URL_POSTGRES"));
+        assert_eq!(
+            local
+                .runtree_env
+                .get("RUNTREE_PORT_POSTGRES")
+                .map(String::as_str),
+            Some("5432")
+        );
+        assert!(
+            !local
+                .runtree_env
+                .contains_key("RUNTREE_INTERNAL_URL_POSTGRES")
+        );
         assert!(!local.runtree_env.contains_key("RUNTREE_INTERNAL_URL_REDIS"));
         // Routed HTTP `server` DOES have `RUNTREE_INTERNAL_URL_SERVER`
-        assert!(local.runtree_env.contains_key("RUNTREE_INTERNAL_URL_SERVER"));
+        assert!(
+            local
+                .runtree_env
+                .contains_key("RUNTREE_INTERNAL_URL_SERVER")
+        );
         // And `RUNTREE_*` boilerplate is kept out of per-service `explicit_env_keys`!
         assert!(!server.explicit_env_keys.contains("RUNTREE_PROJECT"));
         assert!(server.explicit_env_keys.contains("SERVER_ONLY_VAR"));
@@ -1673,7 +1817,9 @@ defaultPreset: local
         assert!(!looks_like_sandbox_permission_error(
             "Corepack is about to download pnpm: Error: fetch failed (ENOTFOUND registry.npmjs.org)"
         ));
-        assert!(looks_like_sandbox_permission_error("EPERM: operation not permitted"));
+        assert!(looks_like_sandbox_permission_error(
+            "EPERM: operation not permitted"
+        ));
         assert!(!looks_like_sandbox_permission_error(
             "Error: Cannot find module './broken-local-file.js'"
         ));
@@ -1737,7 +1883,11 @@ defaultPreset: local
             &resolver::ResolveOptions::default(),
         )
         .unwrap();
-        let local_ids: Vec<&str> = local.services[0].links.iter().map(|l| l.id.as_str()).collect();
+        let local_ids: Vec<&str> = local.services[0]
+            .links
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
         assert!(local_ids.contains(&"db") && local_ids.contains(&"docs"));
 
         // `links: {}` clears all inherited base links (only the auto-registered route link `"server"` remains)
@@ -1770,8 +1920,15 @@ defaultPreset: local
             &resolver::ResolveOptions::default(),
         )
         .unwrap();
-        let ids: Vec<&str> = dropped.services[0].links.iter().map(|l| l.id.as_str()).collect();
-        assert!(!ids.contains(&"db"), "db should be removed via null: {ids:?}");
+        let ids: Vec<&str> = dropped.services[0]
+            .links
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert!(
+            !ids.contains(&"db"),
+            "db should be removed via null: {ids:?}"
+        );
         assert!(ids.contains(&"docs"), "docs should be preserved: {ids:?}");
         assert!(ids.contains(&"extra"), "extra should be added: {ids:?}");
     }
@@ -1909,22 +2066,34 @@ defaultPreset: local
         assert!(!client.env.contains_key("DATABASE_URL"));
         assert!(!client.env.contains_key("POSTGRES_PASSWORD"));
         assert!(!client.env.contains_key("REDIS_URL"));
-        assert_eq!(client.env.get("PUBLIC_FLAG").map(String::as_str), Some("yes"));
+        assert_eq!(
+            client.env.get("PUBLIC_FLAG").map(String::as_str),
+            Some("yes")
+        );
         assert_eq!(client.env.get("CLIENT_ONLY").map(String::as_str), Some("1"));
 
         // 2. `$${` inside `interpolate: false` triggers `config_warnings` for `bad-escape` and `server` ready, NOT `good-escape`
         assert!(
-            local.config_warnings.iter().any(|w| w.contains("bad-escape")),
+            local
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("bad-escape")),
             "expected bad-escape warning: {:?}",
             local.config_warnings
         );
         assert!(
-            local.config_warnings.iter().any(|w| w.contains("Service \"server\" ready")),
+            local
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("Service \"server\" ready")),
             "expected ready warning: {:?}",
             local.config_warnings
         );
         assert!(
-            !local.config_warnings.iter().any(|w| w.contains("good-escape")),
+            !local
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("good-escape")),
             "good-escape with interpolate:true must not warn: {:?}",
             local.config_warnings
         );
@@ -1973,11 +2142,18 @@ defaultPreset: local
         )
         .unwrap();
         assert!(
-            !stg_clean.env_warnings.iter().any(|w| w.contains("shadowed")),
+            !stg_clean
+                .env_warnings
+                .iter()
+                .any(|w| w.contains("shadowed")),
             "override should clear shadowing warning: {:?}",
             stg_clean.env_warnings
         );
-        let srv_clean = stg_clean.services.iter().find(|s| s.id == "server").unwrap();
+        let srv_clean = stg_clean
+            .services
+            .iter()
+            .find(|s| s.id == "server")
+            .unwrap();
         assert_eq!(
             srv_clean.env.get("DATABASE_URL").map(String::as_str),
             Some("<UNSET:STAGING_DB_URL>")
@@ -2036,8 +2212,8 @@ defaultPreset: local
         assert_eq!(ctx.repo_name, "HeyLio");
         assert_eq!(ctx.repo_root, fake_main.to_string_lossy());
 
-        let loaded = config::load_config(&wt_dir, std::path::Path::new(&ctx.repo_root), None)
-            .unwrap();
+        let loaded =
+            config::load_config(&wt_dir, std::path::Path::new(&ctx.repo_root), None).unwrap();
         let dep = resolver::resolve_deployment(
             &loaded.config,
             &ctx.current_worktree,
@@ -2048,11 +2224,13 @@ defaultPreset: local
         .unwrap();
         assert_eq!(
             dep.services[0].route.as_ref().unwrap().url,
-            format!("http://{}.feat-sandbox.heylio.localhost:1356", dep.deployment_id),
+            format!(
+                "http://{}.feat-sandbox.heylio.localhost:1356",
+                dep.deployment_id
+            ),
             "sandboxed linked worktree must keep its own non-colliding hostname"
         );
     }
-
 
     #[test]
     fn worktree_hooks_render_the_main_checkout_path() {
@@ -2157,7 +2335,8 @@ defaultPreset: local
         assert!(config::lint_committed_config_portability(&clean_val).is_empty());
 
         // Tilde expansion works for proxy.caCert in resolved env
-        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(non_portable_yaml).unwrap();
+        let cfg: runtree_protocol::RuntreeConfig =
+            serde_yaml_ng::from_str(non_portable_yaml).unwrap();
         let wt = WorktreeInfo {
             path: dir.path().to_string_lossy().to_string(),
             head: "abc".into(),
@@ -2181,7 +2360,10 @@ defaultPreset: local
         assert!(!ca.starts_with("~/"), "expected tilde expanded, got: {ca}");
         assert!(ca.ends_with("Library/Application Support/com.proxyman/ca.pem"));
         assert_eq!(
-            resolved.services[0].env.get("CUSTOM_CA").map(String::as_str),
+            resolved.services[0]
+                .env
+                .get("CUSTOM_CA")
+                .map(String::as_str),
             Some(ca)
         );
         for name in ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"] {
@@ -2203,12 +2385,21 @@ defaultPreset: local
             Some("DBeaver")
         );
         assert_eq!(
-            opener::resolve_preferred_app("redis://127.0.0.1:6379/0", Some("TablePlus"), Some(&prefs))
-                .as_deref(),
+            opener::resolve_preferred_app(
+                "redis://127.0.0.1:6379/0",
+                Some("TablePlus"),
+                Some(&prefs)
+            )
+            .as_deref(),
             Some("none")
         );
         assert_eq!(
-            opener::open_link_with_preferences("redis://127.0.0.1:6379/0", Some("none"), Some(&prefs)).unwrap(),
+            opener::open_link_with_preferences(
+                "redis://127.0.0.1:6379/0",
+                Some("none"),
+                Some(&prefs)
+            )
+            .unwrap(),
             opener::OpenOutcome::PrintOnly
         );
     }
@@ -2280,7 +2471,10 @@ defaultPreset: local
         )
         .unwrap();
         assert_eq!(
-            resolved.missing_env_templates.get(".env").map(String::as_str),
+            resolved
+                .missing_env_templates
+                .get(".env")
+                .map(String::as_str),
             Some(".env.example")
         );
         assert_eq!(
@@ -2562,14 +2756,38 @@ defaultPreset: staging
         assert_eq!(route.origin, "https://local.condens.io:4342");
         assert_eq!(route.ws_origin, "wss://local.condens.io:4342");
         assert_eq!(route.url, "https://local.condens.io:4342/app");
-        assert_eq!(web.env.get("SELF_ORIGIN").unwrap(), "https://local.condens.io:4342");
-        assert_eq!(web.env.get("SELF_WS").unwrap(), "wss://local.condens.io:4342");
-        assert_eq!(web.env.get("SELF_URL").unwrap(), "https://local.condens.io:4342/app");
-        assert_eq!(web.env.get("BACKEND_ORIGIN").unwrap(), "https://local.condens.io:4340");
-        assert_eq!(web.env.get("BACKEND_WS").unwrap(), "wss://local.condens.io:4340");
-        assert_eq!(web.env.get("BACKEND_INTERNAL").unwrap(), "https://127.0.0.1:4340");
-        assert_eq!(web.env.get("RUNTREE_ORIGIN_WEBAPP").unwrap(), "https://local.condens.io:4342");
-        assert_eq!(web.env.get("RUNTREE_WS_ORIGIN_BACKEND").unwrap(), "wss://local.condens.io:4340");
+        assert_eq!(
+            web.env.get("SELF_ORIGIN").unwrap(),
+            "https://local.condens.io:4342"
+        );
+        assert_eq!(
+            web.env.get("SELF_WS").unwrap(),
+            "wss://local.condens.io:4342"
+        );
+        assert_eq!(
+            web.env.get("SELF_URL").unwrap(),
+            "https://local.condens.io:4342/app"
+        );
+        assert_eq!(
+            web.env.get("BACKEND_ORIGIN").unwrap(),
+            "https://local.condens.io:4340"
+        );
+        assert_eq!(
+            web.env.get("BACKEND_WS").unwrap(),
+            "wss://local.condens.io:4340"
+        );
+        assert_eq!(
+            web.env.get("BACKEND_INTERNAL").unwrap(),
+            "https://127.0.0.1:4340"
+        );
+        assert_eq!(
+            web.env.get("RUNTREE_ORIGIN_WEBAPP").unwrap(),
+            "https://local.condens.io:4342"
+        );
+        assert_eq!(
+            web.env.get("RUNTREE_WS_ORIGIN_BACKEND").unwrap(),
+            "wss://local.condens.io:4340"
+        );
         assert!(
             !web.env.contains_key("NODE_EXTRA_CA_CERTS"),
             "direct-only HTTPS must not inject runtree proxy local CA"
@@ -2720,7 +2938,10 @@ defaultPreset: local
             serde_json::from_str(web.env.get("REGIONS").unwrap()).unwrap();
         assert_eq!(patched["eu"], "https://local.example.io:4400");
         assert_eq!(patched["us"], "https://us.example.io");
-        assert!(patched.get("legacy").is_none(), "null patch key must delete key");
+        assert!(
+            patched.get("legacy").is_none(),
+            "null patch key must delete key"
+        );
         assert_eq!(patched["nested"]["keep"], 1);
         assert_eq!(patched["nested"]["override"], "new");
 
@@ -2866,15 +3087,9 @@ defaultPreset: local
             ..Default::default()
         };
         fs::write(dir.path().join("runtree.yaml"), yaml).unwrap();
-        let snap = detector::build_workspace_snapshot(
-            &ctx,
-            None,
-            None,
-            &[pane],
-            &[],
-            &filter,
-        )
-        .unwrap().status;
+        let snap = detector::build_workspace_snapshot(&ctx, None, None, &[pane], &[], &filter)
+            .unwrap()
+            .status;
         assert_eq!(snap.worktrees.len(), 1);
         assert_eq!(snap.worktrees[0].worktree.slug, "main");
         let dep = &snap.worktrees[0].deployments[0];
@@ -2922,8 +3137,14 @@ defaultPreset: staging
         assert!(skill_md.contains("direct HTTP/HTTPS on `local.condens.io`"));
         assert!(skill_md.contains("Authenticate with AWS SSO before starting."));
         assert!(skill_md.contains("runtree url"));
-        assert!(!skill_md.contains("Docker Desktop"), "should omit Docker boilerplate");
-        assert!(!skill_md.contains("*.localhost"), "should omit proxy *.localhost boilerplate");
+        assert!(
+            !skill_md.contains("Docker Desktop"),
+            "should omit Docker boilerplate"
+        );
+        assert!(
+            !skill_md.contains("*.localhost"),
+            "should omit proxy *.localhost boilerplate"
+        );
 
         // Writing SKILL.md preserves custom user content outside generated markers & detects fingerprint drift
         let first = skill::write_agent_docs(dir.path(), &cfg).unwrap();
@@ -3027,7 +3248,11 @@ worktree:
         assert!(allocated > 0 || apparent > 0);
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(outcome, cow::CowOutcome::Cloned, "macOS APFS must CoW-clone");
+            assert_eq!(
+                outcome,
+                cow::CowOutcome::Cloned,
+                "macOS APFS must CoW-clone"
+            );
             assert_eq!(
                 fs::read_to_string(dst_dir.join("sub/pkg.js")).unwrap(),
                 "export const x = 42;\n"
@@ -3051,11 +3276,27 @@ worktree:
         fs::create_dir_all(main_dir.join("backend/node_modules/pkg")).unwrap();
         fs::write(main_dir.join("backend/plain"), "file").unwrap();
         std::os::unix::fs::symlink("node_modules", main_dir.join("backend/alias")).unwrap();
-        fs::write(main_dir.join("backend/node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
-        fs::write(main_dir.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#).unwrap();
+        fs::write(
+            main_dir.join("backend/node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            main_dir.join("backend/package-lock.json"),
+            r#"{"lockfileVersion":3,"v":1}"#,
+        )
+        .unwrap();
         // `wt_same` has identical lockfile; `wt_diff` has modified lockfile!
-        fs::write(wt_same.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":1}"#).unwrap();
-        fs::write(wt_diff.join("backend/package-lock.json"), r#"{"lockfileVersion":3,"v":2}"#).unwrap();
+        fs::write(
+            wt_same.join("backend/package-lock.json"),
+            r#"{"lockfileVersion":3,"v":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            wt_diff.join("backend/package-lock.json"),
+            r#"{"lockfileVersion":3,"v":2}"#,
+        )
+        .unwrap();
 
         let yaml = r#"
 version: 1
@@ -3086,7 +3327,11 @@ defaultPreset: local
             is_detached: false,
             is_locked: false,
             is_prunable: false,
-            origin: if is_main { AgentOrigin::Main } else { AgentOrigin::Git },
+            origin: if is_main {
+                AgentOrigin::Main
+            } else {
+                AgentOrigin::Git
+            },
         };
         let wt_m = make_wt(&main_dir, "main", true);
         let wt_s = make_wt(&wt_same, "feat-same", false);
@@ -3197,7 +3442,13 @@ defaultPreset: local
         let wt_clean = tmp.path().join("wt-clean");
         run_git(
             &main_dir,
-            &["worktree", "add", "-b", "feat-clean", wt_clean.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-clean",
+                wt_clean.to_str().unwrap(),
+            ],
         );
         // Clean worktree with 0 commits ahead of main -> clean & not unpushed
         assert_eq!(
@@ -3294,7 +3545,11 @@ defaultPreset: local
             },
         )
         .unwrap();
-        let api = resolved_local.services.iter().find(|s| s.id == "api").unwrap();
+        let api = resolved_local
+            .services
+            .iter()
+            .find(|s| s.id == "api")
+            .unwrap();
         let api_h = api.health.as_ref().expect("api inherits ready into health");
         assert_eq!(api_h.http.as_deref(), Some("http://127.0.0.1:4500/health"));
         assert_eq!(api_h.body_contains, vec!["ok".to_string()]);
@@ -3303,7 +3558,11 @@ defaultPreset: local
         assert_eq!(api_h.action, runtree_protocol::HealthAction::Warn);
         assert_eq!(api_h.startup_grace_ms, 15_000);
 
-        let worker = resolved_local.services.iter().find(|s| s.id == "worker").unwrap();
+        let worker = resolved_local
+            .services
+            .iter()
+            .find(|s| s.id == "worker")
+            .unwrap();
         let worker_h = worker.health.as_ref().unwrap();
         assert_eq!(worker_h.command.as_deref(), Some("echo ok"));
         assert_eq!(worker_h.interval_ms, 5_000);
@@ -3351,10 +3610,7 @@ defaultPreset: local
             restart_count: 0,
         };
         let mut panes_by_svc = BTreeMap::new();
-        panes_by_svc.insert(
-            (pane.deployment_key(), "api".into()),
-            vec![pane.clone()],
-        );
+        panes_by_svc.insert((pane.deployment_key(), "api".into()), vec![pane.clone()]);
         let snap_deg = detector::evaluate_deployment_status(
             &resolved_local,
             &panes_by_svc,
@@ -3364,7 +3620,10 @@ defaultPreset: local
             &BTreeMap::new(),
         );
         assert!(snap_deg.active);
-        assert_eq!(snap_deg.services[0].state, runtree_protocol::ServiceState::Running);
+        assert_eq!(
+            snap_deg.services[0].state,
+            runtree_protocol::ServiceState::Running
+        );
         assert_eq!(
             snap_deg.services[0].health,
             Some(runtree_protocol::ServiceHealthState::Degraded)
@@ -3374,10 +3633,7 @@ defaultPreset: local
         pane.health = Some(runtree_protocol::ServiceHealthState::Unhealthy);
         pane.consecutive_failures = 3;
         pane.restart_count = 1;
-        panes_by_svc.insert(
-            (pane.deployment_key(), "api".into()),
-            vec![pane],
-        );
+        panes_by_svc.insert((pane.deployment_key(), "api".into()), vec![pane]);
         let snap_unhealthy = detector::evaluate_deployment_status(
             &resolved_local,
             &panes_by_svc,
@@ -3386,7 +3642,10 @@ defaultPreset: local
             &std::collections::BTreeSet::new(),
             &BTreeMap::new(),
         );
-        assert!(snap_unhealthy.active, "unhealthy running deployment stays active");
+        assert!(
+            snap_unhealthy.active,
+            "unhealthy running deployment stays active"
+        );
         assert_eq!(
             snap_unhealthy.services[0].state,
             runtree_protocol::ServiceState::Unhealthy
@@ -3420,7 +3679,11 @@ defaultPreset: local
 
         // 2. Full precedence: envFiles < envCommand < env: / envJsonPatch:
         let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join(".env"), "SHARED_KEY=from_file\nFILE_ONLY=keep\n").unwrap();
+        fs::write(
+            tmp.path().join(".env"),
+            "SHARED_KEY=from_file\nFILE_ONLY=keep\n",
+        )
+        .unwrap();
         let yaml = r#"
 version: 1
 project: envcmddemo
@@ -3481,7 +3744,13 @@ defaultPreset: local
         // `envJsonPatch` patched ONLY `eu` while preserving `us` fetched from `envCommand`!
         let patched_urls: serde_json::Value =
             serde_json::from_str(api_env.get("BACKEND_URLS").unwrap()).unwrap();
-        assert_eq!(patched_urls["eu"], format!("http://{}.envcmddemo.localhost:1356", resolved.deployment_id));
+        assert_eq!(
+            patched_urls["eu"],
+            format!(
+                "http://{}.envcmddemo.localhost:1356",
+                resolved.deployment_id
+            )
+        );
         assert_eq!(patched_urls["us"], "https://us.example");
 
         // Secret redaction scrubs values fetched via envCommand
@@ -3532,7 +3801,10 @@ defaultPreset: local
         )
         .unwrap();
         let route = resolved.services[0].route.as_ref().unwrap();
-        assert_eq!(route.hostname, format!("{}.feat-a.my-app.localhost", resolved.deployment_id));
+        assert_eq!(
+            route.hostname,
+            format!("{}.feat-a.my-app.localhost", resolved.deployment_id)
+        );
         assert_eq!(route.cookie_domain.as_deref(), Some("my-app.localhost"));
 
         let ops = skill::render_operating_instructions(&cfg);
@@ -3568,7 +3840,14 @@ defaultPreset: local
             &resolver::ResolveOptions::default(),
         )
         .unwrap();
-        assert!(dresolved.services[0].route.as_ref().unwrap().cookie_domain.is_none());
+        assert!(
+            dresolved.services[0]
+                .route
+                .as_ref()
+                .unwrap()
+                .cookie_domain
+                .is_none()
+        );
         let dops = skill::render_operating_instructions(&dcfg);
         assert!(dops.contains("ports alone do not isolate cookies"));
         assert!(dops.contains("local.condens.io"));
@@ -3689,7 +3968,10 @@ defaultPreset: local
         let reg: serde_json::Value =
             serde_json::from_str(exec_api.env.get("REGIONS").unwrap()).unwrap();
         assert_eq!(reg["us"], "https://us");
-        assert_eq!(reg["eu"], format!("http://{}.execdemo.localhost:1356", resolved.deployment_id));
+        assert_eq!(
+            reg["eu"],
+            format!("http://{}.execdemo.localhost:1356", resolved.deployment_id)
+        );
         assert!(!exec_api.confirm);
 
         // 2. Deployment-level exec (no -s) runs at worktree root with deployment env & RUNTREE_*

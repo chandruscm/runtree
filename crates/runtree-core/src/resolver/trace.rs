@@ -242,7 +242,11 @@ impl EnvironmentTrace {
             if !changes.is_empty() {
                 self.changes.insert(reference.clone(), changes);
             }
-            published.inputs(&reference, buffers, self.edges.entry(reference.clone()).or_default());
+            published.inputs(
+                &reference,
+                buffers,
+                self.edges.entry(reference.clone()).or_default(),
+            );
         }
     }
 }

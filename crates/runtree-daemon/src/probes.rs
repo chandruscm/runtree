@@ -312,7 +312,8 @@ fn build_container_safe_http_probe(
         if let Some(host) = parsed.host_str() {
             let lower = host.to_ascii_lowercase();
             let tld_suffix = format!(".{}", routing_tld.to_ascii_lowercase());
-            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(&tld_suffix) {
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(&tld_suffix)
+            {
                 let port = parsed.port_or_known_default().unwrap_or(80);
                 builder = builder.resolve(host, SocketAddr::from(([127, 0, 0, 1], port)));
             }
@@ -432,13 +433,9 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                 known_pid = p.pid;
             }
             if !p.running {
-                return Err(build_early_exit_error(
-                    ctx.service_id,
-                    id,
-                    p.exit_code,
-                    &mut query,
-                )
-                .await);
+                return Err(
+                    build_early_exit_error(ctx.service_id, id, p.exit_code, &mut query).await,
+                );
             }
         }
     }
@@ -496,7 +493,9 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             }
             if let Some(expected_port) = ctx.allocated_port {
                 let listening_ports = known_pid
-                    .map(|pid| SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid))
+                    .map(|pid| {
+                        SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid)
+                    })
                     .unwrap_or_default();
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
@@ -509,8 +508,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                             .join(", ");
                         hint = format!(
                             "Listening on port(s) {ports_str} (e.g. localhost:{}) instead of allocated port {expected_port} — app may ignore $PORT / --port. Configure it to read $PORT (or set `route.portVar`), or declare fixed `route.appPort: {}`.",
-                            listening_ports[0],
-                            listening_ports[0]
+                            listening_ports[0], listening_ports[0]
                         );
                     }
                 }
@@ -607,11 +605,12 @@ async fn check_tcp_ready_probe_with_redaction(
     expect: Option<&str>,
     sensitive: &SensitiveValues,
 ) -> Result<(), String> {
-    let mut stream = match tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(format!("TCP connect {addr} failed: {e}")),
-        Err(_) => return Err(format!("TCP connect {addr} timed out")),
-    };
+    let mut stream =
+        match tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("TCP connect {addr} failed: {e}")),
+            Err(_) => return Err(format!("TCP connect {addr} timed out")),
+        };
 
     if let Some(payload) = send {
         match tokio::time::timeout(Duration::from_millis(1000), async {
@@ -712,7 +711,10 @@ pub(crate) async fn run_health_probe_once(
     {
         Ok(Ok(())) => Ok(()),
         Ok(Err(reason)) => Err(sensitive.scrub(&reason)),
-        Err(_) => Err(format!("Health probe timed out after {}ms", health.timeout_ms)),
+        Err(_) => Err(format!(
+            "Health probe timed out after {}ms",
+            health.timeout_ms
+        )),
     }
 }
 
@@ -793,7 +795,13 @@ async fn check_probe_once(
             in_daemon,
         )
         .await
-        .map_err(|e| sensitive.scrub(&e.message).chars().take(256).collect::<String>())?;
+        .map_err(|e| {
+            sensitive
+                .scrub(&e.message)
+                .chars()
+                .take(256)
+                .collect::<String>()
+        })?;
     }
 
     if ran_any {
@@ -807,11 +815,16 @@ async fn check_probe_once(
 pub fn build_interpreter_command(shell: Option<&str>, script: &str) -> RuntreeResult<Command> {
     let tokens = runtree_core::command::tokenize_simple_command(shell.unwrap_or("/bin/sh -c"))
         .filter(|argv| argv.first().is_some_and(|bin| !bin.is_empty()))
-        .ok_or_else(|| RuntreeError::new(
-            "INVALID_INTERPRETER",
-            "Expected an executable and arguments with balanced quotes.",
-            ExitCode::InvalidArgs,
-        ).with_hint("For inline shell scripts use `shell: sh -c`. For script files use `shell: sh`."))?;
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "INVALID_INTERPRETER",
+                "Expected an executable and arguments with balanced quotes.",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "For inline shell scripts use `shell: sh -c`. For script files use `shell: sh`.",
+            )
+        })?;
     let mut cmd = Command::new(&tokens[0]);
     cmd.args(&tokens[1..]).arg(script);
     Ok(cmd)
@@ -980,8 +993,10 @@ pub(crate) async fn capture_command(
             if let Some(pid) = child_pid {
                 kill_child_process_group(pid, Signal::SIGTERM);
             }
-            let exited_gracefully =
-                matches!(tokio::time::timeout(Duration::from_millis(200), child.wait()).await, Ok(Ok(_)));
+            let exited_gracefully = matches!(
+                tokio::time::timeout(Duration::from_millis(200), child.wait()).await,
+                Ok(Ok(_))
+            );
             if !exited_gracefully {
                 if let Some(pid) = child_pid {
                     kill_child_process_group(pid, Signal::SIGKILL);
@@ -1097,7 +1112,8 @@ pub async fn eval_env_command_direct(
                     format!("envCommand exited with status {code}: {stderr_clean}")
                 },
                 ExitCode::InvalidArgs,
-            ).with_detail("processExitCode", serde_json::json!(code));
+            )
+            .with_detail("processExitCode", serde_json::json!(code));
             if let Some(h) = hint {
                 err = err.with_hint(h.to_string());
             } else {
@@ -1157,7 +1173,9 @@ pub async fn run_prerequisite_command(
                 Err(format!("command exited with code {code}: {snippet}"))
             }
         }
-        Err(CommandTimeoutError::Spawn(e)) => Err(format!("Failed spawning prerequisite command: {e}")),
+        Err(CommandTimeoutError::Spawn(e)) => {
+            Err(format!("Failed spawning prerequisite command: {e}"))
+        }
         Err(CommandTimeoutError::Wait(e)) => Err(format!("prerequisite command wait error: {e}")),
         Err(CommandTimeoutError::TimedOut { .. }) => {
             Err(format!("command timed out after {}ms", timeout.as_millis()))
@@ -1331,8 +1349,14 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.contains("renamed-boundary"), "leaked secret prefix: {err}");
-        assert!(err.contains("***REDACTED***"), "expected redaction marker: {err}");
+        assert!(
+            !err.contains("renamed-boundary"),
+            "leaked secret prefix: {err}"
+        );
+        assert!(
+            err.contains("***REDACTED***"),
+            "expected redaction marker: {err}"
+        );
     }
 
     #[test]

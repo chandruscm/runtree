@@ -40,7 +40,10 @@ mod tests {
         env.insert("APP_SECRET".to_string(), "super-secret".to_string());
         env.insert("AWS_S3_ACCESS_KEY_ID".to_string(), "".to_string());
         env.insert("JWT_TOKEN_EXPIRES_IN".to_string(), "30d".to_string());
-        env.insert("AUTH_CALLBACK_URL".to_string(), "http://app.localhost:1356/cb".to_string());
+        env.insert(
+            "AUTH_CALLBACK_URL".to_string(),
+            "http://app.localhost:1356/cb".to_string(),
+        );
         env.insert(
             "AUTH_URL".to_string(),
             "https://user:s3cr3t@auth.example.com".to_string(),
@@ -149,12 +152,20 @@ mod tests {
         assert!(text.contains("RouteMode"));
         assert!(text.contains("PrerequisiteCheckConfig"));
         assert!(text.contains("envJsonPatch"));
-        for definition in schema["$defs"].as_object().unwrap().values().chain([&schema]) {
+        for definition in schema["$defs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .chain([&schema])
+        {
             if definition["properties"].is_object() {
                 assert_eq!(definition["additionalProperties"], false, "{definition}");
             }
         }
-        assert_eq!(schema["$defs"]["EnvironmentConfig"]["properties"]["exports"]["additionalProperties"], true);
+        assert_eq!(
+            schema["$defs"]["EnvironmentConfig"]["properties"]["exports"]["additionalProperties"],
+            true
+        );
     }
 
     #[test]
@@ -184,7 +195,11 @@ mod tests {
             "presets": { "local": { "webapp": "local" } }
         }))
         .unwrap();
-        assert!(valid.validate().is_ok(), "expected valid config: {:?}", valid.validate());
+        assert!(
+            valid.validate().is_ok(),
+            "expected valid config: {:?}",
+            valid.validate()
+        );
 
         // Invalid: `paths` on direct route
         let bad_direct_paths: RuntreeConfig = serde_json::from_value(serde_json::json!({
@@ -291,7 +306,10 @@ mod tests {
                 "presets": { "local": { "web": "local" } }
             }))
             .unwrap();
-            assert!(bad_clone.validate().is_err(), "expected invalid clone path: {bad_path}");
+            assert!(
+                bad_clone.validate().is_err(),
+                "expected invalid clone path: {bad_path}"
+            );
         }
 
         // Age duration parser (`wt gc --stale`)
@@ -455,7 +473,11 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(valid.validate().is_ok(), "unexpected error: {:?}", valid.validate());
+        assert!(
+            valid.validate().is_ok(),
+            "unexpected error: {:?}",
+            valid.validate()
+        );
 
         // Self-reference rejected
         let self_ref: RuntreeConfig = serde_json::from_value(serde_json::json!({
@@ -545,7 +567,10 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("PUBLIC_LABEL".into(), "visible-val".into());
         env.insert("EXPIRY".into(), "3600s".into());
-        env.insert("PUBLIC_LOGIN_LINK".into(), "https://auth.example.test".into());
+        env.insert(
+            "PUBLIC_LOGIN_LINK".into(),
+            "https://auth.example.test".into(),
+        );
         env.insert("RENAMED_NESTED".into(), "nested-secret-xyz".into());
         env.insert("RENAMED_ARRAY".into(), "array-secret-456".into());
         env.insert("RENAMED_OUTER".into(), "outer-key-secret-789".into());

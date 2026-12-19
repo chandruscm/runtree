@@ -78,14 +78,21 @@ struct ValuePlan {
 pub(crate) enum ValueStep {
     Environment(String),
     Variable(String, &'static str, String),
-    Export { id: String, key: String, source: Value, name: bool },
+    Export {
+        id: String,
+        key: String,
+        source: Value,
+        name: bool,
+    },
     Endpoint(String),
 }
 
 impl ValueStep {
     pub(crate) fn service(&self) -> &String {
         match self {
-            Self::Environment(id) | Self::Variable(id, ..) | Self::Export { id, .. }
+            Self::Environment(id)
+            | Self::Variable(id, ..)
+            | Self::Export { id, .. }
             | Self::Endpoint(id) => id,
         }
     }
@@ -189,7 +196,10 @@ impl OptionCompatibility {
 /// Resolves an export reference path such as `urls` or `urls.eu`, preferring exact
 /// top-level keys (preserving flat dotted names like `region.bucket`) before walking
 /// nested JSON objects and numeric array indices.
-pub fn lookup_export_path<'a>(exports: &'a BTreeMap<String, Value>, path: &str) -> Option<&'a Value> {
+pub fn lookup_export_path<'a>(
+    exports: &'a BTreeMap<String, Value>,
+    path: &str,
+) -> Option<&'a Value> {
     if let Some(val) = exports.get(path) {
         return Some(val);
     }
@@ -250,7 +260,9 @@ impl ServicePlan {
         for caps in REFERENCE.captures_iter(text) {
             self.read(&caps[1], path);
             if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
-                self.export_reads.entry((caps[1].into(), caps[3].into())).or_insert_with(|| path.into());
+                self.export_reads
+                    .entry((caps[1].into(), caps[3].into()))
+                    .or_insert_with(|| path.into());
                 if before_launch {
                     self.export_inputs.insert(caps[1].into());
                 }
@@ -494,7 +506,9 @@ pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
 fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
     lookup_export_path(&env.exports, property).is_some()
         || env.exports.iter().any(|(key, value)| {
-            property.strip_prefix(key).is_some_and(|suffix| suffix.starts_with('.'))
+            property
+                .strip_prefix(key)
+                .is_some_and(|suffix| suffix.starts_with('.'))
                 && (env.exports_patch.contains_key(key)
                     || runtree_protocol::has_interpolation(&value.to_string()))
         })
@@ -509,7 +523,11 @@ pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> R
     }
     for (id, verify) in &config.verify {
         let mut plan = ServicePlan::default();
-        plan.probe(&mut serde_json::to_value(verify).unwrap(), &format!("verify.{id}"), false);
+        plan.probe(
+            &mut serde_json::to_value(verify).unwrap(),
+            &format!("verify.{id}"),
+            false,
+        );
         catalog.check_references(&plan, None)?;
     }
     for (id, task) in &config.tasks {
@@ -523,35 +541,54 @@ pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> R
 impl ServicePlan {
     fn task(&mut self, id: &str, task: &runtree_protocol::TaskConfig) {
         let prefix = format!("tasks.{id}");
-        if task.interpolate && let Some(check) = &task.check {
+        if task.interpolate
+            && let Some(check) = &task.check
+        {
             let path = match check {
                 runtree_protocol::TaskCheckConfig::Command(_) => "check",
                 _ => "check.command",
             };
-            self.references(&check.expanded().command, &format!("{prefix}.{path}"), false);
+            self.references(
+                &check.expanded().command,
+                &format!("{prefix}.{path}"),
+                false,
+            );
         }
         self.probe(&mut serde_json::to_value(task).unwrap(), &prefix, false);
     }
 }
 
 impl Catalog<'_> {
-    fn check_references(&self, plan: &ServicePlan, selections: Option<&Selections>) -> RuntreeResult<()> {
+    fn check_references(
+        &self,
+        plan: &ServicePlan,
+        selections: Option<&Selections>,
+    ) -> RuntreeResult<()> {
         for (dep, reasons) in &plan.requirements {
             if !self.services.contains_key(dep) {
                 let field = reasons.paths().next().unwrap();
-                return Err(invalid("SERVICE_NOT_FOUND", format!("{field} references unknown service `{dep}`"))
-                    .with_detail("field", field.clone().into())
-                    .with_detail("service", dep.clone().into())
-                    .with_detail("available", serde_json::json!(self.services.keys().collect::<Vec<_>>()))
-                    .with_hint("Correct the service ID or declare the provider under services."));
+                return Err(invalid(
+                    "SERVICE_NOT_FOUND",
+                    format!("{field} references unknown service `{dep}`"),
+                )
+                .with_detail("field", field.clone().into())
+                .with_detail("service", dep.clone().into())
+                .with_detail(
+                    "available",
+                    serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+                )
+                .with_hint("Correct the service ID or declare the provider under services."));
             }
         }
         for ((dep, key), field) in &plan.export_reads {
             let environments = &self.services[dep].environments;
             let selected = selections.and_then(|pairs| pairs.get(dep));
-            let candidates = environments.iter().filter(|(name, _)| selected.is_none_or(|s| s == *name));
+            let candidates = environments
+                .iter()
+                .filter(|(name, _)| selected.is_none_or(|s| s == *name));
             if !candidates.clone().any(|(_, env)| may_export(env, key)) {
-                let available: BTreeSet<_> = candidates.flat_map(|(_, env)| env.exports.keys()).collect();
+                let available: BTreeSet<_> =
+                    candidates.flat_map(|(_, env)| env.exports.keys()).collect();
                 let property = format!("services.{dep}.exports.{key}");
                 return Err(invalid("SERVICE_PROPERTY_UNAVAILABLE", format!("{field} references unavailable `{property}`"))
                     .with_detail("field", field.clone().into())
@@ -601,21 +638,35 @@ impl Catalog<'_> {
                 }
                 for cap in REFERENCE.captures_iter(&text) {
                     if cap.get(2).is_some_and(|m| m.as_str() == "exports") {
-                        references.push((path.clone(), format!("services.{}.exports.{}", &cap[1], &cap[3])));
+                        references.push((
+                            path.clone(),
+                            format!("services.{}.exports.{}", &cap[1], &cap[3]),
+                        ));
                     } else if let Some(dep) = derived.get(&cap[1])
-                        && !cap[0].trim_end_matches('}').trim_end().ends_with(".environment")
+                        && !cap[0]
+                            .trim_end_matches('}')
+                            .trim_end()
+                            .ends_with(".environment")
                     {
                         deps.insert(dep.clone());
                     }
                 }
-                if let Some(dep) = derived.get(id) && SELF_ENDPOINT.is_match(&text) {
+                if let Some(dep) = derived.get(id)
+                    && SELF_ENDPOINT.is_match(&text)
+                {
                     deps.insert(dep.clone());
                 }
                 graph.insert(path.clone(), deps);
                 nodes.insert(path, step);
             };
             if let Some(path) = derived.get(id) {
-                add(path.clone(), ValueStep::Endpoint(id.clone()), env.url.clone().unwrap(), None, &last);
+                add(
+                    path.clone(),
+                    ValueStep::Endpoint(id.clone()),
+                    env.url.clone().unwrap(),
+                    None,
+                    &last,
+                );
             }
             add(
                 base.clone(),
@@ -651,26 +702,49 @@ impl Catalog<'_> {
                 );
                 last.insert(key, path);
             }
-            for (key, value, patch) in env.exports.iter().map(|(k, v)| (k, v, false))
+            for (key, value, patch) in env
+                .exports
+                .iter()
+                .map(|(k, v)| (k, v, false))
                 .chain(env.exports_patch.iter().map(|(k, v)| (k, v, true)))
             {
                 let phase = if patch { "exportsPatch" } else { "exports" };
-                published.add(id, key, value, format!("{prefix}.{phase}.{key}"), |path, source, name| {
-                    let text = source.to_string();
-                    let step = ValueStep::Export { id: id.clone(), key: key.clone(), source, name };
-                    add(path, step, text, None, &last);
-                });
+                published.add(
+                    id,
+                    key,
+                    value,
+                    format!("{prefix}.{phase}.{key}"),
+                    |path, source, name| {
+                        let text = source.to_string();
+                        let step = ValueStep::Export {
+                            id: id.clone(),
+                            key: key.clone(),
+                            source,
+                            name,
+                        };
+                        add(path, step, text, None, &last);
+                    },
+                );
             }
         }
-        let steps = ValueGraph { nodes, edges: graph, references, published };
+        let steps = ValueGraph {
+            nodes,
+            edges: graph,
+            references,
+            published,
+        };
         let mut public = BTreeMap::new();
         let mut buffers = ExportBuffers::default();
         let mut done = BTreeSet::new();
         // Resolve public names opportunistically so explain can catch cycles
         // through a computed member. Only URL inputs *must* resolve offline.
-        let names: BTreeSet<_> = steps.nodes.iter().filter_map(|(path, step)|
-            matches!(step, ValueStep::Export { name: true, .. }).then_some(path.clone())
-        ).collect();
+        let names: BTreeSet<_> = steps
+            .nodes
+            .iter()
+            .filter_map(|(path, step)| {
+                matches!(step, ValueStep::Export { name: true, .. }).then_some(path.clone())
+            })
+            .collect();
         'plan: loop {
             let (order, edges) = steps.order(selections, &buffers)?;
             let mut early: BTreeSet<_> = derived.values().cloned().collect();
@@ -685,8 +759,11 @@ impl Catalog<'_> {
             }
             for path in &order {
                 let required = early.contains(path);
-                if done.contains(path) || (!required && (!candidates.contains(path)
-                    || !edges[path].is_subset(&done))) { continue; }
+                if done.contains(path)
+                    || (!required && (!candidates.contains(path) || !edges[path].is_subset(&done)))
+                {
+                    continue;
+                }
                 let step = &steps.nodes[path];
                 let id = step.service();
                 if matches!(step, ValueStep::Endpoint(_)) {
@@ -702,18 +779,35 @@ impl Catalog<'_> {
                     } else {
                         endpoint::render(source, &public, path)
                     };
-                    if !required && value.is_err() { continue; }
+                    if !required && value.is_err() {
+                        continue;
+                    }
                     let value = value?;
                     done.insert(path.clone());
-                    buffers.publish(&steps.published, step, path, public.entry(id.clone()).or_default(), value);
-                    if *name { continue 'plan; }
+                    buffers.publish(
+                        &steps.published,
+                        step,
+                        path,
+                        public.entry(id.clone()).or_default(),
+                        value,
+                    );
+                    if *name {
+                        continue 'plan;
+                    }
                 }
             }
-            let value_order = order.iter().filter_map(|path| match &steps.nodes[path] {
-                ValueStep::Environment(id) => Some(id.clone()),
-                _ => None,
-            }).collect();
-            return Ok(ValuePlan { steps, value_order, endpoints });
+            let value_order = order
+                .iter()
+                .filter_map(|path| match &steps.nodes[path] {
+                    ValueStep::Environment(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            return Ok(ValuePlan {
+                steps,
+                value_order,
+                endpoints,
+            });
         }
     }
 
@@ -912,7 +1006,11 @@ impl Catalog<'_> {
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
         let startup_order = ordered(&services, selections, "startup", |s| &s.waits_for)?;
-        let ValuePlan { steps: values, value_order, endpoints } = self.value_steps(selections)?;
+        let ValuePlan {
+            steps: values,
+            value_order,
+            endpoints,
+        } = self.value_steps(selections)?;
         let conflicts = self.compatibility_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));
@@ -1537,7 +1635,10 @@ services:
         let ok_remote = cat
             .resolve("webapp=local,backend=staging,functions=staging")
             .unwrap();
-        assert_eq!(ok_remote.services["backend"].compatible_with["functions"], vec!["local", "staging"]);
+        assert_eq!(
+            ok_remote.services["backend"].compatible_with["functions"],
+            vec!["local", "staging"]
+        );
 
         // Remote mismatch fails with single-service repair suggestions.
         let remote_err = cat
@@ -1547,7 +1648,8 @@ services:
         let details = remote_err.details.unwrap();
         assert_eq!(details["conflicts"][0]["service"], "backend");
         assert_eq!(details["conflicts"][0]["targetService"], "functions");
-        let suggestions: Vec<String> = serde_json::from_value(details["suggestions"].clone()).unwrap();
+        let suggestions: Vec<String> =
+            serde_json::from_value(details["suggestions"].clone()).unwrap();
         assert!(suggestions.contains(&"backend=testing".to_string()));
         assert!(suggestions.contains(&"functions=staging".to_string()));
 

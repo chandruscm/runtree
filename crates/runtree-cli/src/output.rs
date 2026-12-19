@@ -115,7 +115,11 @@ impl DoctorSummary {
             } else {
                 "✖ checks failed"
             };
-            let target = if target.is_empty() { "repository" } else { target };
+            let target = if target.is_empty() {
+                "repository"
+            } else {
+                target
+            };
             println!("{worktree} · {target} · {presets} valid preset(s) · {status}");
             for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
                 for issue in issues {
@@ -416,7 +420,11 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
         );
     } else {
         eprintln!("Error [{}]: {}", err.code, err.message);
-        if let Some(field) = err.details.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str())
+        if let Some(field) = err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("field"))
+            .and_then(|v| v.as_str())
             && !err.message.contains(field)
         {
             eprintln!("Field: {field}");

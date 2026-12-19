@@ -276,7 +276,12 @@ impl TerminalGuard {
         )?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
-        Ok((Self { mouse_enabled: true }, terminal))
+        Ok((
+            Self {
+                mouse_enabled: true,
+            },
+            terminal,
+        ))
     }
 
     fn set_mouse(&mut self, enabled: bool) {
@@ -351,7 +356,10 @@ pub async fn run_tui(
     let initial_info = initial_sub.ping().await?;
     let initial_panes = initial_sub.list_panes().await?;
     let initial_routes = initial_sub.list_routes().await?;
-    let WorkspaceSnapshot { status: mut snapshot, mut configs } = build_workspace_snapshot(
+    let WorkspaceSnapshot {
+        status: mut snapshot,
+        mut configs,
+    } = build_workspace_snapshot(
         &ctx,
         explicit_config.as_deref(),
         Some(&initial_info),
@@ -1023,7 +1031,10 @@ fn spawn_snapshot_refresh(
                     info.as_ref(),
                     &panes,
                     &routes,
-                    &StatusSnapshotFilter { allow_empty_workspace: true, ..Default::default() },
+                    &StatusSnapshotFilter {
+                        allow_empty_workspace: true,
+                        ..Default::default()
+                    },
                 )
                 .map(|snap| (snap, fresh_ctx))
             })
@@ -1580,11 +1591,25 @@ async fn handle_key_event(
                 *selected_wt_pos = selected_wt_pos.saturating_sub(1);
                 *selected_dep_idx = 0;
                 *selected_svc_idx = 0;
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
             }
             FocusArea::Services => {
                 *selected_svc_idx = selected_svc_idx.saturating_sub(1);
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
             }
             FocusArea::Pane => {
                 if let Some(ref pid) = *focused_pane_id {
@@ -1600,7 +1625,14 @@ async fn handle_key_event(
                     *selected_wt_pos += 1;
                     *selected_dep_idx = 0;
                     *selected_svc_idx = 0;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                 }
             }
             FocusArea::Services => {
@@ -1612,7 +1644,14 @@ async fn handle_key_event(
                     .unwrap_or(0);
                 if *selected_svc_idx + 1 < svc_len {
                     *selected_svc_idx += 1;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                 }
             }
             FocusArea::Pane => {
@@ -1625,15 +1664,38 @@ async fn handle_key_event(
         },
         KeyCode::Left | KeyCode::Char('h') => {
             if *focus == FocusArea::Pane {
-                cycle_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id, -1);
+                cycle_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                    -1,
+                );
             } else {
                 *selected_svc_idx = selected_svc_idx.saturating_sub(1);
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                );
             }
         }
         KeyCode::Right | KeyCode::Char('l') => {
             if *focus == FocusArea::Pane {
-                cycle_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id, 1);
+                cycle_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    *selected_svc_idx,
+                    focused_pane_id,
+                    1,
+                );
             } else {
                 let svc_len = filtered
                     .get(*selected_wt_pos)
@@ -1643,7 +1705,14 @@ async fn handle_key_event(
                     .unwrap_or(0);
                 if *selected_svc_idx + 1 < svc_len {
                     *selected_svc_idx += 1;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                 }
             }
         }
@@ -1673,7 +1742,14 @@ async fn handle_key_event(
                 let count = snapshot.worktrees[idx].deployments.len();
                 *selected_dep_idx = (*selected_dep_idx + 1) % count.max(1);
                 *selected_svc_idx = 0;
-                sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, 0, focused_pane_id);
+                sync_focused_pane(
+                    snapshot,
+                    filtered,
+                    *selected_wt_pos,
+                    *selected_dep_idx,
+                    0,
+                    focused_pane_id,
+                );
             }
         }
         KeyCode::Char('w') => {
@@ -1789,10 +1865,23 @@ async fn handle_key_event(
                 _ => return false,
             };
             trigger_toolbar_action(
-                action, ctx, loaded, explicit_config, snapshot, filtered,
-                *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, zoomed,
-                compare_mode, status_message, busy_label, modal, bg_tx,
-            ).await;
+                action,
+                ctx,
+                loaded,
+                explicit_config,
+                snapshot,
+                filtered,
+                *selected_wt_pos,
+                *selected_dep_idx,
+                *selected_svc_idx,
+                zoomed,
+                compare_mode,
+                status_message,
+                busy_label,
+                modal,
+                bg_tx,
+            )
+            .await;
         }
         _ => {}
     }
@@ -2090,7 +2179,14 @@ fn handle_modal_key(
                 let branch = input.trim().to_string();
                 *modal = ActiveModal::None;
                 if !branch.is_empty() {
-                    let Some(LoadedConfig { config, config_path, .. }) = loaded else { return };
+                    let Some(LoadedConfig {
+                        config,
+                        config_path,
+                        ..
+                    }) = loaded
+                    else {
+                        return;
+                    };
                     let ctx_c = ctx.clone();
                     let cfg_c = config.clone();
                     let cfg_path_c = config_path.to_path_buf();
@@ -2098,13 +2194,23 @@ fn handle_modal_key(
                     *busy_label = Some(format!("Creating worktree `{branch}`..."));
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            create_worktree(&ctx_c, &cfg_c, Some(cfg_path_c.as_path()), &branch, None, None)
+                            create_worktree(
+                                &ctx_c,
+                                &cfg_c,
+                                Some(cfg_path_c.as_path()),
+                                &branch,
+                                None,
+                                None,
+                            )
                         })
                         .await;
                         match res {
                             Ok(Ok(created)) => {
                                 let _ = tx.send(BgOutcome::ActionDone {
-                                    message: format!("Created worktree `{}`", created.worktree.slug),
+                                    message: format!(
+                                        "Created worktree `{}`",
+                                        created.worktree.slug
+                                    ),
                                     refresh: true,
                                 });
                             }
@@ -2230,7 +2336,14 @@ async fn handle_mouse_event(
                     *selected_wt_pos = *idx;
                     *selected_dep_idx = 0;
                     *selected_svc_idx = 0;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                     return;
                 }
             }
@@ -2240,7 +2353,14 @@ async fn handle_mouse_event(
                     *input_mode = false;
                     *focus = FocusArea::Services;
                     *selected_svc_idx = *idx;
-                    sync_focused_pane(snapshot, filtered, *selected_wt_pos, *selected_dep_idx, *selected_svc_idx, focused_pane_id);
+                    sync_focused_pane(
+                        snapshot,
+                        filtered,
+                        *selected_wt_pos,
+                        *selected_dep_idx,
+                        *selected_svc_idx,
+                        focused_pane_id,
+                    );
                     return;
                 }
             }
@@ -2250,7 +2370,8 @@ async fn handle_mouse_event(
                     *focus = FocusArea::Pane;
                     *focused_pane_id = Some(pane_id.clone());
                     *input_mode = true;
-                    *status_message = "Terminal Input Mode — press Ctrl+\\ or click sidebar to exit".into();
+                    *status_message =
+                        "Terminal Input Mode — press Ctrl+\\ or click sidebar to exit".into();
                     return;
                 }
             }

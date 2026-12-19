@@ -498,7 +498,9 @@ mod tests {
     fn editing_a_preset_keeps_other_choices_and_requires_explicit_repair() {
         let root = Path::new(".");
         let mut config = runtree_core::scaffolder::starter_config("example");
-        config.presets.insert("demo".into(), [("app".into(), "local".into())].into());
+        config
+            .presets
+            .insert("demo".into(), [("app".into(), "local".into())].into());
         config.default_preset = Some("demo".into());
         let mut app = config.services["app"].clone();
         config.services.insert("db".into(), app.clone());

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::{HealthAction, RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal};
+use crate::config::{
+    HealthAction, RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal,
+};
 
 fn default_true() -> bool {
     true

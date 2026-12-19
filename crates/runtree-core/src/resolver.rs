@@ -1,11 +1,11 @@
 mod trace;
-pub use trace::EnvironmentTrace;
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+pub use trace::EnvironmentTrace;
 
 use runtree_protocol::{
     EnvFileEntry, ExitCode, HealthAction, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
@@ -16,10 +16,10 @@ use runtree_protocol::{
     WorktreeInfo, parse_duration_ms,
 };
 
-use crate::runtime::detect_runtime_environment;
 use crate::config::load_dotenv_file;
 use crate::opener::resolve_preferred_app;
 use crate::paths::{ca_cert_path, expand_tilde_path};
+use crate::runtime::detect_runtime_environment;
 use crate::state::get_or_assign_worktree_slot;
 use crate::worktrees::{WorktreeHydrateResult, db_slug, slugify};
 
@@ -143,7 +143,8 @@ pub fn with_resolution_context(
     scope: &str,
     phase: &str,
 ) -> RuntreeError {
-    err.message.push_str(&format!(" ({}@{env}, {scope})", worktree.slug));
+    err.message
+        .push_str(&format!(" ({}@{env}, {scope})", worktree.slug));
     if let Some(id) = service {
         err = err.with_detail("service", id.into());
     }
@@ -271,7 +272,18 @@ pub fn compute_route_spec(
     ) = match service_route {
         ServiceRouteConfig::Enabled(false) => return None,
         ServiceRouteConfig::Enabled(true) => (
-            None, None, None, None, None, None, None, vec![], None, None, None, true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            true,
         ),
         ServiceRouteConfig::Detailed(obj) => (
             obj.mode,
@@ -396,7 +408,11 @@ pub fn compute_route_spec(
     let effective_port = app_port.or(allocated_port);
     let internal_url = effective_port.map(|p| format!("http://127.0.0.1:{p}"));
     let cookie_domain = if config.routing.share_cookies {
-        Some(format!("{}.{}", slugify(&config.project), config.routing.tld))
+        Some(format!(
+            "{}.{}",
+            slugify(&config.project),
+            config.routing.tld
+        ))
     } else {
         None
     };
@@ -455,9 +471,7 @@ pub(crate) fn export_value_to_string(value: &serde_json::Value) -> String {
         serde_json::Value::Null => String::new(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            compact_json(value.clone())
-        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => compact_json(value.clone()),
     }
 }
 
@@ -498,9 +512,10 @@ impl ServiceEndpointRef {
             "hostname" => self.hostname.as_deref().map(Cow::Borrowed),
             "port" => self.port.as_deref().map(Cow::Borrowed),
             "internalUrl" => self.internal_url.as_deref().map(Cow::Borrowed),
-            _ if field.starts_with("ports.") => {
-                self.ports.get(&field[6..]).map(|s| Cow::Borrowed(s.as_str()))
-            }
+            _ if field.starts_with("ports.") => self
+                .ports
+                .get(&field[6..])
+                .map(|s| Cow::Borrowed(s.as_str())),
             _ if field.starts_with("exports.") => self.export_value(&field[8..]).map(|v| match v {
                 serde_json::Value::String(s) => Cow::Borrowed(s.as_str()),
                 other => Cow::Owned(export_value_to_string(other)),
@@ -517,7 +532,12 @@ impl ServiceEndpointRef {
         detect_port: Option<u16>,
     ) -> Self {
         let port = if let Some(route) = route {
-            Some(route.allocated_port.map(|p| p.to_string()).unwrap_or_else(|| port_preview(id, None)))
+            Some(
+                route
+                    .allocated_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| port_preview(id, None)),
+            )
         } else {
             match ports.len() {
                 0 => detect_port.map(|p| p.to_string()),
@@ -526,7 +546,11 @@ impl ServiceEndpointRef {
             }
         };
         let internal_url = route.zip(port.as_ref()).map(|(r, p)| {
-            let scheme = if r.mode == RouteMode::Direct && r.https { "https" } else { "http" };
+            let scheme = if r.mode == RouteMode::Direct && r.https {
+                "https"
+            } else {
+                "http"
+            };
             format!("{scheme}://127.0.0.1:{p}")
         });
         Self {
@@ -576,8 +600,15 @@ impl<'a> TemplateCtx<'a> {
     }
 
     fn error(&self, err: RuntreeError) -> RuntreeError {
-        with_resolution_context(self.sensitive.borrow().error(err), self.worktree, self.env_name, self.service_id, self.scope, "resolve")
-            .with_detail("field", self.scope.into())
+        with_resolution_context(
+            self.sensitive.borrow().error(err),
+            self.worktree,
+            self.env_name,
+            self.service_id,
+            self.scope,
+            "resolve",
+        )
+        .with_detail("field", self.scope.into())
     }
 }
 
@@ -634,7 +665,9 @@ fn expand_shell_vars(
                 let custom = arg.map(str::trim).filter(|s| !s.is_empty());
                 let msg = match custom {
                     Some(reason) => {
-                        format!("Required environment variable \"{var}\" is unset or empty: {reason}")
+                        format!(
+                            "Required environment variable \"{var}\" is unset or empty: {reason}"
+                        )
                     }
                     None => format!("Required environment variable \"{var}\" is unset or empty"),
                 };
@@ -701,8 +734,10 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                         .unwrap_or("")
                         .to_string(),
                     "hostname" => ctx.service_hostname.unwrap_or("").to_string(),
-                    "port" if ctx.service_port.is_none()
-                        && ctx.service_ports.is_some_and(|p| p.len() > 1) => {
+                    "port"
+                        if ctx.service_port.is_none()
+                            && ctx.service_ports.is_some_and(|p| p.len() > 1) =>
+                    {
                         missing = Some(expr.to_string());
                         String::new()
                     }
@@ -841,7 +876,9 @@ fn render_json(
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for (i, v) in arr.iter().enumerate() {
-                let child = trace.as_mut().map(|(changes, path)| (&mut **changes, format!("{path}[{i}]")));
+                let child = trace
+                    .as_mut()
+                    .map(|(changes, path)| (&mut **changes, format!("{path}[{i}]")));
                 out.push(render_json(v, ctx, render_keys, child)?);
             }
             Ok(serde_json::Value::Array(out))
@@ -850,7 +887,11 @@ fn render_json(
             let mut out = serde_json::Map::with_capacity(map.len());
             let mut seen = BTreeMap::new();
             for (i, (k, v)) in map.iter().enumerate() {
-                let key = if render_keys { interpolate_string(k, ctx)? } else { k.clone() };
+                let key = if render_keys {
+                    interpolate_string(k, ctx)?
+                } else {
+                    k.clone()
+                };
                 let child = trace.as_mut().map(|(changes, path)| {
                     if let Some(prior) = seen.insert(key.clone(), i) {
                         changes.push(crate::composition::fields::overwrite(path, prior, i));
@@ -906,18 +947,31 @@ fn apply_env_json_and_patch(
 ) -> RuntreeResult<()> {
     let scope_label = base_ctx.scope;
     for (k, raw_val) in env_json {
-        let changes = trace.as_deref_mut().map(|t|
-            (t.changes.entry(format!("{scope_label}.envJson.{k}")).or_default(), "envJson".into()));
+        let changes = trace.as_deref_mut().map(|t| {
+            (
+                t.changes
+                    .entry(format!("{scope_label}.envJson.{k}"))
+                    .or_default(),
+                "envJson".into(),
+            )
+        });
         let rendered = render_json(raw_val, &base_ctx.with_env(env_map), true, changes)?;
         let serialized = compact_json(rendered);
         env_map.insert(k.clone(), serialized);
         explicit_keys.insert(k.clone());
     }
     for (k, raw_patch) in env_json_patch {
-        let mut changes = trace.as_deref_mut().map(|t|
-            t.changes.entry(format!("{scope_label}.envJsonPatch.{k}")).or_default());
-        let rendered_patch = render_json(raw_patch, &base_ctx.with_env(env_map), true,
-            changes.as_deref_mut().map(|c| (c, "envJsonPatch".into())))?;
+        let mut changes = trace.as_deref_mut().map(|t| {
+            t.changes
+                .entry(format!("{scope_label}.envJsonPatch.{k}"))
+                .or_default()
+        });
+        let rendered_patch = render_json(
+            raw_patch,
+            &base_ctx.with_env(env_map),
+            true,
+            changes.as_deref_mut().map(|c| (c, "envJsonPatch".into())),
+        )?;
         let mut base_val = match env_map.get(k) {
             Some(existing_str) if !existing_str.trim().is_empty() => {
                 *applied_patches += 1;
@@ -944,7 +998,12 @@ fn apply_env_json_and_patch(
             }
         };
         if let Some(changes) = changes {
-            crate::composition::fields::patch_changes(Some(&base_val), &rendered_patch, &[], changes);
+            crate::composition::fields::patch_changes(
+                Some(&base_val),
+                &rendered_patch,
+                &[],
+                changes,
+            );
         }
         json_merge_patch(&mut base_val, rendered_patch);
         let serialized = compact_json(base_val);
@@ -1026,7 +1085,8 @@ fn ensure_confined_env_file(
             )
         })?;
         let canonically_inside = allowed_roots.iter().any(|root| {
-            let canon_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
+            let canon_root =
+                fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
             canon_candidate.starts_with(&canon_root)
         });
         if !canonically_inside {
@@ -1211,7 +1271,10 @@ fn resolve_env_files(
                     let hint = format!("{path_note}{base_hint}");
                     return Err(RuntreeError::new(
                         "REQUIRED_ENV_FILE_MISSING",
-                        format!("Required envFile \"{rel}\" not found at {}", paths[0].display()),
+                        format!(
+                            "Required envFile \"{rel}\" not found at {}",
+                            paths[0].display()
+                        ),
                         ExitCode::InvalidArgs,
                     )
                     .with_detail("file", serde_json::json!(rel))
@@ -1322,7 +1385,9 @@ pub fn resolve_deployment_with_preview(
     options: &ResolveOptions,
     preview: Option<&mut EnvFilePreview<'_>>,
 ) -> RuntreeResult<ResolvedDeployment> {
-    resolve_inputs(config, worktree, env_name, repo_root, options, preview, None)
+    resolve_inputs(
+        config, worktree, env_name, repo_root, options, preview, None,
+    )
 }
 
 pub fn resolve_inputs(
@@ -1440,7 +1505,11 @@ pub fn resolve_inputs(
             )
             .with_environment(
                 &selection.selections[svc_id],
-                selection.endpoints.get(svc_id).or(base_svc.url.as_ref()).map(String::as_str),
+                selection
+                    .endpoints
+                    .get(svc_id)
+                    .or(base_svc.url.as_ref())
+                    .map(String::as_str),
             )?,
         );
         service_routes.insert(svc_id.clone(), resolved_route);
@@ -1525,7 +1594,11 @@ pub fn resolve_inputs(
             insert_runtree_var(&mut env_base, format!("RUNTREE_URL_{upper}"), url.clone());
         }
         if let Some(ref local_url) = ep.local_url {
-            insert_runtree_var(&mut env_base, format!("RUNTREE_LOCAL_URL_{upper}"), local_url.clone());
+            insert_runtree_var(
+                &mut env_base,
+                format!("RUNTREE_LOCAL_URL_{upper}"),
+                local_url.clone(),
+            );
         }
         if let Some(ref host) = ep.hostname {
             insert_runtree_var(&mut env_base, format!("RUNTREE_HOST_{upper}"), host.clone());
@@ -1593,9 +1666,11 @@ pub fn resolve_inputs(
     // Expose the local route certificate independently of the outbound proxy.
     let has_proxy_https_route = config.routing.enabled
         && config.routing.https
-        && service_routes
-            .values()
-            .any(|r| r.as_ref().map(|spec| spec.mode == RouteMode::Proxy).unwrap_or(false));
+        && service_routes.values().any(|r| {
+            r.as_ref()
+                .map(|spec| spec.mode == RouteMode::Proxy)
+                .unwrap_or(false)
+        });
     if has_proxy_https_route {
         let ca_file = resolved_routing_cert
             .clone()
@@ -1732,8 +1807,7 @@ pub fn resolve_inputs(
         if let (Some(t), Some(step)) = (trace.as_deref_mut(), step) {
             t.step(path.as_deref().unwrap(), step, base_svc);
         }
-        if let Some(step @ ValueStep::Export { source, name, .. }) = step
-        {
+        if let Some(step @ ValueStep::Export { source, name, .. }) = step {
             let env = environments
                 .get(svc_id)
                 .map(|(env, _, _, _)| env)
@@ -1745,7 +1819,7 @@ pub fn resolve_inputs(
             } else {
                 interpolate_json_value(source, &ctx)
             }
-                .map_err(|e| e.with_detail("field", field.into()))?;
+            .map_err(|e| e.with_detail("field", field.into()))?;
             let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
             buffers.publish(&graph.published, step, field, exports, value);
             if *name {
@@ -1784,7 +1858,8 @@ pub fn resolve_inputs(
                     svc_id,
                     &base_svc_tctx,
                     trace.as_deref_mut(),
-                ).map_err(|err| err.with_detail("field", scope.into()))?;
+                )
+                .map_err(|err| err.with_detail("field", scope.into()))?;
             }
             sensitive.borrow_mut().record_env(env);
             continue;
@@ -1829,7 +1904,10 @@ pub fn resolve_inputs(
                         env_map: &svc_env,
                         ..root_tctx
                     },
-                ).map_err(|err| err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into()))?;
+                )
+                .map_err(|err| {
+                    err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
+                })?;
             }
             let (base_file_vars, base_missing) = resolve_env_files(
                 &svc_cwd_path,
@@ -1843,7 +1921,9 @@ pub fn resolve_inputs(
                 &mut loaded_env_files,
                 preview.as_deref_mut(),
                 &sensitive.borrow(),
-                trace.as_deref_mut().map(|t| (t, svc_id.as_str(), svc_scope.as_str())),
+                trace
+                    .as_deref_mut()
+                    .map(|t| (t, svc_id.as_str(), svc_scope.as_str())),
             )
             .map_err(|err| file_error(sensitive.borrow().error(err), &svc_scope))?;
             svc_env.extend(base_file_vars);
@@ -2233,7 +2313,11 @@ pub fn resolve_inputs(
 
         let merged_link_defs = &base_svc.links;
         let mut svc_links = Vec::new();
-        let endpoint = base_svc.url.as_ref().and(svc_ep).and_then(|e| e.url.as_ref());
+        let endpoint = base_svc
+            .url
+            .as_ref()
+            .and(svc_ep)
+            .and_then(|e| e.url.as_ref());
         if let Some(url) = endpoint
             && !merged_link_defs.contains_key(svc_id)
         {
@@ -2333,9 +2417,9 @@ pub fn resolve_inputs(
         if let Some(te) = target_env {
             merged_env.extend(te);
         }
-        let src_ep = service_endpoints.get(&env_from_id).or_else(|| {
-            service_endpoints.get(&resolved_services[svc_idx].id)
-        });
+        let src_ep = service_endpoints
+            .get(&env_from_id)
+            .or_else(|| service_endpoints.get(&resolved_services[svc_idx].id));
         let rendered_cmd = match raw_cmd_opt {
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
@@ -2387,9 +2471,9 @@ pub fn resolve_inputs(
         if let Some(te) = target_env {
             merged_env.extend(te);
         }
-        let src_ep = service_endpoints.get(&env_from_id).or_else(|| {
-            service_endpoints.get(&resolved_services[svc_idx].id)
-        });
+        let src_ep = service_endpoints
+            .get(&env_from_id)
+            .or_else(|| service_endpoints.get(&resolved_services[svc_idx].id));
         let rendered_cmd = match raw_cmd_opt {
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
@@ -2999,7 +3083,11 @@ pub fn resolve_exec_target(
                     .with_hint(if available.is_empty() {
                         "No services are enabled in this environment.".to_string()
                     } else {
-                        format!("Enabled services in \"{}\": {}", deployment.env_name, available.join(", "))
+                        format!(
+                            "Enabled services in \"{}\": {}",
+                            deployment.env_name,
+                            available.join(", ")
+                        )
                     })
                 })?;
             let excl = svc.env_exclude.clone();

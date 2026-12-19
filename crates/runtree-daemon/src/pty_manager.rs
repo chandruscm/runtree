@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-use runtree_core::runtime::default_interactive_shell;
 use runtree_core::command::{LaunchCommand, build_launch_command};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::resolver::apply_route_environment;
+use runtree_core::runtime::default_interactive_shell;
 use runtree_protocol::{
     CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy,
     RouteInfo, RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, ServiceHealthState,
@@ -426,11 +426,7 @@ impl PtyManager {
 
     /// Checks whether a fixed port (`route.appPort`) is already held by another active runtree pane
     /// or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`) conflict error.
-    fn check_fixed_port_available(
-        &self,
-        service_id: &str,
-        fixed_port: u16,
-    ) -> RuntreeResult<()> {
+    fn check_fixed_port_available(&self, service_id: &str, fixed_port: u16) -> RuntreeResult<()> {
         let conflicting_pane: Option<PaneInfo> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values().find_map(|p| {
@@ -497,7 +493,8 @@ impl PtyManager {
 
     /// Serialize standalone preflight requests with launch through registration.
     pub async fn ensure_proxy(
-        &self, req: &runtree_protocol::EnsureProxyRequest,
+        &self,
+        req: &runtree_protocol::EnsureProxyRequest,
     ) -> RuntreeResult<(bool, bool, u16)> {
         let _admission = self.proxy_start.lock().await;
         self.proxy.ensure_listening(req).await
@@ -548,27 +545,40 @@ impl PtyManager {
 
     /// Starts a service along with all its configured PTY splits (runner + debug shell(s))
     /// and registers its built-in reverse-proxy route (for `mode: proxy`) or direct port tracking (for `mode: direct`).
-    pub async fn start_service(&self, req: StartServiceRequest) -> RuntreeResult<StartServiceResponse> {
+    pub async fn start_service(
+        &self,
+        req: StartServiceRequest,
+    ) -> RuntreeResult<StartServiceResponse> {
         let deployment = runtree_protocol::DeploymentKey::new(
-            &req.repo_root, &req.env_name, &req.worktree_path, req.scope,
+            &req.repo_root,
+            &req.env_name,
+            &req.worktree_path,
+            req.scope,
         );
         // Hold the admission lock through registration, including all path mounts.
         // A second checkout must never silently take over an existing hostname.
-        let _admission = if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
-            let guard = self.proxy_start.lock().await;
-            crate::proxy::check_route_admission(&self.proxy.list_routes(), &self.list_panes(),
-                &deployment, &req.service_id, &spec.hostname, &spec.paths)?;
-            Some(guard)
-        } else {
-            None
-        };
+        let _admission =
+            if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
+                let guard = self.proxy_start.lock().await;
+                crate::proxy::check_route_admission(
+                    &self.proxy.list_routes(),
+                    &self.list_panes(),
+                    &deployment,
+                    &req.service_id,
+                    &spec.hostname,
+                    &spec.paths,
+                )?;
+                Some(guard)
+            } else {
+                None
+            };
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
                 .filter_map(|p| {
                     let g = p.lock().ok()?;
-                    if g.info.deployment_key() == deployment
-                        && g.info.service_id == req.service_id {
+                    if g.info.deployment_key() == deployment && g.info.service_id == req.service_id
+                    {
                         Some(g.info.pane_id.clone())
                     } else {
                         None
@@ -686,10 +696,18 @@ impl PtyManager {
                 req.sensitive.clone(),
                 req.stop_signal,
                 req.stop_timeout_ms,
-                if is_runner { req.restart } else { RestartPolicy::Never },
+                if is_runner {
+                    req.restart
+                } else {
+                    RestartPolicy::Never
+                },
                 if is_runner { req.max_restarts } else { 0 },
                 if is_runner { allocated_port } else { None },
-                if is_runner { req.allocated_ports.clone() } else { BTreeMap::new() },
+                if is_runner {
+                    req.allocated_ports.clone()
+                } else {
+                    BTreeMap::new()
+                },
                 cols,
                 rows,
                 split.size_pct,
@@ -762,7 +780,8 @@ impl PtyManager {
             }
         }
         if !tracked_ports.is_empty() && !runner_pane_id.is_empty() {
-            self.proxy.register_direct_ports(&runner_pane_id, tracked_ports);
+            self.proxy
+                .register_direct_ports(&runner_pane_id, tracked_ports);
         }
 
         // Launch continuous post-start health monitor task for runner pane if configured
@@ -866,7 +885,9 @@ impl PtyManager {
                                 seen_healthy = true;
                                 let now_rfc3339 = chrono::Utc::now().to_rfc3339();
                                 let emit = {
-                                    let Ok(mut g) = mon_pane_arc.lock() else { break };
+                                    let Ok(mut g) = mon_pane_arc.lock() else {
+                                        break;
+                                    };
                                     if g.info.restart_count != last_seen_restart_count {
                                         last_seen_restart_count = g.info.restart_count;
                                         phase_started = Instant::now();
@@ -903,7 +924,9 @@ impl PtyManager {
                                 }
                                 let threshold = health_chk.failures.max(1);
                                 let failure_action = {
-                                    let Ok(mut g) = mon_pane_arc.lock() else { break };
+                                    let Ok(mut g) = mon_pane_arc.lock() else {
+                                        break;
+                                    };
                                     if g.stop_requested.load(Ordering::SeqCst) || !g.info.running {
                                         break;
                                     }
@@ -932,7 +955,8 @@ impl PtyManager {
                                             && g.info.restart_count < max_restarts
                                             && !g.health_restart_requested.load(Ordering::SeqCst);
                                         if can_restart {
-                                            g.health_restart_requested.store(true, Ordering::SeqCst);
+                                            g.health_restart_requested
+                                                .store(true, Ordering::SeqCst);
                                             let notice = format!(
                                                 "\r\n\x1b[33m[runtree] health check failed ({fails}/{threshold}) — {short_err}; restarting service...\x1b[0m\r\n"
                                             );
@@ -1051,12 +1075,12 @@ impl PtyManager {
             ));
         }
         let (launch, kind) = if let Some(ref cmd) = req.command {
-            (
-                build_launch_command(cmd),
-                PaneKind::Custom,
-            )
+            (build_launch_command(cmd), PaneKind::Custom)
         } else {
-            (LaunchCommand::Direct(vec![default_interactive_shell()]), PaneKind::Shell)
+            (
+                LaunchCommand::Direct(vec![default_interactive_shell()]),
+                PaneKind::Shell,
+            )
         };
         let display_cmd = match &launch {
             LaunchCommand::Direct(argv) => req.sensitive.argv(argv).join(" "),
@@ -1190,7 +1214,9 @@ impl PtyManager {
             map.insert(pane_id.clone(), Arc::clone(&managed));
         }
 
-        let _ = self.events_tx.send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
+        let _ = self
+            .events_tx
+            .send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
 
         let mut reader_drained = spawn_reader_thread(
             reader,
@@ -1462,7 +1488,11 @@ impl PtyManager {
 
     pub fn send_input(&self, pane_id: &str, data_b64: &str) -> RuntreeResult<()> {
         let bytes = B64.decode(data_b64).map_err(|e| {
-            RuntreeError::new("INVALID_BASE64", format!("Invalid base64 input: {e}"), ExitCode::InvalidArgs)
+            RuntreeError::new(
+                "INVALID_BASE64",
+                format!("Invalid base64 input: {e}"),
+                ExitCode::InvalidArgs,
+            )
         })?;
         let pane_arc = {
             let map = self.panes.lock().expect("panes map lock");
@@ -1706,9 +1736,8 @@ fn cleanup_process_group_sync(old_pid: u32) {
     tracked.remove(&0);
     tracked.remove(&1);
 
-    let still_alive = |set: &BTreeSet<u32>| {
-        pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p))
-    };
+    let still_alive =
+        |set: &BTreeSet<u32>| pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p));
 
     signal_process_tree(old_pid, &tracked, Signal::SIGTERM);
     let deadline = Instant::now() + Duration::from_millis(250);
@@ -1786,10 +1815,11 @@ async fn stop_and_remove_pane_inner(
             // Snapshot full descendant PID tree BEFORE signaling so grandchildren that survive
             // `pnpm` exiting (and get reparented to PID 1) or changed process groups are still reaped!
             let my_pid = std::process::id();
-            let mut tracked: BTreeSet<u32> =
-                tokio::task::spawn_blocking(move || SystemProcessSnapshot::capture_descendants(&[pid]))
-                    .await
-                    .unwrap_or_default();
+            let mut tracked: BTreeSet<u32> = tokio::task::spawn_blocking(move || {
+                SystemProcessSnapshot::capture_descendants(&[pid])
+            })
+            .await
+            .unwrap_or_default();
             tracked.insert(pid);
             tracked.remove(&my_pid);
             tracked.remove(&0);
@@ -1855,8 +1885,7 @@ async fn stop_and_remove_pane_inner(
                         }
                     }
                     signal_process_tree(pid, &tracked, Signal::SIGTERM);
-                    let term_deadline =
-                        tokio::time::Instant::now() + Duration::from_millis(400);
+                    let term_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
                     while tokio::time::Instant::now() < term_deadline
                         && tree_still_alive(&pane_arc, pid, &tracked)
                     {
@@ -1876,8 +1905,7 @@ async fn stop_and_remove_pane_inner(
                         }
                     }
                     signal_process_tree(pid, &tracked, Signal::SIGKILL);
-                    let kill_deadline =
-                        tokio::time::Instant::now() + Duration::from_millis(200);
+                    let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
                     while tokio::time::Instant::now() < kill_deadline
                         && tree_still_alive(&pane_arc, pid, &tracked)
                     {

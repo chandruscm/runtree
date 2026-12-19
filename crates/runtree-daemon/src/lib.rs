@@ -35,17 +35,23 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.current_dir(dir.path())
             .args(["-c", "sleep 30 & echo $! > child; wait"]);
-        let probe = tokio::spawn(probes::run_command_with_timeout(cmd, Duration::from_secs(60)));
+        let probe = tokio::spawn(probes::run_command_with_timeout(
+            cmd,
+            Duration::from_secs(60),
+        ));
         let child = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(pid) = std::fs::read_to_string(&marker).ok()
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
                     .and_then(|s| s.trim().parse::<i32>().ok())
                 {
                     break nix::unistd::Pid::from_raw(pid);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("probe should start its child");
+        })
+        .await
+        .expect("probe should start its child");
         assert!(nix::sys::signal::kill(child, None).is_ok());
         probe.abort();
         assert!(matches!(probe.await, Err(e) if e.is_cancelled()));
@@ -60,7 +66,9 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("cancelled probe left a running subprocess");
+        })
+        .await
+        .expect("cancelled probe left a running subprocess");
     }
 
     async fn spawn_echo_http_server(body: &'static str) -> u16 {
@@ -209,7 +217,10 @@ mod tests {
         let mut resp_buf = [0u8; 512];
         let n = ws_stream.read(&mut resp_buf).await.unwrap();
         let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
-        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+        assert!(
+            resp_head.contains("101 Switching Protocols"),
+            "got: {resp_head}"
+        );
 
         ws_stream.write_all(b"PING_WS_123").await.unwrap();
         let mut echo_buf = [0u8; 64];
@@ -364,7 +375,10 @@ mod tests {
             }
         }
         let final_logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
-        assert!(recovered, "expected auto-restart recovery in logs: {final_logs}");
+        assert!(
+            recovered,
+            "expected auto-restart recovery in logs: {final_logs}"
+        );
         assert!(final_logs.contains("restarting in 500ms"));
 
         // Intentional stop must terminate cleanly without respawning
@@ -648,15 +662,33 @@ mod tests {
                 .send()
         };
 
-        assert_eq!(get("/").await.unwrap().text().await.unwrap(), "frontend-root");
-        assert_eq!(get("/dashboard").await.unwrap().text().await.unwrap(), "frontend-root");
+        assert_eq!(
+            get("/").await.unwrap().text().await.unwrap(),
+            "frontend-root"
+        );
+        assert_eq!(
+            get("/dashboard").await.unwrap().text().await.unwrap(),
+            "frontend-root"
+        );
         // Segment boundary: `/api-other` MUST NOT match `/api`!
-        assert_eq!(get("/api-other").await.unwrap().text().await.unwrap(), "frontend-root");
+        assert_eq!(
+            get("/api-other").await.unwrap().text().await.unwrap(),
+            "frontend-root"
+        );
         // Exact prefix + sub-path match `/api`
-        assert_eq!(get("/api").await.unwrap().text().await.unwrap(), "backend-api-v1");
-        assert_eq!(get("/api/health").await.unwrap().text().await.unwrap(), "backend-api-v1");
+        assert_eq!(
+            get("/api").await.unwrap().text().await.unwrap(),
+            "backend-api-v1"
+        );
+        assert_eq!(
+            get("/api/health").await.unwrap().text().await.unwrap(),
+            "backend-api-v1"
+        );
         // Longest prefix wins for `/api/v2/*`
-        assert_eq!(get("/api/v2/items").await.unwrap().text().await.unwrap(), "backend-api-v2");
+        assert_eq!(
+            get("/api/v2/items").await.unwrap().text().await.unwrap(),
+            "backend-api-v2"
+        );
 
         // Transparent WebSocket upgrade on `/ws/collab` routes to `ws` service
         let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
@@ -669,7 +701,10 @@ mod tests {
         let mut resp_buf = [0u8; 512];
         let n = ws_stream.read(&mut resp_buf).await.unwrap();
         let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
-        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+        assert!(
+            resp_head.contains("101 Switching Protocols"),
+            "got: {resp_head}"
+        );
         ws_stream.write_all(b"COLLAB_MSG").await.unwrap();
         let mut echo_buf = [0u8; 64];
         let en = ws_stream.read(&mut echo_buf).await.unwrap();
@@ -677,7 +712,10 @@ mod tests {
 
         // Removing backend pane tears down its path route while keeping frontend alive
         proxy.remove_route_by_pane("pane-api-v1");
-        assert_eq!(get("/api/health").await.unwrap().text().await.unwrap(), "frontend-root");
+        assert_eq!(
+            get("/api/health").await.unwrap().text().await.unwrap(),
+            "frontend-root"
+        );
 
         proxy.shutdown().await;
     }
@@ -710,7 +748,8 @@ mod tests {
                         for line in req_str.lines() {
                             let lower = line.to_ascii_lowercase();
                             if lower.starts_with("host:") {
-                                host_hdr = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                                host_hdr =
+                                    line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
                             } else if lower.starts_with("x-forwarded-host:") {
                                 xfh = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
                             } else if lower.starts_with("x-forwarded-proto:") {
@@ -795,7 +834,9 @@ mod tests {
         let fe_body = r_fe.text().await.unwrap();
         assert_eq!(
             fe_body,
-            format!("tag=frontend|host=localhost:{fe_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https")
+            format!(
+                "tag=frontend|host=localhost:{fe_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https"
+            )
         );
 
         // Same external cloud domain on `/api/health` -> hits backend directly!
@@ -810,7 +851,9 @@ mod tests {
         let api_body = r_api.text().await.unwrap();
         assert_eq!(
             api_body,
-            format!("tag=backend|host=localhost:{api_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https")
+            format!(
+                "tag=backend|host=localhost:{api_port}|xfh={proxy_port}-sbx1.e2b.app|xfp=https"
+            )
         );
 
         // Unknown `*.localhost` worktree hostname MUST still return 404 Not Found!
@@ -833,13 +876,20 @@ mod tests {
         let mut resp_buf = [0u8; 512];
         let n = ws_stream.read(&mut resp_buf).await.unwrap();
         let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
-        assert!(resp_head.contains("101 Switching Protocols"), "got: {resp_head}");
+        assert!(
+            resp_head.contains("101 Switching Protocols"),
+            "got: {resp_head}"
+        );
         ws_stream.write_all(b"CLOUD_WS_OK").await.unwrap();
         let mut echo_buf = [0u8; 64];
         let en = ws_stream.read(&mut echo_buf).await.unwrap();
         assert_eq!(&echo_buf[..en], b"CLOUD_WS_OK");
 
-        let mut other = proxy.list_routes().into_iter().find(|r| r.path_prefix.is_none()).unwrap();
+        let mut other = proxy
+            .list_routes()
+            .into_iter()
+            .find(|r| r.path_prefix.is_none())
+            .unwrap();
         other.repo_root = "/tmp/other".into();
         other.hostname = "other.localhost".into();
         proxy.register_route(other);
@@ -849,7 +899,12 @@ mod tests {
                 let resp = client.get(&url).header("host", host).send().await.unwrap();
                 assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
             }
-            let exact = client.get(&url).header("host", "cloudapp.localhost").send().await.unwrap();
+            let exact = client
+                .get(&url)
+                .header("host", "cloudapp.localhost")
+                .send()
+                .await
+                .unwrap();
             assert_eq!(exact.status(), StatusCode::OK);
         }
         proxy.shutdown().await;
@@ -870,7 +925,10 @@ mod tests {
             probes::lookup_json_path(&json_val, "checks.0.ok"),
             Some(&serde_json::json!(true))
         );
-        assert_eq!(probes::lookup_json_path(&json_val, "info.redis.status"), None);
+        assert_eq!(
+            probes::lookup_json_path(&json_val, "info.redis.status"),
+            None
+        );
 
         let port = spawn_echo_http_server(
             r#"{"status":"ok","info":{"database":{"status":"down"}},"msg":"Something went wrong"}"#,
@@ -1027,10 +1085,18 @@ msg = f"PY_INLINE_OK val={os.environ.get('TEST_VAL')} quotes='single' \"double\"
 print(msg)
 "#;
         for name in ["node", "unfamiliar"] {
-            let cmd = probes::build_interpreter_command(Some(&format!("{name} 'one argument'")), "source").unwrap();
-            assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["one argument", "source"]);
+            let cmd = probes::build_interpreter_command(
+                Some(&format!("{name} 'one argument'")),
+                "source",
+            )
+            .unwrap();
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["one argument", "source"]
+            );
         }
-        let out = probes::build_interpreter_command(Some("python3 -c"), py_script).unwrap()
+        let out = probes::build_interpreter_command(Some("python3 -c"), py_script)
+            .unwrap()
             .env("TEST_VAL", "42")
             .output()
             .await
@@ -1115,7 +1181,10 @@ print(msg)
         let locks = Arc::new(server::OpLockManager::new());
 
         // 1. Conn 1 holds a `start` lock
-        locks.acquire(1, "rt-demo-main-local", "start", 0).await.unwrap();
+        locks
+            .acquire(1, "rt-demo-main-local", "start", 0)
+            .await
+            .unwrap();
 
         // 2. Conn 2 calling `stop` (`wait_ms: 0`) fails fast with DEPLOYMENT_BUSY (exit 5)
         let stop_err = locks
@@ -1123,7 +1192,10 @@ print(msg)
             .await
             .unwrap_err();
         assert_eq!(stop_err.code, "DEPLOYMENT_BUSY");
-        assert_eq!(stop_err.exit_code, runtree_protocol::ExitCode::Conflict.as_i32());
+        assert_eq!(
+            stop_err.exit_code,
+            runtree_protocol::ExitCode::Conflict.as_i32()
+        );
         assert_eq!(
             stop_err.details.as_ref().and_then(|d| d.get("holdingOp")),
             Some(&serde_json::json!("start"))
@@ -1220,7 +1292,11 @@ print(msg)
         .unwrap();
         let elapsed = t0.elapsed();
         assert_eq!(mgr.pane_count(), 2);
-        assert!(mgr.list_panes().iter().any(|p| p.pane_id == other.runner_pane_id && p.running));
+        assert!(
+            mgr.list_panes()
+                .iter()
+                .any(|p| p.pane_id == other.runner_pane_id && p.running)
+        );
         mgr.stop_all_panes().await;
         assert!(
             elapsed < Duration::from_millis(1_500),
@@ -1241,7 +1317,9 @@ print(msg)
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let raw = String::from_utf8_lossy(&buf[..n]);
-                    let has_json_ct = raw.to_ascii_lowercase().contains("content-type: application/json");
+                    let has_json_ct = raw
+                        .to_ascii_lowercase()
+                        .contains("content-type: application/json");
                     let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");
                     let resp_body = if raw.starts_with("POST /api/workspace")
                         && has_json_ct
@@ -1251,7 +1329,11 @@ print(msg)
                     } else {
                         r#"{"error":"bad request"}"#
                     };
-                    let status = if resp_body.contains("ws-9f81a") { "200 OK" } else { "400 Bad Request" };
+                    let status = if resp_body.contains("ws-9f81a") {
+                        "200 OK"
+                    } else {
+                        "400 Bad Request"
+                    };
                     let resp = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
@@ -1310,19 +1392,37 @@ print(msg)
                 mk_check(
                     "matchers-pass",
                     BTreeMap::from([
-                        ("data.id".into(), serde_json::json!({ "$exists": true, "$nonEmpty": true })),
-                        ("data.missing".into(), serde_json::json!({ "$exists": false })),
-                        ("data.name".into(), serde_json::json!({ "$contains": "Docmost", "$ne": "Broken" })),
-                        ("data.tags".into(), serde_json::json!({ "$contains": "local" })),
+                        (
+                            "data.id".into(),
+                            serde_json::json!({ "$exists": true, "$nonEmpty": true }),
+                        ),
+                        (
+                            "data.missing".into(),
+                            serde_json::json!({ "$exists": false }),
+                        ),
+                        (
+                            "data.name".into(),
+                            serde_json::json!({ "$contains": "Docmost", "$ne": "Broken" }),
+                        ),
+                        (
+                            "data.tags".into(),
+                            serde_json::json!({ "$contains": "local" }),
+                        ),
                     ]),
                 ),
                 mk_check(
                     "empty-fails",
-                    BTreeMap::from([("data.empty".into(), serde_json::json!({ "$nonEmpty": true }))]),
+                    BTreeMap::from([(
+                        "data.empty".into(),
+                        serde_json::json!({ "$nonEmpty": true }),
+                    )]),
                 ),
                 mk_check(
                     "ne-fails",
-                    BTreeMap::from([("data.name".into(), serde_json::json!({ "$ne": "Docmost Dev" }))]),
+                    BTreeMap::from([(
+                        "data.name".into(),
+                        serde_json::json!({ "$ne": "Docmost Dev" }),
+                    )]),
                 ),
             ],
             links: vec![],
@@ -1366,11 +1466,7 @@ print(msg)
         );
         assert!(!results[2].ok);
         assert!(
-            results[2]
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("$ne"),
+            results[2].error.as_deref().unwrap_or("").contains("$ne"),
             "ne-fails error: {:?}",
             results[2]
         );
@@ -1444,10 +1540,19 @@ print(msg)
         // Verify lazy VT100 `read_logs` works with both `strip_ansi: true` and `false`
         tokio::time::sleep(Duration::from_millis(80)).await;
         let plain_logs = mgr.read_logs(&started.runner_pane_id, 20, true).unwrap();
-        assert!(plain_logs.contains("READY_CLEAN"), "plain_logs={plain_logs:?}");
-        assert!(!plain_logs.contains("\x1b["), "plain logs must strip ANSI: {plain_logs:?}");
+        assert!(
+            plain_logs.contains("READY_CLEAN"),
+            "plain_logs={plain_logs:?}"
+        );
+        assert!(
+            !plain_logs.contains("\x1b["),
+            "plain logs must strip ANSI: {plain_logs:?}"
+        );
         let raw_logs = mgr.read_logs(&started.runner_pane_id, 20, false).unwrap();
-        assert!(raw_logs.contains("\x1b[32m"), "raw logs must preserve ANSI: {raw_logs:?}");
+        assert!(
+            raw_logs.contains("\x1b[32m"),
+            "raw logs must preserve ANSI: {raw_logs:?}"
+        );
 
         // Stop pane -> BOTH runner and grandchild process must be terminated!
         mgr.stop_and_remove_pane(&started.runner_pane_id, false)
@@ -1476,7 +1581,10 @@ print(msg)
             shell: None,
             file: None,
             env_from: None,
-            command: format!("(sleep 60) & echo $! > \"{}\"; sleep 60", pid_file.display()),
+            command: format!(
+                "(sleep 60) & echo $! > \"{}\"; sleep 60",
+                pid_file.display()
+            ),
             env: BTreeMap::new(),
             timeout_ms: 400,
             depends_on: vec![],
@@ -1587,7 +1695,8 @@ print(msg)
         // Shut down proxy -> active WebSocket tunnel must close cleanly rather than hang forever!
         proxy.shutdown().await;
         let mut eof_buf = [0u8; 16];
-        let closed = tokio::time::timeout(Duration::from_secs(2), ws_stream.read(&mut eof_buf)).await;
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), ws_stream.read(&mut eof_buf)).await;
         assert!(
             matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
             "expected WebSocket tunnel to close on proxy shutdown, got: {closed:?}"
@@ -1767,7 +1876,10 @@ print(msg)
         assert_eq!(server::reconcile_deleted_worktrees(&mgr, &locks).await, 0);
         locks.release(1, &key);
         let cleaned = server::reconcile_deleted_worktrees(&mgr, &locks).await;
-        assert_eq!(cleaned, 1, "reconciler should stop the vanished worktree pane");
+        assert_eq!(
+            cleaned, 1,
+            "reconciler should stop the vanished worktree pane"
+        );
         assert_eq!(mgr.pane_count(), 0);
         assert!(
             proxy.list_routes().is_empty(),
@@ -1852,7 +1964,8 @@ print(msg)
     }
 
     #[tokio::test]
-    async fn loopback_proxy_rejects_dns_rebinding_hosts_while_allowing_localhost_ip_and_public_url() {
+    async fn loopback_proxy_rejects_dns_rebinding_hosts_while_allowing_localhost_ip_and_public_url()
+    {
         let fe_port = spawn_header_echo_server("loopback-fe").await;
 
         let proxy = proxy::ProxyManager::new();
@@ -1927,7 +2040,8 @@ print(msg)
     }
 
     #[tokio::test]
-    async fn direct_mode_skips_proxy_sets_route_port_detects_fixed_port_collision_and_custom_log_ports() {
+    async fn direct_mode_skips_proxy_sets_route_port_detects_fixed_port_collision_and_custom_log_ports()
+     {
         let proxy = Arc::new(proxy::ProxyManager::new());
         let (tx, _rx) = broadcast::channel(64);
         let pty = pty_manager::PtyManager::new(Arc::clone(&proxy), tx);
@@ -2001,10 +2115,19 @@ print(msg)
             assert_eq!(runner.route_port, Some(port));
         }
 
-        assert_ne!(live_ports[0], live_ports[1], "worktrees must receive distinct ports");
+        assert_ne!(
+            live_ports[0], live_ports[1],
+            "worktrees must receive distinct ports"
+        );
         let listening = proxy.settings().await.is_some();
-        assert!(!listening, "direct-only launch must not start reverse proxy listener");
-        assert!(proxy.list_routes().is_empty(), "direct mode must not register proxy routes");
+        assert!(
+            !listening,
+            "direct-only launch must not start reverse proxy listener"
+        );
+        assert!(
+            proxy.list_routes().is_empty(),
+            "direct mode must not register proxy routes"
+        );
         assert!(proxy.reserved_ports().contains(&live_ports[0]));
         assert!(proxy.reserved_ports().contains(&live_ports[1]));
 
@@ -2064,7 +2187,10 @@ print(msg)
             .await
             .unwrap_err();
         assert_eq!(clash.code, "PORT_IN_USE");
-        assert_eq!(clash.exit_code, runtree_protocol::ExitCode::Conflict.as_i32());
+        assert_eq!(
+            clash.exit_code,
+            runtree_protocol::ExitCode::Conflict.as_i32()
+        );
         drop(blocker);
 
         // 3. Log-extracted bound port parser recognizes custom dev hostnames
@@ -2098,7 +2224,9 @@ print(msg)
     async fn continuous_health_monitor_tracks_degraded_unhealthy_and_restarts() {
         use crate::proxy::ProxyManager;
         use crate::pty_manager::PtyManager;
-        use runtree_protocol::{HealthAction, ResolvedHealthCheck, RpcPushEvent, ServiceHealthState};
+        use runtree_protocol::{
+            HealthAction, ResolvedHealthCheck, RpcPushEvent, ServiceHealthState,
+        };
 
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_string_lossy().to_string();
@@ -2202,7 +2330,10 @@ print(msg)
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        assert!(saw_unhealthy, "expected warn-svc to transition to Unhealthy");
+        assert!(
+            saw_unhealthy,
+            "expected warn-svc to transition to Unhealthy"
+        );
 
         // Restore marker -> must recover back to Healthy
         std::fs::write(&marker_warn, "ok").unwrap();
@@ -2394,13 +2525,22 @@ print(msg)
         .await
         .unwrap_err();
         assert_eq!(err.code, "ENV_COMMAND_FAILED");
-        assert!(!err.message.contains("leaked_value_999"), "stdout must never leak on error: {}", err.message);
+        assert!(
+            !err.message.contains("leaked_value_999"),
+            "stdout must never leak on error: {}",
+            err.message
+        );
         assert!(err.message.contains("auth expired"));
         assert_eq!(err.hint.as_deref(), Some("run my-cli login"));
 
         // 3. RAM-only cache: hit, TTL expiry, 0ms non-caching, clear, and zero files created in cwd
         let cache = EnvCommandCache::new();
-        cache.insert("k1".into(), json_vars.clone(), "2026-12-14T20:00:00Z".into(), 60_000);
+        cache.insert(
+            "k1".into(),
+            json_vars.clone(),
+            "2026-12-14T20:00:00Z".into(),
+            60_000,
+        );
         let (hit, ts) = cache.get("k1").expect("expected RAM cache hit");
         assert_eq!(hit.get("DB_PASS").unwrap(), "s3cr3t");
         assert_eq!(ts, "2026-12-14T20:00:00Z");
@@ -2410,11 +2550,18 @@ print(msg)
 
         cache.insert("k-short".into(), json_vars.clone(), "now".into(), 60);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(cache.get("k-short").is_none(), "expired entry must be evicted");
+        assert!(
+            cache.get("k-short").is_none(),
+            "expired entry must be evicted"
+        );
 
         cache.clear();
         assert!(cache.get("k1").is_none());
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "must write zero files to disk");
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "must write zero files to disk"
+        );
     }
 
     #[tokio::test]
@@ -2552,7 +2699,11 @@ print(msg)
             sensitive: Default::default(),
             service_id: Some("api".into()),
             cwd: cwd.clone(),
-            command: vec!["python3".into(), "-c".into(), "import sys; sys.exit(42)".into()],
+            command: vec![
+                "python3".into(),
+                "-c".into(),
+                "import sys; sys.exit(42)".into(),
+            ],
             shell: None,
             env: BTreeMap::new(),
             env_exclude: vec![],
@@ -2602,7 +2753,10 @@ print(msg)
             .await
             .unwrap_err();
         assert_eq!(fail_err.code, "EXEC_FAILED");
-        assert_eq!(fail_err.exit_code, runtree_protocol::ExitCode::ServiceExited.as_i32());
+        assert_eq!(
+            fail_err.exit_code,
+            runtree_protocol::ExitCode::ServiceExited.as_i32()
+        );
         let details = fail_err.details.unwrap();
         assert_eq!(details["processExitCode"], 3);
         assert!(details["stderr"].as_str().unwrap().contains("boom"));
@@ -2622,6 +2776,9 @@ print(msg)
             .await
             .unwrap_err();
         assert_eq!(to_err.code, "EXEC_TIMEOUT");
-        assert_eq!(to_err.exit_code, runtree_protocol::ExitCode::ReadyTimeout.as_i32());
+        assert_eq!(
+            to_err.exit_code,
+            runtree_protocol::ExitCode::ReadyTimeout.as_i32()
+        );
     }
 }

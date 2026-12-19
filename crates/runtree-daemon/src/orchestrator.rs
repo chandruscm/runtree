@@ -864,8 +864,12 @@ async fn prepare_allocated_ports(
 
         for (name, fixed) in &svc.named_ports {
             let key = (svc.id.clone(), name.clone());
-            if named_ports.contains_key(&key) { continue; }
-            if let Some(port) = fixed.or_else(|| live.and_then(|p| p.allocated_ports.get(name).copied())) {
+            if named_ports.contains_key(&key) {
+                continue;
+            }
+            if let Some(port) =
+                fixed.or_else(|| live.and_then(|p| p.allocated_ports.get(name).copied()))
+            {
                 named_ports.insert(key, port);
             } else {
                 needs_named_alloc.push(key);
@@ -970,8 +974,13 @@ async fn observe_runners(
     let panes = client.list_panes().await?;
     let mut exited = None;
     for action in actions {
-        let Some(id) = &action.runner_pane_id else { continue };
-        let Some(runner) = panes.iter().find(|p| p.pane_id == *id && p.kind == PaneKind::Runner) else {
+        let Some(id) = &action.runner_pane_id else {
+            continue;
+        };
+        let Some(runner) = panes
+            .iter()
+            .find(|p| p.pane_id == *id && p.kind == PaneKind::Runner)
+        else {
             action.observation.state = None;
             action.pid = None;
             continue;
@@ -1020,12 +1029,19 @@ async fn launch_error(
     plan: &ResolvedDeployment,
     mut error: RuntreeError,
 ) -> RuntreeError {
-    if let Some(id) = error.details.as_ref().and_then(|d| d.get("service")).and_then(|v| v.as_str())
+    if let Some(id) = error
+        .details
+        .as_ref()
+        .and_then(|d| d.get("service"))
+        .and_then(|v| v.as_str())
         && let Some(svc) = plan.services.iter().find(|s| s.id == id)
     {
         if let Ok(panes) = client.list_panes().await {
-            let available = panes.iter().any(|p| p.kind == PaneKind::Runner
-                && p.service_id == svc.id && p.deployment_key() == plan.service_key(svc));
+            let available = panes.iter().any(|p| {
+                p.kind == PaneKind::Runner
+                    && p.service_id == svc.id
+                    && p.deployment_key() == plan.service_key(svc)
+            });
             error = error.with_detail("runnerAvailable", available.into());
         }
         error = error.with_detail("environment", svc.environment.clone().into());
@@ -1037,9 +1053,11 @@ async fn launch_error(
             error = error.with_detail("cwd", svc.cwd.clone().into());
         }
     }
-    plan.sensitive.error(error
-        .with_detail("id", plan.deployment_id.clone().into())
-        .with_detail("worktree", plan.worktree.slug.clone().into()))
+    plan.sensitive.error(
+        error
+            .with_detail("id", plan.deployment_id.clone().into())
+            .with_detail("worktree", plan.worktree.slug.clone().into()),
+    )
 }
 
 impl<'a> LaunchBatch<'a> {
@@ -1149,9 +1167,7 @@ impl<'a> LaunchBatch<'a> {
             note: None,
             url: url.map(|url| resolved.sensitive.scrub(url)),
             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-            allocated_port: started
-                .allocated_port
-                .or_else(|| svc.single_named_port()),
+            allocated_port: started.allocated_port.or_else(|| svc.single_named_port()),
             allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
@@ -1336,7 +1352,11 @@ async fn start_prepared(
                     allocated_ports: BTreeMap::new(),
                     pid: None,
                     runner_pane_id: None,
-                    observation: ServiceObservation::new(svc, opts.wait_ready, ServiceState::Configured),
+                    observation: ServiceObservation::new(
+                        svc,
+                        opts.wait_ready,
+                        ServiceState::Configured,
+                    ),
                     note: None,
                 });
                 continue;
@@ -1410,9 +1430,7 @@ async fn start_prepared(
                             note: Some(reuse_note),
                             url: live_url.map(|url| resolved.sensitive.scrub(&url)),
                             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-                            allocated_port: ex
-                                .port
-                                .or_else(|| svc.single_named_port()),
+                            allocated_port: ex.port.or_else(|| svc.single_named_port()),
                             allocated_ports: if !ex.allocated_ports.is_empty() {
                                 ex.allocated_ports.clone()
                             } else {
@@ -1422,7 +1440,10 @@ async fn start_prepared(
                             runner_pane_id: ex
                                 .panes
                                 .iter()
-                                .find(|p| ex.origin == ServiceOrigin::Runtree && p.kind == PaneKind::Runner)
+                                .find(|p| {
+                                    ex.origin == ServiceOrigin::Runtree
+                                        && p.kind == PaneKind::Runner
+                                })
                                 .map(|p| p.pane_id.clone()),
                         });
                         continue;
@@ -1875,7 +1896,13 @@ pub async fn restart_service_or_deployment_with_refresh(
     }
 
     let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
-        config, &ctx.repo_root, worktree, env_name, refresh_env, false, Some(&mut client),
+        config,
+        &ctx.repo_root,
+        worktree,
+        env_name,
+        refresh_env,
+        false,
+        Some(&mut client),
     )
     .await?;
     let inputs = ResolveOptions {
@@ -1937,11 +1964,27 @@ pub fn collect_caller_env(
     // Take even the OS defaults from this invocation, never the first
     // invocation that happened to launch the persistent daemon.
     for (k, v) in std::env::vars() {
-        let baseline = matches!(k.as_str(), "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG"
-            | "TMPDIR" | "TMP" | "TEMP" | "TZ" | "XDG_RUNTIME_DIR" | "XDG_CONFIG_HOME"
-            | "XDG_CACHE_HOME" | "XDG_DATA_HOME") || k.starts_with("LC_");
+        let baseline = matches!(
+            k.as_str(),
+            "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "SHELL"
+                | "LANG"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "TZ"
+                | "XDG_RUNTIME_DIR"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_DATA_HOME"
+        ) || k.starts_with("LC_");
         let inherited = svc.inherit_env && k != "PORT" && k != "HOST" && !k.starts_with("RUNTREE_");
-        if (baseline || inherited || svc.env_passthrough.contains(&k) || cli_passthrough.contains(&k))
+        if (baseline
+            || inherited
+            || svc.env_passthrough.contains(&k)
+            || cli_passthrough.contains(&k))
             && !runtree_core::resolver::matches_env_exclude(&k, &svc.env_exclude)
         {
             caller_env.insert(k, v);

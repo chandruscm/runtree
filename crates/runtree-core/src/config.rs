@@ -107,7 +107,9 @@ fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
                     };
                     for source in sources.into_iter().rev() {
                         let Yaml::Mapping(defaults) = source else {
-                            return Err(serde::de::Error::custom("YAML merge expects a mapping or a sequence of mappings"));
+                            return Err(serde::de::Error::custom(
+                                "YAML merge expects a mapping or a sequence of mappings",
+                            ));
                         };
                         for (key, value) in defaults {
                             include(key, value);
@@ -137,17 +139,30 @@ fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
 // Discovery also recognizes former filenames so a checkout or personal
 // restriction cannot silently fall through to a different configuration.
 pub fn require_yaml(path: &Path) -> RuntreeResult<()> {
-    if path.extension().and_then(|s| s.to_str()).is_some_and(|s|
-        s.eq_ignore_ascii_case("yaml") || s.eq_ignore_ascii_case("yml")) {
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("yaml") || s.eq_ignore_ascii_case("yml"))
+    {
         return Ok(());
     }
-    Err(RuntreeError::new("UNSUPPORTED_CONFIG_FORMAT",
-        format!("Expected YAML configuration at {}", path.display()), ExitCode::InvalidArgs)
-        .with_detail("path", path.to_string_lossy().into_owned().into())
-        .with_hint(format!("Convert the file to YAML and save it as {}.", path.with_extension("yaml").display())))
+    Err(RuntreeError::new(
+        "UNSUPPORTED_CONFIG_FORMAT",
+        format!("Expected YAML configuration at {}", path.display()),
+        ExitCode::InvalidArgs,
+    )
+    .with_detail("path", path.to_string_lossy().into_owned().into())
+    .with_hint(format!(
+        "Convert the file to YAML and save it as {}.",
+        path.with_extension("yaml").display()
+    )))
 }
 
-fn parse_config_value(path: &Path, sources: &mut Vec<Source>, global: bool) -> RuntreeResult<Value> {
+fn parse_config_value(
+    path: &Path,
+    sources: &mut Vec<Source>,
+    global: bool,
+) -> RuntreeResult<Value> {
     require_yaml(path)?;
     let content = fs::read_to_string(path).map_err(|e| {
         RuntreeError::new(
@@ -158,7 +173,11 @@ fn parse_config_value(path: &Path, sources: &mut Vec<Source>, global: bool) -> R
     })?;
 
     let raw = parse_yaml(&content).map_err(|e| yaml_error(path, e))?;
-    sources.push(Source { file: path.to_owned(), text: content, global });
+    sources.push(Source {
+        file: path.to_owned(),
+        text: content,
+        global,
+    });
     Ok(raw)
 }
 
@@ -418,20 +437,31 @@ impl Layers {
         }
         let current = std::slice::from_ref(source);
         diagnostics::check(&raw, current, false)?;
-        if let Some(value) = raw.get_mut("open").and_then(Value::as_object_mut)
+        if let Some(value) = raw
+            .get_mut("open")
+            .and_then(Value::as_object_mut)
             .and_then(|open| open.remove("trustedSchemes"))
         {
             let personal = personal_roots.is_some_and(|roots| {
-                let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else { return false };
-                let Ok(parent) = parent.canonicalize() else { return false };
-                roots.iter().all(|r| r.canonicalize().is_ok_and(|root| {
-                    !file.starts_with(&root) && !parent.starts_with(&root)
-                }))
+                let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else {
+                    return false;
+                };
+                let Ok(parent) = parent.canonicalize() else {
+                    return false;
+                };
+                roots.iter().all(|r| {
+                    r.canonicalize()
+                        .is_ok_and(|root| !file.starts_with(&root) && !parent.starts_with(&root))
+                })
             });
             if personal {
-                self.grants = serde_json::from_value(value).map_err(|_| RuntreeError::new(
-                    "CONFIG_INVALID", "Expected a list in open.trustedSchemes", ExitCode::InvalidArgs,
-                ))?;
+                self.grants = serde_json::from_value(value).map_err(|_| {
+                    RuntreeError::new(
+                        "CONFIG_INVALID",
+                        "Expected a list in open.trustedSchemes",
+                        ExitCode::InvalidArgs,
+                    )
+                })?;
             } else {
                 self.warnings.push(format!(
                     "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
@@ -501,14 +531,19 @@ pub fn load_config(
     }
 
     // Layer 4: optional repo-local gitignored override (`runtree.local.*` wins if present)
-    let local_override_path = find_local_override(worktree_dir)
-        .or_else(|| find_local_override(repo_root));
+    let local_override_path =
+        find_local_override(worktree_dir).or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
         deep_merge(&mut raw, layers.read(ov_path, None, false)?);
     }
 
-    let Layers { sources, grants, warnings: mut user_config_warnings, deny_external } = layers;
+    let Layers {
+        sources,
+        grants,
+        warnings: mut user_config_warnings,
+        deny_external,
+    } = layers;
     let mut config = RuntreeConfig::deserialize(&raw).map_err(|_| {
         if let Err(error) = diagnostics::check(&raw, &sources, true) {
             return error;
@@ -522,10 +557,16 @@ pub fn load_config(
     })?;
 
     if !grants.is_empty() {
-        config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
+        config
+            .open
+            .get_or_insert_with(Default::default)
+            .trusted_schemes = grants;
     }
-    config.validate().map_err(|e| diagnostics::annotate(e, &sources))?;
-    crate::composition::validate_references(&config).map_err(|e| diagnostics::annotate(e, &sources))?;
+    config
+        .validate()
+        .map_err(|e| diagnostics::annotate(e, &sources))?;
+    crate::composition::validate_references(&config)
+        .map_err(|e| diagnostics::annotate(e, &sources))?;
     // Validate every named selection structurally, before reading any service
     // inputs. A preset may target a machine with different files or credentials.
     let catalog = crate::composition::catalog(&config);
@@ -538,12 +579,14 @@ pub fn load_config(
                 }
                 "INCOMPATIBLE_SELECTION" => {
                     err.code = "INCOMPATIBLE_PRESET".into();
-                    err.hint
-                        .clone()
-                        .unwrap_or_else(|| format!("Fix incompatible selections in `presets.{name}`."))
+                    err.hint.clone().unwrap_or_else(|| {
+                        format!("Fix incompatible selections in `presets.{name}`.")
+                    })
                 }
                 "CYCLIC_DEPENDENCY" => "Remove a dependency from the reported cycle.".into(),
-                _ => err.hint.clone().unwrap_or_else(|| "Check the service names and references in this preset.".into()),
+                _ => err.hint.clone().unwrap_or_else(|| {
+                    "Check the service names and references in this preset.".into()
+                }),
             };
             err.message = format!("Invalid preset `{name}`: {}", err.message);
             err.with_detail("preset", name.clone().into())
@@ -800,7 +843,10 @@ mod tests {
             .unwrap();
             let err = load().unwrap_err();
             let details = err.details.unwrap();
-            assert_eq!(details["path"], "services.app.environments.dev.dependsOn[0]");
+            assert_eq!(
+                details["path"],
+                "services.app.environments.dev.dependsOn[0]"
+            );
             assert_eq!(details["line"], 9);
             assert!(details["column"].is_number());
 
@@ -813,7 +859,10 @@ mod tests {
             let err = load().unwrap_err();
             assert_eq!(err.code, "SERVICE_NOT_FOUND");
             let details = err.details.unwrap();
-            assert_eq!(details["path"], "services.app.environments.dev.envJson.DATA/~k0");
+            assert_eq!(
+                details["path"],
+                "services.app.environments.dev.envJson.DATA/~k0"
+            );
             assert_eq!(details["line"], 9);
 
             // LinkTargetObject uses real schema paths and ignores non-interpolated `app`.
@@ -825,7 +874,10 @@ mod tests {
             let err = load().unwrap_err();
             assert_eq!(err.code, "SERVICE_NOT_FOUND");
             let details = err.details.unwrap();
-            assert_eq!(details["path"], "services.app.environments.dev.links.dash.url");
+            assert_eq!(
+                details["path"],
+                "services.app.environments.dev.links.dash.url"
+            );
             assert_eq!(details["line"], 10);
 
             fs::write(
@@ -849,10 +901,19 @@ mod tests {
             let details = error.details.unwrap();
             assert_eq!(details["path"], "services.a.environments.x.ready.timout");
             assert_eq!(details["line"], 7);
-            fs::write(&file, fs::read_to_string(&file).unwrap().replace("timout", "timeout")).unwrap();
+            fs::write(
+                &file,
+                fs::read_to_string(&file)
+                    .unwrap()
+                    .replace("timout", "timeout"),
+            )
+            .unwrap();
             let prefs = home.path().join("config.yaml");
             for (yaml, path) in [
-                ("runtime: {allowExternalReus: false}", "runtime.allowExternalReus"),
+                (
+                    "runtime: {allowExternalReus: false}",
+                    "runtime.allowExternalReus",
+                ),
                 ("routing: {htps: true}", "routing.htps"),
                 ("routng: {}", "routng"),
             ] {
@@ -876,7 +937,8 @@ mod tests {
 
     #[test]
     fn structured_members_follow_merge_then_declaration_then_overlay_order() {
-        let mut doc = parse_yaml(r#"
+        let mut doc = parse_yaml(
+            r#"
 first: &a {z: 0, x: 1}
 second: &b {y: 2, x: 3}
 map:
@@ -884,8 +946,17 @@ map:
   q: 4
   c: 5
   b: 6
-"#).unwrap();
-        let keys = |v: &Value| v["map"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+"#,
+        )
+        .unwrap();
+        let keys = |v: &Value| {
+            v["map"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(doc["map"]["x"], 1);
         assert_eq!(keys(&doc), ["y", "z", "x", "q", "c", "b"]);
         deep_merge(&mut doc, parse_yaml("map: {x: 4, a: 2}").unwrap());

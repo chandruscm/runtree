@@ -17,9 +17,8 @@ static IDENTIFIER_RE: LazyLock<Regex> =
 static ROUTE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$").expect("valid route regex")
 });
-static TLD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$").expect("valid tld regex")
-});
+static TLD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$").expect("valid tld regex"));
 static HOSTNAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$").expect("valid hostname regex")
 });
@@ -1080,9 +1079,13 @@ pub struct OpenPreferencesConfig {
 
 pub fn is_trustable_uri_scheme(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
-        && !matches!(name.to_ascii_lowercase().as_str(),
-            "file" | "javascript" | "vbscript" | "data" | "blob" | "about" | "shell")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "file" | "javascript" | "vbscript" | "data" | "blob" | "about" | "shell"
+        )
 }
 
 /// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
@@ -1306,10 +1309,19 @@ impl RuntreeConfig {
 
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
-        if self.open.as_ref().is_some_and(|p| p.trusted_schemes.iter().any(|s| !is_trustable_uri_scheme(s))) {
-            return Err(RuntreeError::new("CONFIG_INVALID",
-                "open.trustedSchemes contains an invalid or prohibited URI scheme", ExitCode::InvalidArgs)
-                .with_hint("Use bare native scheme names such as `my-editor` in your personal preferences."));
+        if self.open.as_ref().is_some_and(|p| {
+            p.trusted_schemes
+                .iter()
+                .any(|s| !is_trustable_uri_scheme(s))
+        }) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "open.trustedSchemes contains an invalid or prohibited URI scheme",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Use bare native scheme names such as `my-editor` in your personal preferences.",
+            ));
         }
         if self.version != 1 {
             return Err(RuntreeError::new(
@@ -1419,9 +1431,8 @@ impl RuntreeConfig {
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
             let trimmed = rel.trim();
             let p = std::path::Path::new(trimmed);
-            let is_git_meta = trimmed == ".git"
-                || trimmed.starts_with(".git/")
-                || trimmed.starts_with("./.git/");
+            let is_git_meta =
+                trimmed == ".git" || trimmed.starts_with(".git/") || trimmed.starts_with("./.git/");
             if trimmed.is_empty()
                 || is_git_meta
                 || p.is_absolute()
@@ -1461,8 +1472,13 @@ impl RuntreeConfig {
                             ExitCode::InvalidArgs,
                         )
                         .with_detail("field", field.into())
-                        .with_detail("available", serde_json::json!(svc.exports.keys().collect::<Vec<_>>()))
-                        .with_hint(format!("Declare {path}.exports.{key} or correct the patch key.")));
+                        .with_detail(
+                            "available",
+                            serde_json::json!(svc.exports.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint(format!(
+                            "Declare {path}.exports.{key} or correct the patch key."
+                        )));
                     }
                 }
                 let managed = !svc.command.trim().is_empty();
@@ -1476,8 +1492,10 @@ impl RuntreeConfig {
                         .with_hint("Keep command to start a process, or keep url to use an existing endpoint."));
                 }
                 if !managed && svc.url.is_none() && svc.exports.is_empty() {
-                    return Err(invalid(format!("{path}: specify a command, an endpoint url, or configuration exports"))
-                        .with_detail("field", path.clone().into()));
+                    return Err(invalid(format!(
+                        "{path}: specify a command, an endpoint url, or configuration exports"
+                    ))
+                    .with_detail("field", path.clone().into()));
                 }
                 if !managed
                     && (svc.route.is_some()
@@ -1502,7 +1520,8 @@ impl RuntreeConfig {
                     } else if !valid_endpoint(url) {
                         return Err(invalid(format!(
                             "{path}.url must be an HTTP(S) endpoint without embedded credentials"
-                        )).with_detail("field", format!("{path}.url").into()));
+                        ))
+                        .with_detail("field", format!("{path}.url").into()));
                     }
                 }
                 if let Some(rule) = &svc.detect
@@ -1647,9 +1666,13 @@ impl RuntreeConfig {
                             "CONFIG_INVALID",
                             format!("{path}.dependsOn references unknown service \"{dep}\""),
                             ExitCode::InvalidArgs,
-                        ).with_detail("field", format!("{path}.dependsOn").into())
-                         .with_detail("available", serde_json::json!(self.services.keys().collect::<Vec<_>>()))
-                         .with_hint("Use a service ID declared under services."));
+                        )
+                        .with_detail("field", format!("{path}.dependsOn").into())
+                        .with_detail(
+                            "available",
+                            serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint("Use a service ID declared under services."));
                     }
                 }
                 for (target_svc, allowed_rule) in &svc.compatible_with {
@@ -1661,7 +1684,9 @@ impl RuntreeConfig {
                     let Some(target_def) = self.services.get(target_svc) else {
                         return Err(RuntreeError::new(
                             "CONFIG_INVALID",
-                            format!("{path}.compatibleWith references unknown service \"{target_svc}\""),
+                            format!(
+                                "{path}.compatibleWith references unknown service \"{target_svc}\""
+                            ),
                             ExitCode::InvalidArgs,
                         ));
                     };
@@ -1693,9 +1718,13 @@ impl RuntreeConfig {
                     let task = self.tasks.get(task_id).ok_or_else(|| {
                         invalid(format!(
                             "{path}.prepare references unknown task `{task_id}`"
-                        )).with_detail("field", format!("{path}.prepare").into())
-                            .with_detail("available", serde_json::json!(self.tasks.keys().collect::<Vec<_>>()))
-                            .with_hint("Use a task ID declared under tasks.")
+                        ))
+                        .with_detail("field", format!("{path}.prepare").into())
+                        .with_detail(
+                            "available",
+                            serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint("Use a task ID declared under tasks.")
                     })?;
                     if task.env_from.is_some() || !task.depends_on.is_empty() {
                         return Err(invalid(format!(
@@ -1831,7 +1860,9 @@ impl RuntreeConfig {
                 if !self.services.contains_key(env_from) {
                     return Err(RuntreeError::new(
                         "CONFIG_INVALID",
-                        format!("Task \"{task_id}\" envFrom references unknown service \"{env_from}\""),
+                        format!(
+                            "Task \"{task_id}\" envFrom references unknown service \"{env_from}\""
+                        ),
                         ExitCode::InvalidArgs,
                     ));
                 }
@@ -1848,7 +1879,12 @@ impl RuntreeConfig {
         }
 
         for (check_id, check) in &self.verify {
-            validate_verify_check(check_id, check, &self.services, &format!("verify.{check_id}"))?;
+            validate_verify_check(
+                check_id,
+                check,
+                &self.services,
+                &format!("verify.{check_id}"),
+            )?;
         }
 
         for (prereq_id, prereq) in &self.prerequisites {
@@ -1940,9 +1976,7 @@ fn validate_prerequisite_check(
         if !is_valid_direct_host(host) {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
-                format!(
-                    "Invalid {path}.host: expected a hostname without scheme, port, or path"
-                ),
+                format!("Invalid {path}.host: expected a hostname without scheme, port, or path"),
                 ExitCode::InvalidArgs,
             ));
         }
@@ -1998,25 +2032,46 @@ fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()>
     if timeout_ms < 200 {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
-            format!("{path}.timeout must be at least \"200ms\" (got \"{}\")", cfg.timeout()),
+            format!(
+                "{path}.timeout must be at least \"200ms\" (got \"{}\")",
+                cfg.timeout()
+            ),
             ExitCode::InvalidArgs,
         ));
     }
     Ok(())
 }
 
-fn require_probe(path: &str, probe: &str, target: Option<&str>, options: &[(&str, bool)]) -> RuntreeResult<()> {
+fn require_probe(
+    path: &str,
+    probe: &str,
+    target: Option<&str>,
+    options: &[(&str, bool)],
+) -> RuntreeResult<()> {
     let (field, message) = match target {
         None => {
-            let Some((option, _)) = options.iter().find(|(_, set)| *set) else { return Ok(()) };
-            (format!("{path}.{option}"), format!("requires an explicit {probe} probe"))
+            let Some((option, _)) = options.iter().find(|(_, set)| *set) else {
+                return Ok(());
+            };
+            (
+                format!("{path}.{option}"),
+                format!("requires an explicit {probe} probe"),
+            )
         }
-        Some(text) if text.trim().is_empty() => (format!("{path}.{probe}"), "cannot be empty".into()),
+        Some(text) if text.trim().is_empty() => {
+            (format!("{path}.{probe}"), "cannot be empty".into())
+        }
         Some(_) => return Ok(()),
     };
-    Err(RuntreeError::new("CONFIG_INVALID", format!("{field} {message}"), ExitCode::InvalidArgs)
-        .with_detail("field", field.into())
-        .with_hint(format!("Configure {path}.{probe} or remove the unused option.")))
+    Err(RuntreeError::new(
+        "CONFIG_INVALID",
+        format!("{field} {message}"),
+        ExitCode::InvalidArgs,
+    )
+    .with_detail("field", field.into())
+    .with_hint(format!(
+        "Configure {path}.{probe} or remove the unused option."
+    )))
 }
 
 fn validate_ready_check(
@@ -2024,13 +2079,36 @@ fn validate_ready_check(
     services: &BTreeMap<String, ServiceConfig>,
     path: &str,
 ) -> RuntreeResult<()> {
-    require_probe(path, "http", ready.http.as_deref(), &[
-        ("headers", !ready.headers.is_empty()), ("json", !ready.json.is_empty()),
-        ("bodyContains", ready.body_contains.is_some()), ("bodyNotContains", ready.body_not_contains.is_some()),
-        ("status", ready.status != default_ready_status()),
-    ])?;
-    require_probe(path, "command", ready.command.as_deref(), &[("shell", ready.shell.is_some()), ("dir", ready.dir.is_some())])?;
-    require_probe(path, "tcp", ready.tcp.as_deref(), &[("tcpSend", ready.tcp_send.is_some()), ("tcpExpect", ready.tcp_expect.is_some())])?;
+    require_probe(
+        path,
+        "http",
+        ready.http.as_deref(),
+        &[
+            ("headers", !ready.headers.is_empty()),
+            ("json", !ready.json.is_empty()),
+            ("bodyContains", ready.body_contains.is_some()),
+            ("bodyNotContains", ready.body_not_contains.is_some()),
+            ("status", ready.status != default_ready_status()),
+        ],
+    )?;
+    require_probe(
+        path,
+        "command",
+        ready.command.as_deref(),
+        &[
+            ("shell", ready.shell.is_some()),
+            ("dir", ready.dir.is_some()),
+        ],
+    )?;
+    require_probe(
+        path,
+        "tcp",
+        ready.tcp.as_deref(),
+        &[
+            ("tcpSend", ready.tcp_send.is_some()),
+            ("tcpExpect", ready.tcp_expect.is_some()),
+        ],
+    )?;
     if ready.tcp.is_none() && ready.http.is_none() && ready.command.is_none() {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
@@ -2083,13 +2161,33 @@ fn validate_health_check(
             Ok(())
         }
         ServiceHealthConfig::Detailed(obj) => {
-            require_probe(path, "http", obj.http.as_deref(), &[
-                ("headers", !obj.headers.is_empty()), ("json", !obj.json.is_empty()),
-                ("bodyContains", obj.body_contains.is_some()), ("bodyNotContains", obj.body_not_contains.is_some()),
-                ("status", obj.status != default_ready_status()),
-            ])?;
-            require_probe(path, "command", obj.command.as_deref(), &[("shell", obj.shell.is_some()), ("dir", obj.dir.is_some())])?;
-            require_probe(path, "tcp", obj.tcp.as_deref(), &[("tcpSend", obj.tcp_send.is_some()), ("tcpExpect", obj.tcp_expect.is_some())])?;
+            require_probe(
+                path,
+                "http",
+                obj.http.as_deref(),
+                &[
+                    ("headers", !obj.headers.is_empty()),
+                    ("json", !obj.json.is_empty()),
+                    ("bodyContains", obj.body_contains.is_some()),
+                    ("bodyNotContains", obj.body_not_contains.is_some()),
+                    ("status", obj.status != default_ready_status()),
+                ],
+            )?;
+            require_probe(
+                path,
+                "command",
+                obj.command.as_deref(),
+                &[("shell", obj.shell.is_some()), ("dir", obj.dir.is_some())],
+            )?;
+            require_probe(
+                path,
+                "tcp",
+                obj.tcp.as_deref(),
+                &[
+                    ("tcpSend", obj.tcp_send.is_some()),
+                    ("tcpExpect", obj.tcp_expect.is_some()),
+                ],
+            )?;
             if !obj.has_explicit_probe() && !has_ready {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -2122,7 +2220,10 @@ fn validate_health_check(
             if interval_ms < 1_000 {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("{path}.interval must be at least \"1s\" (got \"{}\")", obj.interval),
+                    format!(
+                        "{path}.interval must be at least \"1s\" (got \"{}\")",
+                        obj.interval
+                    ),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2130,7 +2231,10 @@ fn validate_health_check(
             if timeout_ms < 200 {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("{path}.timeout must be at least \"200ms\" (got \"{}\")", obj.timeout),
+                    format!(
+                        "{path}.timeout must be at least \"200ms\" (got \"{}\")",
+                        obj.timeout
+                    ),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2159,12 +2263,26 @@ fn validate_verify_check(
             ExitCode::InvalidArgs,
         ));
     }
-    require_probe(path, "http", check.http.as_deref(), &[
-        ("headers", !check.headers.is_empty()), ("body", check.body.is_some()), ("json", !check.json.is_empty()),
-        ("bodyContains", check.body_contains.is_some()), ("bodyNotContains", check.body_not_contains.is_some()),
-        ("status", check.status != default_ready_status()), ("method", !check.method.eq_ignore_ascii_case("GET")),
-    ])?;
-    require_probe(path, "command", check.command.as_deref(), &[("shell", check.shell.is_some()), ("dir", check.dir != ".")])?;
+    require_probe(
+        path,
+        "http",
+        check.http.as_deref(),
+        &[
+            ("headers", !check.headers.is_empty()),
+            ("body", check.body.is_some()),
+            ("json", !check.json.is_empty()),
+            ("bodyContains", check.body_contains.is_some()),
+            ("bodyNotContains", check.body_not_contains.is_some()),
+            ("status", check.status != default_ready_status()),
+            ("method", !check.method.eq_ignore_ascii_case("GET")),
+        ],
+    )?;
+    require_probe(
+        path,
+        "command",
+        check.command.as_deref(),
+        &[("shell", check.shell.is_some()), ("dir", check.dir != ".")],
+    )?;
     if check.http.is_none() && check.command.is_none() {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
@@ -2218,9 +2336,7 @@ fn validate_route_config(
             if trimmed.is_empty() || !trimmed.starts_with('/') {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "Invalid {path}.path: must start with \"/\" (e.g. \"/app\")"
-                    ),
+                    format!("Invalid {path}.path: must start with \"/\" (e.g. \"/app\")"),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2284,9 +2400,7 @@ fn validate_route_config(
             if obj.subdomain.is_some() || obj.name.is_some() {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "{path}.subdomain / {path}.name only apply to `proxy` mode"
-                    ),
+                    format!("{path}.subdomain / {path}.name only apply to `proxy` mode"),
                     ExitCode::InvalidArgs,
                 )
                 .with_hint(
@@ -2380,12 +2494,19 @@ fn template_metadata(definition: &str, field: &str) -> Value {
         ("EnvironmentConfig", "url") => ("restricted", "endpoint"),
         ("EnvironmentConfig", "exports" | "exportsPatch") => ("recursive", "values"),
         ("EnvironmentConfig" | "SplitConfig", "command") => ("yes", "launch"),
-        ("EnvironmentConfig", "dependsOn" | "compatibleWith" | "prepare" | "beforeStart" | "afterReady") => ("no", "selection"),
-        ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => ("nested", "launch"),
+        (
+            "EnvironmentConfig",
+            "dependsOn" | "compatibleWith" | "prepare" | "beforeStart" | "afterReady",
+        ) => ("no", "selection"),
+        ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => {
+            ("nested", "launch")
+        }
         ("EnvironmentConfig" | "TaskConfig", "envFiles") => ("paths", "environment"),
         ("EnvFileObject", "path") => ("yes", "environment"),
         ("EnvironmentConfig" | "TaskConfig", "env") => ("values", "environment"),
-        ("EnvironmentConfig" | "TaskConfig", "envJson" | "envJsonPatch") => ("recursive", "environment"),
+        ("EnvironmentConfig" | "TaskConfig", "envJson" | "envJsonPatch") => {
+            ("recursive", "environment")
+        }
         ("TaskConfig", "command" | "check") | ("TaskCheck", "command") => ("conditional", "task"),
         ("LinkTargetObject", "url" | "label") => ("yes", "launch"),
         ("LinkTargetObject", "query") => ("values", "launch"),
@@ -2400,22 +2521,41 @@ fn template_metadata(definition: &str, field: &str) -> Value {
         _ => ("no", "config"),
     };
     let mut meta = serde_json::json!({"templates":mode, "phase":phase});
-    if mode == "recursive" && matches!(field, "exports" | "exportsPatch" | "envJson" | "envJsonPatch") {
+    if mode == "recursive"
+        && matches!(
+            field,
+            "exports" | "exportsPatch" | "envJson" | "envJsonPatch"
+        )
+    {
         meta["nestedKeys"] = Value::from("string");
         meta["collisions"] = Value::from("lastDeclarationWins");
     }
     if mode != "no" {
         meta["context"] = Value::from(match (mode, definition, field) {
-            (_, "WorktreeHooksConfig", _) => "Worktree hook variables only. See `runtree docs --section templates`.",
-            ("restricted", ..) => "Only {{ services.<id>.exports.<name> }} from public configuration, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL).",
+            (_, "WorktreeHooksConfig", _) => {
+                "Worktree hook variables only. See `runtree docs --section templates`."
+            }
+            ("restricted", ..) => {
+                "Only {{ services.<id>.exports.<name> }} from public configuration, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL)."
+            }
             ("nested", ..) => "See the referenced type for individual fields.",
-            (_, "TaskConfig" | "TaskCheck", _) => "Task context; prepare runs before service values. interpolate controls command and check only.",
-            (_, "EnvironmentConfig", "envFiles") => "Run metadata, injected variables and selected services before loading files. Use services.<id> for endpoints.",
+            (_, "TaskConfig" | "TaskCheck", _) => {
+                "Task context; prepare runs before service values. interpolate controls command and check only."
+            }
+            (_, "EnvironmentConfig", "envFiles") => {
+                "Run metadata, injected variables and selected services before loading files. Use services.<id> for endpoints."
+            }
             (_, "EnvFileObject", _) => "Enclosing service or task before loading files.",
-            (_, "EnvironmentConfig", "env") => "Run, selected services, own endpoints and earlier environment values. Variable names are literal.",
-            (_, "EnvironmentConfig", "envJson" | "envJsonPatch") => "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates.",
+            (_, "EnvironmentConfig", "env") => {
+                "Run, selected services, own endpoints and earlier environment values. Variable names are literal."
+            }
+            (_, "EnvironmentConfig", "envJson" | "envJsonPatch") => {
+                "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates."
+            }
             ("conditional", ..) => "Check context when interpolate is true; otherwise literal.",
-            _ => "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            _ => {
+                "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`."
+            }
         });
     }
     meta

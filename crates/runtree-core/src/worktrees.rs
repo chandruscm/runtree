@@ -293,7 +293,20 @@ fn is_generic_repo_dir_name(name: &str) -> bool {
 fn is_container_dir_name(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "" | "tmp" | "temp" | "var" | "users" | "home" | "opt" | "srv" | "workspaces" | "worktrees" | "repos" | "projects" | "src" | "code" | "dev"
+        "" | "tmp"
+            | "temp"
+            | "var"
+            | "users"
+            | "home"
+            | "opt"
+            | "srv"
+            | "workspaces"
+            | "worktrees"
+            | "repos"
+            | "projects"
+            | "src"
+            | "code"
+            | "dev"
     )
 }
 
@@ -452,9 +465,7 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                         } else {
                             cur.join(raw_gitdir)
                         };
-                        let gitdir_norm = resolved_gitdir
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let gitdir_norm = resolved_gitdir.to_string_lossy().replace('\\', "/");
 
                         if let Some((main_raw, leaf_raw)) =
                             gitdir_norm.rsplit_once("/.git/worktrees/")
@@ -603,8 +614,10 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
     };
 
     let current_wt_path = canonical_string(Path::new(&current_top));
-    let porcelain = match run_git(Path::new(&current_wt_path), &["worktree", "list", "--porcelain"])
-    {
+    let porcelain = match run_git(
+        Path::new(&current_wt_path),
+        &["worktree", "list", "--porcelain"],
+    ) {
         Ok(out) => out,
         Err(err) => {
             if let Some(fallback) = discover_git_dotfile_fallback(Path::new(&current_wt_path)) {
@@ -680,7 +693,10 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
         } else if let Some(rest) = trimmed.strip_prefix("HEAD ") {
             cur_head = rest.trim().to_string();
         } else if let Some(rest) = trimmed.strip_prefix("branch ") {
-            let b = rest.trim().strip_prefix("refs/heads/").unwrap_or(rest.trim());
+            let b = rest
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(rest.trim());
             cur_branch = Some(b.to_string());
         } else if trimmed == "detached" {
             cur_detached = true;
@@ -768,7 +784,11 @@ pub fn resolve_worktree(ctx: &RepoContext, selector: Option<&str>) -> RuntreeRes
         return Ok(wt.clone());
     }
     let canon = canonical_string(Path::new(raw));
-    if let Some(wt) = ctx.worktrees.iter().find(|w| w.path == raw || w.path == canon) {
+    if let Some(wt) = ctx
+        .worktrees
+        .iter()
+        .find(|w| w.path == raw || w.path == canon)
+    {
         return Ok(wt.clone());
     }
 
@@ -946,7 +966,10 @@ fn run_shell_hook_with_timeout(
     let mut child = cmd.spawn().map_err(|e| {
         RuntreeError::new(
             format!("{hook_kind}_ERROR"),
-            format!("Failed executing {hook_kind} hook \"{}\": {e}", scrub_text(cmd_str)),
+            format!(
+                "Failed executing {hook_kind} hook \"{}\": {e}",
+                scrub_text(cmd_str)
+            ),
             ExitCode::GeneralError,
         )
     })?;
@@ -1009,13 +1032,18 @@ fn run_shell_hook_with_timeout(
         Some(code) => Ok((code, clean_out)),
         None => Err(RuntreeError::new(
             "WORKTREE_HOOK_TIMEOUT",
-            format!("{hook_kind} hook \"{}\" timed out after {timeout_ms}ms", scrub_text(cmd_str)),
+            format!(
+                "{hook_kind} hook \"{}\" timed out after {timeout_ms}ms",
+                scrub_text(cmd_str)
+            ),
             ExitCode::ReadyTimeout,
         )
         .with_detail("command", serde_json::json!(scrub_text(cmd_str)))
         .with_detail("timeoutMs", serde_json::json!(timeout_ms))
         .with_detail("output", serde_json::json!(clean_out))
-        .with_hint("Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.")),
+        .with_hint(
+            "Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.",
+        )),
     }
 }
 
@@ -1506,7 +1534,9 @@ pub fn hydrate_worktree(
                         ExitCode::GeneralError,
                     )
                     .with_detail("sandboxRestricted", serde_json::json!(true))
-                    .with_hint("Re-run unsandboxed so runtree can symlink from the main worktree."));
+                    .with_hint(
+                        "Re-run unsandboxed so runtree can symlink from the main worktree.",
+                    ));
                 }
                 Err(_) => {
                     missing_sources.push(rel.clone());
@@ -1601,7 +1631,9 @@ pub fn run_post_remove_hooks(
         if code != 0 {
             let mut err = RuntreeError::new(
                 "POST_REMOVE_FAILED",
-                format!("postRemove hook \"{display}\" for `{deleted_slug}` exited with code {code}"),
+                format!(
+                    "postRemove hook \"{display}\" for `{deleted_slug}` exited with code {code}"
+                ),
                 ExitCode::GeneralError,
             )
             .with_detail("command", serde_json::json!(display))

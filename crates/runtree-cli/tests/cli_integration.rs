@@ -32,7 +32,13 @@ impl Drop for DaemonGuard {
     fn drop(&mut self) {
         let mut cmd = Command::new(runtree_bin());
         let meta_path = if let Some(ref dir) = self.state_dir {
-            cmd.args(["--state-dir", dir.to_str().unwrap_or(""), "daemon", "stop", "--json"]);
+            cmd.args([
+                "--state-dir",
+                dir.to_str().unwrap_or(""),
+                "daemon",
+                "stop",
+                "--json",
+            ]);
             Some(dir.join("daemon.json"))
         } else if let Some(ref sock) = self.socket_path {
             cmd.args(["daemon", "stop", "--json"])
@@ -131,8 +137,14 @@ fn environment_explanations_follow_live_bindings_and_redact_overrides() {
     let state = root.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
     let run = |args: &[&str], code| cli_json(root, &state, args, code);
-    fs::write(root.join(".settings"), "SETTINGS={}\nPRIVATE_KEY=canary-from-file\n").unwrap();
-    fs::write(root.join("runtree.yaml"), r#"
+    fs::write(
+        root.join(".settings"),
+        "SETTINGS={}\nPRIVATE_KEY=canary-from-file\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
 version: 1
 project: provenance
 routing: {mode: direct}
@@ -157,16 +169,38 @@ services:
         env: {PORT: '123', ALIAS: '{{ env.PRIVATE_KEY }}', SETTINGS: '{}'}
         envJson: {SETTINGS: "{{ services.api.exports.map }}"}
         envJsonPatch: {SETTINGS: {enabled: true}}
-"#).unwrap();
-    let result = run(&["env", "app", "--select", "app=dev", "--select", "api=net",
-        "--select", "data=one", "--explain", "SETTINGS"], 0);
+"#,
+    )
+    .unwrap();
+    let result = run(
+        &[
+            "env",
+            "app",
+            "--select",
+            "app=dev",
+            "--select",
+            "api=net",
+            "--select",
+            "data=one",
+            "--explain",
+            "SETTINGS",
+        ],
+        0,
+    );
     assert_eq!(result["basis"], "currentConfiguration");
     assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
     assert!(result["value"].as_str().unwrap().contains("one.test"));
     let sources = result["sources"].to_string();
-    for field in [".settings", "envCommand.SETTINGS", "env.SETTINGS", "envJson.SETTINGS",
-        "envJsonPatch.SETTINGS", "exportsPatch.map/host", "services.api.environments.net.url",
-        "services.data.environments.one.exports.base/url"] {
+    for field in [
+        ".settings",
+        "envCommand.SETTINGS",
+        "env.SETTINGS",
+        "envJson.SETTINGS",
+        "envJsonPatch.SETTINGS",
+        "exportsPatch.map/host",
+        "services.api.environments.net.url",
+        "services.data.environments.one.exports.base/url",
+    ] {
         assert!(sources.contains(field), "{field}: {sources}");
     }
     assert!(!result.to_string().contains("canary"));
@@ -179,16 +213,37 @@ services:
     let port = run(&["env", "app", "--id", id, "--explain", "PORT"], 0);
     assert_eq!(port["sources"][0]["source"], "live.app.route.PORT");
     assert_eq!(port["value"], live["services"]["app"]["port"].to_string());
-    let configured = run(&["env", "app", "--id", id, "--explain", "PORT", "--configured"], 0);
+    let configured = run(
+        &[
+            "env",
+            "app",
+            "--id",
+            id,
+            "--explain",
+            "PORT",
+            "--configured",
+        ],
+        0,
+    );
     assert_eq!(configured["value"], "123");
     let alias = run(&["env", "app", "--id", id, "--explain", "ALIAS"], 0);
     assert!(!alias.to_string().contains("canary"));
     assert_eq!(alias["value"], "***REDACTED***");
-    let injected = run(&["env", "app", "--id", id, "--explain", "RUNTREE_URL_API"], 0);
-    assert!(injected["sources"].to_string().contains("services.data.exports.base.url"));
+    let injected = run(
+        &["env", "app", "--id", id, "--explain", "RUNTREE_URL_API"],
+        0,
+    );
+    assert!(
+        injected["sources"]
+            .to_string()
+            .contains("services.data.exports.base.url")
+    );
     assert_eq!(injected["value"], "https://override.test");
     assert!(!injected["sources"].to_string().contains("exports.base/url"));
-    assert_eq!(run(&["env", "app", "--id", id, "--explain", "MISSING"], 3)["error"]["code"], "ENV_VARIABLE_NOT_FOUND");
+    assert_eq!(
+        run(&["env", "app", "--id", id, "--explain", "MISSING"], 3)["error"]["code"],
+        "ENV_VARIABLE_NOT_FOUND"
+    );
     run(&["stop", "--all"], 0);
 }
 
@@ -212,7 +267,9 @@ tasks:
 "#;
     fs::write(&file, base).unwrap();
     let overlay = root.join("runtree.local.yaml");
-    fs::write(&overlay, r#"routing:
+    fs::write(
+        &overlay,
+        r#"routing:
   mode: direct
   protocol: https
 services:
@@ -227,7 +284,9 @@ services:
 tasks:
   build:
     check: {command: probe, shell: [canary]}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     for args in [
         vec!["explain", "app=local"],
         vec!["start", "app=local", "--dry-run"],
@@ -243,12 +302,23 @@ tasks:
         assert_eq!(details["suggestions"][0], "routing.https");
         assert_eq!(details["line"], 3, "{details}");
         assert_eq!(details["column"], 3);
-        assert!(details["file"].as_str().unwrap().ends_with("runtree.local.yaml"));
+        assert!(
+            details["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("runtree.local.yaml")
+        );
         let issues = details["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 7);
-        assert_eq!(issues[1]["suggestions"][0], "services.app.environments.local.ready.timeout");
+        assert_eq!(
+            issues[1]["suggestions"][0],
+            "services.app.environments.local.ready.timeout"
+        );
         assert_eq!(issues[2]["line"], 9);
-        assert_eq!(issues[2]["path"], "services.app.environments.local.envFiles[1].reqired");
+        assert_eq!(
+            issues[2]["path"],
+            "services.app.environments.local.envFiles[1].reqired"
+        );
         assert!(issues[3]["available"].to_string().contains("worktree"));
         assert_eq!(issues[4]["actual"], "string");
         assert_eq!(issues[5]["code"], "TEMPLATE_NOT_SUPPORTED");
@@ -256,7 +326,10 @@ tasks:
     }
     let full = cli_json(root, &state, &["doctor"], 1);
     let compact = cli_json(root, &state, &["doctor", "--compact"], 1);
-    for diagnostic in [&full["checks"]["config"]["diagnostic"], &compact["failures"][0]] {
+    for diagnostic in [
+        &full["checks"]["config"]["diagnostic"],
+        &compact["failures"][0],
+    ] {
         assert_eq!(diagnostic["code"], "CONFIG_UNKNOWN_FIELD");
         assert_eq!(diagnostic["details"]["issues"].as_array().unwrap().len(), 7);
         assert!(!diagnostic.to_string().contains("canary"));
@@ -266,10 +339,17 @@ tasks:
     }
     fs::write(&overlay, "tasks:\n  build:\n    check: {skipOn: [0]}\n").unwrap();
     let err = cli_json(root, &state, &["explain", "app=local"], 2);
-    assert_eq!(err["error"]["details"]["path"], "tasks.build.check.command", "{err}");
+    assert_eq!(
+        err["error"]["details"]["path"], "tasks.build.check.command",
+        "{err}"
+    );
     assert_eq!(err["error"]["details"]["line"], 3);
     fs::remove_file(overlay).unwrap();
-    fs::write(&file, format!("{base}routing:\n  <<: [ &a {{protocol: https}}, {{https: false}} ]\n")).unwrap();
+    fs::write(
+        &file,
+        format!("{base}routing:\n  <<: [ &a {{protocol: https}}, {{https: false}} ]\n"),
+    )
+    .unwrap();
     let err = cli_json(root, &state, &["explain", "app=local"], 2);
     assert_eq!(err["error"]["details"]["line"], 13, "{err}");
     assert_eq!(err["error"]["details"]["column"], 13);
@@ -305,20 +385,63 @@ services:
     assert_eq!(err["error"]["details"]["available"][0], "settings");
     assert!(!repo.join("fetched").exists());
     for (from, to, code, field) in [
-        ("api.exports", "absent.exports", "SERVICE_NOT_FOUND", "env.API"),
-        ("exports.settings.url", "exports.typo", "SERVICE_PROPERTY_UNAVAILABLE", "env.API"),
-        ("command: ./serve", "command: ./serve\n        url: https://bad.test", "CONFIG_INVALID", "url"),
-        ("command: ./serve", "command: ./serve\n        ready: {command: probe, bodyContains: canary}", "CONFIG_INVALID", "ready.bodyContains"),
-        ("command: ./serve", "command: ./serve\n        ready: {command: probe, timeout: canary}", "CONFIG_INVALID", "ready.timeout"),
-        ("command: ./serve", "command: ./serve\n        health: {tcp: 'a:1', shell: canary}", "CONFIG_INVALID", "health.shell"),
-        ("command: ./serve", "command: ./serve\n        verify: {ping: {command: probe, headers: {X: canary}}}", "CONFIG_INVALID", "verify.ping.headers"),
-        ("command: ./serve", "command: ./serve\n        splits: [{name: a, run: true}, {name: b, run: true}]", "CONFIG_INVALID", "splits"),
+        (
+            "api.exports",
+            "absent.exports",
+            "SERVICE_NOT_FOUND",
+            "env.API",
+        ),
+        (
+            "exports.settings.url",
+            "exports.typo",
+            "SERVICE_PROPERTY_UNAVAILABLE",
+            "env.API",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        url: https://bad.test",
+            "CONFIG_INVALID",
+            "url",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        ready: {command: probe, bodyContains: canary}",
+            "CONFIG_INVALID",
+            "ready.bodyContains",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        ready: {command: probe, timeout: canary}",
+            "CONFIG_INVALID",
+            "ready.timeout",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        health: {tcp: 'a:1', shell: canary}",
+            "CONFIG_INVALID",
+            "health.shell",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        verify: {ping: {command: probe, headers: {X: canary}}}",
+            "CONFIG_INVALID",
+            "verify.ping.headers",
+        ),
+        (
+            "command: ./serve",
+            "command: ./serve\n        splits: [{name: a, run: true}, {name: b, run: true}]",
+            "CONFIG_INVALID",
+            "splits",
+        ),
     ] {
         write(&base.replace(from, to));
         // Even when only api is selected, the declaration itself is invalid.
         let err = cli_json(repo, &state, &["explain", "api=full"], 2);
         assert_eq!(err["error"]["code"], code, "{err}");
-        assert_eq!(err["error"]["details"]["path"], format!("services.app.environments.local.{field}"));
+        assert_eq!(
+            err["error"]["details"]["path"],
+            format!("services.app.environments.local.{field}")
+        );
         assert!(err["error"]["details"]["line"].is_number());
         assert!(!err.to_string().contains("canary"));
     }
@@ -329,16 +452,31 @@ fn template_errors_identify_the_destination_without_echoing_input() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
     for (spec, field, code) in [
-        ("dir: '{{ worktree.path }}/canary'\n        command: sleep 5", "dir", "TEMPLATE_NOT_SUPPORTED"),
-        ("url: 'https://canary/{{ env.API }}'", "url", "TEMPLATE_CONTEXT_UNAVAILABLE"),
-        ("command: sleep 5\n        env: {X: 'canary{{ services.app.exports.absent }}'}", "env.X", "SERVICE_PROPERTY_UNAVAILABLE"),
+        (
+            "dir: '{{ worktree.path }}/canary'\n        command: sleep 5",
+            "dir",
+            "TEMPLATE_NOT_SUPPORTED",
+        ),
+        (
+            "url: 'https://canary/{{ env.API }}'",
+            "url",
+            "TEMPLATE_CONTEXT_UNAVAILABLE",
+        ),
+        (
+            "command: sleep 5\n        env: {X: 'canary{{ services.app.exports.absent }}'}",
+            "env.X",
+            "SERVICE_PROPERTY_UNAVAILABLE",
+        ),
     ] {
         fs::write(tmp.path().join("runtree.yaml"), format!(
             "version: 1\nproject: diagnostics\nservices:\n  app:\n    environments:\n      dev:\n        {spec}\n"
         )).unwrap();
         let res = cli_json(tmp.path(), &state, &["start", "app=dev", "--dry-run"], 2);
         assert_eq!(res["error"]["code"], code, "{res}");
-        assert_eq!(res["error"]["details"]["field"], format!("services.app.environments.dev.{field}"));
+        assert_eq!(
+            res["error"]["details"]["field"],
+            format!("services.app.environments.dev.{field}")
+        );
         assert!(!res.to_string().contains("canary"));
     }
 }
@@ -410,12 +548,19 @@ tasks:
         assert_eq!(live["id"], preview["id"]);
         let id = live["id"].as_str().unwrap();
         let port = live["services"]["app"]["ports"]["stream"].as_u64().unwrap();
-        let row: Value = serde_json::from_slice(&fs::read(root.join(format!("{id}.json"))).unwrap()).unwrap();
-        assert_eq!(row, serde_json::json!({(region): {(format!("worker-{port}")): id, "seen": true}}));
+        let row: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(
+            row,
+            serde_json::json!({(region): {(format!("worker-{port}")): id, "seen": true}})
+        );
         runs.push(live);
     }
     assert_ne!(runs[0]["id"], runs[1]["id"]);
-    assert_ne!(runs[0]["services"]["app"]["ports"], runs[1]["services"]["app"]["ports"]);
+    assert_ne!(
+        runs[0]["services"]["app"]["ports"],
+        runs[1]["services"]["app"]["ports"]
+    );
     for live in runs {
         let id = live["id"].as_str().unwrap();
         let port = live["services"]["app"]["ports"]["stream"].as_u64().unwrap();
@@ -423,7 +568,11 @@ tasks:
         assert_eq!(trace["value"], format!(r#"{{"worker-{port}":"{id}"}}"#));
         run(&["stop", "--id", id], 0);
     }
-    let preparation = yaml.split_once("\ntasks:").unwrap().0.replace("beforeStart", "prepare");
+    let preparation = yaml
+        .split_once("\ntasks:")
+        .unwrap()
+        .0
+        .replace("beforeStart", "prepare");
     fs::write(file, format!("{preparation}\ntasks:\n  record:\n    command: true-command\n    envJson:\n      ROW: {{\"{{{{ services.region.exports.key }}}}\": 42}}\n")).unwrap();
     let err = run(&["explain", "app=dev", "region=east"], 2);
     assert_eq!(err["error"]["code"], "INVALID_PREPARATION");
@@ -484,34 +633,83 @@ services:
           PRIVATE_ALIAS: "{{ services.settings.exports.hidden }}"
 "#;
     fs::write(&file, yaml).unwrap();
-    run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 0);
+    run(
+        &["explain", "app=dev", "region=us", "settings=dev", "api=dev"],
+        0,
+    );
     assert!(!root.join("count").exists());
-    let result = run(&["start", "app=dev", "region=us", "settings=dev", "api=dev", "--dry-run"], 0);
+    let result = run(
+        &[
+            "start",
+            "app=dev",
+            "region=us",
+            "settings=dev",
+            "api=dev",
+            "--dry-run",
+        ],
+        0,
+    );
     assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
     let env = &result["services"]["app"]["env"];
-    assert_eq!(env["MAP"], r#"{"eu":"https://eu.test","us":"https://eu.test"}"#);
+    assert_eq!(
+        env["MAP"],
+        r#"{"eu":"https://eu.test","us":"https://eu.test"}"#
+    );
     assert_eq!(env["EXTRA"], "42");
     assert_eq!(env["A"], r#"{"b":2}"#);
     assert_eq!(env["B"], r#"{"a":1}"#);
     assert!(!result.to_string().contains("canary-key"));
     for (variable, expected) in [("MAP", "replace"), ("B", "overwrite")] {
-        let trace = run(&["env", "app", "--select", "region=us", "--select", "settings=dev",
-            "--select", "app=dev", "--select", "api=dev", "--explain", variable], 0);
+        let trace = run(
+            &[
+                "env",
+                "app",
+                "--select",
+                "region=us",
+                "--select",
+                "settings=dev",
+                "--select",
+                "app=dev",
+                "--select",
+                "api=dev",
+                "--explain",
+                variable,
+            ],
+            0,
+        );
         assert!(trace["sources"].to_string().contains("~name"));
         assert!(trace["sources"].to_string().contains("region.exports.id"));
         assert!(trace["sources"].to_string().contains(expected));
         assert!(!trace.to_string().contains("canary-key"));
     }
-    let err = run(&["explain", "app=dev", "region=eu", "settings=dev", "api=dev"], 2);
+    let err = run(
+        &["explain", "app=dev", "region=eu", "settings=dev", "api=dev"],
+        2,
+    );
     assert_eq!(err["error"]["code"], "CYCLIC_DEPENDENCY");
-    let replaced = |key| fs::write(&file, yaml.replace("{{ services.settings.exports.names.0.slot-2 }}", key)).unwrap();
+    let replaced = |key| {
+        fs::write(
+            &file,
+            yaml.replace("{{ services.settings.exports.names.0.slot-2 }}", key),
+        )
+        .unwrap()
+    };
     replaced("worker-{{ env.PRIVATE_KEY }}");
-    run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 0);
+    run(
+        &["explain", "app=dev", "region=us", "settings=dev", "api=dev"],
+        0,
+    );
     replaced("${PRIVATE_KEY:-canary}");
-    let err = run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 2);
+    let err = run(
+        &["explain", "app=dev", "region=us", "settings=dev", "api=dev"],
+        2,
+    );
     assert_eq!(err["error"]["code"], "TEMPLATE_CONTEXT_UNAVAILABLE");
     assert!(!err.to_string().contains("canary"));
-    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\nfetch\nfetch\n");
+    assert_eq!(
+        fs::read_to_string(root.join("count")).unwrap(),
+        "fetch\nfetch\nfetch\n"
+    );
 }
 
 #[test]
@@ -520,8 +718,14 @@ fn structured_environment_keys_follow_selection_and_patch_order() {
     let root = tmp.path();
     let state = root.join("state");
     let run = |args: &[&str], code| cli_json(root, &state, args, code);
-    fs::write(root.join(".settings"), "PRIVATE_KEY=canary-key\nDOC={\"${MISSING}\":true,\"drop\":1}\n").unwrap();
-    fs::write(root.join("runtree.yaml"), r#"
+    fs::write(
+        root.join(".settings"),
+        "PRIVATE_KEY=canary-key\nDOC={\"${MISSING}\":true,\"drop\":1}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"
 version: 1
 project: names
 services:
@@ -545,7 +749,9 @@ services:
           DOC:
             "${RUNTREE_TEST_MISSING:-drop}": null
             "api-{{ environment }}-{{ env.NAME }}": [1, true]
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let err = run(&["explain", "app=dev"], 2);
     assert!(err.to_string().contains("envJson.LIST"));
     let result = run(&["start", "app=dev", "region=us", "--dry-run"], 0);
@@ -554,12 +760,34 @@ services:
     assert_eq!(env["DOC"], r#"{"${MISSING}":true,"api-dev-us":[1,true]}"#);
     assert_eq!(env["HIDDEN"], "***REDACTED***");
     assert!(!result.to_string().contains("canary-key"));
-    let trace = run(&["env", "app", "--select", "region=us", "--select", "app=dev",
-        "--explain", "LIST"], 0);
+    let trace = run(
+        &[
+            "env",
+            "app",
+            "--select",
+            "region=us",
+            "--select",
+            "app=dev",
+            "--explain",
+            "LIST",
+        ],
+        0,
+    );
     assert!(trace["sources"].to_string().contains("region.exports.id"));
     assert!(trace["sources"].to_string().contains("overwrites"));
-    let trace = run(&["env", "app", "--select", "region=us", "--select", "app=dev",
-        "--explain", "DOC"], 0);
+    let trace = run(
+        &[
+            "env",
+            "app",
+            "--select",
+            "region=us",
+            "--select",
+            "app=dev",
+            "--explain",
+            "DOC",
+        ],
+        0,
+    );
     for op in ["remove", "add"] {
         assert!(trace["sources"].to_string().contains(op));
     }
@@ -574,13 +802,26 @@ fn legacy_configuration_reports_migration_without_writing() {
     for args in [&["init", "--yes"][..], &["explain", "app=local"]] {
         let err = cli_json(root, &state, args, 2);
         assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
-        assert!(err["error"]["hint"].as_str().unwrap().contains("runtree.yaml"));
+        assert!(
+            err["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("runtree.yaml")
+        );
     }
     assert!(!root.join("runtree.yaml").exists());
-    fs::write(root.join("runtree.yml"), "version: 1\nproject: demo\nservices: {app: {environments: {local: {command: run}}}}\n").unwrap();
+    fs::write(
+        root.join("runtree.yml"),
+        "version: 1\nproject: demo\nservices: {app: {environments: {local: {command: run}}}}\n",
+    )
+    .unwrap();
     cli_json(root, &state, &["explain", "app=local"], 0);
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"runtime":{"allowExternalReuse":false}}"#).unwrap();
+    fs::write(
+        state.join("config.json"),
+        r#"{"runtime":{"allowExternalReuse":false}}"#,
+    )
+    .unwrap();
     let err = cli_json(root, &state, &["explain", "app=local"], 2);
     assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
 }
@@ -624,7 +865,13 @@ fn walkthrough_and_advanced_example_deliver_selected_values_to_the_client() {
     let _guard = DaemonGuard::for_state_dir(&state);
     let install_example = |section| {
         let doc = runtree_core::docs::render_doc_section(section).unwrap();
-        let yaml = doc.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
+        let yaml = doc
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
         fs::write(root.join("runtree.yaml"), yaml).unwrap();
     };
     for tool in ["serve-api", "serve-client"] {
@@ -674,7 +921,10 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[2])),Handler).serve_forever()
     }
     assert_ne!(ids[0], ids[1]);
     for id in ids {
-        assert_eq!(run(&["verify", "--id", &id, "--check", "client.settings"])["passed"], 1);
+        assert_eq!(
+            run(&["verify", "--id", &id, "--check", "client.settings"])["passed"],
+            1
+        );
         run(&["stop", "--id", &id]);
     }
     install_example("templates");
@@ -734,12 +984,25 @@ services:
     for (value, code) in [
         ("{{ env.SECRET }}", "TEMPLATE_CONTEXT_UNAVAILABLE"),
         ("{{ services.api.origin }}", "CYCLIC_DEPENDENCY"),
-        ("{{ services.inputs.exports.missing }}", "SERVICE_PROPERTY_UNAVAILABLE"),
+        (
+            "{{ services.inputs.exports.missing }}",
+            "SERVICE_PROPERTY_UNAVAILABLE",
+        ),
         ("ftp://data.example.org/path", "INVALID_RESOLVED_URL"),
-        ("https://user:canary@data.example.org", "INVALID_RESOLVED_URL"),
-        ("https://data.example.org/?token=canary", "INVALID_RESOLVED_URL"),
+        (
+            "https://user:canary@data.example.org",
+            "INVALID_RESOLVED_URL",
+        ),
+        (
+            "https://data.example.org/?token=canary",
+            "INVALID_RESOLVED_URL",
+        ),
     ] {
-        fs::write(&file, config.replace("https://data.example.org:8443/path", value)).unwrap();
+        fs::write(
+            &file,
+            config.replace("https://data.example.org:8443/path", value),
+        )
+        .unwrap();
         let res = run(&["explain", "api=net", "inputs=dev"], 2);
         assert_eq!(res["error"]["code"], code, "{res}");
         assert!(!res.to_string().contains("canary"));
@@ -747,16 +1010,31 @@ services:
     fs::write(&file, config).unwrap();
     let missing = run(&["explain", "api=net"], 2);
     assert_eq!(missing["error"]["code"], "INCOMPLETE_SELECTION");
-    assert_eq!(missing["error"]["details"]["field"], "services.api.environments.net.url");
+    assert_eq!(
+        missing["error"]["details"]["field"],
+        "services.api.environments.net.url"
+    );
     let plan = run(&["explain", "api=net", "inputs=dev"], 0);
     assert_eq!(plan["services"]["api"]["readsFrom"][0], "inputs");
     assert_eq!(plan["services"]["api"]["waitsFor"], serde_json::json!([]));
-    let dry = run(&["start", "api=net", "inputs=dev", "app=dev", "--dry-run"], 0);
-    assert_eq!(dry["services"]["api"]["url"], "https://data.example.org:8443/path");
-    let live = run(&["start", "inputs=dev", "app=dev", "api=net", "--compact"], 0);
+    let dry = run(
+        &["start", "api=net", "inputs=dev", "app=dev", "--dry-run"],
+        0,
+    );
+    assert_eq!(
+        dry["services"]["api"]["url"],
+        "https://data.example.org:8443/path"
+    );
+    let live = run(
+        &["start", "inputs=dev", "app=dev", "api=net", "--compact"],
+        0,
+    );
     assert_eq!(live["id"], dry["id"]);
     assert_eq!(live["verify"]["passed"], 1);
-    assert_eq!(live["services"]["api"]["url"], dry["services"]["api"]["url"]);
+    assert_eq!(
+        live["services"]["api"]["url"],
+        dry["services"]["api"]["url"]
+    );
 }
 
 #[test]
@@ -805,7 +1083,13 @@ services:
           ORIGINAL: "{{ services.source.exports.defaults }}"
           FLAG: "{{ services.adapter.exports.scalar }}"
 "#;
-    let args = ["start", "--dry-run", "client=dev", "adapter=dev", "source=dev"];
+    let args = [
+        "start",
+        "--dry-run",
+        "client=dev",
+        "adapter=dev",
+        "source=dev",
+    ];
     fs::write(&file, config).unwrap();
     let result = run(&args, 0);
     assert!(!result.to_string().contains("canary-never-print"));
@@ -818,8 +1102,16 @@ services:
     assert_eq!(env["MAP"], r#"{"count":3,"keep":true}"#);
     assert!(env["ORIGINAL"].as_str().unwrap().contains("old.test"));
     for (from, to, code) in [
-        ("scalar: false", "typo: false", "EXPORT_PATCH_TARGET_NOT_FOUND"),
-        ("settings.peer", "settings.a.drop", "SERVICE_PROPERTY_UNAVAILABLE"),
+        (
+            "scalar: false",
+            "typo: false",
+            "EXPORT_PATCH_TARGET_NOT_FOUND",
+        ),
+        (
+            "settings.peer",
+            "settings.a.drop",
+            "SERVICE_PROPERTY_UNAVAILABLE",
+        ),
         ("settings.url", "settings.peer", "CYCLIC_DEPENDENCY"),
     ] {
         fs::write(&file, config.replace(from, to)).unwrap();
@@ -1482,9 +1774,19 @@ services:
     let suggestion = protected["nextActions"][0].as_str().unwrap();
     assert!(suggestion.contains("app=protected") && !suggestion.contains("--yes"));
     let files = run(&["wt", "setup", "--dry-run"], 0);
-    assert!(files["nextActions"][0].as_str().unwrap().starts_with("runtree start -i "));
+    assert!(
+        files["nextActions"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("runtree start -i ")
+    );
     let dry = run(&["wt", "setup", "app=local", "second=dev", "--dry-run"], 0);
-    assert!(dry["nextActions"][0].as_str().unwrap().contains("app=local second=dev"));
+    assert!(
+        dry["nextActions"][0]
+            .as_str()
+            .unwrap()
+            .contains("app=local second=dev")
+    );
     assert_eq!(dry["prepare"].as_array().unwrap().len(), 1);
     assert!(!repo.join("checks").exists() && !repo.join("unexpected").exists());
     std::thread::scope(|s| {
@@ -1887,11 +2189,25 @@ fn preset_free_checkout_supports_machine_checks_and_explicit_runs() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
     run_git(repo, &["init", "-b", "main"]);
-    run_git(repo, &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "--allow-empty", "-m", "fixture"]);
+    run_git(
+        repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=dev@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
     fs::write(repo.join("settings.example"), "CHECK=ok\n").unwrap();
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: choices
 services:
@@ -1902,22 +2218,39 @@ services:
   store:
     environments:
       test: {url: "https://example.test"}
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let run = |args: &[&str], code| cli_json(repo, &state, args, code);
     assert_eq!(run(&["doctor"], 0)["healthy"], true);
     assert_eq!(run(&["doctor", "--compact"], 0)["healthy"], true);
-    assert_eq!(run(&["status", "--compact"], 0)["idleWorktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        run(&["status", "--compact"], 0)["idleWorktrees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     for args in [&["start"][..], &["explain"], &["doctor", "--services"]] {
         assert_eq!(run(args, 2)["error"]["code"], "SELECTION_REQUIRED");
     }
     run(&["wt", "setup", "--from-example"], 0);
-    assert_eq!(fs::read_to_string(repo.join("settings")).unwrap(), "CHECK=ok\n");
-    let checks = run(&["doctor", "--services", "--select", "store=test,app=local"], 0);
+    assert_eq!(
+        fs::read_to_string(repo.join("settings")).unwrap(),
+        "CHECK=ok\n"
+    );
+    let checks = run(
+        &["doctor", "--services", "--select", "store=test,app=local"],
+        0,
+    );
     assert_eq!(checks["checks"]["services"].as_array().unwrap().len(), 1);
     let plan = run(&["explain", "app=local", "store=test"], 0);
     let live = run(&["start", "store=test", "app=local", "--compact"], 0);
     assert_eq!(live["id"], plan["id"]);
-    assert_eq!(run(&["status", "--compact"], 0)["deployments"][0]["id"], live["id"]);
+    assert_eq!(
+        run(&["status", "--compact"], 0)["deployments"][0]["id"],
+        live["id"]
+    );
     run(&["stop", "--id", live["id"].as_str().unwrap()], 0);
 }
 
@@ -1928,7 +2261,10 @@ fn named_ports_never_gain_priority_by_name() {
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
     for expr in ["port", "services.app.port", "services.app.ports.default"] {
-        fs::write(repo.join("runtree.yaml"), format!(r#"
+        fs::write(
+            repo.join("runtree.yaml"),
+            format!(
+                r#"
 version: 1
 project: multiple
 services:
@@ -1938,7 +2274,10 @@ services:
         command: sleep 30
         ports: [main, default, app]
         env: {{ ENDPOINT: "{{{{ {expr} }}}}" }}
-"#)).unwrap();
+"#
+            ),
+        )
+        .unwrap();
         if expr.ends_with("port") {
             let dry = cli_json(repo, &state, &["start", "app=local", "--dry-run"], 2);
             assert_eq!(dry["error"]["code"], "SERVICE_PROPERTY_UNAVAILABLE");
@@ -1947,8 +2286,16 @@ services:
             let app = &live["services"]["app"];
             assert!(app["port"].is_null());
             assert_eq!(app["ports"].as_object().unwrap().len(), 3);
-            let env = cli_json(repo, &state, &["env", "app", "--id", live["id"].as_str().unwrap()], 0);
-            assert_eq!(env["variables"]["ENDPOINT"], app["ports"]["default"].to_string());
+            let env = cli_json(
+                repo,
+                &state,
+                &["env", "app", "--id", live["id"].as_str().unwrap()],
+                0,
+            );
+            assert_eq!(
+                env["variables"]["ENDPOINT"],
+                app["ports"]["default"].to_string()
+            );
         }
     }
 }
@@ -2020,18 +2367,35 @@ fn external_endpoints_drive_readiness_consumers_and_live_views() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    let mut child = Command::new("python3").args(["-c", r#"
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            r#"
 import http.server
 server = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)
 print(server.server_port, flush=True)
 server.serve_forever()
-"#, "private-argv-marker"]).current_dir(repo.path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+"#,
+            "private-argv-marker",
+        ])
+        .current_dir(repo.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     let stdout = child.stdout.take().unwrap();
     let _server = ChildGuard::new(child);
-    let port: u16 = BufReader::new(stdout).lines().next().unwrap().unwrap().parse().unwrap();
+    let port: u16 = BufReader::new(stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp = listener.local_addr().unwrap().port();
-    let yaml = format!(r#"
+    let yaml = format!(
+        r#"
 version: 1
 project: external
 services:
@@ -2116,11 +2480,26 @@ defaultPreset: local
 fn hook_and_service_diagnostics_scrub_commands_without_changing_execution() {
     let repo = TempDir::new().unwrap();
     run_git(repo.path(), &["init", "-b", "main"]);
-    run_git(repo.path(), &["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "commit", "--allow-empty", "-m", "fixture"]);
+    run_git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=dev@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
     for (end, code) in [("true", 0), ("false", 7)] {
-        fs::write(repo.path().join("runtree.yaml"), format!(r#"
+        fs::write(
+            repo.path().join("runtree.yaml"),
+            format!(
+                r#"
 version: 1
 project: redaction
 tasks:
@@ -2164,7 +2543,9 @@ fn deleted_shared_only_owner_releases_its_reference() {
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: orphan
 services:
@@ -2377,7 +2758,11 @@ defaultPreset: local
     assert_eq!(before["ports"], after["ports"]);
     assert_eq!(run(&["stop"])["action"], "kept-shared");
     assert_eq!(run(&["start", "-w", "linked"])["pid"], after["pid"]);
-    fs::write(repo.join("runtree.yaml"), yaml.replace("ports: [extra]", "ports: [changed]")).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        yaml.replace("ports: [extra]", "ports: [changed]"),
+    )
+    .unwrap();
     let error = cli_json(&repo, &state, &["restart", "server"], 5);
     assert_eq!(error["error"]["code"], "SERVICE_ENDPOINT_CHANGED");
     assert_eq!(run(&["stop", "-w", "linked"])["action"], "stopped");
@@ -2390,7 +2775,9 @@ fn forced_stop_checks_protocol_before_touching_shared_state() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     fs::create_dir(&state).unwrap();
-    fs::write(repo.path().join("runtree.yaml"), r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        r#"
 version: 1
 project: compatibility
 services:
@@ -2440,7 +2827,9 @@ fn legacy_forced_stops_cannot_obtain_an_ownership_snapshot() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.path().join("runtree.yaml"), r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        r#"
 version: 1
 project: compatibility
 services:
@@ -2482,7 +2871,9 @@ fn identical_display_ids_do_not_share_processes_or_stops() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.path().join("runtree.yaml"), r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        r#"
 version: 1
 project: collision
 services:
@@ -2553,9 +2944,15 @@ defaultPreset: local
         (None, vec!["start", "worker=local"]),
     ] {
         let mut cmd = Command::new(runtree_bin());
-        cmd.current_dir(repo.path()).arg("--state-dir").arg(&state).arg("--json")
-            .args(&args).env_remove("CALLER_MARKER");
-        if let Some(v) = value { cmd.env("CALLER_MARKER", v); }
+        cmd.current_dir(repo.path())
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .args(&args)
+            .env_remove("CALLER_MARKER");
+        if let Some(v) = value {
+            cmd.env("CALLER_MARKER", v);
+        }
         let out = cmd.output().unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(out.status.success(), "{result}");
@@ -2575,7 +2972,10 @@ fn independent_checkouts_cannot_replace_panes_routes_or_a_live_proxy() {
     let port = free_port();
     let configure = |repo: &Path, port: u16| {
         fs::create_dir_all(repo).unwrap();
-        fs::write(repo.join("runtree.yaml"), format!(r#"
+        fs::write(
+            repo.join("runtree.yaml"),
+            format!(
+                r#"
 version: 1
 project: duplicate
 routing: {{ port: {port}, https: false }}
@@ -2614,9 +3014,17 @@ defaultPreset: local
     assert_ne!(first["id"], concurrent["id"]);
     for run in [&first, &concurrent] {
         let url = run["services"]["http"]["url"].as_str().unwrap();
-        assert!(url.contains(&format!("{}.duplicate.localhost", run["id"].as_str().unwrap())));
+        assert!(url.contains(&format!(
+            "{}.duplicate.localhost",
+            run["id"].as_str().unwrap()
+        )));
     }
-    cli_json(&b, &state, &["stop", "--id", concurrent["id"].as_str().unwrap()], 0);
+    cli_json(
+        &b,
+        &state,
+        &["stop", "--id", concurrent["id"].as_str().unwrap()],
+        0,
+    );
     let doctor =
         || cli_json(&b, &state, &["doctor"], 1)["checks"]["routingProxy"]["errorCode"].clone();
     let path = b.join("runtree.yaml");
@@ -2653,7 +3061,10 @@ fn targeted_commands_use_the_selected_checkouts_config_and_overrides() {
     run_git(&repo, &["config", "user.email", "dev@example.com"]);
     run_git(&repo, &["config", "user.name", "Dev"]);
     run_git(&repo, &["commit", "--allow-empty", "-m", "fixture"]);
-    run_git(&repo, &["worktree", "add", "-b", "feat/app", "../team's app"]);
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "feat/app", "../team's app"],
+    );
     let app = tmp.path().join("team's app");
     let config = r#"
 version: 1
@@ -2687,7 +3098,10 @@ defaultPreset: dev
     assert_eq!(run(&["start"], 3)["error"]["code"], "CONFIG_NOT_FOUND");
     let setup = run(&["wt", "setup", "-w", "feat/app", "api=dev"], 0);
     let next = setup["nextActions"][0].as_str().unwrap();
-    let command = format!("{} --dry-run --json", next.replacen("runtree", "\"$1\" --state-dir \"$2\"", 1));
+    let command = format!(
+        "{} --dry-run --json",
+        next.replacen("runtree", "\"$1\" --state-dir \"$2\"", 1)
+    );
     let output = Command::new("/bin/sh")
         .current_dir(&repo)
         .args(["-c", &command, "sh"])
@@ -2704,7 +3118,12 @@ defaultPreset: dev
     assert_eq!(preview["id"], start["id"]);
     let id = start["id"].as_str().unwrap();
     let debug = run(&["prompt", "debug", "--id", id], 0);
-    assert!(debug["prompt"].as_str().unwrap().contains(&format!("verify --id {id} --check")));
+    assert!(
+        debug["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("verify --id {id} --check"))
+    );
     assert_eq!(start["preset"], "dev");
     assert_eq!(start["services"]["api"]["action"], "started");
     let exec = run(
@@ -2756,9 +3175,15 @@ fn repository_workspace_discovers_distinct_linked_configs_from_unconfigured_main
     let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
     assert_eq!(run(&[], 3)["error"]["code"], "CONFIG_NOT_FOUND");
     for (branch, svc, env) in [("alpha", "web", "local"), ("beta", "api", "dev")] {
-        run_git(&repo, &["worktree", "add", "-b", branch, &format!("../{branch}")]);
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", branch, &format!("../{branch}")],
+        );
         let path = tmp.path().join(branch);
-        fs::write(path.join("runtree.yml"), format!(r#"
+        fs::write(
+            path.join("runtree.yml"),
+            format!(
+                r#"
 version: 1
 project: {branch}
 services:
@@ -2830,7 +3255,9 @@ fn hydration_previews_match_scoped_env_files_and_explain_install_decisions() {
     run_git(&repo, &["config", "user.email", "dev@example.com"]);
     run_git(&repo, &["config", "user.name", "Dev"]);
     fs::write(repo.join("api/lock"), "v1").unwrap();
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: preview
 worktree:
@@ -2928,7 +3355,10 @@ fn reuse_checks_readiness_without_adopting_external_processes() {
     let _guard = DaemonGuard::for_state_dir(&state);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    fs::write(repo.path().join("runtree.yaml"), format!(r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        format!(
+            r#"
 version: 1
 project: reuse
 services:
@@ -2991,7 +3421,9 @@ fn deployment_lifecycle_is_independent_of_unhydrated_siblings() {
     run_git(&repo, &["config", "user.email", "dev@example.com"]);
     run_git(&repo, &["config", "user.name", "Dev"]);
     fs::write(repo.join("api/.gitignore"), ".env.base\n").unwrap();
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: isolation
 routing: { enabled: false }
@@ -3190,9 +3622,16 @@ fn live_route_overrides_match_runner_env_exec_and_shell() {
     let _guard = DaemonGuard::for_state_dir(&state);
     let repo = tmp.path();
     run_git(repo, &["init", "-b", "main"]);
-    fs::write(repo.join(".env"), "PORT=3100\nHOST=keep-me\nAPI_SECRET=hidden-value\n").unwrap();
+    fs::write(
+        repo.join(".env"),
+        "PORT=3100\nHOST=keep-me\nAPI_SECRET=hidden-value\n",
+    )
+    .unwrap();
     let fixed = free_port();
-    fs::write(repo.join("runtree.yaml"), format!(r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
 version: 1
 project: routeenv
 routing: {{ mode: direct, host: example.test }}
@@ -3259,19 +3698,52 @@ defaultPreset: local
     assert_eq!(custom["variables"]["WEB_PORT"], fixed.to_string());
     assert_eq!(custom["variables"]["WEB_HOST"], "example.test");
     assert_eq!(custom["variables"]["PORT"], "3100");
-    assert_eq!(fs::read_to_string(repo.join("custom")).unwrap().trim(), format!("{fixed}:example.test"));
-    assert_eq!(run(&["exec", "-s", "app", "--", "printenv", "PORT"])["stdout"], port);
-    assert_eq!(run(&["exec", "-s", "app", "--configured", "--", "printenv", "PORT"])["stdout"], "3100");
-    assert_eq!(run(&["exec", "-s", "app", "--set", "PORT=9200", "--", "printenv", "PORT"])["stdout"], "9200");
+    assert_eq!(
+        fs::read_to_string(repo.join("custom")).unwrap().trim(),
+        format!("{fixed}:example.test")
+    );
+    assert_eq!(
+        run(&["exec", "-s", "app", "--", "printenv", "PORT"])["stdout"],
+        port
+    );
+    assert_eq!(
+        run(&[
+            "exec",
+            "-s",
+            "app",
+            "--configured",
+            "--",
+            "printenv",
+            "PORT"
+        ])["stdout"],
+        "3100"
+    );
+    assert_eq!(
+        run(&[
+            "exec",
+            "-s",
+            "app",
+            "--set",
+            "PORT=9200",
+            "--",
+            "printenv",
+            "PORT"
+        ])["stdout"],
+        "9200"
+    );
     let shell = repo.join("show-port");
     fs::write(&shell, "#!/bin/sh\nprintf '%s' \"$PORT\"\n").unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     for (flags, expected) in [(&[][..], port.as_str()), (&["--configured"][..], "3100")] {
         let out = Command::new(runtree_bin())
             .env("SHELL", &shell)
-            .arg("--state-dir").arg(&state)
-            .args(["shell", "app"]).args(flags)
-            .current_dir(repo).output().unwrap();
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["shell", "app"])
+            .args(flags)
+            .current_dir(repo)
+            .output()
+            .unwrap();
         assert_eq!(out.stdout, expected.as_bytes());
     }
 }
@@ -3379,7 +3851,9 @@ fn observed_runner_exit_without_readiness_rolls_back_before_recording() {
     let repo = tmp.path();
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
-    fs::write(repo.join("runtree.yaml"), r#"
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
 version: 1
 project: observed
 services:
@@ -3392,7 +3866,9 @@ tasks:
   finish:
     command: "until test -f exited; do sleep 0.01; done; sleep 0.5"
     timeout: 5s
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let failure = cli_json(repo, &state, &["start", "worker=local", "--compact"], 7);
     assert_eq!(failure["error"]["code"], "SERVICE_EXITED");
     let details = &failure["error"]["details"];
@@ -3401,7 +3877,12 @@ tasks:
     assert_eq!(details["processExitCode"], 42);
     assert_eq!(details["runnerAvailable"], false);
     assert!(details["recentLogs"].to_string().contains("worker-stopped"));
-    assert!(!failure["error"]["hint"].as_str().unwrap().contains("runtree logs"));
+    assert!(
+        !failure["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("runtree logs")
+    );
     let status = cli_json(repo, &state, &["status", "--compact"], 0);
     assert_eq!(status["deployments"], serde_json::json!([]));
 }
@@ -3539,7 +4020,11 @@ fn cli_docs_schema_completion_and_dry_run_contracts() {
     run_git(&repo, &["config", "user.name", "Dev"]);
 
     let proxy_port = free_port();
-    fs::write(repo.join(".env"), "APP_SECRET=my_super_secret_123\nJWT_TOKEN_EXPIRES_IN=30d\nAWS_S3_ACCESS_KEY_ID=\n").unwrap();
+    fs::write(
+        repo.join(".env"),
+        "APP_SECRET=my_super_secret_123\nJWT_TOKEN_EXPIRES_IN=30d\nAWS_S3_ACCESS_KEY_ID=\n",
+    )
+    .unwrap();
     fs::create_dir_all(repo.join("apps/web")).unwrap();
     fs::write(
         repo.join("apps/web/package.json"),
@@ -3604,7 +4089,13 @@ defaultPreset: local
     let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
     assert!(help_out.status.success());
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
-    assert!(help_txt.split("Core Workflow:").next().unwrap().contains("runtree prompt setup --copy"));
+    assert!(
+        help_txt
+            .split("Core Workflow:")
+            .next()
+            .unwrap()
+            .contains("runtree prompt setup --copy")
+    );
     assert!(help_txt.contains("Core Workflow:"));
     assert!(help_txt.contains("Interactive & Inspection:"));
     assert!(help_txt.contains("Setup & Worktrees:"));
@@ -3615,7 +4106,13 @@ defaultPreset: local
     let docs_out = Command::new(runtree_bin()).arg("docs").output().unwrap();
     assert!(docs_out.status.success());
     let docs_txt = String::from_utf8_lossy(&docs_out.stdout);
-    for obsolete in ["changeOrigin:", "postCreate", "last hydration", "scope: shared", "--section recipes"] {
+    for obsolete in [
+        "changeOrigin:",
+        "postCreate",
+        "last hydration",
+        "scope: shared",
+        "--section recipes",
+    ] {
         assert!(!docs_txt.contains(obsolete), "{obsolete}");
     }
     assert!(runtree_core::docs::render_doc_section("recipes").is_none());
@@ -3666,7 +4163,11 @@ defaultPreset: local
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
         .unwrap();
-    assert!(doc_out.status.success(), "stderr: {}", String::from_utf8_lossy(&doc_out.stderr));
+    assert!(
+        doc_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc_json["ok"], true);
     assert_eq!(doc_json["healthy"], true);
@@ -3707,7 +4208,10 @@ defaultPreset: local
     assert!(!doc_conflict.status.success());
     let doc_conflict_json: Value = serde_json::from_slice(&doc_conflict.stdout).unwrap();
     assert_eq!(doc_conflict_json["healthy"], false);
-    assert_eq!(doc_conflict_json["checks"]["routingProxy"]["status"], "port_in_use");
+    assert_eq!(
+        doc_conflict_json["checks"]["routingProxy"]["status"],
+        "port_in_use"
+    );
     drop(occupied);
 
     // 5. staging confirm guard -> exit 4
@@ -3769,7 +4273,13 @@ defaultPreset: local
         .unwrap();
     assert!(init_default.status.success());
     let starter = fs::read_to_string(fresh.join("runtree.yaml")).unwrap();
-    for key in ["presets:", "defaultPreset:", "pnpm", "envFiles:", "worktree:"] {
+    for key in [
+        "presets:",
+        "defaultPreset:",
+        "pnpm",
+        "envFiles:",
+        "worktree:",
+    ] {
         assert!(!starter.contains(key), "{starter}");
     }
     assert!(
@@ -3787,7 +4297,14 @@ defaultPreset: local
 
     // 8b. Explicit `--gitignore --agents --force` creates .gitignore, SKILL.md, and AGENTS.md
     let init_real = Command::new(runtree_bin())
-        .args(["init", "--yes", "--gitignore", "--agents", "--force", "--json"])
+        .args([
+            "init",
+            "--yes",
+            "--gitignore",
+            "--agents",
+            "--force",
+            "--json",
+        ])
         .current_dir(&fresh)
         .output()
         .unwrap();
@@ -3934,13 +4451,7 @@ defaultPreset: local
     let wt_feat = tmp.path().join("feat-a");
     run_git(
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "feat-a",
-            wt_feat.to_str().unwrap(),
-        ],
+        &["worktree", "add", "-b", "feat-a", wt_feat.to_str().unwrap()],
     );
 
     let sock = tmp.path().join("daemon.sock");
@@ -3959,7 +4470,10 @@ defaultPreset: local
         String::from_utf8_lossy(&s1.stdout),
         String::from_utf8_lossy(&s1.stderr)
     );
-    assert!(repo.join(".prep_ran").exists(), "beforeStart task should have executed");
+    assert!(
+        repo.join(".prep_ran").exists(),
+        "beforeStart task should have executed"
+    );
 
     // 1b. Restart only `web` using uniform positional service syntax (`runtree restart web -w main`)
     let rs_web = Command::new(runtree_bin())
@@ -4020,11 +4534,21 @@ defaultPreset: local
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
     for (host, expected_body) in [
-        (format!("{}.e2eapp.localhost", rs_json["id"].as_str().unwrap()), "slug=main"),
-        (format!("{}.feat-a.e2eapp.localhost", s2_json["id"].as_str().unwrap()), "slug=feat-a"),
+        (
+            format!("{}.e2eapp.localhost", rs_json["id"].as_str().unwrap()),
+            "slug=main",
+        ),
+        (
+            format!(
+                "{}.feat-a.e2eapp.localhost",
+                s2_json["id"].as_str().unwrap()
+            ),
+            "slug=feat-a",
+        ),
     ] {
         let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
-        let req = format!("GET / HTTP/1.1\r\nHost: {host}:{proxy_port}\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("GET / HTTP/1.1\r\nHost: {host}:{proxy_port}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
@@ -4280,7 +4804,10 @@ defaultPreset: local
 
     // Segment boundary check: `/api-docs` must fall through to frontend!
     let boundary_resp = fetch("/api-docs");
-    assert!(boundary_resp.contains("role=frontend"), "boundary_resp={boundary_resp}");
+    assert!(
+        boundary_resp.contains("role=frontend"),
+        "boundary_resp={boundary_resp}"
+    );
 
     // Verify `status --routes --json` exposes both path routes and catch-all route
     let status_out = Command::new(runtree_bin())
@@ -4292,10 +4819,26 @@ defaultPreset: local
     assert!(status_out.status.success());
     let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     let routes = status_json["routes"].as_array().unwrap();
-    assert_eq!(routes.len(), 3, "expected /, /api, /socket.io routes: {routes:?}");
-    assert!(routes.iter().any(|r| r["pathPrefix"] == "/api" && r["serviceId"] == "backend"));
-    assert!(routes.iter().any(|r| r["pathPrefix"] == "/socket.io" && r["serviceId"] == "backend"));
-    assert!(routes.iter().any(|r| r["pathPrefix"].is_null() && r["serviceId"] == "frontend"));
+    assert_eq!(
+        routes.len(),
+        3,
+        "expected /, /api, /socket.io routes: {routes:?}"
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|r| r["pathPrefix"] == "/api" && r["serviceId"] == "backend")
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|r| r["pathPrefix"] == "/socket.io" && r["serviceId"] == "backend")
+    );
+    assert!(
+        routes
+            .iter()
+            .any(|r| r["pathPrefix"].is_null() && r["serviceId"] == "frontend")
+    );
 
     // Verify `runtree env frontend --json` surfaces live loopback ports & URLs
     let env_out = Command::new(runtree_bin())
@@ -4426,7 +4969,10 @@ defaultPreset: local
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .env("RUNTREE_BIND", "0.0.0.0")
-        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env(
+            "RUNTREE_PUBLIC_URL",
+            format!("https://preview-{proxy_port}.example.com"),
+        )
         .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
@@ -4452,7 +4998,10 @@ defaultPreset: local
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .env("RUNTREE_BIND", "0.0.0.0")
-        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env(
+            "RUNTREE_PUBLIC_URL",
+            format!("https://preview-{proxy_port}.example.com"),
+        )
         .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
@@ -4481,8 +5030,14 @@ defaultPreset: local
 
     let web_resp = fetch_ext("/");
     assert!(web_resp.contains("role=web"), "web_resp={web_resp}");
-    assert!(web_resp.contains("host=localhost:"), "upstream Host must be rewritten: {web_resp}");
-    assert!(web_resp.contains(&format!("xfh={ext_host}")), "web_resp={web_resp}");
+    assert!(
+        web_resp.contains("host=localhost:"),
+        "upstream Host must be rewritten: {web_resp}"
+    );
+    assert!(
+        web_resp.contains(&format!("xfh={ext_host}")),
+        "web_resp={web_resp}"
+    );
     assert!(web_resp.contains("xfp=https"), "web_resp={web_resp}");
     assert!(
         web_resp.contains(&format!("pub=https://{ext_host}")),
@@ -4499,7 +5054,10 @@ defaultPreset: local
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .env("RUNTREE_BIND", "0.0.0.0")
-        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env(
+            "RUNTREE_PUBLIC_URL",
+            format!("https://preview-{proxy_port}.example.com"),
+        )
         .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
@@ -4514,7 +5072,10 @@ defaultPreset: local
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .env("RUNTREE_BIND", "0.0.0.0")
-        .env("RUNTREE_PUBLIC_URL", format!("https://preview-{proxy_port}.example.com"))
+        .env(
+            "RUNTREE_PUBLIC_URL",
+            format!("https://preview-{proxy_port}.example.com"),
+        )
         .env("SSH_TTY", "fixture")
         .output()
         .unwrap();
@@ -4666,7 +5227,9 @@ defaultPreset: local
                     if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
                         assert_eq!(
                             v["variables"]["DATABASE_URL"],
-                            format!("postgresql://pg:***REDACTED***@127.0.0.1:{p}/isoapp_feat_auth_db")
+                            format!(
+                                "postgresql://pg:***REDACTED***@127.0.0.1:{p}/isoapp_feat_auth_db"
+                            )
                         );
                         live_db_port = Some(p.to_string());
                         break;
@@ -4794,7 +5357,10 @@ fn doctor_checks_only_effective_routes_and_never_skips_for_managed_services() {
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = occupied.local_addr().unwrap().port();
     let port = free_port();
-    fs::write(repo.path().join("runtree.yaml"), format!(r#"
+    fs::write(
+        repo.path().join("runtree.yaml"),
+        format!(
+            r#"
 version: 1
 project: diagnostic
 routing: {{ port: {proxy}, https: true }}
@@ -4999,7 +5565,9 @@ fn doctor_inspects_the_actual_runner_and_leaves_shell_scripts_opaque() {
     let tool = root.join("tools/runner");
     fs::write(&tool, "#!/bin/sh\ntouch ../ran\n").unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(root.join("runtree.yaml"), r#"version: 1
+    fs::write(
+        root.join("runtree.yaml"),
+        r#"version: 1
 project: inspection
 services:
   app:
@@ -5015,12 +5583,24 @@ services:
       local:
         command: ./unused
         splits: [{name: worker, dir: tools, command: ./runner, run: true}]
-"#).unwrap();
-    let result = cli_json(root, &state, &["doctor", "--services", "--select", "app=local,jobs=local"], 0);
+"#,
+    )
+    .unwrap();
+    let result = cli_json(
+        root,
+        &state,
+        &["doctor", "--services", "--select", "app=local,jobs=local"],
+        0,
+    );
     let checks = result["checks"]["services"].as_array().unwrap();
     let check = |id: &str| checks.iter().find(|s| s["service"] == id).unwrap();
     assert_eq!(check("app")["binary"], "/bin/sh");
-    assert!(check("app")["hint"].as_str().unwrap().contains("interpreter only"));
+    assert!(
+        check("app")["hint"]
+            .as_str()
+            .unwrap()
+            .contains("interpreter only")
+    );
     assert_eq!(check("jobs")["binary"], "./runner");
     assert!(!root.join("ran").exists());
 }
@@ -5216,7 +5796,11 @@ defaultPreset: local
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let logs = cli_json(&repo, &state_dir, &["logs", "runner"], 0);
-        if logs["content"].as_str().unwrap().contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli") {
+        if logs["content"]
+            .as_str()
+            .unwrap()
+            .contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli")
+        {
             break;
         }
         assert!(
@@ -5431,7 +6015,12 @@ defaultPreset: local
     // 1. `runtree start` passes `file-setup` + `ready.json`, then FAILS `verify.app-home` (exit 6, VERIFY_FAILED)
     //    while keeping `app` running so logs/verify can be inspected immediately!
     let start_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -5491,9 +6080,18 @@ defaultPreset: local
         !plain_str.trim_start().starts_with('{'),
         "logs --plain must emit raw plain text even when piped (not JSON!): {plain_str}"
     );
-    assert!(plain_str.contains("ERROR migration table missing"), "got: {plain_str}");
-    assert!(!plain_str.contains("\x1b["), "plain logs must strip ANSI: {plain_str:?}");
-    assert!(!plain_str.contains("INFO server listening"), "grep should filter non-matching lines: {plain_str}");
+    assert!(
+        plain_str.contains("ERROR migration table missing"),
+        "got: {plain_str}"
+    );
+    assert!(
+        !plain_str.contains("\x1b["),
+        "plain logs must strip ANSI: {plain_str:?}"
+    );
+    assert!(
+        !plain_str.contains("INFO server listening"),
+        "grep should filter non-matching lines: {plain_str}"
+    );
 
     // 3. `runtree logs --grep /listening|migration/i --json` returns structured `lines` array + `matchCount: 2`
     let json_logs = Command::new(runtree_bin())
@@ -5516,7 +6114,13 @@ defaultPreset: local
 
     // 4. `runtree run raw-check` executes `interpolate: false` task preserving literal `${not_expanded}`
     let raw_run = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "run", "raw-check", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "run",
+            "raw-check",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -5527,7 +6131,12 @@ defaultPreset: local
     // 5. Flip the page healthy and run `runtree verify --json` -> exits 0!
     fs::write(&ready_flag, "ok").unwrap();
     let verify_ok = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "verify", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "verify",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -5561,20 +6170,33 @@ defaultPreset: local
 
     // 7. Clean stop & daemon shutdown
     let stop_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--all", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
     assert!(stop_out.status.success());
     let daemon_stop = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "daemon", "stop", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(daemon_stop.status.success());
 }
 
 #[test]
-fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse_and_doc_sections() {
+fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse_and_doc_sections()
+{
     use std::net::TcpListener;
 
     // 1. `runtree docs --section list` & `--section routing` & invalid section
@@ -5770,13 +6392,25 @@ defaultPreset: local
 
     drop(ext_listener);
     let stop_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--all", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
     assert!(stop_out.status.success());
     let daemon_stop = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "daemon", "stop", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(daemon_stop.status.success());
@@ -5972,7 +6606,12 @@ defaultPreset: local
     // 3. `doctor --json` (default local env): stays healthy: true, flags missing `.env.qa` in `missingEnvFilesByEnv`,
     //    puts non-targeted missing required `.env.staging` in `unconfiguredEnvs` (NOT `envErrorsByEnv`)!
     let doc_local = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -6073,7 +6712,10 @@ defaultPreset: local
     assert_eq!(start_v["tasksRan"][0]["taskId"], "seed");
     assert_eq!(start_v["verifyResults"][0]["id"], "check-seeded");
     assert_eq!(start_v["verifyResults"][0]["ok"], true);
-    assert!(seed_marker.is_file(), "afterReady seed task should have run");
+    assert!(
+        seed_marker.is_file(),
+        "afterReady seed task should have run"
+    );
 
     let stop_out = Command::new(runtree_bin())
         .args([
@@ -6169,11 +6811,16 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert_eq!(props["ready"]["type"], "ReadyCheckConfig");
     let route = Command::new(runtree_bin())
         .args(["docs", "--schema", "route", "--fields-only"])
-        .output().unwrap();
+        .output()
+        .unwrap();
     let table = String::from_utf8_lossy(&route.stdout);
     assert!(table.contains("boolean | ServiceRouteObject"));
     assert!(table.contains("REQUIRED") && table.contains("DEFAULT"));
-    assert!(table.lines().any(|line| line.starts_with("paths ") && line.contains("string[]")));
+    assert!(
+        table
+            .lines()
+            .any(|line| line.starts_with("paths ") && line.contains("string[]"))
+    );
 
     let field_out = Command::new(runtree_bin())
         .args([
@@ -6393,7 +7040,10 @@ defaultPreset: local
         !tail_text.trim_start().starts_with('{'),
         "logs --plain --tail 3 must output raw plain text, got: {tail_text}"
     );
-    assert!(!tail_text.contains("\x1b["), "must strip ANSI escapes: {tail_text:?}");
+    assert!(
+        !tail_text.contains("\x1b["),
+        "must strip ANSI escapes: {tail_text:?}"
+    );
     let tail_lines: Vec<&str> = tail_text.lines().filter(|l| !l.trim().is_empty()).collect();
     assert!(
         tail_lines.len() <= 3 && tail_lines.iter().any(|l| l.contains("LINE_12")),
@@ -6448,7 +7098,10 @@ defaultPreset: local
         String::from_utf8_lossy(&slow_res.stdout),
         String::from_utf8_lossy(&slow_res.stderr)
     );
-    assert!(saw_busy, "expected concurrent `stop` during `start` to fail fast with exit 5 DEPLOYMENT_BUSY");
+    assert!(
+        saw_busy,
+        "expected concurrent `stop` during `start` to fail fast with exit 5 DEPLOYMENT_BUSY"
+    );
 
     // 2d. Clean up all deployments & daemon
     let stop_all = Command::new(runtree_bin())
@@ -6623,7 +7276,10 @@ defaultPreset: local
         .unwrap();
     assert!(!doc_stg.status.success());
     let doc_stg_v: Value = serde_json::from_slice(&doc_stg.stdout).unwrap();
-    assert_eq!(doc_stg_v["ok"], false, "unhealthy doctor must emit ok:false: {doc_stg_v}");
+    assert_eq!(
+        doc_stg_v["ok"], false,
+        "unhealthy doctor must emit ok:false: {doc_stg_v}"
+    );
     assert_eq!(doc_stg_v["healthy"], false);
 
     // 3. `doctor --services --json` (default local) reports `configWarnings` for `$${` inside `interpolate: false`
@@ -6639,7 +7295,11 @@ defaultPreset: local
         .current_dir(&repo)
         .output()
         .unwrap();
-    assert!(doc_local.status.success(), "doctor local failed: {}", String::from_utf8_lossy(&doc_local.stdout));
+    assert!(
+        doc_local.status.success(),
+        "doctor local failed: {}",
+        String::from_utf8_lossy(&doc_local.stdout)
+    );
     let doc_local_v: Value = serde_json::from_slice(&doc_local.stdout).unwrap();
     assert_eq!(doc_local_v["ok"], true);
     assert_eq!(doc_local_v["healthy"], true);
@@ -6799,7 +7459,13 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     let mut running = false;
     for _ in 0..30 {
         let st = Command::new(runtree_bin())
-            .args(["--state-dir", wd_state.to_str().unwrap(), "daemon", "status", "--json"])
+            .args([
+                "--state-dir",
+                wd_state.to_str().unwrap(),
+                "daemon",
+                "status",
+                "--json",
+            ])
             .output()
             .unwrap();
         if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout) {
@@ -6817,11 +7483,20 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
         .args(["--state-dir", wd_state.to_str().unwrap(), "__daemon"])
         .output()
         .unwrap();
-    assert!(dup_out.status.success(), "duplicate daemon should exit 0 under flock");
+    assert!(
+        dup_out.status.success(),
+        "duplicate daemon should exit 0 under flock"
+    );
 
     // Winner must STILL be alive and serving status!
     let st_after_dup = Command::new(runtree_bin())
-        .args(["--state-dir", wd_state.to_str().unwrap(), "daemon", "status", "--json"])
+        .args([
+            "--state-dir",
+            wd_state.to_str().unwrap(),
+            "daemon",
+            "status",
+            "--json",
+        ])
         .output()
         .unwrap();
     let st_v: Value = serde_json::from_slice(&st_after_dup.stdout).unwrap();
@@ -7076,14 +7751,16 @@ defaultPreset: local
         dry_json["worktreeSetup"]["wouldCopy"],
         serde_json::json!([".env", "backend/.env"])
     );
-    assert!(
-        !ext_wt.join(".env").exists(),
-        "dry-run must not copy files"
-    );
+    assert!(!ext_wt.join(".env").exists(), "dry-run must not copy files");
 
     // 3. First `runtree start` auto-hydrates BEFORE resolving `.env` files!
     let start_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
         .current_dir(&ext_wt)
         .output()
         .unwrap();
@@ -7116,7 +7793,9 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(
-        String::from_utf8_lossy(&git_status.stdout).trim().is_empty(),
+        String::from_utf8_lossy(&git_status.stdout)
+            .trim()
+            .is_empty(),
         "worktree hydration must not leave untracked repo files: {}",
         String::from_utf8_lossy(&git_status.stdout)
     );
@@ -7323,7 +8002,12 @@ defaultPreset: local
 
     // Start service in `feat-vanish`
     let start_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
         .current_dir(&vanish_wt)
         .output()
         .unwrap();
@@ -7461,7 +8145,12 @@ services:
     // 1. `doctor --json` sees userConfigPath, emits userConfigWarnings (for `services`),
     //    and emits ZERO portabilityWarnings (because personal settings live in global config, not committed yaml!).
     let doc_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -7478,7 +8167,10 @@ services:
             .ends_with("config.yaml"),
         "expected userConfigPath in doctor: {doc_json}"
     );
-    assert_eq!(doc_json["checks"]["portabilityWarnings"], serde_json::json!([]));
+    assert_eq!(
+        doc_json["checks"]["portabilityWarnings"],
+        serde_json::json!([])
+    );
     assert!(
         doc_json["checks"]["userConfigWarnings"]
             .as_array()
@@ -7533,7 +8225,11 @@ services:
     assert_eq!(open_json["launched"], false);
 
     // 4. Repo-local `runtree.local.yaml` overrides global `~/.runtree/config.yaml`!
-    fs::write(repo.join("runtree.local.yaml"), "proxy:\n  enabled: false\n").unwrap();
+    fs::write(
+        repo.join("runtree.local.yaml"),
+        "proxy:\n  enabled: false\n",
+    )
+    .unwrap();
     let dry2 = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -7653,13 +8349,21 @@ defaultPreset: local
 
     // 4. `doctor --json` detects missing `.env` template AND emits `freshCloneHint`
     let doc = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .current_dir(&repo)
         .output()
         .unwrap();
     assert!(doc.status.success());
     let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
-    assert_eq!(doc_json["checks"]["missingEnvTemplates"][".env"], ".env.example");
+    assert_eq!(
+        doc_json["checks"]["missingEnvTemplates"][".env"],
+        ".env.example"
+    );
     assert!(
         doc_json["checks"]["freshCloneHint"]
             .as_str()
@@ -7698,7 +8402,9 @@ defaultPreset: local
         "LOCAL_FLAG=from-example"
     );
     assert_eq!(
-        fs::read_to_string(repo.join("bootstrap.marker")).unwrap().trim(),
+        fs::read_to_string(repo.join("bootstrap.marker"))
+            .unwrap()
+            .trim(),
         "BOOTSTRAPPED"
     );
 
@@ -8217,7 +8923,10 @@ defaultPreset: staging
         .env("RUNTREE_HOME", &runtree_home)
         .output()
         .unwrap();
-    assert!(!doc_fail.status.success(), "expected doctor to fail missing prereq before external tunnel starts");
+    assert!(
+        !doc_fail.status.success(),
+        "expected doctor to fail missing prereq before external tunnel starts"
+    );
     let doc_fail_v: Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
     assert_eq!(doc_fail_v["ok"], false);
     assert!(
@@ -8349,28 +9058,42 @@ defaultPreset: staging
     ]
     .into_iter()
     .collect();
-    assert_eq!(all_ports.len(), 6, "all 6 worktree service ports must be distinct");
+    assert_eq!(
+        all_ports.len(),
+        6,
+        "all 6 worktree service ports must be distinct"
+    );
 
-    let webapp_a_url = get_svc(&start_a_v, "webapp")["url"].as_str().unwrap().to_string();
-    let webapp_b_url = get_svc(&start_b_v, "webapp")["url"].as_str().unwrap().to_string();
-    assert_eq!(webapp_a_url, format!("https://localhost:{webapp_a_port}/app"));
-    assert_eq!(webapp_b_url, format!("https://localhost:{webapp_b_port}/app"));
+    let webapp_a_url = get_svc(&start_a_v, "webapp")["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let webapp_b_url = get_svc(&start_b_v, "webapp")["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        webapp_a_url,
+        format!("https://localhost:{webapp_a_port}/app")
+    );
+    assert_eq!(
+        webapp_b_url,
+        format!("https://localhost:{webapp_b_port}/app")
+    );
 
     // 7. Verify `runtree url webapp` (bare stdout in pipe!), `runtree url --json`, `open --list --json`,
     //    `status -w current --compact --json`, `status --active --compact --json`, and `prompt operate --json`!
     let bare_url = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "url",
-            "webapp",
-        ])
+        .args(["--state-dir", state_dir.to_str().unwrap(), "url", "webapp"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
         .unwrap();
     assert!(bare_url.status.success());
-    assert_eq!(String::from_utf8_lossy(&bare_url.stdout).trim(), webapp_a_url);
+    assert_eq!(
+        String::from_utf8_lossy(&bare_url.stdout).trim(),
+        webapp_a_url
+    );
 
     let open_list = Command::new(runtree_bin())
         .args([
@@ -8386,8 +9109,14 @@ defaultPreset: staging
         .unwrap();
     assert!(open_list.status.success());
     let open_list_txt = String::from_utf8_lossy(&open_list.stdout);
-    assert!(open_list_txt.contains(&webapp_b_url), "open --list={open_list_txt}");
-    assert!(!open_list_txt.contains("<allocated-port>"), "must never leak placeholder: {open_list_txt}");
+    assert!(
+        open_list_txt.contains(&webapp_b_url),
+        "open --list={open_list_txt}"
+    );
+    assert!(
+        !open_list_txt.contains("<allocated-port>"),
+        "must never leak placeholder: {open_list_txt}"
+    );
 
     let status_compact = Command::new(runtree_bin())
         .args([
@@ -8547,12 +9276,7 @@ defaultPreset: staging
 
     // 9. Stopping `wt-b` preserves `main` AND preserves external `tunnel`, and makes `open`/`url` on `wt-b` fail fast with `SERVICE_NOT_RUNNING` (exit 3)!
     let stop_b = Command::new(runtree_bin())
-        .args([
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "stop",
-            "--json",
-        ])
+        .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--json"])
         .current_dir(&wt_b)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
@@ -8814,10 +9538,19 @@ worktree:
         "expected feat-clean removed: {live_v}"
     );
     assert!(live_v["reclaimedApparentBytes"].as_u64().unwrap() > 0);
-    assert!(!wt_clean_path.exists(), "feat-clean directory must be removed");
-    assert!(wt_dirty_path.is_dir(), "dirty worktree must survive stale GC");
+    assert!(
+        !wt_clean_path.exists(),
+        "feat-clean directory must be removed"
+    );
+    assert!(
+        wt_dirty_path.is_dir(),
+        "dirty worktree must survive stale GC"
+    );
     let pre_log = fs::read_to_string(repo.join("pre_remove_log.txt")).unwrap();
-    assert!(pre_log.contains("feat-clean"), "preRemove hook must run on stale removal");
+    assert!(
+        pre_log.contains("feat-clean"),
+        "preRemove hook must run on stale removal"
+    );
 }
 
 #[test]
@@ -8959,7 +9692,12 @@ defaultPreset: local
 
     // 1. `doctor --json` surfaces non-failing `cookieScope` advisory
     let doc = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "doctor", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
@@ -8973,7 +9711,12 @@ defaultPreset: local
 
     // 2. `start --json` evaluates `envCommand` ONCE and caches it strictly in daemon RAM
     let start_out = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
@@ -9013,11 +9756,20 @@ defaultPreset: local
     assert_eq!(reg_urls["us"], "https://us.example");
     let started: Value = serde_json::from_slice(&start_out.stdout).unwrap();
     let id = started["id"].as_str().unwrap();
-    assert_eq!(reg_urls["eu"], format!("http://{id}.rmdemo.localhost:{proxy_port}"));
+    assert_eq!(
+        reg_urls["eu"],
+        format!("http://{id}.rmdemo.localhost:{proxy_port}")
+    );
 
     // Redacted `runtree env web --json` scrubs API_SECRET
     let env_redacted = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "env", "web", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "env",
+            "web",
+            "--json",
+        ])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
@@ -9276,7 +10028,12 @@ defaultPreset: local
 
     // Start `api` so live route port is allocated and `envCommand` is warm in daemon RAM cache
     let start = Command::new(runtree_bin())
-        .args(["--state-dir", state_dir.to_str().unwrap(), "start", "--json"])
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
         .output()
@@ -9333,10 +10090,16 @@ defaultPreset: local
     assert_eq!(pass_v["regions"]["us"], "https://us.example");
     assert_eq!(
         pass_v["regions"]["eu"],
-        format!("http://{}.execapp.localhost:{proxy_port}", start_v["id"].as_str().unwrap())
+        format!(
+            "http://{}.execapp.localhost:{proxy_port}",
+            start_v["id"].as_str().unwrap()
+        )
     );
     assert_eq!(pass_v["cli"], "yes123");
-    assert!(pass_v["blocked"].is_null(), "envExclude must strip both inherited & host BLOCKED_VAR");
+    assert!(
+        pass_v["blocked"].is_null(),
+        "envExclude must strip both inherited & host BLOCKED_VAR"
+    );
     assert_eq!(pass_v["tag"], "api-svc");
 
     // 2. Passthrough preserves exact non-zero child exit code (42) with zero spurious wrapper output
@@ -9747,11 +10510,27 @@ services:
         &["explain", "backend=staging", "functions=testing"][..],
         &["start", "backend=staging", "functions=testing", "--dry-run"],
         &["start", "backend=staging", "functions=testing"],
-        &["start", "backend=local", "functions=staging", "db=testing", "--dry-run"],
-        &["doctor", "--services", "--select", "backend=staging", "--select", "functions=testing"],
+        &[
+            "start",
+            "backend=local",
+            "functions=staging",
+            "db=testing",
+            "--dry-run",
+        ],
+        &[
+            "doctor",
+            "--services",
+            "--select",
+            "backend=staging",
+            "--select",
+            "functions=testing",
+        ],
     ] {
         let out = run(cmd, 2);
-        assert_eq!(out["error"]["code"], "INCOMPATIBLE_SELECTION", "cmd={cmd:?}");
+        assert_eq!(
+            out["error"]["code"], "INCOMPATIBLE_SELECTION",
+            "cmd={cmd:?}"
+        );
         assert!(
             !out["error"]["details"]["conflicts"]
                 .as_array()
@@ -9994,11 +10773,27 @@ services:
     );
     assert_eq!(partial["validation"]["status"], "missing");
     let assumed = partial["validation"]["assumed"].as_array().unwrap();
-    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("missing required envFiles")));
-    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("webapp:EXTRA_MAP")));
-    assert!(assumed.iter().any(|v| v.as_str().unwrap_or("").contains("<backend-port>")));
+    assert!(assumed.iter().any(|v| {
+        v.as_str()
+            .unwrap_or("")
+            .contains("missing required envFiles")
+    }));
+    assert!(
+        assumed
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("webapp:EXTRA_MAP"))
+    );
+    assert!(
+        assumed
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("<backend-port>"))
+    );
     let unverified = partial["validation"]["unverified"].as_array().unwrap();
-    assert!(unverified.iter().any(|v| v.as_str().unwrap_or("").contains("prerequisites (1 configured")));
+    assert!(unverified.iter().any(|v| {
+        v.as_str()
+            .unwrap_or("")
+            .contains("prerequisites (1 configured")
+    }));
     assert!(!partial.to_string().contains("live-secret-do-not-leak"));
 
     // 2. Populate web/.env.local -> clean dry-run reports status=complete and real jsonPatches validated
@@ -10023,7 +10818,11 @@ services:
     let live_port = started["services"]["backend"]["port"].as_u64().unwrap();
     let expected_origin = format!("http://localhost:{live_port}");
     for _ in 0..40 {
-        if dump_path.is_file() && !fs::read_to_string(&dump_path).unwrap_or_default().is_empty() {
+        if dump_path.is_file()
+            && !fs::read_to_string(&dump_path)
+                .unwrap_or_default()
+                .is_empty()
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

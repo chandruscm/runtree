@@ -131,7 +131,11 @@ impl OpLockManager {
         let mut removed = false;
         {
             let mut guard = self.locks.lock().expect("op locks mutex");
-            if guard.get(key).map(|e| e.conn_id == conn_id).unwrap_or(false) {
+            if guard
+                .get(key)
+                .map(|e| e.conn_id == conn_id)
+                .unwrap_or(false)
+            {
                 guard.remove(key);
                 removed = true;
             }
@@ -183,7 +187,10 @@ impl EnvCommandCache {
         }
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<(std::collections::BTreeMap<String, String>, String)> {
+    pub(crate) fn get(
+        &self,
+        key: &str,
+    ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
         let now = Instant::now();
         let mut guard = self.entries.lock().ok()?;
         if let Some(entry) = guard.get(key) {
@@ -321,7 +328,8 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
 
     let mut vanished: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
     let state = load_shared_state().ok();
-    let missing = |path: &str| !path.is_empty() && matches!(Path::new(path).try_exists(), Ok(false));
+    let missing =
+        |path: &str| !path.is_empty() && matches!(Path::new(path).try_exists(), Ok(false));
     for p in &panes {
         if p.scope == ServiceScope::Repository {
             let key = shared_service_key(&p.repo_root, &p.env_name, &p.service_id);
@@ -446,7 +454,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         .map_err(|e| {
             RuntreeError::new(
                 "DAEMON_LOCK_FAILED",
-                format!("Failed opening daemon lockfile {}: {e}", lock_path.display()),
+                format!(
+                    "Failed opening daemon lockfile {}: {e}",
+                    lock_path.display()
+                ),
                 ExitCode::GeneralError,
             )
         })?;
@@ -460,7 +471,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         Err((_, e)) => {
             return Err(RuntreeError::new(
                 "DAEMON_LOCK_FAILED",
-                format!("Failed acquiring daemon lockfile {}: {e}", lock_path.display()),
+                format!(
+                    "Failed acquiring daemon lockfile {}: {e}",
+                    lock_path.display()
+                ),
                 ExitCode::GeneralError,
             ));
         }
@@ -480,9 +494,8 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         )
     })?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-    let bound_sock_id: Option<(u64, u64)> = fs::metadata(&sock_path)
-        .ok()
-        .map(|m| (m.dev(), m.ino()));
+    let bound_sock_id: Option<(u64, u64)> =
+        fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
 
     let started_at = Utc::now().to_rfc3339();
     let meta = DaemonMetaFile {
@@ -895,11 +908,16 @@ async fn process_client_line(
     let outcome: RuntreeResult<RpcResultData> = match req.method {
         // Legacy `stop --force` edits the owner ledger after listing panes,
         // before sending any mutating RPC. Reject its snapshot request first.
-        ref method if (method.requires_current_protocol() || matches!(method, RpcMethod::ListPanes))
-            && req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
+        ref method
+            if (method.requires_current_protocol() || matches!(method, RpcMethod::ListPanes))
+                && req.protocol_version != runtree_protocol::PROTOCOL_VERSION =>
         {
-            Err(RuntreeError::new("DAEMON_PROTOCOL_MISMATCH", "This client cannot safely manage services on this daemon", ExitCode::Conflict)
-                .with_hint("Use the matching runtree binary or a separate --state-dir."))
+            Err(RuntreeError::new(
+                "DAEMON_PROTOCOL_MISMATCH",
+                "This client cannot safely manage services on this daemon",
+                ExitCode::Conflict,
+            )
+            .with_hint("Use the matching runtree binary or a separate --state-dir."))
         }
         RpcMethod::Ping => {
             let settings = ctx.proxy.settings().await;
@@ -983,15 +1001,16 @@ async fn process_client_line(
                     .map(RpcResultData::AllocatedPorts)
             }
         }
-        RpcMethod::EnsureProxy(p_req) => ctx
-            .pty
-            .ensure_proxy(&p_req)
-            .await
-            .map(|(listening, https, port)| RpcResultData::ProxyReady {
-                listening,
-                https,
-                port,
-            }),
+        RpcMethod::EnsureProxy(p_req) => {
+            ctx.pty
+                .ensure_proxy(&p_req)
+                .await
+                .map(|(listening, https, port)| RpcResultData::ProxyReady {
+                    listening,
+                    https,
+                    port,
+                })
+        }
         RpcMethod::StartService(s_req) => ctx
             .pty
             .start_service(*s_req)
@@ -1002,10 +1021,9 @@ async fn process_client_line(
             .stop_service(&stop_req)
             .await
             .map(|()| RpcResultData::Ok),
-        RpcMethod::CreateSplit(split_req) => ctx
-            .pty
-            .create_split(*split_req)
-            .map(RpcResultData::Pane),
+        RpcMethod::CreateSplit(split_req) => {
+            ctx.pty.create_split(*split_req).map(RpcResultData::Pane)
+        }
         RpcMethod::ClosePane { pane_id } => ctx
             .pty
             .stop_and_remove_pane(&pane_id, false)

@@ -22,7 +22,9 @@ pub(super) fn annotate(mut error: RuntreeError, sources: &[Source]) -> RuntreeEr
     };
     // Strip opaque JSON-pointer suffixes (e.g. `/~k0/~name`) so errors inside
     // structured values still resolve to their enclosing configuration key.
-    let lookup = field.split_once('/').map_or(field.as_str(), |(base, _)| base);
+    let lookup = field
+        .split_once('/')
+        .map_or(field.as_str(), |(base, _)| base);
     let path: Vec<_> = lookup
         .split(['.', '[', ']'])
         .filter(|p| !p.is_empty())

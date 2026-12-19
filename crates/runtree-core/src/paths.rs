@@ -78,7 +78,10 @@ fn map_state_dir_io_error(dir: &Path, err: std::io::Error) -> RuntreeError {
     }
     RuntreeError::new(
         "IO_ERROR",
-        format!("Failed to access/create state directory {}: {err}", dir.display()),
+        format!(
+            "Failed to access/create state directory {}: {err}",
+            dir.display()
+        ),
         ExitCode::GeneralError,
     )
 }
@@ -90,7 +93,10 @@ pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
             if meta.file_type().is_symlink() {
                 return Err(RuntreeError::new(
                     "INSECURE_PATH",
-                    format!("Refusing to use symlinked state directory: {}", dir.display()),
+                    format!(
+                        "Refusing to use symlinked state directory: {}",
+                        dir.display()
+                    ),
                     ExitCode::GeneralError,
                 ));
             }
@@ -173,12 +179,8 @@ pub fn ca_key_path() -> RuntreeResult<PathBuf> {
     Ok(tls_dir_path()?.join("ca-key.pem"))
 }
 
-const USER_CONFIG_FILENAMES: &[&str] = &[
-    "config.yaml",
-    "config.yml",
-    "config.jsonc",
-    "config.json",
-];
+const USER_CONFIG_FILENAMES: &[&str] =
+    &["config.yaml", "config.yml", "config.jsonc", "config.json"];
 
 /// Returns the path to the optional global user preferences file (`~/.runtree/config.yaml`,
 /// or `.yml`, respecting `RUNTREE_HOME` / `--state-dir`). Legacy files trigger a migration diagnostic.
@@ -207,7 +209,11 @@ pub fn project_config_dir_for_repo(repo_root: &Path) -> RuntreeResult<PathBuf> {
 
 /// Returns the preferred path (`~/.runtree/projects/<hash>/config.yaml`) for out-of-tree per-repo overrides.
 pub fn project_user_config_path_hint(repo_root: &Path) -> Option<PathBuf> {
-    Some(project_config_dir_for_repo(repo_root).ok()?.join("config.yaml"))
+    Some(
+        project_config_dir_for_repo(repo_root)
+            .ok()?
+            .join("config.yaml"),
+    )
 }
 
 /// Finds an existing out-of-tree per-repository personal override file

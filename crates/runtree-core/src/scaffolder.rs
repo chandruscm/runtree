@@ -1,6 +1,6 @@
+use runtree_protocol::RuntreeConfig;
 use std::fs;
 use std::path::Path;
-use runtree_protocol::RuntreeConfig;
 
 use crate::worktrees::slugify;
 
@@ -37,8 +37,7 @@ pub fn render_starter_yaml(project: &str) -> String {
 pub fn ensure_gitignore_entries(repo_root: &Path, entries: &[&str]) -> (bool, Vec<String>) {
     let gitignore_path = repo_root.join(".gitignore");
     let existing = fs::read_to_string(&gitignore_path).unwrap_or_default();
-    let existing_lines: std::collections::HashSet<&str> =
-        existing.lines().map(str::trim).collect();
+    let existing_lines: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
     let missing: Vec<String> = entries
         .iter()
         .filter(|e| !existing_lines.contains(**e))
