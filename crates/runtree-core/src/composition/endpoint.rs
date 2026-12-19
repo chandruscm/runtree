@@ -1,7 +1,7 @@
 //! The offline portion of the value graph has no environment lookup or shell expansion.
-use super::{invalid, lookup_export_path};
+use super::{ContextInputs, invalid, lookup_export_path};
 use runtree_protocol::{
-    EXPORT_REFERENCE, RuntreeError, RuntreeResult, SensitiveValues, endpoint_context_error,
+    PUBLIC_REFERENCE, RuntreeError, RuntreeResult, SensitiveValues, endpoint_context_error,
     has_interpolation, is_secret_key, valid_endpoint,
 };
 use serde_json::Value;
@@ -19,27 +19,41 @@ fn invalid_url(path: &str) -> RuntreeError {
     .with_hint("Use a string export with a hostname and no credentials or secret parameters.")
 }
 
-fn interpolate(raw: &str, exports: &Exports, path: &str, key: bool) -> RuntreeResult<Value> {
+fn interpolate(
+    raw: &str,
+    exports: &Exports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+    key: bool,
+) -> RuntreeResult<Value> {
     let mut result = String::new();
     let mut end = 0;
-    for cap in EXPORT_REFERENCE.captures_iter(raw) {
+    for cap in PUBLIC_REFERENCE.captures_iter(raw) {
         let token = cap.get(0).unwrap();
-        if is_secret_key(&cap[2]) || cap[2].split('.').any(is_secret_key) {
-            return Err(endpoint_context_error(path));
-        }
-        let value = exports
-            .get(&cap[1])
-            .and_then(|values| lookup_export_path(values, &cap[2]))
-            .ok_or_else(|| {
-                let property = format!("services.{}.exports.{}", &cap[1], &cap[2]);
-                invalid(
-                    "SERVICE_PROPERTY_UNAVAILABLE",
-                    format!("{path} requires `{property}`"),
-                )
-                .with_detail("field", path.into())
-                .with_detail("property", property.into())
-                .with_hint("Check the selected provider's exports and nested keys.")
-            })?;
+        let context_value;
+        let value = if let Some(reference) = cap.get(3) {
+            context_value = contexts
+                .lookup(reference.as_str())
+                .ok_or_else(|| endpoint_context_error(path))?;
+            &context_value
+        } else {
+            if is_secret_key(&cap[2]) || cap[2].split('.').any(is_secret_key) {
+                return Err(endpoint_context_error(path));
+            }
+            exports
+                .get(&cap[1])
+                .and_then(|values| lookup_export_path(values, &cap[2]))
+                .ok_or_else(|| {
+                    let property = format!("services.{}.exports.{}", &cap[1], &cap[2]);
+                    invalid(
+                        "SERVICE_PROPERTY_UNAVAILABLE",
+                        format!("{path} requires `{property}`"),
+                    )
+                    .with_detail("field", path.into())
+                    .with_detail("property", property.into())
+                    .with_hint("Check the selected provider's exports and nested keys.")
+                })?
+        };
         if !key && token.as_str() == raw {
             return Ok(value.clone());
         }
@@ -58,24 +72,42 @@ fn interpolate(raw: &str, exports: &Exports, path: &str, key: bool) -> RuntreeRe
     Ok(Value::String(result))
 }
 
-pub(super) fn render_key(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<Value> {
-    interpolate(raw, exports, path, true)
+pub(super) fn render_key(
+    raw: &str,
+    exports: &Exports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+) -> RuntreeResult<Value> {
+    interpolate(raw, exports, contexts, path, true)
 }
 
-pub(super) fn render(value: &Value, exports: &Exports, path: &str) -> RuntreeResult<Value> {
+pub(super) fn render(
+    value: &Value,
+    exports: &Exports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+) -> RuntreeResult<Value> {
     match value {
-        Value::String(s) => interpolate(s, exports, path, false),
-        Value::Array(items) => items.iter().map(|v| render(v, exports, path)).collect(),
+        Value::String(s) => interpolate(s, exports, contexts, path, false),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| render(v, exports, contexts, path))
+            .collect(),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| Ok((k.clone(), render(v, exports, path)?)))
+            .map(|(k, v)| Ok((k.clone(), render(v, exports, contexts, path)?)))
             .collect(),
         other => Ok(other.clone()),
     }
 }
 
-pub(super) fn resolve(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<String> {
-    let Value::String(url) = interpolate(raw, exports, path, false)? else {
+pub(super) fn resolve(
+    raw: &str,
+    exports: &Exports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+) -> RuntreeResult<String> {
+    let Value::String(url) = interpolate(raw, exports, contexts, path, false)? else {
         return Err(invalid_url(path));
     };
     let mut sensitive = SensitiveValues::default();

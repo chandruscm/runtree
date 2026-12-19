@@ -72,9 +72,36 @@ impl EnvironmentTrace {
 
     pub(super) fn begin(&mut self, selection: &Composition, config: &RuntreeConfig) {
         *self = Self::default();
+        for (id, binding) in &selection.contexts {
+            let source = format!("contexts.{id}[{}]", binding.name);
+            for pair in &binding.bound_by {
+                if let Some((service, env)) = pair.split_once('=') {
+                    self.connect(
+                        &source,
+                        format!("services.{service}.environments.{env}.bind.{id}"),
+                    );
+                }
+            }
+            for reference in selection
+                .services
+                .values()
+                .flat_map(|s| s.context_reads.keys())
+            {
+                if reference.split('.').nth(1) == Some(id.as_str()) {
+                    self.connect(reference, source.clone());
+                }
+            }
+        }
         for (id, name) in &selection.selections {
             let env = selection.environment(&config.services, id);
             let scope = format!("services.{id}.environments.{name}");
+            for (i, file) in env.env_files.iter().enumerate() {
+                let path = match file {
+                    runtree_protocol::EnvFileEntry::Path(p) => p,
+                    runtree_protocol::EnvFileEntry::Detailed(f) => &f.path,
+                };
+                self.references(id, &format!("{scope}.envFiles[{i}]"), path);
+            }
             let upper = to_env_ident(id);
             for (var, prop) in [
                 ("URL", "url"),
@@ -134,6 +161,10 @@ impl EnvironmentTrace {
 
     pub(super) fn file(&mut self, id: &str, scope: &str, index: usize, key: &str, path: &str) {
         let field = format!("{scope}.envFiles[{index}].{key}");
+        let input = format!("{scope}.envFiles[{index}]");
+        if self.edges.contains_key(&input) {
+            self.connect(&field, input);
+        }
         self.write(id, key, &field);
         self.connect(&field, format!("file: {path}"));
     }
@@ -174,6 +205,7 @@ impl EnvironmentTrace {
             {
                 format!("services.{id}.{expr}")
             } else if expr.starts_with("services.")
+                || expr.starts_with("contexts.")
                 || expr.starts_with("worktree.")
                 || matches!(expr, "project" | "run.id")
             {

@@ -1,4 +1,5 @@
 use super::*;
+use runtree_protocol::Contexts;
 
 /// Only public identifiers leave composition. Data stays in the source config.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -10,6 +11,28 @@ pub struct Binding {
 
 pub type Bindings = BTreeMap<String, Binding>;
 
+/// Resolution borrows the same literal records for offline and runtime inputs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContextInputs<'a> {
+    pub definitions: &'a Contexts,
+    pub bindings: &'a Bindings,
+}
+
+fn property<'a>(record: &'a runtree_protocol::ContextRecord, key: &str) -> Option<&'a Value> {
+    lookup_export_path(&record.values, key.strip_prefix("values.")?)
+}
+
+impl ContextInputs<'_> {
+    pub(crate) fn lookup(&self, reference: &str) -> Option<Value> {
+        let (id, key) = reference.strip_prefix("contexts.")?.split_once('.')?;
+        let name = &self.bindings.get(id)?.name;
+        if key == "name" {
+            return Some(Value::String(name.clone()));
+        }
+        property(self.definitions.get(id)?.get(name)?, key).cloned()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingConflict {
@@ -19,6 +42,104 @@ pub struct BindingConflict {
 }
 
 impl Catalog<'_> {
+    pub(super) fn check_context_reads(
+        &self,
+        plan: &ServicePlan,
+        bindings: Option<&Bindings>,
+    ) -> RuntreeResult<()> {
+        for (reference, fields) in &plan.context_reads {
+            let field = fields.first().unwrap();
+            let (id, key) = reference
+                .strip_prefix("contexts.")
+                .and_then(|r| r.split_once('.'))
+                .unwrap_or_default();
+            let Some(records) = self.contexts.get(id) else {
+                return Err(invalid("CONTEXT_NOT_FOUND",format!("{field} references an unknown context `{id}`"))
+                    .with_detail("field", field.clone().into())
+                    .with_detail("available",serde_json::json!(self.contexts.keys().collect::<Vec<_>>()))
+                    .with_hint("Use {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }} for a declared context."));
+            };
+            let selected = bindings.and_then(|m| m.get(id));
+            if !records.iter().any(|(name, record)| {
+                selected.is_none_or(|b| &b.name == name)
+                    && (key == "name" || property(record, key).is_some())
+            }) {
+                return Err(invalid(
+                    "CONTEXT_PROPERTY_UNAVAILABLE",
+                    format!("{field} requires unavailable `{reference}`"),
+                )
+                .with_detail("field", field.clone().into())
+                .with_detail("property", reference.clone().into())
+                .with_detail("binding", serde_json::json!(selected))
+                .with_hint(format!(
+                    "Check the record names and literal values under contexts.{id}."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_contexts<'a>(
+        &self,
+        plans: impl Iterator<Item = &'a ServicePlan>,
+        bindings: &Bindings,
+        selections: &Selections,
+    ) -> RuntreeResult<()> {
+        let mut missing = BTreeMap::<&str, BTreeSet<&String>>::new();
+        let mut properties = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for plan in plans {
+            self.check_context_reads(plan, Some(bindings))?;
+            for (reference, fields) in &plan.context_reads {
+                let (id, key) = reference["contexts.".len()..].split_once('.').unwrap();
+                if !bindings.contains_key(id) {
+                    missing.entry(id).or_default().extend(fields);
+                    properties.entry(id).or_default().insert(key);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut message = "Missing context bindings:".to_owned();
+        let mut details = BTreeMap::new();
+        for (id, fields) in missing {
+            let mut candidates = Vec::new();
+            let mut protected = Vec::new();
+            for (svc, def) in self.services {
+                for (name, env) in &def.environments {
+                    let Some(record) = env.bind.get(id).and_then(|n| self.contexts[id].get(n))
+                    else {
+                        continue;
+                    };
+                    if properties[id]
+                        .iter()
+                        .any(|key| *key != "name" && property(record, key).is_none())
+                    {
+                        continue;
+                    }
+                    let mut trial = selections.clone();
+                    trial.insert(svc.clone(), name.clone());
+                    if self.compatibility_conflicts(&trial).is_empty() {
+                        candidates.push(format!("{svc}={name}"));
+                        if self.protected(env) {
+                            protected.push(format!("{svc}={name}"));
+                        }
+                    }
+                }
+            }
+            message.push_str(&format!("\n  {id} required by {}", fields.first().unwrap()));
+            if !candidates.is_empty() {
+                message.push_str(&format!("; providers: {}", candidates.join(", ")));
+            }
+            details.insert(
+                id,
+                serde_json::json!({"fields":fields,"providers":candidates,"protected":protected}),
+            );
+        }
+        Err(invalid("INCOMPLETE_SELECTION",message)
+            .with_detail("missingContexts",serde_json::json!(details))
+            .with_hint("Select an environment that binds each missing context, or declare its binding under services."))
+    }
     /// Collect all sources, including redundant agreements. A disagreement has
     /// no winner, even while the interactive selection is incomplete.
     pub fn bindings(&self, selections: &Selections) -> Bindings {

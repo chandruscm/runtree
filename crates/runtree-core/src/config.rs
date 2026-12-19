@@ -575,7 +575,17 @@ pub fn load_config(
             let hint = match err.code.as_str() {
                 "INCOMPLETE_SELECTION" => {
                     err.code = "INCOMPLETE_PRESET".into();
-                    format!("Add each missing service and its environment to `presets.{name}`.")
+                    if err
+                        .details
+                        .as_ref()
+                        .is_some_and(|d| d.get("missingContexts").is_some())
+                    {
+                        format!(
+                            "Select environments binding the missing contexts in `presets.{name}`."
+                        )
+                    } else {
+                        format!("Add each missing service and its environment to `presets.{name}`.")
+                    }
                 }
                 "INCOMPATIBLE_SELECTION" => {
                     err.code = "INCOMPATIBLE_PRESET".into();

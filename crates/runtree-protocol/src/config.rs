@@ -45,19 +45,19 @@ pub fn has_interpolation(raw: &str) -> bool {
 }
 
 /// Endpoint references must be recognizable even without a complete selection.
-pub static EXPORT_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.exports\.([a-zA-Z0-9._-]+)\s*\}\}").unwrap()
+pub static PUBLIC_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{\s*(?:services\.([a-zA-Z0-9._-]+?)\.exports\.([a-zA-Z0-9._-]+)|(contexts\.[a-zA-Z0-9_-]+\.(?:name|values\.[a-zA-Z0-9._-]+)))\s*\}\}").unwrap()
 });
 
 pub fn endpoint_context_error(path: &str) -> RuntreeError {
     RuntreeError::new(
         "TEMPLATE_CONTEXT_UNAVAILABLE",
-        format!("{path} requires a public configuration export available before environment and route resolution"),
+        format!("{path} requires public configuration available before environment and route resolution"),
         ExitCode::InvalidArgs,
     )
     .with_detail("field", path.into())
     .with_detail("phase", "endpoint".into())
-    .with_hint("Use a literal HTTP(S) URL or {{ services.<id>.exports.<name> }} derived from public configuration. See `runtree docs --schema EnvironmentConfig --field url`.")
+    .with_hint("Use a literal HTTP(S) URL, a public string export or a bound context string. See `runtree docs --schema EnvironmentConfig --field url`.")
 }
 
 /// Parses a human age/retention duration string (`"30s"`, `"15m"`, `"24h"`, `"7d"`, `"2w"`) into seconds.
@@ -800,7 +800,7 @@ pub struct EnvironmentConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bind: BTreeMap<String, String>,
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
-    /// Accepts references to public string exports resolved from configuration before process environments.
+    /// Accepts public string exports and bound context strings resolved before process environments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
@@ -1261,6 +1261,7 @@ impl Default for WorktreeHooksConfig {
 /// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
 /// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,
+/// `{{ contexts.<id>.name }}`, `{{ contexts.<id>.values.<key> }}`,
 /// `{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
 /// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,
 /// `{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,
@@ -1523,7 +1524,7 @@ impl RuntreeConfig {
                 }
                 if let Some(url) = &svc.url {
                     if has_interpolation(url) {
-                        if has_interpolation(&EXPORT_REFERENCE.replace_all(url, "")) {
+                        if has_interpolation(&PUBLIC_REFERENCE.replace_all(url, "")) {
                             return Err(endpoint_context_error(&format!("{path}.url")));
                         }
                     } else if !valid_endpoint(url) {
@@ -2547,7 +2548,7 @@ fn template_metadata(definition: &str, field: &str) -> Value {
                 "Worktree hook variables only. See `runtree docs --section templates`."
             }
             ("restricted", ..) => {
-                "Only {{ services.<id>.exports.<name> }} from public configuration, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL)."
+                "Only public configuration strings from {{ services.<id>.exports.<name> }}, {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }}, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL)."
             }
             ("nested", ..) => "See the referenced type for individual fields.",
             (_, "TaskConfig" | "TaskCheck", _) => {

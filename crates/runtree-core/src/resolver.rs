@@ -26,7 +26,7 @@ use crate::worktrees::{WorktreeHydrateResult, db_slug, slugify};
 static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:[-?])([^}]*))?\}").expect("valid shell var regex")
 });
-static TEMPLATE_RE: LazyLock<Regex> =
+pub(crate) static TEMPLATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid template regex"));
 
 static PORT_PREVIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -571,6 +571,7 @@ impl ServiceEndpointRef {
 
 #[derive(Debug, Clone, Copy)]
 struct TemplateCtx<'a> {
+    contexts: crate::composition::ContextInputs<'a>,
     sensitive: &'a std::cell::RefCell<runtree_protocol::SensitiveValues>,
     run_id: &'a str,
     project: &'a str,
@@ -595,6 +596,13 @@ struct TemplateCtx<'a> {
 }
 
 impl<'a> TemplateCtx<'a> {
+    fn missing_context(&self, property: &str) -> RuntreeError {
+        self.error(RuntreeError::new("CONTEXT_PROPERTY_UNAVAILABLE",
+            format!("Selected configuration does not provide `{property}`"), ExitCode::InvalidArgs)
+            .with_detail("property",property.into())
+            .with_hint("Select a provider binding a record with this property. See `runtree docs --section composition`."))
+    }
+
     fn with_env<'b>(&'b self, env_map: &'b BTreeMap<String, String>) -> TemplateCtx<'b> {
         TemplateCtx { env_map, ..*self }
     }
@@ -765,7 +773,12 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
                             }
                             return caps[0].to_string();
                         }
-                        if let Some(rest) = other.strip_prefix("services.") {
+                        if other.starts_with("contexts.") {
+                            if let Some(value) = ctx.contexts.lookup(other) {
+                                return export_value_to_string(&value);
+                            }
+                            missing = Some(other.to_string());
+                        } else if let Some(rest) = other.strip_prefix("services.") {
                             for (i, _) in rest.rmatch_indices('.') {
                                 if let Some(ep) = ctx.service_endpoints.get(&rest[..i])
                                     && let Some(val) = ep.property(&rest[i + 1..])
@@ -791,6 +804,9 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
             })
             .into_owned();
         if let Some(property) = missing {
+            if property.starts_with("contexts.") {
+                return Err(ctx.missing_context(&property));
+            }
             return Err(ctx.error(
                 RuntreeError::new(
                     "SERVICE_PROPERTY_UNAVAILABLE",
@@ -814,7 +830,7 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
     Ok(current.replace(ESCAPED_DOLLAR_BRACE, "${"))
 }
 
-fn lookup_standalone_export(
+fn lookup_standalone_value(
     input: &str,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<Option<serde_json::Value>> {
@@ -826,6 +842,13 @@ fn lookup_standalone_export(
         return Ok(None);
     }
     let expr = inner.trim();
+    if expr.starts_with("contexts.") {
+        return ctx
+            .contexts
+            .lookup(expr)
+            .map(Some)
+            .ok_or_else(|| ctx.missing_context(expr));
+    }
     let Some(rest) = expr.strip_prefix("services.") else {
         return Ok(None);
     };
@@ -868,7 +891,7 @@ fn render_json(
 ) -> RuntreeResult<serde_json::Value> {
     match val {
         serde_json::Value::String(s) => {
-            if let Some(structured) = lookup_standalone_export(s, ctx)? {
+            if let Some(structured) = lookup_standalone_value(s, ctx)? {
                 return Ok(structured);
             }
             Ok(serde_json::Value::String(interpolate_string(s, ctx)?))
@@ -1691,7 +1714,12 @@ pub fn resolve_inputs(
     {
         sensitive.borrow_mut().record_url(url);
     }
+    let contexts = crate::composition::ContextInputs {
+        definitions: &config.contexts,
+        bindings: &selection.contexts,
+    };
     let root_tctx = TemplateCtx {
+        contexts,
         sensitive: &sensitive,
         project: &config.project,
         run_id: &run_id,
@@ -1781,6 +1809,7 @@ pub fn resolve_inputs(
         let svc_ports_map = svc_ep.map(|e| &e.ports);
 
         let base_svc_tctx = TemplateCtx {
+            contexts,
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
@@ -2423,6 +2452,7 @@ pub fn resolve_inputs(
         let rendered_cmd = match raw_cmd_opt {
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
+                    contexts,
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
@@ -2477,6 +2507,7 @@ pub fn resolve_inputs(
         let rendered_cmd = match raw_cmd_opt {
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
+                    contexts,
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
@@ -2595,6 +2626,7 @@ pub fn resolve_inputs(
             src_ep = service_endpoints.get(env_from);
         }
         let chk_tctx = TemplateCtx {
+            contexts,
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
@@ -2905,7 +2937,19 @@ fn resolve_task_context(
         .env_from
         .as_ref()
         .and_then(|id| service_endpoints.get(id));
+    // Both preparation and runtime tasks receive the canonical selection key.
+    // No runtime inputs or new task ownership dimensions are needed.
+    let bindings = if config.contexts.is_empty() || selection.is_empty() {
+        Default::default()
+    } else {
+        let pairs = crate::composition::Request::parse_pairs(selection.split(','))?;
+        crate::composition::catalog(config).bindings(&pairs)
+    };
     let base_task_tctx = TemplateCtx {
+        contexts: crate::composition::ContextInputs {
+            definitions: &config.contexts,
+            bindings: &bindings,
+        },
         sensitive: &sensitive,
         run_id: &run_id,
         project: &config.project,

@@ -1,5 +1,6 @@
 //! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
 mod contexts;
+pub(crate) use contexts::ContextInputs;
 pub use contexts::{Binding, BindingConflict, Bindings};
 mod endpoint;
 pub(crate) mod fields;
@@ -17,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub struct Catalog<'a> {
+    pub contexts: &'a runtree_protocol::Contexts,
+    pub verify: &'a BTreeMap<String, runtree_protocol::VerifyCheckConfig>,
     pub services: &'a BTreeMap<String, ServiceConfig>,
     pub presets: &'a BTreeMap<String, Selections>,
     pub default_preset: Option<&'a str>,
@@ -31,6 +34,12 @@ pub enum Request {
 
 impl Request {
     pub fn explicit<'a>(args: impl IntoIterator<Item = &'a str>) -> RuntreeResult<Self> {
+        Self::parse_pairs(args).map(Self::Explicit)
+    }
+
+    pub(crate) fn parse_pairs<'a>(
+        args: impl IntoIterator<Item = &'a str>,
+    ) -> RuntreeResult<Selections> {
         let mut selections = Selections::new();
         for arg in args {
             let Some((id, name)) = arg.split_once('=').filter(|(id, name)| {
@@ -48,7 +57,7 @@ impl Request {
                 .with_hint("Select exactly one environment per service."));
             }
         }
-        Ok(Self::Explicit(selections))
+        Ok(selections)
     }
 }
 
@@ -117,6 +126,8 @@ pub struct ServicePlan {
     /// Declaration sites for checking public names before any service inputs run.
     #[serde(skip)]
     export_reads: BTreeMap<(String, String), String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_reads: BTreeMap<String, BTreeSet<String>>,
     pub task_requires: BTreeSet<String>,
     /// Peer -> declaration sites, without resolved values or command text.
     pub requirements: BTreeMap<String, RequirementFields>,
@@ -275,6 +286,17 @@ impl ServicePlan {
     }
 
     fn references(&mut self, text: &str, path: &str, before_launch: bool) {
+        if text.contains("contexts.") {
+            for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
+                let reference = cap[1].trim();
+                if reference.starts_with("contexts.") {
+                    self.context_reads
+                        .entry(reference.into())
+                        .or_default()
+                        .insert(path.into());
+                }
+            }
+        }
         for caps in REFERENCE.captures_iter(text) {
             self.read(&caps[1], path);
             if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
@@ -512,6 +534,8 @@ fn ordered<T>(
 
 pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
     Catalog {
+        contexts: &config.contexts,
+        verify: &config.verify,
         services: &config.services,
         presets: &config.presets,
         default_preset: config.default_preset.as_deref(),
@@ -582,6 +606,9 @@ impl Catalog<'_> {
         plan: &ServicePlan,
         selections: Option<&Selections>,
     ) -> RuntreeResult<()> {
+        if selections.is_none() {
+            self.check_context_reads(plan, None)?;
+        }
         for (dep, reasons) in &plan.requirements {
             if !self.services.contains_key(dep) {
                 let field = reasons.paths().next().unwrap();
@@ -620,7 +647,11 @@ impl Catalog<'_> {
 
     // Managed routes and literal endpoints are independent roots. Only derived
     // endpoints introduce graph edges; commands and probes remain consumers.
-    fn value_steps(&self, selections: &Selections) -> RuntreeResult<ValuePlan> {
+    fn value_steps(
+        &self,
+        selections: &Selections,
+        contexts: ContextInputs<'_>,
+    ) -> RuntreeResult<ValuePlan> {
         let mut nodes = BTreeMap::new();
         let mut graph = BTreeMap::new();
         let mut references = Vec::new();
@@ -786,16 +817,17 @@ impl Catalog<'_> {
                 let id = step.service();
                 if matches!(step, ValueStep::Endpoint(_)) {
                     let env = self.environment(id, &selections[id])?;
-                    let url = endpoint::resolve(env.url.as_ref().unwrap(), &public, path)?;
+                    let url =
+                        endpoint::resolve(env.url.as_ref().unwrap(), &public, contexts, path)?;
                     endpoints.insert(id.clone(), url);
                     done.insert(path.clone());
                     continue;
                 }
                 if let ValueStep::Export { source, name, .. } = step {
                     let value = if *name {
-                        endpoint::render_key(source.as_str().unwrap(), &public, path)
+                        endpoint::render_key(source.as_str().unwrap(), &public, contexts, path)
                     } else {
-                        endpoint::render(source, &public, path)
+                        endpoint::render(source, &public, contexts, path)
                     };
                     if !required && value.is_err() {
                         continue;
@@ -872,7 +904,13 @@ impl Catalog<'_> {
                 _ => continue,
             }
         }
-        // Checks and tasks run after resolution, so cannot form a cycle in
+        // Preparation can read static context records, but no service values.
+        for id in &env.prepare {
+            if let Some(task) = self.tasks.get(id) {
+                plan.task(id, task);
+            }
+        }
+        // Checks and hooks run after resolution, so cannot form a cycle in
         // computed exports.
         for task_id in env.before_start.iter().chain(&env.after_ready) {
             let Some(task) = self.tasks.get(task_id) else {
@@ -953,6 +991,10 @@ impl Catalog<'_> {
     }
 
     pub fn compose(&self, request: &Request) -> RuntreeResult<Composition> {
+        self.compose_inner(request, true)
+    }
+
+    fn compose_inner(&self, request: &Request, diagnose: bool) -> RuntreeResult<Composition> {
         let (preset, selections) = match request {
             Request::Explicit(map) => (None, map),
             Request::Preset(p) => (
@@ -1018,24 +1060,53 @@ impl Catalog<'_> {
             services.insert(id.clone(), service);
         }
         if !missing.is_empty() {
+            if !diagnose {
+                return Err(invalid("INCOMPLETE_SELECTION", "Missing services".into()));
+            }
             return Err(self
                 .incomplete(selections, &missing, &services)
                 .with_detail("field", serde_json::json!(missing_fields.first()))
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
-        let (contexts, binding_conflicts) = self.collect_bindings(selections);
+        let (contexts, mut binding_conflicts) = self.collect_bindings(selections);
         if !binding_conflicts.is_empty() {
-            return Err(self.incompatible(selections, &self.compatibility_conflicts(selections)));
+            binding_conflicts.extend(self.peer_conflicts(selections));
+            return Err(self.incompatible(selections, &binding_conflicts, diagnose));
         }
+        let mut checks = vec![];
+        if !self.contexts.is_empty() {
+            for (id, check) in self.verify {
+                let mut plan = ServicePlan::default();
+                plan.probe(
+                    &mut serde_json::to_value(check).unwrap(),
+                    &format!("verify.{id}"),
+                    false,
+                );
+                if plan.required().all(|dep| selections.contains_key(dep)) {
+                    checks.push(plan);
+                }
+            }
+        }
+        self.require_contexts(
+            services.values().chain(checks.iter()),
+            &contexts,
+            selections,
+        )?;
         let startup_order = ordered(&services, selections, "startup", |s| &s.waits_for)?;
         let ValuePlan {
             steps: values,
             value_order,
             endpoints,
-        } = self.value_steps(selections)?;
+        } = self.value_steps(
+            selections,
+            ContextInputs {
+                definitions: self.contexts,
+                bindings: &contexts,
+            },
+        )?;
         let conflicts = self.peer_conflicts(selections);
         if !conflicts.is_empty() {
-            return Err(self.incompatible(selections, &conflicts));
+            return Err(self.incompatible(selections, &conflicts, diagnose));
         }
         for service in services.values() {
             self.check_references(service, Some(selections))?;
@@ -1127,26 +1198,6 @@ impl Catalog<'_> {
             .collect()
     }
 
-    fn is_valid_selection(&self, selections: &Selections) -> bool {
-        if selections.is_empty() {
-            return false;
-        }
-        let mut services = BTreeMap::new();
-        for (id, name) in selections {
-            let Ok(env) = self.environment(id, name) else {
-                return false;
-            };
-            let plan = self.service_plan(id, name, env);
-            if plan.required().any(|dep| !selections.contains_key(dep)) {
-                return false;
-            }
-            services.insert(id.clone(), plan);
-        }
-        ordered(&services, selections, "startup", |s| &s.waits_for).is_ok()
-            && self.value_steps(selections).is_ok()
-            && self.compatibility_conflicts(selections).is_empty()
-    }
-
     fn single_service_repairs(&self, selections: &Selections) -> Vec<String> {
         let mut suggestions = BTreeSet::new();
         for (svc_id, current_env) in selections {
@@ -1159,7 +1210,7 @@ impl Catalog<'_> {
                 }
                 let mut trial = selections.clone();
                 trial.insert(svc_id.clone(), alt_env.clone());
-                if self.is_valid_selection(&trial) {
+                if self.compose_inner(&Request::Explicit(trial), false).is_ok() {
                     suggestions.insert(format!("{svc_id}={alt_env}"));
                 }
             }
@@ -1171,7 +1222,11 @@ impl Catalog<'_> {
         &self,
         selections: &Selections,
         conflicts: &[CompatibilityConflict],
+        diagnose: bool,
     ) -> RuntreeError {
+        if !diagnose {
+            return invalid("INCOMPATIBLE_SELECTION", "Conflicting selections".into());
+        }
         let mut message = String::from("Incompatible selection:");
         for conflict in conflicts {
             message.push_str(&format!("\n  {}", conflict.describe()));
@@ -1568,6 +1623,8 @@ db:
         .unwrap();
         let presets = serde_yaml_ng::from_str("ui: {web: dev, api: dev, db: test}").unwrap();
         let catalog = Catalog {
+            contexts: &BTreeMap::new(),
+            verify: &BTreeMap::new(),
             services: &services,
             presets: &presets,
             default_preset: Some("ui"),
