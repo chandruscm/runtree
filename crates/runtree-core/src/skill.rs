@@ -139,7 +139,12 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                     } else {
                         format!(", prepare: {}", env.prepare.join(", "))
                     };
-                    format!("`{id}={name}` ({kind}{protected}{preparation})")
+                    let bindings = env
+                        .bind
+                        .iter()
+                        .map(|(id, name)| format!(", binds {id}: {name}"))
+                        .collect::<String>();
+                    format!("`{id}={name}` ({kind}{protected}{preparation}{bindings})")
                 })
                 .collect::<Vec<_>>();
             format!("- {}", names.join(", "))
@@ -182,6 +187,9 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
         "## Choices\n\n{}{compat_block}",
         service_list.join("\n")
     ));
+    if !config.contexts.is_empty() {
+        sections.push("Selected environments must agree on each context they bind. Inspect `contexts` in `runtree explain PAIRS --json`. For missing bindings, see `error.details.missingContexts.<id>.providers`.".into());
+    }
     for (name, pairs) in &config.presets {
         let default = if config.default_preset.as_ref() == Some(name) {
             " (default)"

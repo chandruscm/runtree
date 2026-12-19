@@ -56,6 +56,8 @@ pair would request compatible launches (`concepts`).
 - If an operator has to decide the same thing twice, try deriving the second value.
   Once the concrete providers are fixed, what can the operator still change independently?
   A separate configuration provider is useful for such a choice.
+- When several providers can establish the same public settings and must agree, consider
+  `contexts` and `bind` (`composition`). Check combinations with each provider alone and together.
 
 ### Follow the application's needs
 
@@ -141,6 +143,50 @@ Inspect `startupOrder` and `services.<id>`:
 and compatibility with current peers. Existing conflicts appear in `details.conflicts`.
 Validate the complete selection to catch further requirements and cycles.
 `INCOMPATIBLE_SELECTION` reports conflicting choices and available single-service repairs.
+
+### Optional shared contexts
+
+Suppose a printer and a cutter each determine the paper size. A preview needs the size
+even when only one device is selected. Declare the public data once:
+
+```yaml
+version: 1
+project: workshop
+contexts:
+  paper:
+    small: {values: {width: 100}}
+    large: {values: {width: 200}}
+services:
+  printer:
+    environments:
+      desk: {command: ./print, bind: {paper: small}}
+      studio: {command: ./print-wide, bind: {paper: large}}
+  cutter:
+    environments:
+      compact: {command: ./cut, bind: {paper: small}}
+  preview:
+    environments:
+      local:
+        command: ./preview
+        env: {SIZE: "{{ contexts.paper.name }}", WIDTH: "{{ contexts.paper.values.width }}"}
+```
+
+`runtree explain preview=local cutter=compact` reports `paper: small`. Adding `printer=desk`
+also works. `printer=studio` conflicts with `cutter=compact`. With `preview=local` alone,
+`error.details.missingContexts` lists fields, possible providers and protected choices.
+Check the full selection for other requirements. `explain --json` shows each record's `name`
+and `boundBy` under `contexts`. The interactive editor shows bindings on the preset row.
+
+- Only explicit environment bindings establish a record. Each context needs agreement among
+  its binders. An environment can bind several contexts or read one without binding it.
+  An omitted binding imposes no restriction, even on a sibling with a matching name.
+  Audit every alternative and test cases that must fail. Use `compatibleWith` for other limits.
+- Use identifiers without dots for context IDs. `{}` is sufficient for agreement alone.
+  `values` contains literal public data, including objects and arrays. Keep secrets and
+  templates out. A referenced property must exist on the selected record.
+- Contexts add no selection, launch, wait or ownership. Keep independently selectable
+  settings in a service. Give concurrently needed shared processes distinct environments.
+  Put `confirm` on each environment or task that needs protection, including alternative providers.
 
 ### Interactive choices and presets
 
@@ -470,6 +516,7 @@ Structural fields such as `dir`, `dependsOn` and `route` are literal.
 | Own endpoints | `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ hostname }}`, `{{ localUrl }}`, `{{ publicUrl }}` |
 | Process bindings | `{{ port }}`, `{{ ports.rpc }}`, `{{ internalUrl }}` (direct loopback for HTTP routes) |
 | Selected peer | `{{ services.api.origin }}`, `{{ services.api.ports.rpc }}`, `{{ services.api.exports.urls.primary }}` |
+| Bound context (`composition`) | `{{ contexts.paper.name }}`, `{{ contexts.paper.values.width }}` (also available during preparation) |
 
 Use `services.<id>.` to read another selected provider's available endpoint properties.
 For multiple TCP ports use the named form. `localUrl` stays local; `publicUrl` falls back to the
@@ -485,7 +532,7 @@ URLs, headers, assertions and environment maps, retain their own template rules.
 
 ### Declared URLs
 
-`url` accepts literal HTTP(S) endpoints and public string exports such as
+`url` accepts literal HTTP(S) endpoints, bound context strings and public string exports such as
 `https://{{ services.api.exports.host }}/docs`. References require selection. Nested or chained
 exports and patches must resolve offline from configuration alone. Use a narrow path when siblings
 need runtime values. Shell expansion, process inputs, allocated endpoints, credentials and sensitive
@@ -495,7 +542,7 @@ an invalid resulting endpoint.
 
 ### Structured values and keys
 
-Use a standalone export reference in `envJson`, `envJsonPatch` or a structured verification body to
+Use a standalone export or context reference in `envJson`, `envJsonPatch` or a structured verification body to
 preserve the JSON type. In `env` a map or array becomes a compact JSON string.
 
 In `exports`, `exportsPatch`, `envJson` and `envJsonPatch`, nested object keys use string templates,
@@ -678,6 +725,14 @@ mod tests {
     fn setup_examples_resolve_explicitly_without_presets() {
         for (section, selections) in [
             ("authoring", &["app=local"][..]),
+            (
+                "composition",
+                &[
+                    "preview=local,cutter=compact",
+                    "preview=local,printer=studio",
+                    "preview=local,printer=desk,cutter=compact",
+                ],
+            ),
             (
                 "walkthrough",
                 &["client=local,api=hosted", "client=local,api=local"],
