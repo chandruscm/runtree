@@ -525,6 +525,7 @@ pub fn load_config(
         config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
     }
     config.validate().map_err(|e| diagnostics::annotate(e, &sources))?;
+    crate::composition::validate_references(&config).map_err(|e| diagnostics::annotate(e, &sources))?;
     // Validate every named selection structurally, before reading any service
     // inputs. A preset may target a machine with different files or credentials.
     let catalog = crate::composition::catalog(&config);

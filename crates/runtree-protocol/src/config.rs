@@ -117,14 +117,14 @@ pub fn parse_duration_ms(value: &str) -> RuntreeResult<u64> {
     let Some(caps) = DURATION_RE.captures(trimmed) else {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
-            format!("Invalid duration \"{value}\": expected e.g. \"250ms\", \"20s\", or \"2m\""),
+            "Invalid duration: expected e.g. \"250ms\", \"20s\", or \"2m\"",
             ExitCode::InvalidArgs,
         ));
     };
     let amount: u64 = caps[1].parse().map_err(|_| {
         RuntreeError::new(
             "CONFIG_INVALID",
-            format!("Invalid duration number \"{value}\""),
+            "Duration exceeds the supported integer range",
             ExitCode::InvalidArgs,
         )
     })?;
@@ -135,6 +135,14 @@ pub fn parse_duration_ms(value: &str) -> RuntreeResult<u64> {
         _ => unreachable!(),
     };
     Ok(amount.saturating_mul(mult))
+}
+
+fn duration_at(value: &str, field: &str) -> RuntreeResult<u64> {
+    parse_duration_ms(value).map_err(|mut err| {
+        err.message = format!("{field}: {}", err.message);
+        err.with_detail("field", field.into())
+            .with_hint("Use an integer followed by ms, s or m.")
+    })
 }
 
 fn default_true() -> bool {
@@ -1326,7 +1334,7 @@ impl RuntreeConfig {
         if !is_valid_tld(&self.routing.tld) {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
-                format!("Invalid routing.tld \"{}\"", self.routing.tld),
+                "Invalid routing.tld: expected a domain suffix",
                 ExitCode::InvalidArgs,
             ));
         }
@@ -1334,9 +1342,7 @@ impl RuntreeConfig {
             if !is_valid_direct_host(host) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "Invalid routing.host \"{host}\": expected a hostname or IP without scheme, port, or path (e.g. \"local.example.io\" or \"localhost\")"
-                    ),
+                    "Invalid routing.host: expected a hostname or IP without scheme, port, or path (e.g. \"localhost\")",
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -1352,9 +1358,7 @@ impl RuntreeConfig {
             if bind.trim().parse::<std::net::IpAddr>().is_err() {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "Invalid routing.bind \"{bind}\": expected an IP address like \"127.0.0.1\" or \"0.0.0.0\""
-                    ),
+                    "Invalid routing.bind: expected an IP address like \"127.0.0.1\" or \"0.0.0.0\"",
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -1364,9 +1368,7 @@ impl RuntreeConfig {
             if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "Invalid routing.publicUrl \"{public_url}\": must start with \"http://\" or \"https://\""
-                    ),
+                    "Invalid routing.publicUrl: must start with \"http://\" or \"https://\"",
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -1413,7 +1415,7 @@ impl RuntreeConfig {
                 }
             }
         }
-        parse_duration_ms(&self.worktree.setup_timeout)?;
+        duration_at(&self.worktree.setup_timeout, "worktree.setupTimeout")?;
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
             let trimmed = rel.trim();
             let p = std::path::Path::new(trimmed);
@@ -1464,13 +1466,18 @@ impl RuntreeConfig {
                     }
                 }
                 let managed = !svc.command.trim().is_empty();
-                if !is_valid_identifier(name)
-                    || managed && svc.url.is_some()
-                    || !managed && svc.url.is_none() && svc.exports.is_empty()
-                {
-                    return Err(invalid(format!(
-                        "{path}: specify one command, an endpoint url, or configuration exports"
-                    )));
+                if !is_valid_identifier(name) {
+                    return Err(invalid(format!("services.{svc_id}.environments has an invalid environment name"))
+                        .with_hint("Use 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit."));
+                }
+                if managed && svc.url.is_some() {
+                    return Err(invalid(format!("{path}: command and url are mutually exclusive"))
+                        .with_detail("field", format!("{path}.url").into())
+                        .with_hint("Keep command to start a process, or keep url to use an existing endpoint."));
+                }
+                if !managed && svc.url.is_none() && svc.exports.is_empty() {
+                    return Err(invalid(format!("{path}: specify a command, an endpoint url, or configuration exports"))
+                        .with_detail("field", path.clone().into()));
                 }
                 if !managed
                     && (svc.route.is_some()
@@ -1542,7 +1549,7 @@ impl RuntreeConfig {
                         ));
                     }
                 }
-                parse_duration_ms(&svc.stop_timeout)?;
+                duration_at(&svc.stop_timeout, &format!("{path}.stopTimeout"))?;
                 if let Some(ready) = &svc.ready {
                     validate_ready_check(ready, &self.services, &format!("{path}.ready"))?;
                 }
@@ -1591,11 +1598,11 @@ impl RuntreeConfig {
                                     }
                                     PortSpec::Fixed(_) => {}
                                     PortSpec::Auto(s) if s.trim().eq_ignore_ascii_case("auto") => {}
-                                    PortSpec::Auto(other) => {
+                                    PortSpec::Auto(_) => {
                                         return Err(RuntreeError::new(
                                             "CONFIG_INVALID",
                                             format!(
-                                                "Invalid port spec \"{other}\" for {path}.ports.{name}: expected \"auto\" or a port number"
+                                                "Invalid port spec for {path}.ports.{name}: expected \"auto\" or a port number"
                                             ),
                                             ExitCode::InvalidArgs,
                                         ));
@@ -1612,6 +1619,12 @@ impl RuntreeConfig {
                             format!("{path}.splits cannot be empty when specified"),
                             ExitCode::InvalidArgs,
                         ));
+                    }
+                    let runners = splits.iter().filter(|s| s.run == Some(true)).count();
+                    if runners > 1 || (runners == 0 && splits[0].run == Some(false)) {
+                        return Err(invalid(format!("{path}.splits must have exactly one runner"))
+                            .with_detail("field", format!("{path}.splits").into())
+                            .with_hint("Set run: true on one split, or omit run to use the first split."));
                     }
                     for split in splits {
                         if let Some(sz) = split.size {
@@ -1632,9 +1645,11 @@ impl RuntreeConfig {
                     if !self.services.contains_key(dep) {
                         return Err(RuntreeError::new(
                             "CONFIG_INVALID",
-                            format!("Service \"{svc_id}\" dependsOn unknown service \"{dep}\""),
+                            format!("{path}.dependsOn references unknown service \"{dep}\""),
                             ExitCode::InvalidArgs,
-                        ));
+                        ).with_detail("field", format!("{path}.dependsOn").into())
+                         .with_detail("available", serde_json::json!(self.services.keys().collect::<Vec<_>>()))
+                         .with_hint("Use a service ID declared under services."));
                     }
                 }
                 for (target_svc, allowed_rule) in &svc.compatible_with {
@@ -1677,8 +1692,10 @@ impl RuntreeConfig {
                 for task_id in &svc.prepare {
                     let task = self.tasks.get(task_id).ok_or_else(|| {
                         invalid(format!(
-                            "{svc_id} prepare references unknown task `{task_id}`"
-                        ))
+                            "{path}.prepare references unknown task `{task_id}`"
+                        )).with_detail("field", format!("{path}.prepare").into())
+                            .with_detail("available", serde_json::json!(self.tasks.keys().collect::<Vec<_>>()))
+                            .with_hint("Use a task ID declared under tasks.")
                     })?;
                     if task.env_from.is_some() || !task.depends_on.is_empty() {
                         return Err(invalid(format!(
@@ -1713,7 +1730,7 @@ impl RuntreeConfig {
 
         for (task_id, task) in &self.tasks {
             if let Some(interval) = &task.interval
-                && parse_duration_ms(interval)? == 0
+                && duration_at(interval, &format!("tasks.{task_id}.interval"))? == 0
             {
                 return Err(invalid(format!(
                     "tasks.{task_id}.interval must be positive"
@@ -1736,7 +1753,7 @@ impl RuntreeConfig {
                     )));
                 }
                 if let Some(d) = opts.debounce {
-                    parse_duration_ms(&d)?;
+                    duration_at(&d, &format!("tasks.{task_id}.watch.debounce"))?;
                 }
             }
             if let Some(check) = task.check.as_ref().map(TaskCheckConfig::expanded) {
@@ -1755,10 +1772,11 @@ impl RuntreeConfig {
                             "tasks.{task_id}.check needs a command, nonempty skipOn and disjoint skipOn/runOn codes (126 and 127 reserved for shell errors)"
                         ),
                         ExitCode::InvalidArgs,
-                    ));
+                    ).with_detail("field", format!("tasks.{task_id}.check").into())
+                        .with_hint("See `runtree docs --schema task.check --fields-only` for check fields and defaults."));
                 }
                 if let Some(timeout) = check.timeout {
-                    parse_duration_ms(&timeout)?;
+                    duration_at(&timeout, &format!("tasks.{task_id}.check.timeout"))?;
                 }
             }
             if !is_valid_identifier(task_id) {
@@ -1781,11 +1799,10 @@ impl RuntreeConfig {
             if has_cmd == has_file {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!(
-                        "Task \"{task_id}\" must specify exactly one of non-empty \"command\" or \"file\""
-                    ),
+                    format!("tasks.{task_id} must specify exactly one of non-empty \"command\" or \"file\""),
                     ExitCode::InvalidArgs,
-                ));
+                ).with_detail("field", format!("tasks.{task_id}").into())
+                    .with_hint("Use command for inline work or file for an existing script."));
             }
             if let Some(ref f) = task.file {
                 let p = std::path::Path::new(f.trim());
@@ -1809,7 +1826,7 @@ impl RuntreeConfig {
                 &format!("tasks.{task_id}.envJsonPatch"),
             )?;
             validate_env_files(&task.env_files, &format!("tasks.{task_id}.envFiles"))?;
-            parse_duration_ms(&task.timeout)?;
+            duration_at(&task.timeout, &format!("tasks.{task_id}.timeout"))?;
             if let Some(env_from) = &task.env_from {
                 if !self.services.contains_key(env_from) {
                     return Err(RuntreeError::new(
@@ -1951,7 +1968,7 @@ fn validate_prerequisite_check(
             ));
         }
     }
-    parse_duration_ms(&prereq.timeout)?;
+    duration_at(&prereq.timeout, &format!("{path}.timeout"))?;
     Ok(())
 }
 
@@ -1976,8 +1993,8 @@ fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()>
             ExitCode::InvalidArgs,
         ));
     }
-    parse_duration_ms(cfg.ttl())?;
-    let timeout_ms = parse_duration_ms(cfg.timeout())?;
+    duration_at(cfg.ttl(), &format!("{path}.ttl"))?;
+    let timeout_ms = duration_at(cfg.timeout(), &format!("{path}.timeout"))?;
     if timeout_ms < 200 {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
@@ -1988,22 +2005,36 @@ fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()>
     Ok(())
 }
 
+fn require_probe(path: &str, probe: &str, target: Option<&str>, options: &[(&str, bool)]) -> RuntreeResult<()> {
+    let (field, message) = match target {
+        None => {
+            let Some((option, _)) = options.iter().find(|(_, set)| *set) else { return Ok(()) };
+            (format!("{path}.{option}"), format!("requires an explicit {probe} probe"))
+        }
+        Some(text) if text.trim().is_empty() => (format!("{path}.{probe}"), "cannot be empty".into()),
+        Some(_) => return Ok(()),
+    };
+    Err(RuntreeError::new("CONFIG_INVALID", format!("{field} {message}"), ExitCode::InvalidArgs)
+        .with_detail("field", field.into())
+        .with_hint(format!("Configure {path}.{probe} or remove the unused option.")))
+}
+
 fn validate_ready_check(
     ready: &ReadyCheckConfig,
     services: &BTreeMap<String, ServiceConfig>,
     path: &str,
 ) -> RuntreeResult<()> {
+    require_probe(path, "http", ready.http.as_deref(), &[
+        ("headers", !ready.headers.is_empty()), ("json", !ready.json.is_empty()),
+        ("bodyContains", ready.body_contains.is_some()), ("bodyNotContains", ready.body_not_contains.is_some()),
+        ("status", ready.status != default_ready_status()),
+    ])?;
+    require_probe(path, "command", ready.command.as_deref(), &[("shell", ready.shell.is_some()), ("dir", ready.dir.is_some())])?;
+    require_probe(path, "tcp", ready.tcp.as_deref(), &[("tcpSend", ready.tcp_send.is_some()), ("tcpExpect", ready.tcp_expect.is_some())])?;
     if ready.tcp.is_none() && ready.http.is_none() && ready.command.is_none() {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
             format!("{path} must specify at least one of \"tcp\", \"http\", or \"command\""),
-            ExitCode::InvalidArgs,
-        ));
-    }
-    if (ready.tcp_send.is_some() || ready.tcp_expect.is_some()) && ready.tcp.is_none() {
-        return Err(RuntreeError::new(
-            "CONFIG_INVALID",
-            format!("{path}.tcpSend / tcpExpect require \"tcp\" to be configured"),
             ExitCode::InvalidArgs,
         ));
     }
@@ -2016,15 +2047,6 @@ fn validate_ready_check(
             ));
         }
     }
-    if let Some(ref cmd) = ready.command {
-        if cmd.trim().is_empty() {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.command cannot be empty"),
-                ExitCode::InvalidArgs,
-            ));
-        }
-    }
     if !(100..=599).contains(&ready.status) {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
@@ -2032,8 +2054,8 @@ fn validate_ready_check(
             ExitCode::InvalidArgs,
         ));
     }
-    parse_duration_ms(&ready.timeout)?;
-    parse_duration_ms(&ready.interval)?;
+    duration_at(&ready.timeout, &format!("{path}.timeout"))?;
+    duration_at(&ready.interval, &format!("{path}.interval"))?;
     Ok(())
 }
 
@@ -2061,6 +2083,13 @@ fn validate_health_check(
             Ok(())
         }
         ServiceHealthConfig::Detailed(obj) => {
+            require_probe(path, "http", obj.http.as_deref(), &[
+                ("headers", !obj.headers.is_empty()), ("json", !obj.json.is_empty()),
+                ("bodyContains", obj.body_contains.is_some()), ("bodyNotContains", obj.body_not_contains.is_some()),
+                ("status", obj.status != default_ready_status()),
+            ])?;
+            require_probe(path, "command", obj.command.as_deref(), &[("shell", obj.shell.is_some()), ("dir", obj.dir.is_some())])?;
+            require_probe(path, "tcp", obj.tcp.as_deref(), &[("tcpSend", obj.tcp_send.is_some()), ("tcpExpect", obj.tcp_expect.is_some())])?;
             if !obj.has_explicit_probe() && !has_ready {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -2073,27 +2102,11 @@ fn validate_health_check(
                     "Set `http`, `tcp`, or `command` on `health:`, or add a `ready:` probe on this service.",
                 ));
             }
-            if (obj.tcp_send.is_some() || obj.tcp_expect.is_some()) && obj.tcp.is_none() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("{path}.tcpSend / tcpExpect require \"tcp\" to be configured"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
             if let Some(ref env_from) = obj.env_from {
                 if !services.contains_key(env_from) {
                     return Err(RuntreeError::new(
                         "CONFIG_INVALID",
                         format!("{path}.envFrom references unknown service \"{env_from}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
-            }
-            if let Some(ref cmd) = obj.command {
-                if cmd.trim().is_empty() {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("{path}.command cannot be empty"),
                         ExitCode::InvalidArgs,
                     ));
                 }
@@ -2105,7 +2118,7 @@ fn validate_health_check(
                     ExitCode::InvalidArgs,
                 ));
             }
-            let interval_ms = parse_duration_ms(&obj.interval)?;
+            let interval_ms = duration_at(&obj.interval, &format!("{path}.interval"))?;
             if interval_ms < 1_000 {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -2113,7 +2126,7 @@ fn validate_health_check(
                     ExitCode::InvalidArgs,
                 ));
             }
-            let timeout_ms = parse_duration_ms(&obj.timeout)?;
+            let timeout_ms = duration_at(&obj.timeout, &format!("{path}.timeout"))?;
             if timeout_ms < 200 {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
@@ -2146,21 +2159,18 @@ fn validate_verify_check(
             ExitCode::InvalidArgs,
         ));
     }
+    require_probe(path, "http", check.http.as_deref(), &[
+        ("headers", !check.headers.is_empty()), ("body", check.body.is_some()), ("json", !check.json.is_empty()),
+        ("bodyContains", check.body_contains.is_some()), ("bodyNotContains", check.body_not_contains.is_some()),
+        ("status", check.status != default_ready_status()), ("method", !check.method.eq_ignore_ascii_case("GET")),
+    ])?;
+    require_probe(path, "command", check.command.as_deref(), &[("shell", check.shell.is_some()), ("dir", check.dir != ".")])?;
     if check.http.is_none() && check.command.is_none() {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
             format!("{path} must specify at least one of \"http\" or \"command\""),
             ExitCode::InvalidArgs,
         ));
-    }
-    if let Some(ref cmd) = check.command {
-        if cmd.trim().is_empty() {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.command cannot be empty"),
-                ExitCode::InvalidArgs,
-            ));
-        }
     }
     let method_upper = check.method.trim().to_ascii_uppercase();
     if !matches!(
@@ -2170,8 +2180,7 @@ fn validate_verify_check(
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
             format!(
-                "{path}.method \"{}\" is unsupported (expected GET, HEAD, POST, PUT, PATCH, or DELETE)",
-                check.method
+                "{path}.method is unsupported (expected GET, HEAD, POST, PUT, PATCH, or DELETE)"
             ),
             ExitCode::InvalidArgs,
         ));
@@ -2192,7 +2201,7 @@ fn validate_verify_check(
             ));
         }
     }
-    parse_duration_ms(&check.timeout)?;
+    duration_at(&check.timeout, &format!("{path}.timeout"))?;
     Ok(())
 }
 

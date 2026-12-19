@@ -103,6 +103,9 @@ pub struct ServicePlan {
     pub reads_from: BTreeSet<String>,
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
+    /// Declaration sites for checking public names before any service inputs run.
+    #[serde(skip)]
+    export_reads: BTreeMap<(String, String), String>,
     pub task_requires: BTreeSet<String>,
     /// Peer -> declaration sites, without resolved values or command text.
     pub requirements: BTreeMap<String, RequirementFields>,
@@ -246,8 +249,11 @@ impl ServicePlan {
     fn references(&mut self, text: &str, path: &str, before_launch: bool) {
         for caps in REFERENCE.captures_iter(text) {
             self.read(&caps[1], path);
-            if before_launch && caps.get(2).is_some_and(|v| v.as_str() == "exports") {
-                self.export_inputs.insert(caps[1].into());
+            if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
+                self.export_reads.entry((caps[1].into(), caps[3].into())).or_insert_with(|| path.into());
+                if before_launch {
+                    self.export_inputs.insert(caps[1].into());
+                }
             }
         }
     }
@@ -446,7 +452,80 @@ pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
     }
 }
 
+// Exact dotted names take precedence. Patches, computed member names and
+// interpolated values can change the shape; leave those to value resolution.
+fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
+    lookup_export_path(&env.exports, property).is_some()
+        || env.exports.iter().any(|(key, value)| {
+            property.strip_prefix(key).is_some_and(|suffix| suffix.starts_with('.'))
+                && (env.exports_patch.contains_key(key)
+                    || runtree_protocol::has_interpolation(&value.to_string()))
+        })
+}
+
+pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> RuntreeResult<()> {
+    let catalog = catalog(config);
+    for (id, service) in &config.services {
+        for (name, env) in &service.environments {
+            catalog.check_references(&catalog.service_plan(id, name, env), None)?;
+        }
+    }
+    for (id, verify) in &config.verify {
+        let mut plan = ServicePlan::default();
+        plan.probe(&mut serde_json::to_value(verify).unwrap(), &format!("verify.{id}"), false);
+        catalog.check_references(&plan, None)?;
+    }
+    for (id, task) in &config.tasks {
+        let mut plan = ServicePlan::default();
+        plan.task(id, task);
+        catalog.check_references(&plan, None)?;
+    }
+    Ok(())
+}
+
+impl ServicePlan {
+    fn task(&mut self, id: &str, task: &runtree_protocol::TaskConfig) {
+        let prefix = format!("tasks.{id}");
+        if task.interpolate && let Some(check) = &task.check {
+            let path = match check {
+                runtree_protocol::TaskCheckConfig::Command(_) => "check",
+                _ => "check.command",
+            };
+            self.references(&check.expanded().command, &format!("{prefix}.{path}"), false);
+        }
+        self.probe(&mut serde_json::to_value(task).unwrap(), &prefix, false);
+    }
+}
+
 impl Catalog<'_> {
+    fn check_references(&self, plan: &ServicePlan, selections: Option<&Selections>) -> RuntreeResult<()> {
+        for (dep, reasons) in &plan.requirements {
+            if !self.services.contains_key(dep) {
+                let field = reasons.paths().next().unwrap();
+                return Err(invalid("SERVICE_NOT_FOUND", format!("{field} references unknown service `{dep}`"))
+                    .with_detail("field", field.clone().into())
+                    .with_detail("service", dep.clone().into())
+                    .with_detail("available", serde_json::json!(self.services.keys().collect::<Vec<_>>()))
+                    .with_hint("Correct the service ID or declare the provider under services."));
+            }
+        }
+        for ((dep, key), field) in &plan.export_reads {
+            let environments = &self.services[dep].environments;
+            let selected = selections.and_then(|pairs| pairs.get(dep));
+            let candidates = environments.iter().filter(|(name, _)| selected.is_none_or(|s| s == *name));
+            if !candidates.clone().any(|(_, env)| may_export(env, key)) {
+                let available: BTreeSet<_> = candidates.flat_map(|(_, env)| env.exports.keys()).collect();
+                let property = format!("services.{dep}.exports.{key}");
+                return Err(invalid("SERVICE_PROPERTY_UNAVAILABLE", format!("{field} references unavailable `{property}`"))
+                    .with_detail("field", field.clone().into())
+                    .with_detail("property", property.into())
+                    .with_detail("available", serde_json::json!(available))
+                    .with_hint(format!("Check the declared exports under services.{dep}.environments. Only exported values are visible to other services.")));
+            }
+        }
+        Ok(())
+    }
+
     // Managed routes and literal endpoints are independent roots. Only derived
     // endpoints introduce graph edges; commands and probes remain consumers.
     fn value_steps(&self, selections: &Selections) -> RuntreeResult<ValuePlan> {
@@ -659,20 +738,7 @@ impl Catalog<'_> {
                     .task_requires
                     .insert(format!("{prefix}.dependsOn[{i}]"));
             }
-            if task.interpolate
-                && let Some(check) = &task.check
-            {
-                let path = match check {
-                    runtree_protocol::TaskCheckConfig::Command(_) => "check",
-                    _ => "check.command",
-                };
-                plan.references(
-                    &check.expanded().command,
-                    &format!("{prefix}.{path}"),
-                    false,
-                );
-            }
-            plan.probe(&mut serde_json::to_value(task).unwrap(), &prefix, false);
+            plan.task(task_id, task);
         }
         plan.compatible_with = env
             .compatible_with
@@ -788,21 +854,12 @@ impl Catalog<'_> {
                 }
             }
             let service = self.service_plan(id, name, env);
+            self.check_references(&service, None)?;
             for dep in service.required() {
                 if selections.contains_key(dep) && self.services.contains_key(dep) {
                     continue;
                 }
                 let reasons = &service.requirements[dep];
-                if !self.services.contains_key(dep) {
-                    let field = reasons.paths().next().unwrap();
-                    return Err(invalid(
-                        "SERVICE_NOT_FOUND",
-                        format!("{field} references unknown service `{dep}`"),
-                    )
-                    .with_detail("field", field.clone().into())
-                    .with_detail("service", dep.clone().into())
-                    .with_hint("Correct the service ID or declare the provider under services."));
-                }
                 missing_fields.extend(reasons.paths().cloned());
                 missing
                     .entry(dep.clone())
@@ -822,6 +879,9 @@ impl Catalog<'_> {
         let conflicts = self.compatibility_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));
+        }
+        for service in services.values() {
+            self.check_references(service, Some(selections))?;
         }
         Ok(Composition {
             preset,

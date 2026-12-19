@@ -276,6 +276,55 @@ tasks:
 }
 
 #[test]
+fn offline_validation_distinguishes_impossible_exports_from_selection_and_runtime_values() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let base = r#"version: 1
+project: sample
+services:
+  app:
+    environments:
+      local:
+        command: ./serve
+        envCommand: touch fetched
+        env: {API: "{{ services.api.exports.settings.url }}"}
+  api:
+    environments:
+      full: {exports: {settings: {url: "https://api.example.test"}}}
+      limited: {exports: {settings: {other: true}}}
+      computed: {exports: {settings: {"{{ env.NAME }}": value}}}
+"#;
+    let write = |yaml: &str| fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    write(base);
+    for pair in ["api=full", "api=computed"] {
+        cli_json(repo, &state, &["explain", "app=local", pair], 0);
+    }
+    let err = cli_json(repo, &state, &["start", "app=local", "api=limited"], 2);
+    assert_eq!(err["error"]["code"], "SERVICE_PROPERTY_UNAVAILABLE");
+    assert_eq!(err["error"]["details"]["available"][0], "settings");
+    assert!(!repo.join("fetched").exists());
+    for (from, to, code, field) in [
+        ("api.exports", "absent.exports", "SERVICE_NOT_FOUND", "env.API"),
+        ("exports.settings.url", "exports.typo", "SERVICE_PROPERTY_UNAVAILABLE", "env.API"),
+        ("command: ./serve", "command: ./serve\n        url: https://bad.test", "CONFIG_INVALID", "url"),
+        ("command: ./serve", "command: ./serve\n        ready: {command: probe, bodyContains: canary}", "CONFIG_INVALID", "ready.bodyContains"),
+        ("command: ./serve", "command: ./serve\n        ready: {command: probe, timeout: canary}", "CONFIG_INVALID", "ready.timeout"),
+        ("command: ./serve", "command: ./serve\n        health: {tcp: 'a:1', shell: canary}", "CONFIG_INVALID", "health.shell"),
+        ("command: ./serve", "command: ./serve\n        verify: {ping: {command: probe, headers: {X: canary}}}", "CONFIG_INVALID", "verify.ping.headers"),
+        ("command: ./serve", "command: ./serve\n        splits: [{name: a, run: true}, {name: b, run: true}]", "CONFIG_INVALID", "splits"),
+    ] {
+        write(&base.replace(from, to));
+        // Even when only api is selected, the declaration itself is invalid.
+        let err = cli_json(repo, &state, &["explain", "api=full"], 2);
+        assert_eq!(err["error"]["code"], code, "{err}");
+        assert_eq!(err["error"]["details"]["path"], format!("services.app.environments.local.{field}"));
+        assert!(err["error"]["details"]["line"].is_number());
+        assert!(!err.to_string().contains("canary"));
+    }
+}
+
+#[test]
 fn template_errors_identify_the_destination_without_echoing_input() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
