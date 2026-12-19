@@ -1,0 +1,494 @@
+use super::source::Source;
+use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+static SCHEMA: LazyLock<Value> = LazyLock::new(runtree_protocol::build_runtree_json_schema);
+const MAX_ERRORS: usize = 16;
+
+pub(super) fn project_section(key: &str) -> bool {
+    SCHEMA["properties"].get(key).is_some()
+}
+
+pub(super) fn annotate(mut error: RuntreeError, sources: &[Source]) -> RuntreeError {
+    let Some(field) = error
+        .details
+        .as_ref()
+        .and_then(|d| d.get("field"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return error;
+    };
+    let path: Vec<_> = field
+        .split(['.', '[', ']'])
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
+    for source in sources.iter().rev() {
+        if let Some(position) = source.location(&path) {
+            error = error.with_detail("file", json!(source.file));
+            if let Some((line, column)) = position {
+                error = error
+                    .with_detail("line", line.into())
+                    .with_detail("column", column.into());
+                error.message = format!(
+                    "{}:{line}:{column}: {}",
+                    source.file.display(),
+                    error.message
+                );
+            }
+            break;
+        }
+    }
+    error.with_detail("path", field.into())
+}
+
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + usize::from(ac != bc));
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+pub fn suggest_fields<'a>(key: &str, fields: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    if key.len() > 64 {
+        return Vec::new();
+    }
+    let lower = key.to_ascii_lowercase();
+    let mut scores = fields
+        .map(|name| (edit_distance(&lower, &name.to_ascii_lowercase()), name))
+        .filter(|(distance, _)| *distance <= if lower.len() < 5 { 1 } else { 2 })
+        .collect::<Vec<_>>();
+    scores.sort_unstable();
+    scores.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Bool(_) => "boolean",
+        Value::String(_) => "string",
+        Value::Null => "null",
+        Value::Number(n) if n.is_f64() => "number",
+        Value::Number(_) => "integer",
+    }
+}
+
+// Schemars emits disjoint shapes for untagged configuration variants, plus
+// oneOf string constants for enums with per-variant documentation.
+fn variants<'a>(schema: &'a Value, def: &'a str, out: &mut Vec<(&'a Value, &'a str)>) {
+    if let Some(name) = schema["$ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+    {
+        variants(&SCHEMA["$defs"][name], name, out);
+    } else if let Some(items) = schema["anyOf"].as_array() {
+        for item in items {
+            variants(item, def, out);
+        }
+    } else {
+        out.push((schema, def));
+    }
+}
+
+fn types(schema: &Value) -> Vec<&str> {
+    match &schema["type"] {
+        Value::String(name) => vec![name],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        _ => vec!["string"], // documented enum variants
+    }
+}
+
+fn display_path(parts: &[String]) -> String {
+    let mut path = String::new();
+    for key in parts {
+        if key.parse::<usize>().is_ok() {
+            path.push_str(&format!("[{key}]"));
+        } else {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            if runtree_protocol::is_valid_identifier(key) {
+                path.push_str(key);
+            } else {
+                path.push_str("<key>");
+            }
+        }
+    }
+    path
+}
+
+struct Diagnostics<'a> {
+    sources: &'a [Source],
+    path: Vec<String>,
+    issues: Vec<Value>,
+    complete: bool,
+}
+
+impl Diagnostics<'_> {
+    fn issue(&mut self, def: &str, message: &str, hint: &str, mut details: Value) {
+        if self.issues.len() >= MAX_ERRORS {
+            return;
+        }
+        let path = if self.path.is_empty() {
+            "<root>".into()
+        } else {
+            display_path(&self.path)
+        };
+        let mut location = String::new();
+        let source_path = if details["missing"] == true {
+            &self.path[..self.path.len() - 1]
+        } else {
+            &self.path
+        };
+        for source in self.sources.iter().rev() {
+            if source_path.is_empty()
+                && self.complete
+                && def == "RuntreeConfig"
+                && source.file != self.sources[0].file
+            {
+                continue;
+            }
+            if let Some(mark) = source.location(source_path) {
+                location = source.file.display().to_string();
+                details["file"] = json!(location);
+                if let Some((line, column)) = mark {
+                    details["line"] = json!(line);
+                    details["column"] = json!(column);
+                    location.push_str(&format!(":{line}:{column}"));
+                }
+                location.push_str(": ");
+                break;
+            }
+        }
+        details["path"] = json!(path);
+        if details.get("code").is_none() {
+            details["code"] = json!("CONFIG_INVALID");
+        }
+        details["definition"] = json!(def);
+        details["message"] = json!(format!("{location}{path}: {message}"));
+        let docs = if def == "PersonalRuntime" {
+            "Use runtime.allowExternalReuse: true or false in personal preferences.".into()
+        } else {
+            format!("See `runtree docs --schema {def} --fields-only`.")
+        };
+        details["hint"] = json!(format!("{hint} {docs}"));
+        self.issues.push(details);
+    }
+
+    fn unknown(&mut self, def: &str, key: &str, fields: Vec<&str>) {
+        let mut suggestions = suggest_fields(key, fields.iter().copied());
+        let hint = match (def, key) {
+            ("RoutingGlobalConfig", "protocol") => {
+                suggestions = vec!["https"];
+                "Use routing.https: true for project HTTPS or route.protocol: https on an individual direct route.".into()
+            }
+            ("ServiceRouteObject", "https") => {
+                suggestions = vec!["protocol"];
+                "Set route.protocol on a direct route or routing.https for the project.".into()
+            }
+            ("ServiceConfig", _)
+                if SCHEMA["$defs"]["EnvironmentConfig"]["properties"]
+                    .get(key)
+                    .is_some() =>
+            {
+                format!("Move `{key}` under environments.<name> on this service.")
+            }
+            _ if !suggestions.is_empty() => {
+                format!("Did you mean `{}`?", suggestions.join("` or `"))
+            }
+            _ => format!("Supported fields: {}.", fields.join(", ")),
+        };
+        let mut parent = self.path.clone();
+        let suggestions = suggestions
+            .iter()
+            .map(|name| {
+                *parent.last_mut().unwrap() = name.to_string();
+                display_path(&parent)
+            })
+            .collect::<Vec<_>>();
+        self.issue(
+            def,
+            "unknown field",
+            &hint,
+            json!({
+                "code":"CONFIG_UNKNOWN_FIELD", "suggestions":suggestions, "available":fields
+            }),
+        );
+    }
+
+    fn visit(&mut self, value: &Value, schema: &Value, parent: &str, literal: bool) {
+        if self.issues.len() >= MAX_ERRORS || schema == true {
+            return;
+        }
+        if literal
+            && value
+                .as_str()
+                .is_some_and(runtree_protocol::has_interpolation)
+        {
+            self.issue(parent, "does not support interpolation",
+                "Use a literal here. See `runtree docs --section templates` for supported contexts.",
+                json!({"code":"TEMPLATE_NOT_SUPPORTED","field":display_path(&self.path)}));
+            return;
+        }
+        // An unconstrained serde_json::Value (e.g. a verification request
+        // body) may carry descriptions and template metadata only.
+        if ["type", "$ref", "anyOf", "oneOf", "enum"]
+            .iter()
+            .all(|k| schema.get(k).is_none())
+        {
+            return;
+        }
+        let mut choices = Vec::new();
+        variants(schema, parent, &mut choices);
+        let actual = kind(value);
+        let Some((schema, def)) = choices
+            .iter()
+            .copied()
+            .find(|(s, _)| types(s).contains(&actual))
+        else {
+            let expected = choices
+                .iter()
+                .flat_map(|(s, _)| types(s))
+                .collect::<Vec<_>>();
+            self.issue(
+                parent,
+                &format!("expected {}, got {actual}", expected.join(" or ")),
+                if self.path.last().is_some_and(|k| k == "shell")
+                    && schema.get("x-runtree").is_some()
+                {
+                    "Supply the interpreter and arguments as one string, e.g. `shell: /bin/sh -c`."
+                } else {
+                    "Use the declared YAML type."
+                },
+                json!({"expected":expected,"actual":actual}),
+            );
+            return;
+        };
+        let allowed = schema["enum"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(
+                schema["oneOf"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| &v["const"]),
+            )
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        if !allowed.is_empty() && !allowed.contains(&value.as_str().unwrap_or_default()) {
+            self.issue(
+                parent,
+                "invalid option",
+                &format!("Choose one of: {}.", allowed.join(", ")),
+                json!({"available":allowed}),
+            );
+        }
+        if let Some(n) = value.as_f64()
+            && (schema["minimum"].as_f64().is_some_and(|min| n < min)
+                || schema["maximum"].as_f64().is_some_and(|max| n > max))
+        {
+            let range = match schema.get("maximum") {
+                Some(max) => format!("Use {} through {max}.", schema["minimum"]),
+                None => format!("Use a value of at least {}.", schema["minimum"]),
+            };
+            self.issue(
+                parent,
+                "integer outside the allowed range",
+                &range,
+                json!({"minimum":schema["minimum"],"maximum":schema["maximum"]}),
+            );
+        }
+        if let Some(items) = value.as_array() {
+            for (i, item) in items.iter().enumerate() {
+                self.path.push(i.to_string());
+                self.visit(item, &schema["items"], def, literal);
+                self.path.pop();
+            }
+        }
+        let Some(map) = value.as_object() else { return };
+        let before = self.issues.len();
+        for (key, child) in map {
+            if !self.complete
+                && self.path.is_empty()
+                && self.sources.last().is_some_and(|s| s.global)
+                && !super::ALLOWED_USER_CONFIG_KEYS.contains(&key.as_str())
+                && project_section(key)
+            {
+                // Known project sections here are ignored with a warning.
+                continue;
+            }
+            self.path.push(key.clone());
+            if let Some(property) = schema["properties"].get(key) {
+                // Structural inputs must be literal even when their YAML
+                // type is a string. Avoid interpreting arbitrary script text.
+                let structural = matches!(
+                    key.as_str(),
+                    "dir"
+                        | "scope"
+                        | "dependsOn"
+                        | "prepare"
+                        | "beforeStart"
+                        | "afterReady"
+                        | "compatibleWith"
+                        | "ports"
+                        | "route"
+                        | "reuseExternal"
+                        | "envExclude"
+                        | "envPassthrough"
+                        | "envFrom"
+                        | "watch"
+                        | "timeout"
+                        | "interval"
+                        | "stopTimeout"
+                ) || (def == "TaskConfig" && key == "file")
+                    || def == "RoutingGlobalConfig";
+                self.visit(child, property, def, literal || structural);
+            } else if schema["additionalProperties"] == false {
+                let fields = schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                self.unknown(def, key, fields);
+            } else if schema["additionalProperties"].is_object() {
+                self.visit(child, &schema["additionalProperties"], def, literal);
+            }
+            self.path.pop();
+        }
+        // A misspelling may account for a missing required key.
+        if self.complete && self.issues.len() == before {
+            for key in schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !map.contains_key(key) {
+                    self.path.push(key.into());
+                    self.issue(
+                        def,
+                        "missing required field",
+                        &format!("Add `{key}` to this mapping."),
+                        json!({"missing":true}),
+                    );
+                    self.path.pop();
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> RuntreeResult<()> {
+        let Some(first) = self.issues.first() else {
+            return Ok(());
+        };
+        let message = self
+            .issues
+            .iter()
+            .enumerate()
+            .map(|(i, issue)| {
+                let text = issue["message"].as_str().unwrap();
+                if i == 0 {
+                    text.into()
+                } else {
+                    format!("{text}. {}", issue["hint"].as_str().unwrap())
+                }
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+        let mut error = RuntreeError::new(
+            first["code"].as_str().unwrap(),
+            message,
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(first["hint"].as_str().unwrap());
+        for (key, value) in first.as_object().unwrap() {
+            if !matches!(key.as_str(), "message" | "hint" | "code") {
+                error = error.with_detail(key, value.clone());
+            }
+        }
+        Err(error.with_detail("issues", Value::Array(self.issues)))
+    }
+}
+
+pub(super) fn check(raw: &Value, sources: &[Source], complete: bool) -> RuntreeResult<()> {
+    let mut diagnostics = Diagnostics {
+        sources,
+        complete,
+        path: vec![],
+        issues: vec![],
+    };
+    diagnostics.visit(raw, &SCHEMA, "RuntreeConfig", false);
+    diagnostics.finish()
+}
+
+pub(super) fn check_runtime(raw: &Value, source: &Source) -> RuntreeResult<()> {
+    let mut diagnostics = Diagnostics {
+        sources: std::slice::from_ref(source),
+        complete: true,
+        path: vec!["runtime".into()],
+        issues: vec![],
+    };
+    diagnostics.visit(raw, &json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{"allowExternalReuse":{"type":"boolean"}}, "required":["allowExternalReuse"]
+    }), "PersonalRuntime", false);
+    diagnostics.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fixed_object_rejects_an_extra_key() {
+        for (def, schema) in SCHEMA["$defs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(n, s)| (n.as_str(), s))
+            .chain([("RuntreeConfig", &*SCHEMA)])
+        {
+            if !schema["properties"].is_object() {
+                continue;
+            }
+            let mut diagnostics = Diagnostics {
+                sources: &[],
+                complete: false,
+                path: vec![],
+                issues: vec![],
+            };
+            diagnostics.visit(&json!({"undeclared":"private-value"}), schema, def, false);
+            let error = diagnostics.finish().unwrap_err();
+            assert_eq!(error.code, "CONFIG_UNKNOWN_FIELD", "{def}");
+            assert_eq!(error.details.as_ref().unwrap()["definition"], def);
+            assert!(!format!("{error:?}").contains("private-value"));
+        }
+    }
+
+    #[test]
+    fn application_objects_are_opaque_and_named_maps_keep_their_types() {
+        let payload = json!({"command":{"typo":1}, "modes":[false, "extra"]});
+        let raw = json!({"services":{"app":{"environments":{"dev":{
+            "env":{"CUSTOM":"text"}, "ports":{"channel":"auto"},
+            "envJson":{"DATA":payload}, "envJsonPatch":{"DATA":payload},
+            "exports":{"data":payload}, "exportsPatch":{"data":payload},
+            "verify":{"probe":{"body":payload,"json":{"x":payload},"headers":{"X-Flag":"true"}}}
+        }}}}});
+        check(&raw, &[], false).unwrap();
+    }
+}

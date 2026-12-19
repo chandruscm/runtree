@@ -310,7 +310,7 @@ pub enum LinkTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkTargetObject {
     /// URL or deep link template (e.g. `{{ origin }}/dashboard`).
     pub url: String,
@@ -327,7 +327,7 @@ pub struct LinkTargetObject {
 
 /// Custom built-in PTY split pane inside a service workspace (defaults to runner + interactive debug shell).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SplitConfig {
     /// Label for this PTY split pane.
     pub name: String,
@@ -373,7 +373,7 @@ pub enum ServiceRouteConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceRouteObject {
     /// Routing mode override (`proxy` uses built-in reverse proxy; `direct` serves directly from the app on an allocated or fixed port). Defaults to top-level `routing.mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,7 +426,7 @@ pub enum EnvFileEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvFileObject {
     /// Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `".env.staging"`).
     pub path: String,
@@ -466,7 +466,7 @@ pub enum EnvCommandFormat {
 
 /// Detailed dynamic environment bootstrap command (`envCommand:`) cached strictly in daemon RAM (never written to disk).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvCommandObject {
     /// Command or inline script that prints environment variables to stdout in the selected format.
     pub command: String,
@@ -568,7 +568,7 @@ impl StringOrVec {
 
 /// Readiness probe awaited before starting dependent services.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadyCheckConfig {
     /// TCP `host:port` readiness target (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:6379"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,7 +634,7 @@ pub enum HealthAction {
 /// Detailed continuous post-start health check configuration.
 /// When `tcp`, `http`, and `command` are all omitted, inherits the service's `ready:` probe automatically.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceHealthObject {
     /// Optional TCP `host:port` health probe override (inherits `ready:` when all probe targets are omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,7 +708,7 @@ pub enum ServiceHealthConfig {
 
 /// Optional post-start smoke check run after all services become ready (`runtree start` and `runtree verify`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerifyCheckConfig {
     /// Short human-readable description shown in verify output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,7 +759,7 @@ pub struct VerifyCheckConfig {
 
 /// Hints for detecting processes started outside `runtree` (`origin: "external"`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DetectRuleConfig {
     /// Fixed TCP listening port used to detect an externally started process. When set, `process` strictly filters listeners on this port (never matches unrelated non-listening processes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -792,10 +792,11 @@ pub struct EnvironmentConfig {
     pub url: Option<String>,
     /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
     /// Supports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.
+    /// Export names are literal. Nested object keys accept string templates; the last declaration of a resolved key wins.
     /// Without `command` or `url`, this defines a configuration-only environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exports: BTreeMap<String, Value>,
-    /// RFC 7396 merge patches keyed by an existing export name. Resolve templates recursively,
+    /// RFC 7396 merge patches keyed by an existing export name. Resolve nested keys and values recursively,
     /// merge objects, remove null members and replace arrays/scalars. Consumers read the final native value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exports_patch: BTreeMap<String, Value>,
@@ -977,7 +978,7 @@ impl TaskWatch {
 
 /// Lifecycle task runnable manually or attached to selected environments.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskConfig {
     /// Watch files or directories while a selecting run is active. Default debounce: 250ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,7 +1038,7 @@ pub struct TaskConfig {
 
 /// Optional outbound HTTP/HTTPS proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProxyConfig {
     /// Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).
     #[serde(default)]
@@ -1055,7 +1056,7 @@ pub struct ProxyConfig {
 
 /// Optional personal link-opening preferences (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenPreferencesConfig {
     /// Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1077,7 +1078,7 @@ pub fn is_trustable_uri_scheme(name: &str) -> bool {
 
 /// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrerequisiteCheckConfig {
     /// Short human-readable description shown in `runtree doctor --services`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1116,7 +1117,7 @@ pub struct PrerequisiteCheckConfig {
 
 /// Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingGlobalConfig {
     /// Enable built-in collision-free reverse-proxy routing across worktrees and environments (explicit per-service `route.mode: direct` still works when `false`).
     #[serde(default = "default_true")]
@@ -1428,7 +1429,7 @@ impl RuntreeConfig {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "worktree.clone[{idx}] path \"{rel}\" must be a relative path inside the repository (not `.git`, no leading `/` or `..`)"
+                        "worktree.clone[{idx}] must be a relative path inside the repository (no `.git`, leading `/` or `..`)"
                     ),
                     ExitCode::InvalidArgs,
                 ));
@@ -1795,7 +1796,7 @@ impl RuntreeConfig {
                     return Err(RuntreeError::new(
                         "CONFIG_INVALID",
                         format!(
-                            "Task \"{task_id}\" file \"{f}\" must be a relative path inside the repository (no leading `/` or `..`)"
+                            "tasks.{task_id}.file must be a relative path inside the repository (no leading `/` or `..`)"
                         ),
                         ExitCode::InvalidArgs,
                     ));
@@ -1923,7 +1924,7 @@ fn validate_prerequisite_check(
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "Invalid host \"{host}\" at {path}.host: expected a hostname without scheme, port, or path"
+                    "Invalid {path}.host: expected a hostname without scheme, port, or path"
                 ),
                 ExitCode::InvalidArgs,
             ));
@@ -2209,7 +2210,7 @@ fn validate_route_config(
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "Invalid route path \"{entry_path}\" at {path}.path: must start with \"/\" (e.g. \"/app\")"
+                        "Invalid {path}.path: must start with \"/\" (e.g. \"/app\")"
                     ),
                     ExitCode::InvalidArgs,
                 ));
@@ -2220,7 +2221,7 @@ fn validate_route_config(
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "Invalid host \"{host}\" at {path}.host: expected a hostname or IP without scheme, port, or path (e.g. \"local.example.io\")"
+                        "Invalid {path}.host: expected a hostname or IP without scheme, port, or path (e.g. \"app.example.test\")"
                     ),
                     ExitCode::InvalidArgs,
                 ));
@@ -2243,7 +2244,7 @@ fn validate_route_config(
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "Invalid bindHost \"{bh}\" at {path}.bindHost: expected a bind IP or hostname (e.g. \"127.0.0.1\" or \"0.0.0.0\")"
+                        "Invalid {path}.bindHost: expected a bind IP or hostname (e.g. \"127.0.0.1\" or \"0.0.0.0\")"
                     ),
                     ExitCode::InvalidArgs,
                 ));
@@ -2288,7 +2289,7 @@ fn validate_route_config(
             if !is_valid_route_name(sub) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("Invalid subdomain \"{sub}\" at {path}"),
+                    format!("Invalid {path}.subdomain"),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2297,7 +2298,7 @@ fn validate_route_config(
             if !is_valid_route_name(name) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("Invalid route name \"{name}\" at {path}"),
+                    format!("Invalid {path}.name"),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2306,7 +2307,7 @@ fn validate_route_config(
             if !is_valid_env_key(pv) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("Invalid portVar \"{pv}\" at {path}"),
+                    format!("Invalid {path}.portVar: expected an environment variable name"),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2315,7 +2316,7 @@ fn validate_route_config(
             if !is_valid_env_key(hv) {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("Invalid hostVar \"{hv}\" at {path}"),
+                    format!("Invalid {path}.hostVar: expected an environment variable name"),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2334,7 +2335,7 @@ fn validate_route_config(
             if trimmed.is_empty() || !trimmed.starts_with('/') {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
-                    format!("Invalid route path \"{p}\" at {path}.paths: every path prefix must start with \"/\""),
+                    format!("Invalid {path}.paths: every path prefix must start with \"/\""),
                     ExitCode::InvalidArgs,
                 ));
             }
@@ -2348,7 +2349,65 @@ fn validate_route_config(
 pub fn build_runtree_json_schema() -> Value {
     let schema = schema_for!(RuntreeConfig);
     let mut document = serde_json::to_value(schema).expect("schema serialization should succeed");
+    for (field, property) in document["properties"].as_object_mut().unwrap() {
+        property["x-runtree"] = template_metadata("RuntreeConfig", field);
+    }
+    for (definition, schema) in document["$defs"].as_object_mut().unwrap() {
+        if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for (field, property) in fields {
+                property["x-runtree"] = template_metadata(definition, field);
+            }
+        }
+    }
     // Schema output is canonical, independent of application data ordering.
     document.sort_all_objects();
     document
+}
+
+fn template_metadata(definition: &str, field: &str) -> Value {
+    let (mode, phase) = match (definition, field) {
+        ("RuntreeConfig", "services" | "worktree" | "tasks" | "verify") => ("nested", "config"),
+        ("WorktreeHooksConfig", "preRemove" | "postRemove") => ("restricted", "removal"),
+        ("EnvironmentConfig", "url") => ("restricted", "endpoint"),
+        ("EnvironmentConfig", "exports" | "exportsPatch") => ("recursive", "values"),
+        ("EnvironmentConfig" | "SplitConfig", "command") => ("yes", "launch"),
+        ("EnvironmentConfig", "dependsOn" | "compatibleWith" | "prepare" | "beforeStart" | "afterReady") => ("no", "selection"),
+        ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => ("nested", "launch"),
+        ("EnvironmentConfig" | "TaskConfig", "envFiles") => ("paths", "environment"),
+        ("EnvFileObject", "path") => ("yes", "environment"),
+        ("EnvironmentConfig" | "TaskConfig", "env") => ("values", "environment"),
+        ("EnvironmentConfig" | "TaskConfig", "envJson" | "envJsonPatch") => ("recursive", "environment"),
+        ("TaskConfig", "command" | "check") | ("TaskCheck", "command") => ("conditional", "task"),
+        ("LinkTargetObject", "url" | "label") => ("yes", "launch"),
+        ("LinkTargetObject", "query") => ("values", "launch"),
+        ("ReadyCheckConfig" | "ServiceHealthObject" | "VerifyCheckConfig", key) => match key {
+            "command" | "tcpSend" | "tcpExpect" | "body" => ("conditional", "launch"),
+            "tcp" | "http" => ("yes", "launch"),
+            "headers" | "bodyContains" | "bodyNotContains" => ("values", "launch"),
+            "json" => ("recursive", "launch"),
+            _ => ("no", "config"),
+        },
+        ("ServiceConfig", "environments") => ("nested", "selection"),
+        _ => ("no", "config"),
+    };
+    let mut meta = serde_json::json!({"templates":mode, "phase":phase});
+    if mode == "recursive" && matches!(field, "exports" | "exportsPatch" | "envJson" | "envJsonPatch") {
+        meta["nestedKeys"] = Value::from("string");
+        meta["collisions"] = Value::from("lastDeclarationWins");
+    }
+    if mode != "no" {
+        meta["context"] = Value::from(match (mode, definition, field) {
+            (_, "WorktreeHooksConfig", _) => "Worktree hook variables only. See `runtree docs --section templates`.",
+            ("restricted", ..) => "Only {{ services.<id>.exports.<name> }} from public configuration, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL).",
+            ("nested", ..) => "See the referenced type for individual fields.",
+            (_, "TaskConfig" | "TaskCheck", _) => "Task context; prepare runs before service values. interpolate controls command and check only.",
+            (_, "EnvironmentConfig", "envFiles") => "Run metadata, injected variables and selected services before loading files. Use services.<id> for endpoints.",
+            (_, "EnvFileObject", _) => "Enclosing service or task before loading files.",
+            (_, "EnvironmentConfig", "env") => "Run, selected services, own endpoints and earlier environment values. Variable names are literal.",
+            (_, "EnvironmentConfig", "envJson" | "envJsonPatch") => "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates.",
+            ("conditional", ..) => "Check context when interpolate is true; otherwise literal.",
+            _ => "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+        });
+    }
+    meta
 }

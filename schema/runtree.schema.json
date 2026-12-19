@@ -1,6 +1,7 @@
 {
   "$defs": {
     "DetectRuleConfig": {
+      "additionalProperties": false,
       "description": "Hints for detecting processes started outside `runtree` (`origin: \"external\"`).",
       "properties": {
         "matchCwd": {
@@ -8,7 +9,11 @@
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "port": {
           "description": "Fixed TCP listening port used to detect an externally started process. When set, `process` strictly filters listeners on this port (never matches unrelated non-listening processes).",
@@ -18,14 +23,22 @@
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "process": {
           "description": "Case-insensitive substring or `/regex/` matched against the OS command line. With `port`, the listener itself must match, including any port-forwarding process. Readiness never enables external detection.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -62,45 +75,74 @@
       ]
     },
     "EnvCommandObject": {
+      "additionalProperties": false,
       "description": "Detailed dynamic environment bootstrap command (`envCommand:`) cached strictly in daemon RAM (never written to disk).",
       "properties": {
         "command": {
           "description": "Command or inline script that prints environment variables to stdout in the selected format.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "format": {
           "$ref": "#/$defs/EnvCommandFormat",
           "default": "auto",
-          "description": "Output parser format (`auto` default | `json` | `dotenv`)."
+          "description": "Output parser format (`auto` default | `json` | `dotenv`).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "hint": {
           "description": "Optional recovery instructions shown if the command fails.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "required": {
           "default": true,
           "description": "When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "timeout": {
           "default": "15s",
           "description": "Command execution timeout (default `\"15s\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "ttl": {
           "default": "15m",
           "description": "In-memory daemon cache TTL (e.g. `\"15m\"`, `\"5m\"`, `\"0s\"` to disable caching; default `\"15m\"`). Stored in daemon RAM only; cleared on `runtree daemon stop` or bypassed with `--refresh-env`.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "required": [
@@ -122,15 +164,25 @@
       "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`)."
     },
     "EnvFileObject": {
+      "additionalProperties": false,
       "properties": {
         "path": {
           "description": "Path to the `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root (e.g. `\".env.staging\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "context": "Enclosing service or task before loading files.",
+            "phase": "environment",
+            "templates": "yes"
+          }
         },
         "required": {
           "default": false,
           "description": "When `true`, missing file fails resolution with `REQUIRED_ENV_FILE_MISSING` instead of silently falling back (recommended for remote envs like `staging`/`production`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "required": [
@@ -148,7 +200,11 @@
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
         },
         "beforeStart": {
           "default": [],
@@ -156,23 +212,40 @@
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
         },
         "command": {
           "description": "Command executed in this service's runner PTY pane.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "compatibleWith": {
           "additionalProperties": {
             "$ref": "#/$defs/StringOrVec"
           },
           "description": "Allowed environments of other services when selected alongside this environment (`service -> env` or `[env1, env2]`).\nValidates selected services only; never adds unselected services.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
         },
         "confirm": {
           "default": false,
           "description": "Include this selection in the run's protected-environment confirmation.",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "dependsOn": {
           "default": [],
@@ -180,12 +253,20 @@
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
         },
         "dir": {
           "default": ".",
           "description": "Working directory relative to the worktree root (or repo root for `scope: repository`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "env": {
           "additionalProperties": {
@@ -193,7 +274,12 @@
           },
           "default": {},
           "description": "Service-specific environment variables (supports `{{ ... }}` templates, `${VAR:-fallback}`, and `${VAR:?message}`).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services, own endpoints and earlier environment values. Variable names are literal.",
+            "phase": "environment",
+            "templates": "values"
+          }
         },
         "envCommand": {
           "anyOf": [
@@ -204,14 +290,22 @@
               "type": "null"
             }
           ],
-          "description": "Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory."
+          "description": "Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envExclude": {
           "description": "Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envFiles": {
           "default": [],
@@ -219,34 +313,71 @@
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "context": "Run metadata, injected variables and selected services before loading files. Use services.<id> for endpoints.",
+            "phase": "environment",
+            "templates": "paths"
+          }
         },
         "envJson": {
           "additionalProperties": true,
           "description": "Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates.",
+            "nestedKeys": "string",
+            "phase": "environment",
+            "templates": "recursive"
+          }
         },
         "envJsonPatch": {
           "additionalProperties": true,
           "description": "RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates.",
+            "nestedKeys": "string",
+            "phase": "environment",
+            "templates": "recursive"
+          }
         },
         "envPassthrough": {
           "description": "Env var names forwarded from the invoking client's shell (in addition to `PATH`, which is always forwarded unless overridden).",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "exports": {
           "additionalProperties": true,
-          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.\nSupports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.\nWithout `command` or `url`, this defines a configuration-only environment.",
-          "type": "object"
+          "description": "Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.\nSupports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.\nExport names are literal. Nested object keys accept string templates; the last declaration of a resolved key wins.\nWithout `command` or `url`, this defines a configuration-only environment.",
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "nestedKeys": "string",
+            "phase": "values",
+            "templates": "recursive"
+          }
         },
         "exportsPatch": {
           "additionalProperties": true,
-          "description": "RFC 7396 merge patches keyed by an existing export name. Resolve templates recursively,\nmerge objects, remove null members and replace arrays/scalars. Consumers read the final native value.",
-          "type": "object"
+          "description": "RFC 7396 merge patches keyed by an existing export name. Resolve nested keys and values recursively,\nmerge objects, remove null members and replace arrays/scalars. Consumers read the final native value.",
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "nestedKeys": "string",
+            "phase": "values",
+            "templates": "recursive"
+          }
         },
         "health": {
           "anyOf": [
@@ -257,17 +388,30 @@
               "type": "null"
             }
           ],
-          "description": "Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`)."
+          "description": "Optional continuous post-start health monitoring (`true` reuses `ready:` with defaults, or detailed `{ http/tcp/command, interval, timeout, failures, action }`).",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
         },
         "inheritEnv": {
           "default": false,
           "description": "When `true`, forwards the full invoking client shell environment into this service before applying `.env` / `env:` overrides.",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "layout": {
           "$ref": "#/$defs/SplitLayout",
           "default": "horizontal",
-          "description": "Split direction between the runner PTY pane and secondary debug shell pane(s)."
+          "description": "Split direction between the runner PTY pane and secondary debug shell pane(s).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "links": {
           "additionalProperties": {
@@ -275,14 +419,23 @@
           },
           "default": {},
           "description": "Named links opened with `runtree open <id>`. Routed services auto-register a link under their service ID.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
         },
         "maxRestarts": {
           "default": 5,
           "description": "Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).",
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "ports": {
           "anyOf": [
@@ -293,21 +446,33 @@
               "type": "null"
             }
           ],
-          "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`."
+          "description": "Optional named TCP ports to allocate for non-HTTP / stateful services (e.g. `ports: [db]` or `ports: { db: auto, metrics: 9090 }`).\nExposed via `{{ ports.<name> }}`, `{{ services.<id>.ports.<name> }}`, and `RUNTREE_PORT_<SVC>_<NAME>`.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "prepare": {
           "description": "Tasks to evaluate after checkout setup and before service environment resolution.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
         },
         "prerequisites": {
           "additionalProperties": {
             "$ref": "#/$defs/PrerequisiteCheckConfig"
           },
           "description": "Machine checks included by `doctor --services` when this environment is selected.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "ready": {
           "anyOf": [
@@ -318,12 +483,21 @@
               "type": "null"
             }
           ],
-          "description": "Optional readiness probe."
+          "description": "Optional readiness probe.",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
         },
         "restart": {
           "$ref": "#/$defs/RestartPolicy",
           "default": "never",
-          "description": "Crash auto-restart policy (`never`, `on-failure`, or `always`)."
+          "description": "Crash auto-restart policy (`never`, `on-failure`, or `always`).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "reuseExternal": {
           "anyOf": [
@@ -334,7 +508,11 @@
               "type": "null"
             }
           ],
-          "description": "Opt in to using a matching, externally owned process instead of running command."
+          "description": "Opt in to using a matching, externally owned process instead of running command.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "route": {
           "anyOf": [
@@ -345,12 +523,20 @@
               "type": "null"
             }
           ],
-          "description": "Enable built-in collision-free HTTP/WS/TLS routing for this service."
+          "description": "Enable built-in collision-free HTTP/WS/TLS routing for this service.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "scope": {
           "$ref": "#/$defs/ServiceScope",
           "default": "run",
-          "description": "`run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment."
+          "description": "`run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "splits": {
           "description": "Custom PTY splits for this service workspace (defaults to runner + interactive debug shell).",
@@ -360,31 +546,54 @@
           "type": [
             "array",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
         },
         "stopSignal": {
           "$ref": "#/$defs/StopSignal",
           "default": "SIGINT",
-          "description": "Graceful signal sent when stopping this service."
+          "description": "Graceful signal sent when stopping this service.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "stopTimeout": {
           "default": "5s",
           "description": "Grace period before escalating to SIGTERM and SIGKILL.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "url": {
           "description": "Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.\nAccepts references to public string exports resolved from configuration before process environments.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Only {{ services.<id>.exports.<name> }} from public configuration, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL).",
+            "phase": "endpoint",
+            "templates": "restricted"
+          }
         },
         "verify": {
           "additionalProperties": {
             "$ref": "#/$defs/VerifyCheckConfig"
           },
           "description": "Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
         }
       },
       "type": "object"
@@ -418,31 +627,51 @@
       "description": "Clickable link or native app deep link opened via `runtree open <id>`."
     },
     "LinkTargetObject": {
+      "additionalProperties": false,
       "properties": {
         "app": {
           "description": "Optional native macOS application name passed to `open -a`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "label": {
           "description": "Human-readable display label shown in the TUI and `runtree open --list`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "query": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "Optional query parameters merged cleanly onto `url` (supports `{{ ... }}` templates and preserves existing query parameters like `?schema=public`).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "url": {
           "description": "URL or deep link template (e.g. `{{ origin }}/dashboard`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         }
       },
       "required": [
@@ -451,6 +680,7 @@
       "type": "object"
     },
     "OpenPreferencesConfig": {
+      "additionalProperties": false,
       "description": "Optional personal link-opening preferences (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).",
       "properties": {
         "apps": {
@@ -458,21 +688,33 @@
             "type": "string"
           },
           "description": "Remap a native application name referenced by a repo's `links.<id>.app`.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "schemes": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "Override the native application launched for a URI scheme. Set `\"none\"` to print/copy the URL instead of launching an external app.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "trustedSchemes": {
           "description": "Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -492,6 +734,7 @@
       "description": "Single named TCP port entry: either `\"auto\"` for dynamic loopback allocation or a fixed port number."
     },
     "PrerequisiteCheckConfig": {
+      "additionalProperties": false,
       "description": "Declarative machine/environment prerequisite verified by `runtree doctor --services`.",
       "properties": {
         "command": {
@@ -499,76 +742,121 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "description": {
           "description": "Short human-readable description shown in `runtree doctor --services`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "environments": {
           "description": "Run if any selected service uses one of these environment names (empty = always).",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "expectLoopback": {
           "default": false,
           "description": "When `true` alongside `host`, also requires DNS to resolve to a loopback IP (`127.0.0.1` or `::1`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "file": {
           "description": "File or directory path that must exist (supports `~/` expansion and worktree/repo-relative paths).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "hint": {
           "description": "Recovery instructions shown when this check fails.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "host": {
           "description": "Hostname that must resolve via OS DNS (e.g. `\"dev.example.test\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "required": {
           "default": true,
           "description": "When `true` (default), failure marks `runtree doctor --services` unhealthy (`ok: false`). Set `false` for advisory warnings.",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "skipIfReused": {
           "description": "Skip this check when the specified service is reused externally.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "timeout": {
           "default": "10s",
           "description": "Maximum runtime for `command` checks (default `\"10s\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
     },
     "ProxyConfig": {
+      "additionalProperties": false,
       "description": "Optional outbound HTTP/HTTPS proxy configuration.",
       "properties": {
         "caCert": {
@@ -576,27 +864,44 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "enabled": {
           "default": false,
           "description": "Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "noProxy": {
           "default": "127.0.0.1,localhost",
           "description": "Value for `NO_PROXY` when proxy injection is active.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "url": {
           "default": "http://127.0.0.1:9090",
           "description": "Local intercepting proxy URL.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
     },
     "ReadyCheckConfig": {
+      "additionalProperties": false,
       "description": "Readiness probe awaited before starting dependent services.",
       "properties": {
         "bodyContains": {
@@ -608,7 +913,12 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST appear in the HTTP response body."
+          "description": "Optional substring(s) that MUST appear in the HTTP response body.",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "bodyNotContains": {
           "anyOf": [
@@ -619,64 +929,109 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body (e.g. `\"Something went wrong\"`)."
+          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body (e.g. `\"Something went wrong\"`).",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "command": {
           "description": "Command readiness probe executed in `ready.dir` (or the service's `dir`) with the service's resolved environment or `envFrom` service env. Must exit 0 when ready.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "dir": {
           "description": "Optional working directory relative to worktree/repo root for `command` probes (defaults to the service's `dir`; lets DB probes run inside e.g. `apps/server` so project packages resolve cleanly).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envFrom": {
           "description": "Optional service ID whose resolved environment variables `command` probes inherit (merged on top of this service's env).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "headers": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "Optional HTTP request headers sent on `http` readiness probes (supports `{{ ... }}` templates).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "http": {
           "description": "HTTP/HTTPS readiness URL template (e.g. `\"{{ internalUrl }}/api/health\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "interpolate": {
           "default": true,
           "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "interval": {
           "default": "250ms",
           "description": "Polling interval between readiness probes.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "json": {
           "additionalProperties": true,
           "description": "Optional JSON dot-path assertions on the HTTP response body: exact equality (e.g. `{ \"status\": \"ok\", \"info.database.status\": \"up\" }`) or matcher objects (`{ \"$exists\": true }`, `{ \"$nonEmpty\": true }`, `{ \"$ne\": null }`, `{ \"$contains\": \"sub\" }`).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "recursive"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "status": {
           "default": 200,
@@ -684,33 +1039,56 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "tcp": {
           "description": "TCP `host:port` readiness target (e.g. `\"127.0.0.1:5432\"` or `\"127.0.0.1:6379\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "tcpExpect": {
           "description": "Optional substring expected in the TCP response or greeting banner (e.g. `\"PONG\"`). Works with or without `tcpSend`. Requires `tcp`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "tcpSend": {
           "description": "Optional payload sent after connecting to `tcp` (e.g. `\"PING\\r\\n\"`; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "timeout": {
           "default": "20s",
           "description": "Maximum wait duration before failing with exit code 6 (`ReadyTimeout`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -759,6 +1137,7 @@
       "type": "string"
     },
     "RoutingGlobalConfig": {
+      "additionalProperties": false,
       "description": "Global settings for `runtree`'s routing layer (built-in reverse proxy or direct HTTP/HTTPS).",
       "properties": {
         "bind": {
@@ -766,49 +1145,81 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "cert": {
           "description": "Optional custom TLS certificate path; must be paired with `key`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "defaultWorktree": {
           "description": "Worktree slug eligible for external fallback routing (default: main worktree).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "enabled": {
           "default": true,
           "description": "Enable built-in collision-free reverse-proxy routing across worktrees and environments (explicit per-service `route.mode: direct` still works when `false`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "host": {
           "description": "Default hostname for `mode: direct` services (e.g. `\"dev.example.test\"`; defaults to `\"localhost\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "https": {
           "default": false,
           "description": "Enable local HTTPS (built-in local CA in `proxy` mode, or default `https://` protocol in `direct` mode).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "key": {
           "description": "Optional custom TLS private key path; must be paired with `cert`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "mode": {
           "$ref": "#/$defs/RouteMode",
-          "description": "Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy)."
+          "description": "Default routing mode inherited by services with `route: true` (`proxy` uses built-in reverse proxy; `direct` serves directly from app ports without a reverse proxy).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "port": {
           "description": "Built-in reverse-proxy listening port (defaults to `1356` for HTTP, `1443` for HTTPS; set `443` for port-free HTTPS).",
@@ -818,23 +1229,39 @@
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "publicUrl": {
           "description": "External public origin. `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shareCookies": {
           "description": "When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "tld": {
           "default": "localhost",
           "description": "Local domain suffix in `proxy` mode (default `localhost`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -848,7 +1275,12 @@
             "$ref": "#/$defs/EnvironmentConfig"
           },
           "description": "Complete, independent definitions. Select an environment explicitly, even when there is only one.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "selection",
+            "templates": "nested"
+          }
         }
       },
       "required": [
@@ -868,12 +1300,17 @@
       "description": "Optional continuous post-start health check (`true` reuses `ready:` with defaults; `false` disables; or detailed object)."
     },
     "ServiceHealthObject": {
+      "additionalProperties": false,
       "description": "Detailed continuous post-start health check configuration.\nWhen `tcp`, `http`, and `command` are all omitted, inherits the service's `ready:` probe automatically.",
       "properties": {
         "action": {
           "$ref": "#/$defs/HealthAction",
           "default": "warn",
-          "description": "Action taken once `failures` consecutive health checks fail (`warn` default | `restart`)."
+          "description": "Action taken once `failures` consecutive health checks fail (`warn` default | `restart`).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "bodyContains": {
           "anyOf": [
@@ -884,7 +1321,12 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST appear in the HTTP response body."
+          "description": "Optional substring(s) that MUST appear in the HTTP response body.",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "bodyNotContains": {
           "anyOf": [
@@ -895,71 +1337,120 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body."
+          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body.",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "command": {
           "description": "Optional shell/interpreter command health probe (must exit 0).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "dir": {
           "description": "Optional working directory relative to worktree/repo root for `command` health probes.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envFrom": {
           "description": "Optional service ID whose resolved environment variables `command` probes inherit.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "failures": {
           "default": 3,
           "description": "Consecutive failures required to transition from `degraded` to `unhealthy` and trigger `action` (default 3).",
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "headers": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "Optional HTTP request headers sent on `http` health probes.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "http": {
           "description": "Optional HTTP/HTTPS health probe URL template (e.g. `\"{{ origin }}/health\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "interpolate": {
           "default": true,
           "description": "When `false`, passes `command`/`tcpSend`/`tcpExpect` verbatim without template expansion (default `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "interval": {
           "default": "30s",
           "description": "Polling interval between continuous health checks (minimum `\"1s\"`, default `\"30s\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "json": {
           "additionalProperties": true,
           "description": "Optional JSON dot-path assertions on the HTTP response body.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "recursive"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "status": {
           "default": 200,
@@ -967,33 +1458,56 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "tcp": {
           "description": "Optional TCP `host:port` health probe override (inherits `ready:` when all probe targets are omitted).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "tcpExpect": {
           "description": "Optional expected substring in TCP response/banner (requires `tcp`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "tcpSend": {
           "description": "Optional payload sent after connecting to `tcp` (requires `tcp`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "timeout": {
           "default": "5s",
           "description": "Per-probe timeout before counting a failure (minimum `\"200ms\"`, default `\"5s\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -1027,6 +1541,7 @@
       "description": "Enable HTTP/HTTPS service routing (`true` inherits top-level `routing.mode`, or pass a detailed object)."
     },
     "ServiceRouteObject": {
+      "additionalProperties": false,
       "properties": {
         "appPort": {
           "description": "Fixed port when the app cannot bind a dynamic `$PORT` (fails with `PORT_IN_USE` if another worktree/process holds it).",
@@ -1036,33 +1551,53 @@
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "bindHost": {
           "description": "Host for `$HOST` (loopback by default in proxy mode, unset by default in direct mode).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "host": {
           "description": "Public hostname for `mode: direct` services (e.g. `\"dev.example.test\"`; defaults to `routing.host` or `\"localhost\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "hostVar": {
           "description": "Custom env var name for the bind host (default `HOST`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "link": {
           "default": true,
           "description": "Auto-register a link under this service ID in `runtree open` and `runtree url` (default `true`; set `false` for internal API/WS mounts).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "mode": {
           "anyOf": [
@@ -1073,35 +1608,55 @@
               "type": "null"
             }
           ],
-          "description": "Routing mode override (`proxy` uses built-in reverse proxy; `direct` serves directly from the app on an allocated or fixed port). Defaults to top-level `routing.mode`."
+          "description": "Routing mode override (`proxy` uses built-in reverse proxy; `direct` serves directly from the app on an allocated or fixed port). Defaults to top-level `routing.mode`.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "name": {
           "description": "Explicit base route name overriding `<subdomain>.<project>` in `proxy` mode.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "path": {
           "description": "Optional entry URL path appended to `{{ origin }}` to form `{{ url }}` and the auto-registered link (e.g. `\"/app\"`). Distinct from proxy-mode `paths:`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "paths": {
           "description": "Optional URL path prefixes routed to this service on the same host in `proxy` mode (e.g. `[\"/api\", \"/ws\"]`).\nThe longest segment-aligned prefix wins.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "portVar": {
           "description": "Custom env var name for the allocated port (default `PORT`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "protocol": {
           "anyOf": [
@@ -1112,14 +1667,22 @@
               "type": "null"
             }
           ],
-          "description": "Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`)."
+          "description": "Protocol for `mode: direct` services (`http` or `https`; defaults to `https` when `routing.https: true`, else `http`).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "subdomain": {
           "description": "Optional label before `<project>` in `proxy` mode (e.g. `\"api\"` gives `<run-id>.api.<project>.localhost` on the main checkout).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -1133,6 +1696,7 @@
       "type": "string"
     },
     "SplitConfig": {
+      "additionalProperties": false,
       "description": "Custom built-in PTY split pane inside a service workspace (defaults to runner + interactive debug shell).",
       "properties": {
         "command": {
@@ -1140,25 +1704,42 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "dir": {
           "description": "Subdirectory relative to the service dir for this split pane.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "name": {
           "description": "Label for this PTY split pane.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "run": {
           "description": "If true, runs the service command in this pane (defaults to the first split).",
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "size": {
           "description": "Relative split size percentage (10-90) inside the service workspace.",
@@ -1168,7 +1749,11 @@
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "required": [
@@ -1208,7 +1793,12 @@
       "additionalProperties": false,
       "properties": {
         "command": {
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "phase": "task",
+            "templates": "conditional"
+          }
         },
         "runOn": {
           "default": [
@@ -1220,14 +1810,22 @@
             "minimum": 0,
             "type": "integer"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shell": {
           "default": null,
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "skipOn": {
           "default": [
@@ -1239,14 +1837,22 @@
             "minimum": 0,
             "type": "integer"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "timeout": {
           "default": null,
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "required": [
@@ -1265,6 +1871,7 @@
       ]
     },
     "TaskConfig": {
+      "additionalProperties": false,
       "description": "Lifecycle task runnable manually or attached to selected environments.",
       "properties": {
         "check": {
@@ -1276,21 +1883,35 @@
               "type": "null"
             }
           ],
-          "description": "Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail."
+          "description": "Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail.",
+          "x-runtree": {
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "phase": "task",
+            "templates": "conditional"
+          }
         },
         "command": {
           "description": "One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "phase": "task",
+            "templates": "conditional"
+          }
         },
         "confirm": {
           "description": "Override whether this task requires confirmation (defaults to the target environment `confirm` setting).",
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "dependsOn": {
           "default": [],
@@ -1298,19 +1919,31 @@
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "description": {
           "description": "Short description shown in `runtree run` help and dry-run previews.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "dir": {
           "default": ".",
           "description": "Working directory relative to the worktree root.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "env": {
           "additionalProperties": {
@@ -1318,7 +1951,12 @@
           },
           "default": {},
           "description": "Task-specific environment variables.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "phase": "environment",
+            "templates": "values"
+          }
         },
         "envFiles": {
           "default": [],
@@ -1326,60 +1964,107 @@
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "phase": "environment",
+            "templates": "paths"
+          }
         },
         "envFrom": {
           "description": "Optional service ID whose resolved environment variables this task inherits.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envJson": {
           "additionalProperties": true,
           "description": "Structured JSON environment variables for this task.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "nestedKeys": "string",
+            "phase": "environment",
+            "templates": "recursive"
+          }
         },
         "envJsonPatch": {
           "additionalProperties": true,
           "description": "RFC 7396 JSON merge patches applied onto inherited JSON-encoded environment variables for this task.",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "collisions": "lastDeclarationWins",
+            "context": "Task context; prepare runs before service values. interpolate controls command and check only.",
+            "nestedKeys": "string",
+            "phase": "environment",
+            "templates": "recursive"
+          }
         },
         "file": {
           "description": "Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "interpolate": {
           "default": true,
           "description": "When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "interval": {
           "description": "Re-evaluate periodically while a selecting run is active, e.g. 5m.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "scope": {
           "$ref": "#/$defs/ServiceScope",
           "default": "run",
-          "description": "Execution and sharing boundary. Repository tasks use the main checkout."
+          "description": "Execution and sharing boundary. Repository tasks use the main checkout.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "timeout": {
           "default": "2m",
           "description": "Maximum runtime allowed for this one-shot task before timing out.",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "watch": {
           "anyOf": [
@@ -1390,7 +2075,11 @@
               "type": "null"
             }
           ],
-          "description": "Watch files or directories while a selecting run is active. Default debounce: 250ms."
+          "description": "Watch files or directories while a selecting run is active. Default debounce: 250ms.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -1413,16 +2102,28 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "notifyOnly": {
           "default": false,
           "description": "Signal that work is required without running the command on a change.",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "paths": {
           "$ref": "#/$defs/StringOrVec",
-          "description": "Files or recursive directories relative to the task directory."
+          "description": "Files or recursive directories relative to the task directory.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "required": [
@@ -1431,10 +2132,16 @@
       "type": "object"
     },
     "VerifyCheckConfig": {
+      "additionalProperties": false,
       "description": "Optional post-start smoke check run after all services become ready (`runtree start` and `runtree verify`).",
       "properties": {
         "body": {
-          "description": "Optional HTTP request body for POST/PUT/PATCH checks (string with `{{ ... }}` templates, or structured JSON value serialized with `Content-Type: application/json`)."
+          "description": "Optional HTTP request body for POST/PUT/PATCH checks (string with `{{ ... }}` templates, or structured JSON value serialized with `Content-Type: application/json`).",
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "bodyContains": {
           "anyOf": [
@@ -1445,7 +2152,12 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST appear in the HTTP response body."
+          "description": "Optional substring(s) that MUST appear in the HTTP response body.",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "bodyNotContains": {
           "anyOf": [
@@ -1456,69 +2168,118 @@
               "type": "null"
             }
           ],
-          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body (e.g. `\"Something went wrong\"`)."
+          "description": "Optional substring(s) that MUST NOT appear in the HTTP response body (e.g. `\"Something went wrong\"`).",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "command": {
           "description": "Optional command check (executed in `dir` with resolved env; must exit 0).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Check context when interpolate is true; otherwise literal.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
         },
         "description": {
           "description": "Short human-readable description shown in verify output.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "dir": {
           "default": ".",
           "description": "Working directory relative to worktree root for `command` checks (default `\".\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "envFrom": {
           "description": "Optional service ID whose resolved environment variables this check inherits.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "headers": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "Optional HTTP request headers (supports `{{ ... }}` templates).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
         },
         "http": {
           "description": "HTTP/HTTPS URL template checked after all services are ready (e.g. `\"{{ services.client.url }}/\"`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "yes"
+          }
         },
         "interpolate": {
           "default": true,
           "description": "When `false`, passes `command` verbatim without `{{ ... }}` or `${VAR}` expansion (default `true`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "json": {
           "additionalProperties": true,
           "description": "Optional JSON dot-path assertions on the HTTP response body: exact equality or matcher objects (`{ \"$exists\": true }`, `{ \"$nonEmpty\": true }`, `{ \"$ne\": null }`, `{ \"$contains\": \"sub\" }`).",
-          "type": "object"
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "recursive"
+          }
         },
         "method": {
           "default": "GET",
           "description": "HTTP method for `http` verification checks (default `\"GET\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "status": {
           "default": 200,
@@ -1526,12 +2287,20 @@
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "timeout": {
           "default": "15s",
           "description": "Maximum runtime for this check before failing (default `\"15s\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -1542,53 +2311,87 @@
       "properties": {
         "autoHydrate": {
           "description": "Automatically apply missing filesystem setup on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).",
-          "type": "boolean"
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "baseDir": {
           "description": "Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "clone": {
           "description": "Seed relocatable directories using native copy-on-write cloning when supported.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "copy": {
           "description": "Repository-relative files or directories to copy to linked worktrees. Existing targets are skipped unless forced.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "postRemove": {
           "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "context": "Worktree hook variables only. See `runtree docs --section templates`.",
+            "phase": "removal",
+            "templates": "restricted"
+          }
         },
         "preRemove": {
           "description": "Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "context": "Worktree hook variables only. See `runtree docs --section templates`.",
+            "phase": "removal",
+            "templates": "restricted"
+          }
         },
         "setupTimeout": {
           "description": "Per-command timeout for removal hooks (default `\"5m\"`).",
-          "type": "string"
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         },
         "symlink": {
           "description": "Repository-relative symlinks for read-only assets.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
         }
       },
       "type": "object"
@@ -1603,14 +2406,22 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "notes": {
       "description": "Optional project-specific onboarding/operating notes surfaced by `runtree prompt operate`, `runtree prompt onboard`, and optional `SKILL.md`.",
       "items": {
         "type": "string"
       },
-      "type": "array"
+      "type": "array",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "open": {
       "anyOf": [
@@ -1621,14 +2432,22 @@
           "type": "null"
         }
       ],
-      "description": "Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`)."
+      "description": "Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "prerequisites": {
       "additionalProperties": {
         "$ref": "#/$defs/PrerequisiteCheckConfig"
       },
       "description": "Optional declarative machine/environment prerequisite checks verified by `runtree doctor --services`.",
-      "type": "object"
+      "type": "object",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "presets": {
       "additionalProperties": {
@@ -1639,11 +2458,19 @@
       },
       "default": {},
       "description": "Complete service-to-environment selections. Include every required provider.",
-      "type": "object"
+      "type": "object",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "project": {
       "description": "Short project slug used in routed hostnames and deployment identifiers.",
-      "type": "string"
+      "type": "string",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "proxy": {
       "anyOf": [
@@ -1654,7 +2481,11 @@
           "type": "null"
         }
       ],
-      "description": "Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`)."
+      "description": "Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "routing": {
       "$ref": "#/$defs/RoutingGlobalConfig",
@@ -1663,14 +2494,23 @@
         "https": false,
         "tld": "localhost"
       },
-      "description": "Global routing settings (built-in reverse proxy or direct HTTP/HTTPS)."
+      "description": "Global routing settings (built-in reverse proxy or direct HTTP/HTTPS).",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "services": {
       "additionalProperties": {
         "$ref": "#/$defs/ServiceConfig"
       },
       "description": "Map of service ID -> service configuration.",
-      "type": "object"
+      "type": "object",
+      "x-runtree": {
+        "context": "See the referenced type for individual fields.",
+        "phase": "config",
+        "templates": "nested"
+      }
     },
     "tasks": {
       "additionalProperties": {
@@ -1678,25 +2518,44 @@
       },
       "default": {},
       "description": "Optional map of one-shot task ID -> task configuration (e.g. `migrate`, `seed`).",
-      "type": "object"
+      "type": "object",
+      "x-runtree": {
+        "context": "See the referenced type for individual fields.",
+        "phase": "config",
+        "templates": "nested"
+      }
     },
     "verify": {
       "additionalProperties": {
         "$ref": "#/$defs/VerifyCheckConfig"
       },
       "description": "Optional post-start smoke checks run after all services become ready (and via `runtree verify`).",
-      "type": "object"
+      "type": "object",
+      "x-runtree": {
+        "context": "See the referenced type for individual fields.",
+        "phase": "config",
+        "templates": "nested"
+      }
     },
     "version": {
       "description": "Schema version (must be `1`).",
       "format": "uint32",
       "minimum": 0,
-      "type": "integer"
+      "type": "integer",
+      "x-runtree": {
+        "phase": "config",
+        "templates": "no"
+      }
     },
     "worktree": {
       "$ref": "#/$defs/WorktreeHooksConfig",
       "default": {},
-      "description": "Worktree creation/removal automation hooks."
+      "description": "Worktree creation/removal automation hooks.",
+      "x-runtree": {
+        "context": "See the referenced type for individual fields.",
+        "phase": "config",
+        "templates": "nested"
+      }
     }
   },
   "required": [

@@ -149,6 +149,12 @@ mod tests {
         assert!(text.contains("RouteMode"));
         assert!(text.contains("PrerequisiteCheckConfig"));
         assert!(text.contains("envJsonPatch"));
+        for definition in schema["$defs"].as_object().unwrap().values().chain([&schema]) {
+            if definition["properties"].is_object() {
+                assert_eq!(definition["additionalProperties"], false, "{definition}");
+            }
+        }
+        assert_eq!(schema["$defs"]["EnvironmentConfig"]["properties"]["exports"]["additionalProperties"], true);
     }
 
     #[test]

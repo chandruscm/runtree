@@ -546,7 +546,7 @@ enum Commands {
         /// Emit a shallow summary of the definition's own properties (omits recursive `$defs`)
         #[arg(long)]
         props: bool,
-        /// List field names, types, required flags and defaults (table, or --json / --compact)
+        /// List types, template support, resolution phases, required flags and defaults (table, or --json / --compact)
         #[arg(long)]
         fields_only: bool,
         /// Extract a single field from the definition (with only that field's referenced `$defs`)
@@ -713,6 +713,10 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "route" | "routeconfig" => "ServiceRouteConfig",
         "service" | "services" => "ServiceConfig",
         "task" | "tasks" => "TaskConfig",
+        "check" | "taskcheck" | "task.check" => "TaskCheck",
+        "watch" | "taskwatch" | "task.watch" => "TaskWatch",
+        "open" => "OpenPreferencesConfig",
+        "ports" => "ServicePortsConfig",
         "env" | "envconfig" | "environment" | "environments" => "EnvironmentConfig",
         "ready" | "readyconfig" | "readycheck" => "ReadyCheckConfig",
         "health" | "healthconfig" | "healthcheck" | "servicehealthconfig" => "ServiceHealthConfig",
@@ -727,23 +731,6 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "routeprotocol" => "RouteProtocol",
         _ => raw.trim(),
     }
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = b_chars.len();
-    let mut prev: Vec<usize> = (0..=m).collect();
-    let mut curr = vec![0usize; m + 1];
-    for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[m]
 }
 
 fn split_camel_tokens(s: &str) -> Vec<String> {
@@ -785,7 +772,7 @@ fn suggest_schema_defs<'a>(query: &str, names: &[&'a str]) -> Vec<&'a str> {
             scored.push((1, name));
             continue;
         }
-        let dist = edit_distance(&q, &lower);
+        let dist = runtree_core::config::edit_distance(&q, &lower);
         if dist <= 5 {
             scored.push((dist + 1, name));
         }
@@ -995,6 +982,14 @@ fn render_schema_fields(
             if let Some(default) = prop.get("default") {
                 entry["default"] = default.clone();
             }
+            if let Some(meta) = prop.get("x-runtree") {
+                entry["templates"] = meta["templates"].clone();
+                entry["phase"] = meta["phase"].clone();
+                if let Some(keys) = meta.get("nestedKeys") {
+                    entry["nestedKeys"] = keys.clone();
+                    entry["collisions"] = meta["collisions"].clone();
+                }
+            }
             fields.insert(field, entry);
         }
     }
@@ -1012,12 +1007,18 @@ fn render_schema_fields(
         let width = fields.keys().map(|k| k.len()).max().unwrap_or(0).max(5);
         let type_width = fields.values().filter_map(|v| v["type"].as_str())
             .map(str::len).max().unwrap_or(0).max(4);
-        text.push_str(&format!("{:<width$}  {:<type_width$}  REQUIRED  DEFAULT\n", "FIELD", "TYPE"));
+        text.push_str(&format!("{:<width$}  {:<type_width$}  TEMPLATES    PHASE        REQUIRED  DEFAULT\n", "FIELD", "TYPE"));
         for (field, info) in fields {
             let kind = info["type"].as_str().unwrap_or("any");
             let req = if info["required"] == true { "yes" } else { "no" };
             let default = info.get("default").map(ToString::to_string).unwrap_or_default();
-            text.push_str(&format!("{field:<width$}  {kind:<type_width$}  {req:<8}  {default}\n"));
+            let templates = if info.get("nestedKeys").is_some() {
+                "keys+values"
+            } else {
+                info["templates"].as_str().unwrap_or("-")
+            };
+            let phase = info["phase"].as_str().unwrap_or("-");
+            text.push_str(&format!("{field:<width$}  {kind:<type_width$}  {templates:<11}  {phase:<11}  {req:<8}  {default}\n"));
         }
     }
     text.trim_end().to_string()
@@ -1105,7 +1106,10 @@ fn render_schema_output(
                     let (found, available) =
                         find_property_on_schema(&target_schema, defs_map, field_name);
                     let Some((matched_field, prop_val, is_req)) = found else {
-                        let hint = if available.is_empty() {
+                        let suggestions = runtree_core::config::suggest_fields(field_name, available.iter().map(|name| name.as_str()));
+                        let hint = if !suggestions.is_empty() {
+                            format!("Did you mean `{}`? Run `runtree docs --schema {resolved_name} --fields-only`.", suggestions.join("` or `"))
+                        } else if available.is_empty() {
                             format!("Definition \"{resolved_name}\" has no object properties.")
                         } else {
                             format!(
@@ -1132,6 +1136,17 @@ fn render_schema_output(
                         obj.insert("schema".into(), prop_val.clone());
                         let mut referenced = serde_json::Map::new();
                         collect_transitive_refs(prop_val, defs_map, &mut referenced);
+                        // Compact inspection describes interpolation on the requested
+                        // field only. Keep the referenced types and descriptions.
+                        if compact {
+                            for def in referenced.values_mut() {
+                                for (_, child) in def.get_mut("properties").and_then(serde_json::Value::as_object_mut).into_iter().flatten() {
+                                    if let Some(map) = child.as_object_mut() {
+                                        map.remove("x-runtree");
+                                    }
+                                }
+                            }
+                        }
                         if !referenced.is_empty() {
                             obj.insert("$defs".into(), serde_json::Value::Object(referenced));
                         }
@@ -1168,6 +1183,21 @@ fn render_schema_output(
     }
     .unwrap_or_default();
     Ok(serialized)
+}
+
+// Schema and reference output is commonly piped to `head`. A reader that
+// already has enough data may close the pipe before the final write.
+fn write_document(text: &str) -> RuntreeResult<ExitCode> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(ExitCode::Ok),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::Ok),
+        Err(e) => Err(RuntreeError::new(
+            "OUTPUT_WRITE_FAILED",
+            format!("Could not write documentation: {e}"),
+            ExitCode::GeneralError,
+        ).with_hint("Check the output destination and available space.")),
+    }
 }
 
 fn is_tty_interactive(json_flag: bool) -> bool {
@@ -1512,7 +1542,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &[],
                 );
             } else {
-                println!("{body}");
+                return write_document(&format!("{body}\n"));
             }
             return Ok(ExitCode::Ok);
         }
@@ -1526,13 +1556,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             ..
         }) if schema || props || fields_only || field.is_some() || def.is_some() => {
             let text = render_schema_output(def.as_deref(), compact, props, field.as_deref(), fields_only, g_json)?;
-            println!("{text}");
-            return Ok(ExitCode::Ok);
+            return write_document(&format!("{text}\n"));
         }
         Some(Commands::Schema) => {
             let text = render_schema_output(None, false, false, None, false, false)?;
-            println!("{text}");
-            return Ok(ExitCode::Ok);
+            return write_document(&format!("{text}\n"));
         }
         Some(Commands::Docs { .. }) => {
             if g_json {
@@ -1541,7 +1569,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &[],
                 );
             } else {
-                print!("{}", render_built_in_docs());
+                return write_document(render_built_in_docs());
             }
             return Ok(ExitCode::Ok);
         }
@@ -5458,7 +5486,10 @@ async fn handle_doctor_cmd(
             .as_ref()
             .or_else(|| env_error_details.get(target))
         {
-            summary.failure(&err.code, &err.message, err.hint.as_deref());
+            let issue = summary.issue(true, &err.code, &err.message, err.hint.as_deref());
+            if config_err.is_some() {
+                issue.details = err.details.clone();
+            }
         }
         if proxy_port_conflict {
             summary.failure(
@@ -5605,6 +5636,9 @@ async fn handle_doctor_cmd(
             "cookieScope": cookie_advisory,
             "agentSkill": skill_sync,
         });
+        if let Some(err) = &config_err {
+            checks_obj["config"]["diagnostic"] = json!(err);
+        }
         if !env_error_details.is_empty() {
             checks_obj["envErrorDetailsByEnv"] = json!(env_error_details);
         }

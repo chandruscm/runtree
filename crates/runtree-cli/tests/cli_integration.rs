@@ -193,6 +193,127 @@ services:
 }
 
 #[test]
+fn configuration_issues_locate_keys_and_precede_any_application_work() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let state = root.join("state");
+    let file = root.join("runtree.yaml");
+    let base = r#"version: 1
+project: sample
+services:
+  app:
+    environments:
+      local:
+        command: touch launched
+        envCommand: touch fetched
+        prepare: [build]
+tasks:
+  build: {command: touch prepared}
+"#;
+    fs::write(&file, base).unwrap();
+    let overlay = root.join("runtree.local.yaml");
+    fs::write(&overlay, r#"routing:
+  mode: direct
+  protocol: https
+services:
+  app:
+    environments:
+      local:
+        ready: {http: https://example.test, timout: canary}
+        envFiles: [file, {path: other, reqired: canary}]
+        scope: canary
+        route: {appPort: canary}
+        dir: "{{ worktree.path }}/canary"
+tasks:
+  build:
+    check: {command: probe, shell: [canary]}
+"#).unwrap();
+    for args in [
+        vec!["explain", "app=local"],
+        vec!["start", "app=local", "--dry-run"],
+        vec!["start", "app=local"],
+    ] {
+        let output = cli_json(root, &state, &args, 2);
+        assert!(!output.to_string().contains("canary"));
+        let err = &output["error"];
+        assert_eq!(err["code"], "CONFIG_UNKNOWN_FIELD", "{err}");
+        let details = &err["details"];
+        assert_eq!(details["path"], "routing.protocol");
+        assert_eq!(details["definition"], "RoutingGlobalConfig");
+        assert_eq!(details["suggestions"][0], "routing.https");
+        assert_eq!(details["line"], 3, "{details}");
+        assert_eq!(details["column"], 3);
+        assert!(details["file"].as_str().unwrap().ends_with("runtree.local.yaml"));
+        let issues = details["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 7);
+        assert_eq!(issues[1]["suggestions"][0], "services.app.environments.local.ready.timeout");
+        assert_eq!(issues[2]["line"], 9);
+        assert_eq!(issues[2]["path"], "services.app.environments.local.envFiles[1].reqired");
+        assert!(issues[3]["available"].to_string().contains("worktree"));
+        assert_eq!(issues[4]["actual"], "string");
+        assert_eq!(issues[5]["code"], "TEMPLATE_NOT_SUPPORTED");
+        assert!(issues[6]["hint"].as_str().unwrap().contains("one string"));
+    }
+    let full = cli_json(root, &state, &["doctor"], 1);
+    let compact = cli_json(root, &state, &["doctor", "--compact"], 1);
+    for diagnostic in [&full["checks"]["config"]["diagnostic"], &compact["failures"][0]] {
+        assert_eq!(diagnostic["code"], "CONFIG_UNKNOWN_FIELD");
+        assert_eq!(diagnostic["details"]["issues"].as_array().unwrap().len(), 7);
+        assert!(!diagnostic.to_string().contains("canary"));
+    }
+    for name in ["prepared", "fetched", "launched"] {
+        assert!(!root.join(name).exists());
+    }
+    fs::write(&overlay, "tasks:\n  build:\n    check: {skipOn: [0]}\n").unwrap();
+    let err = cli_json(root, &state, &["explain", "app=local"], 2);
+    assert_eq!(err["error"]["details"]["path"], "tasks.build.check.command", "{err}");
+    assert_eq!(err["error"]["details"]["line"], 3);
+    fs::remove_file(overlay).unwrap();
+    fs::write(&file, format!("{base}routing:\n  <<: [ &a {{protocol: https}}, {{https: false}} ]\n")).unwrap();
+    let err = cli_json(root, &state, &["explain", "app=local"], 2);
+    assert_eq!(err["error"]["details"]["line"], 13, "{err}");
+    assert_eq!(err["error"]["details"]["column"], 13);
+}
+
+#[test]
+fn template_errors_identify_the_destination_without_echoing_input() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    for (spec, field, code) in [
+        ("dir: '{{ worktree.path }}/canary'\n        command: sleep 5", "dir", "TEMPLATE_NOT_SUPPORTED"),
+        ("url: 'https://canary/{{ env.API }}'", "url", "TEMPLATE_CONTEXT_UNAVAILABLE"),
+        ("command: sleep 5\n        env: {X: 'canary{{ services.app.exports.absent }}'}", "env.X", "SERVICE_PROPERTY_UNAVAILABLE"),
+    ] {
+        fs::write(tmp.path().join("runtree.yaml"), format!(
+            "version: 1\nproject: diagnostics\nservices:\n  app:\n    environments:\n      dev:\n        {spec}\n"
+        )).unwrap();
+        let res = cli_json(tmp.path(), &state, &["start", "app=dev", "--dry-run"], 2);
+        assert_eq!(res["error"]["code"], code, "{res}");
+        assert_eq!(res["error"]["details"]["field"], format!("services.app.environments.dev.{field}"));
+        assert!(!res.to_string().contains("canary"));
+    }
+}
+
+#[test]
+fn closing_schema_output_early_does_not_panic() {
+    use std::process::Stdio;
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(runtree_bin())
+        .current_dir(tmp.path())
+        .arg("--state-dir")
+        .arg(tmp.path().join("state"))
+        .args(["docs", "--schema"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
 fn live_computed_keys_are_isolated_across_selections_and_visible_to_tasks() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -413,6 +534,37 @@ fn legacy_configuration_reports_migration_without_writing() {
     fs::write(state.join("config.json"), r#"{"runtime":{"allowExternalReuse":false}}"#).unwrap();
     let err = cli_json(root, &state, &["explain", "app=local"], 2);
     assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
+}
+
+#[test]
+fn yaml_errors_locate_commands_without_exposing_source() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let path = root.join("runtree.yaml");
+    for (yaml, hint) in [
+        ("version: 1\ncommand: tool 'canary ? 0 : 1'\n", "command: |"),
+        ("canary: 1\ncanary: 2", "each key once"),
+        ("x: *canary", "&name"),
+        ("<<: canary", "mapping or sequence"),
+        ("x: 'canary", "unfinished"),
+        ("x: canary\n  y: 1", "indentation"),
+    ] {
+        fs::write(&path, yaml).unwrap();
+        let out = cli_json(root, &state, &["explain", "app=local"], 2);
+        let error = &out["error"];
+        assert_eq!(error["code"], "CONFIG_PARSE_ERROR");
+        assert_eq!(
+            error["details"]["path"],
+            path.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert!(error["hint"].as_str().unwrap().contains(hint), "{out}");
+        assert!(!out.to_string().contains("canary"));
+        if hint == "command: |" {
+            assert_eq!(error["details"]["line"], 2);
+            assert_eq!(error["details"]["column"], 27);
+        }
+    }
 }
 
 #[test]
@@ -5310,6 +5462,16 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     let props = &summary["fields"];
     assert_eq!(props["command"]["type"], "string");
     assert_eq!(props["exports"]["type"], "map<any>");
+    assert_eq!(props["url"]["templates"], "restricted");
+    assert_eq!(props["url"]["phase"], "endpoint");
+    assert_eq!(props["exportsPatch"]["templates"], "recursive");
+    for field in ["exports", "exportsPatch", "envJson", "envJsonPatch"] {
+        assert_eq!(props[field]["nestedKeys"], "string");
+        assert_eq!(props[field]["collisions"], "lastDeclarationWins");
+    }
+    assert!(props["env"].get("nestedKeys").is_none());
+    assert_eq!(props["envFiles"]["templates"], "paths");
+    assert_eq!(props["dir"]["templates"], "no");
     assert_eq!(props["compatibleWith"]["type"], "map<StringOrVec>");
     assert_eq!(props["scope"]["default"], "run");
     assert_eq!(props["inheritEnv"]["default"], false);
@@ -7349,7 +7511,7 @@ defaultPreset: staging
     fs::create_dir_all(&project_override_dir).unwrap();
     fs::write(
         project_override_dir.join("config.yaml"),
-        "open:\n  default: \"none\"\n",
+        "open:\n  schemes: { https: \"none\" }\n",
     )
     .unwrap();
 

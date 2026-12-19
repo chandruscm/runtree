@@ -1,4 +1,5 @@
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,6 +9,10 @@ use std::sync::LazyLock;
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
 
 use crate::paths::{find_project_user_config_file, find_user_config_file};
+mod diagnostics;
+mod source;
+pub use diagnostics::{edit_distance, suggest_fields};
+use source::Source;
 
 const CONFIG_FILENAMES: &[&str] = &[
     "runtree.yaml",
@@ -54,23 +59,6 @@ impl LoadedConfig {
         }
         config
     }
-}
-
-fn restrict_external_reuse(layer: &mut Value) -> RuntreeResult<bool> {
-    let Some(runtime) = layer.as_object_mut().and_then(|m| m.remove("runtime")) else {
-        return Ok(false);
-    };
-    runtime
-        .get("allowExternalReuse")
-        .and_then(Value::as_bool)
-        .map(|allowed| !allowed)
-        .ok_or_else(|| {
-            RuntreeError::new(
-                "CONFIG_INVALID",
-                "runtime.allowExternalReuse must be a boolean in personal preferences",
-                ExitCode::InvalidArgs,
-            )
-        })
 }
 
 pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
@@ -159,7 +147,7 @@ pub fn require_yaml(path: &Path) -> RuntreeResult<()> {
         .with_hint(format!("Convert the file to YAML and save it as {}.", path.with_extension("yaml").display())))
 }
 
-fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
+fn parse_config_value(path: &Path, sources: &mut Vec<Source>, global: bool) -> RuntreeResult<Value> {
     require_yaml(path)?;
     let content = fs::read_to_string(path).map_err(|e| {
         RuntreeError::new(
@@ -169,11 +157,72 @@ fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
         )
     })?;
 
-    parse_yaml(&content).map_err(|e| RuntreeError::new(
+    let raw = parse_yaml(&content).map_err(|e| yaml_error(path, e))?;
+    sources.push(Source { file: path.to_owned(), text: content, global });
+    Ok(raw)
+}
+
+fn yaml_error(path: &Path, error: serde_yaml_ng::Error) -> RuntreeError {
+    // Parser messages can quote duplicate keys and include paths through user
+    // data. At this point we don't yet have a set of sensitive values.
+    let text = error.to_string();
+    let (reason, hint) = if text.contains("duplicate entry") || text.contains("duplicate key") {
+        (
+            "Duplicate mapping key",
+            "Declare each key once within a mapping. Check the entire mapping at the reported location.",
+        )
+    } else if text.contains("mapping values are not allowed") {
+        (
+            "Mapping values are not allowed here",
+            "Check indentation and quoting. For commands containing `: `, quote the entire YAML value or use `command: |` followed by an indented script.",
+        )
+    } else if text.contains("unknown anchor") || text.contains("alias") || text.contains("anchor") {
+        (
+            "Invalid YAML anchor or alias",
+            "Define &name before using *name in the same YAML document.",
+        )
+    } else if text.contains("YAML merge expects") {
+        (
+            "Invalid YAML merge",
+            "Supply a mapping or sequence of mappings to `<<`, for example `<<: *defaults`.",
+        )
+    } else if text.contains("end of stream") || text.contains("end of document") {
+        (
+            "Unexpected end of YAML input",
+            "Check for unfinished quotes, brackets or braces before the end of the document.",
+        )
+    } else if text.contains("expected key")
+        || text.contains("indentation")
+        || text.contains("block collection")
+    {
+        (
+            "Invalid YAML block",
+            "Align sibling entries with spaces and indent nested mappings and list items.",
+        )
+    } else {
+        (
+            "Invalid YAML",
+            "Check indentation, quoting and matching brackets. Use a single YAML document with string keys.",
+        )
+    };
+    let location = error.location();
+    let suffix = location
+        .as_ref()
+        .map(|pos| format!(":{}:{}", pos.line(), pos.column()))
+        .unwrap_or_default();
+    let mut result = RuntreeError::new(
         "CONFIG_PARSE_ERROR",
-        format!("Failed to parse YAML {}: {e}", path.display()),
+        format!("{}{}: {reason}", path.display(), suffix),
         ExitCode::InvalidArgs,
-    ))
+    )
+    .with_detail("path", path.to_string_lossy().into_owned().into())
+    .with_hint(hint);
+    if let Some(pos) = location {
+        result = result
+            .with_detail("line", pos.line().into())
+            .with_detail("column", pos.column().into());
+    }
+    result
 }
 
 fn deep_merge(base: &mut Value, overlay: Value) {
@@ -340,23 +389,38 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
 
 // Serde structs also accept positional sequences. Require maps at both
 // boundaries, and keep grants separate from the ordinary config merge.
-fn config_layer(
-    path: &Path,
-    personal_roots: Option<[&Path; 2]>,
-    grants: &mut Vec<String>,
-    warnings: &mut Vec<String>,
-) -> RuntreeResult<Value> {
-    let mut raw = parse_config_value(path)?;
-    let invalid = |field: &str| RuntreeError::new(
-        "CONFIG_INVALID", format!("Invalid {field} in {}", path.display()), ExitCode::InvalidArgs,
-    ).with_hint("Use a configuration object and an open mapping with a trustedSchemes list.");
-    if raw.is_null() && personal_roots.is_some() {
-        return Ok(serde_json::json!({}));
-    }
-    let obj = raw.as_object_mut().ok_or_else(|| invalid("configuration object"))?;
-    if let Some(open) = obj.get_mut("open").filter(|o| !o.is_null()) {
-        let open = open.as_object_mut().ok_or_else(|| invalid("open mapping"))?;
-        if let Some(value) = open.remove("trustedSchemes") {
+#[derive(Default)]
+struct Layers {
+    sources: Vec<Source>,
+    grants: Vec<String>,
+    warnings: Vec<String>,
+    deny_external: bool,
+}
+
+impl Layers {
+    fn read(
+        &mut self,
+        path: &Path,
+        personal_roots: Option<[&Path; 2]>,
+        global: bool,
+    ) -> RuntreeResult<Value> {
+        let mut raw = parse_config_value(path, &mut self.sources, global)?;
+        let source = self.sources.last().unwrap();
+        if raw.is_null() && personal_roots.is_some() {
+            return Ok(serde_json::json!({}));
+        }
+        if personal_roots.is_some()
+            && let Some(runtime) = raw.as_object_mut().and_then(|obj| obj.remove("runtime"))
+        {
+            diagnostics::check_runtime(&runtime, source)?;
+            // A personal prohibition is a ceiling, independent of layer order.
+            self.deny_external |= runtime["allowExternalReuse"] == false;
+        }
+        let current = std::slice::from_ref(source);
+        diagnostics::check(&raw, current, false)?;
+        if let Some(value) = raw.get_mut("open").and_then(Value::as_object_mut)
+            .and_then(|open| open.remove("trustedSchemes"))
+        {
             let personal = personal_roots.is_some_and(|roots| {
                 let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else { return false };
                 let Ok(parent) = parent.canonicalize() else { return false };
@@ -365,16 +429,23 @@ fn config_layer(
                 }))
             });
             if personal {
-                *grants = serde_json::from_value(value).map_err(|_| invalid("open.trustedSchemes"))?;
+                self.grants = serde_json::from_value(value).map_err(|_| RuntreeError::new(
+                    "CONFIG_INVALID", "Expected a list in open.trustedSchemes", ExitCode::InvalidArgs,
+                ))?;
             } else {
-                warnings.push(format!(
+                self.warnings.push(format!(
                     "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
                     path.display()
                 ));
             }
         }
+        if global {
+            let (filtered, warnings) = filter_user_config_value(raw, path);
+            self.warnings.extend(warnings);
+            return Ok(filtered);
+        }
+        Ok(raw)
     }
-    Ok(raw)
 }
 
 /// Loads YAML from `worktree_dir` (falling back to `repo_root`),
@@ -411,32 +482,22 @@ pub fn load_config(
         .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));
     };
 
-    let mut grants = Vec::new();
-    let mut user_config_warnings = Vec::new();
+    let mut layers = Layers::default();
     let roots = Some([repo_root, worktree_dir]);
-    let mut raw = config_layer(&config_path, None, &mut grants, &mut user_config_warnings)?;
+    let mut raw = layers.read(&config_path, None, false)?;
     let portability_warnings = lint_committed_config_portability(&raw);
 
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
-    let mut deny_external = false;
     let user_config_path = find_user_config_file();
     if let Some(ref user_path) = user_config_path {
-        let mut user_raw = config_layer(user_path, roots, &mut grants, &mut user_config_warnings)?;
-        // A personal prohibition is a ceiling, not a value a later project layer can override.
-        deny_external |= restrict_external_reuse(&mut user_raw)?;
-        let (filtered_user, warns) = filter_user_config_value(user_raw, user_path);
-        user_config_warnings.extend(warns);
-        deep_merge(&mut raw, filtered_user);
+        deep_merge(&mut raw, layers.read(user_path, roots, true)?);
     }
 
     // Layer 3: optional out-of-tree per-repository personal override (`~/.runtree/projects/<hash>/config.*`)
     // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
     let project_override_path = find_project_user_config_file(repo_root);
     if let Some(ref proj_ov_path) = project_override_path {
-        let mut proj_ov_val =
-            config_layer(proj_ov_path, roots, &mut grants, &mut user_config_warnings)?;
-        deny_external |= restrict_external_reuse(&mut proj_ov_val)?;
-        deep_merge(&mut raw, proj_ov_val);
+        deep_merge(&mut raw, layers.read(proj_ov_path, roots, false)?);
     }
 
     // Layer 4: optional repo-local gitignored override (`runtree.local.*` wins if present)
@@ -444,14 +505,17 @@ pub fn load_config(
         .or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
-        let ov_val = config_layer(ov_path, None, &mut grants, &mut user_config_warnings)?;
-        deep_merge(&mut raw, ov_val);
+        deep_merge(&mut raw, layers.read(ov_path, None, false)?);
     }
 
-    let mut config: RuntreeConfig = serde_json::from_value(raw).map_err(|e| {
+    let Layers { sources, grants, warnings: mut user_config_warnings, deny_external } = layers;
+    let mut config = RuntreeConfig::deserialize(&raw).map_err(|_| {
+        if let Err(error) = diagnostics::check(&raw, &sources, true) {
+            return error;
+        }
         RuntreeError::new(
             "CONFIG_INVALID",
-            format!("Invalid runtree config in {}: {e}", config_path.display()),
+            format!("Invalid configuration in {}", config_path.display()),
             ExitCode::InvalidArgs,
         )
         .with_hint("Run `runtree docs --schema` or `runtree docs` to inspect the valid configuration format.")
@@ -460,7 +524,7 @@ pub fn load_config(
     if !grants.is_empty() {
         config.open.get_or_insert_with(Default::default).trusted_schemes = grants;
     }
-    config.validate()?;
+    config.validate().map_err(|e| diagnostics::annotate(e, &sources))?;
     // Validate every named selection structurally, before reading any service
     // inputs. A preset may target a machine with different files or credentials.
     let catalog = crate::composition::catalog(&config);
@@ -478,7 +542,7 @@ pub fn load_config(
                         .unwrap_or_else(|| format!("Fix incompatible selections in `presets.{name}`."))
                 }
                 "CYCLIC_DEPENDENCY" => "Remove a dependency from the reported cycle.".into(),
-                _ => "Check the service names and references in this preset.".into(),
+                _ => err.hint.clone().unwrap_or_else(|| "Check the service names and references in this preset.".into()),
             };
             err.message = format!("Invalid preset `{name}`: {}", err.message);
             err.with_detail("preset", name.clone().into())
@@ -719,6 +783,35 @@ pub fn parse_env_command_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locations_follow_aliases_and_personal_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let file = dir.path().join("runtree.yaml");
+        fs::write(&file, "version: 1\nproject: example\nservices:\n  a:\n    environments:\n      x:\n        exports: {data: &opts {timout: 2s}}\n        command: run\n        ready:\n          <<: *opts\n          command: probe\n").unwrap();
+        crate::paths::with_test_home(home.path(), || {
+            let load = || load_config(dir.path(), dir.path(), None);
+            let error = load().unwrap_err();
+            let details = error.details.unwrap();
+            assert_eq!(details["path"], "services.a.environments.x.ready.timout");
+            assert_eq!(details["line"], 7);
+            fs::write(&file, fs::read_to_string(&file).unwrap().replace("timout", "timeout")).unwrap();
+            let prefs = home.path().join("config.yaml");
+            for (yaml, path) in [
+                ("runtime: {allowExternalReus: false}", "runtime.allowExternalReus"),
+                ("routing: {htps: true}", "routing.htps"),
+                ("routng: {}", "routng"),
+            ] {
+                fs::write(&prefs, yaml).unwrap();
+                let err = load().unwrap_err();
+                assert_eq!(err.code, "CONFIG_UNKNOWN_FIELD");
+                let details = err.details.unwrap();
+                assert_eq!(details["path"], path);
+                assert_eq!(details["file"], serde_json::json!(prefs));
+            }
+        });
+    }
 
     #[test]
     fn portability_warnings_omit_computed_key_expressions() {

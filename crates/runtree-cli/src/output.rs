@@ -49,6 +49,8 @@ pub struct DoctorIssue {
     pub check: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<std::collections::BTreeMap<String, Value>>,
 }
 
 #[derive(Default)]
@@ -80,6 +82,7 @@ impl DoctorSummary {
             hint: hint.map(str::to_string),
             check: None,
             selection: None,
+            details: None,
         });
         issues.last_mut().unwrap()
     }
