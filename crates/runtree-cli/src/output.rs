@@ -133,6 +133,16 @@ impl DoctorSummary {
     }
 }
 
+pub fn print_contexts(plan: &runtree_core::composition::Composition) {
+    for (id, binding) in &plan.contexts {
+        println!(
+            "Context {id}: {} (from {})",
+            binding.name,
+            binding.bound_by.join(", ")
+        );
+    }
+}
+
 pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composition::Composition) {
     fn names(ids: &BTreeSet<String>) -> String {
         if ids.is_empty() {
@@ -148,6 +158,7 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
         "{worktree} · {} · {id}\n",
         plan.preset.as_deref().unwrap_or("Custom")
     );
+    print_contexts(plan);
     let mut rows = vec![
         [
             "Service",

@@ -131,6 +131,146 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn contexts_resolve_before_inputs_and_preserve_structured_values() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    fs::write(root.join(".card"), "READ_FROM_FILE=yes\n").unwrap();
+    let file = root.join("runtree.yaml");
+    let config = r#"
+version: 1
+project: sample
+contexts:
+  size:
+    card:
+      values:
+        dims: {w: 100, h: 150, tags: [one, two]}
+        key: h
+        url: https://card.test
+    wide: {}
+tasks:
+  prepare:
+    command: 'echo {{ contexts.size.name }} > prepared'
+services:
+  device:
+    environments:
+      desk: {bind: {size: card}, url: "{{ contexts.size.values.url }}"}
+      wall: {bind: {size: wide}, exports: {type: wall}}
+  template:
+    environments:
+      one: {bind: {size: card}, exports: {type: fixed}}
+      two: {bind: {size: wide}, exports: {type: full}, confirm: true}
+  view:
+    environments:
+      local:
+        command: sleep 50
+        prepare: [prepare]
+        envCommand: 'echo called >> count; echo OTHER=1'
+        envFiles: [{path: ".{{ contexts.size.name }}", required: true}]
+        env:
+          SIZE: "{{ contexts.size.name }}"
+          TAG: "{{ contexts.size.values.dims.tags.1 }}"
+        exports:
+          base: "{{ contexts.size.values.dims }}"
+        exportsPatch:
+          base: {"{{ contexts.size.values.key }}": 200}
+        envJson:
+          SETTINGS: "{{ services.view.exports.base }}"
+        envJsonPatch:
+          SETTINGS: {tags: null}
+        verify:
+          size: {command: 'test "$SIZE" = "{{ contexts.size.name }}"'}
+"#;
+    fs::write(&file, config).unwrap();
+    for args in [
+        &["explain", "view=local"][..],
+        &["start", "view=local", "--dry-run"],
+        &["doctor", "--services", "--select", "view=local"],
+    ] {
+        let err = run(args, 2);
+        assert_eq!(err["error"]["code"], "INCOMPLETE_SELECTION");
+        assert_eq!(
+            err["error"]["details"]["missingContexts"]["size"]["providers"],
+            serde_json::json!(["device=desk", "template=one"])
+        );
+    }
+    let conflict = run(&["start", "device=desk", "template=two", "view=local"], 2);
+    assert_eq!(
+        conflict["error"]["details"]["conflicts"][0]["binding"]["context"],
+        "size"
+    );
+    assert_eq!(
+        conflict["error"]["details"]["suggestions"],
+        serde_json::json!(["template=one"])
+    );
+    let unavailable = run(&["explain", "view=local", "device=wall"], 2);
+    assert_eq!(unavailable["error"]["code"], "CONTEXT_PROPERTY_UNAVAILABLE");
+    let plan = run(&["explain", "device=desk", "view=local", "template=one"], 0);
+    assert_eq!(
+        plan["contexts"]["size"],
+        serde_json::json!({"name":"card","boundBy":["device=desk","template=one"]})
+    );
+    assert!(!plan.to_string().contains("https://card.test"));
+    assert!(!root.join("count").exists() && !root.join("prepared").exists());
+    let dry = run(
+        &[
+            "start",
+            "template=one",
+            "device=desk",
+            "view=local",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert_eq!(dry["contexts"], plan["contexts"]);
+    assert_eq!(dry["id"], plan["id"]);
+    let env = &dry["services"]["view"]["env"];
+    assert_eq!(env["TAG"], "two");
+    assert_eq!(env["READ_FROM_FILE"], "yes");
+    assert_eq!(env["SETTINGS"], r#"{"h":200,"w":100}"#);
+    let live = run(
+        &[
+            "start",
+            "device=desk",
+            "view=local",
+            "template=one",
+            "--compact",
+        ],
+        0,
+    );
+    assert_eq!(live["id"], plan["id"]);
+    assert_eq!(fs::read_to_string(root.join("prepared")).unwrap(), "card\n");
+    let id = live["id"].as_str().unwrap();
+    let trace = run(&["env", "view", "--id", id, "--explain", "SETTINGS"], 0);
+    let sources = trace["sources"].to_string();
+    assert!(
+        sources.contains("services.device.environments.desk.bind.size"),
+        "{sources}"
+    );
+    assert!(sources.contains("contexts.size.values.dims"));
+    run(&["stop", "--id", id], 0);
+    fs::write(
+        &file,
+        config.replace("contexts.size.values.key", "contexts.unknown.values.key"),
+    )
+    .unwrap();
+    let err = run(&["explain", "device=desk"], 2);
+    assert_eq!(err["error"]["code"], "CONTEXT_NOT_FOUND");
+    assert!(err["error"]["details"]["line"].is_number());
+    fs::write(
+        &file,
+        format!("{config}\npresets: {{broken: {{view: local}}}}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["explain", "device=desk"], 2)["error"]["code"],
+        "INCOMPLETE_PRESET"
+    );
+}
+
+#[test]
 fn environment_explanations_follow_live_bindings_and_redact_overrides() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

@@ -223,7 +223,7 @@ impl Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Explain provider requirements, field references and startup order offline
+    /// Explain provider requirements, context bindings, field references and startup order offline
     Explain {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
@@ -715,6 +715,7 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "reuseexternal" | "detect" | "detectconfig" => "DetectRuleConfig",
         "route" | "routeconfig" => "ServiceRouteConfig",
         "service" | "services" => "ServiceConfig",
+        "context" | "contexts" => "ContextRecord",
         "task" | "tasks" => "TaskConfig",
         "check" | "taskcheck" | "task.check" => "TaskCheck",
         "watch" | "taskwatch" | "task.watch" => "TaskWatch",
@@ -1777,6 +1778,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                     "userConfigWarnings": loaded.user_config_warnings,
                 });
+                if !plan.contexts.is_empty() {
+                    payload["contexts"] = json!(plan.contexts);
+                }
                 for (id, name) in &plan.selections {
                     let env = plan.environment(&loaded.config.services, id);
                     payload["services"][id]["environment"] = json!(name);
@@ -2224,6 +2228,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "userConfigWarnings": loaded.user_config_warnings,
                         "services": redacted_services,
                     });
+                    if !plan.contexts.is_empty() {
+                        payload["contexts"] = json!(plan.contexts);
+                    }
                     if !no_tasks {
                         let lifecycle: BTreeSet<_> = resolved
                             .services
@@ -2302,6 +2309,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "Dry run for {} ({}) [deployment: {}]",
                         wt.slug, env, resolved.deployment_id
                     );
+                    output::print_contexts(&plan);
                     println!("  Validation coverage ({val_status}):");
                     if !val_validated.is_empty() {
                         println!(
@@ -6379,6 +6387,9 @@ async fn handle_wt_cmd(
                 let ids = plan.preparation(&loaded.config);
                 payload["selections"] = json!(plan.selections);
                 payload["protected"] = json!(plan.protected);
+                if !plan.contexts.is_empty() {
+                    payload["contexts"] = json!(plan.contexts);
+                }
                 payload["prepare"] = if dry_run {
                     json!(task_preview(&loaded.config, &ids))
                 } else {

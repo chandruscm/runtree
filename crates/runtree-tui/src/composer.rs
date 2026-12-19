@@ -89,6 +89,7 @@ impl Composer {
         };
         let empty = Selections::new();
         let active_choices = choices.unwrap_or(&empty);
+        let bindings = cat.bindings(active_choices);
         let active_conflicts = cat.compatibility_conflicts(active_choices);
         let conflicting_services: BTreeSet<&str> = active_conflicts
             .iter()
@@ -126,12 +127,20 @@ impl Composer {
                 }
             }
             Err(err) if err.code == "INCOMPLETE_SELECTION" => {
-                let mut summary =
-                    "Missing required services: choose the highlighted rows.".to_owned();
-                if let Some(conflict) = active_conflicts.first() {
-                    summary.push_str(&format!("\nIncompatible: {}", conflict.describe()));
+                if err
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| d.get("missingContexts").is_some())
+                {
+                    err.message.clone()
+                } else {
+                    let mut summary =
+                        "Missing required services: choose the highlighted rows.".to_owned();
+                    if let Some(conflict) = active_conflicts.first() {
+                        summary.push_str(&format!("\nIncompatible: {}", conflict.describe()));
+                    }
+                    summary
                 }
-                summary
             }
             Err(err) => err.message.clone(),
         };
@@ -141,6 +150,13 @@ impl Composer {
             |_| String::new(),
             |plan| format!("Startup order: {}", plan.startup_order.join(" → ")),
         )];
+        for (id, binding) in &bindings {
+            self.relationships[0].push_str(&format!(
+                "\nContext {id}: {} (from {})",
+                binding.name,
+                binding.bound_by.join(", ")
+            ));
+        }
         let missing = result
             .as_ref()
             .err()
@@ -168,6 +184,9 @@ impl Composer {
                     None => "—".into(),
                 },
                 Some((name, env)) => {
+                    for (context, record) in &env.bind {
+                        relationships.push(format!("Binds {context}: {record}"));
+                    }
                     let partial;
                     let service = match &result {
                         Ok(plan) => &plan.services[id],
@@ -176,6 +195,22 @@ impl Composer {
                             &partial
                         }
                     };
+                    for context in service
+                        .context_reads
+                        .keys()
+                        .filter_map(|r| r.split('.').nth(1))
+                        .collect::<BTreeSet<_>>()
+                    {
+                        if let Some(binding) = bindings.get(context) {
+                            relationships.push(format!(
+                                "Reads {context}: {} (from {})",
+                                binding.name,
+                                binding.bound_by.join(", ")
+                            ));
+                        } else {
+                            relationships.push(format!("Needs context: {context}"));
+                        }
+                    }
                     for (label, ids) in [
                         ("Waits for", &service.waits_for),
                         ("Reads from", &service.reads_from),
@@ -444,6 +479,7 @@ pub fn interactive(
             "SELECTION_REQUIRED"
                 | "INCOMPLETE_SELECTION"
                 | "INCOMPATIBLE_SELECTION"
+                | "CONTEXT_PROPERTY_UNAVAILABLE"
                 | "CYCLIC_DEPENDENCY"
         )
     {
@@ -493,6 +529,78 @@ pub fn interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contexts_are_read_only_and_conflicts_can_be_repaired() {
+        let mut cfg = runtree_core::scaffolder::starter_config("sample");
+        let mut small = cfg.services["app"].environments["local"].clone();
+        small.bind.insert("size".into(), "small".into());
+        let mut large = small.clone();
+        large.bind.insert("size".into(), "large".into());
+        large.confirm = true;
+        cfg.contexts.insert(
+            "size".into(),
+            ["small", "large"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.into(),
+                        runtree_protocol::ContextRecord {
+                            values: Default::default(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        cfg.services
+            .get_mut("app")
+            .unwrap()
+            .environments
+            .get_mut("local")
+            .unwrap()
+            .env
+            .insert("SIZE".into(), "{{ contexts.size.name }}".into());
+        cfg.services.insert(
+            "device".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("a".into(), small), ("b".into(), large.clone())].into(),
+            },
+        );
+        cfg.services.insert(
+            "template".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("big".into(), large)].into(),
+            },
+        );
+        let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
+        assert_eq!(editor.rows.len(), 4);
+        assert!(editor.preview.contains("Missing context bindings"));
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
+        };
+        for key in [
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Right,
+        ] {
+            press(&mut editor, key);
+        }
+        assert_eq!(editor.row_states[2], RowState::Conflict);
+        assert_eq!(editor.row_states[3], RowState::Conflict);
+        assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
+        press(&mut editor, KeyCode::Up);
+        press(&mut editor, KeyCode::Right);
+        assert!(
+            editor.relationships[0].contains("Context size: large (from device=b, template=big)")
+        );
+        let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
+            panic!("expected a valid composition")
+        };
+        assert_eq!(plan.key(), "app=local,device=b,template=big");
+        assert_eq!(plan.protected, ["device=b", "template=big"]);
+    }
 
     #[test]
     fn editing_a_preset_keeps_other_choices_and_requires_explicit_repair() {
