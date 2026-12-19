@@ -124,7 +124,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 "`runtree inspect` examines the whole configuration; omit --preset and --select",
                 ExitCode::InvalidArgs,
             )
-            .with_hint("Use `runtree explain <PAIRS>` to inspect one selection, or `runtree inspect --config --service <SVC> --env <ENV>` to expand one environment."));
+            .with_hint("Use `runtree explain <PAIRS>` to inspect one selection, or `runtree inspect config --service <SVC> --env <ENV>` to expand one environment."));
         }
         return Ok(preset.cloned());
     }

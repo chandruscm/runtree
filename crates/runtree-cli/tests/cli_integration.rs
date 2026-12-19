@@ -11935,3 +11935,238 @@ services:
 
     cli_json(&repo, &state, &["stop", "--id", &run_id], 0);
 }
+
+#[test]
+fn compact_json_contracts_hold_across_lifecycle_and_inspection_commands() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let proxy_port = free_port();
+
+    // Minimal Python HTTP server serving 200 on /ok and 500 on /bad
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, sys
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/ok":
+            self.send_response(200)
+            self.send_header("X-Demo", "yes")
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"bad")
+    def log_message(self, *args): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: compact-demo
+routing:
+  mode: direct
+  port: {proxy_port}
+  https: false
+services:
+  app:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route: true
+        ready:
+          http: "{{{{ origin }}}}/ok"
+          status: 200
+        verify:
+          http_ok:
+            http: "{{{{ origin }}}}/ok"
+            status: 200
+            responseHeaders:
+              x-demo: "yes"
+          http_bad:
+            http: "{{{{ origin }}}}/bad"
+            status: 200
+"#
+        ),
+    )
+    .unwrap();
+
+    let run_compact_raw = |args: &[&str], expected_code: i32| -> (String, Value) {
+        let out = Command::new(runtree_bin())
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .args(["--state-dir", state.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "unexpected exit for {args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let val: Value = serde_json::from_str(&stdout).unwrap();
+        (stdout, val)
+    };
+
+    for args in [
+        vec!["explain", "app=local", "--compact", "--json"],
+        vec!["inspect", "design", "--compact", "--json"],
+        vec![
+            "inspect",
+            "config",
+            "--service",
+            "app",
+            "--env",
+            "local",
+            "--compact",
+            "--json",
+        ],
+        vec!["wt", "setup", "--dry-run", "--compact", "--json"],
+        vec!["start", "app=local", "--dry-run", "--compact", "--json"],
+        vec!["doctor", "--compact", "--json"],
+    ] {
+        let (stdout, val) = run_compact_raw(&args, 0);
+        assert_eq!(val["ok"], true, "failed ok for {args:?}");
+        assert_eq!(val["compact"], true, "missing compact:true for {args:?}");
+        assert_eq!(
+            stdout.trim().lines().count(),
+            1,
+            "expected minified single-line JSON for {args:?}: {stdout}"
+        );
+    }
+
+    // Start without verify so we can exercise both passing and failing verify --compact
+    let (start_raw, started) =
+        run_compact_raw(&["start", "app=local", "--no-verify", "--compact", "--json"], 0);
+    assert_eq!(started["compact"], true);
+    assert_eq!(start_raw.trim().lines().count(), 1);
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    let (status_raw, status) = run_compact_raw(
+        &["status", "--id", &run_id, "--active", "--compact", "--json"],
+        0,
+    );
+    assert_eq!(status["compact"], true);
+    assert_eq!(status_raw.trim().lines().count(), 1);
+
+    // Passing verify --compact omits verbose timing on passing check
+    let (v_ok_raw, v_ok) = run_compact_raw(
+        &[
+            "verify",
+            "--id",
+            &run_id,
+            "--check",
+            "app.http_ok",
+            "--compact",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(v_ok["compact"], true);
+    assert_eq!(v_ok_raw.trim().lines().count(), 1);
+    assert_eq!(v_ok["passed"], 1);
+    assert!(v_ok["checks"][0].get("timing").is_none());
+
+    // Failing verify --compact keeps timing on failing check and strips timing on passing check
+    let (_, v_fail) = run_compact_raw(&["verify", "--id", &run_id, "--compact", "--json"], 6);
+    assert_eq!(v_fail["ok"], false);
+    assert_eq!(v_fail["error"]["code"], "VERIFY_FAILED");
+    let checks = v_fail["error"]["details"]["checks"].as_array().unwrap();
+    let ok_check = checks.iter().find(|c| c["id"] == "app.http_ok").unwrap();
+    let bad_check = checks.iter().find(|c| c["id"] == "app.http_bad").unwrap();
+    assert!(ok_check.get("timing").is_none());
+    assert!(bad_check["timing"]["totalMs"].is_u64());
+
+    let (rs_raw, rs) =
+        run_compact_raw(&["restart", "app", "--id", &run_id, "--compact", "--json"], 0);
+    assert_eq!(rs["compact"], true);
+    assert_eq!(rs_raw.trim().lines().count(), 1);
+
+    // Stop --compact omits raw nulls and exposes selections/environment/ownership
+    let (stop_raw, stopped) =
+        run_compact_raw(&["stop", "--id", &run_id, "--compact", "--json"], 0);
+    assert_eq!(stopped["compact"], true);
+    assert_eq!(stop_raw.trim().lines().count(), 1);
+    assert_eq!(stopped["selections"]["app"], "local");
+    let svc = &stopped["services"]["app"];
+    assert_eq!(svc["action"], "stopped");
+    assert_eq!(svc["environment"], "local");
+    assert_eq!(svc["ownership"], "managed");
+    assert!(svc.get("url").is_none());
+    assert!(svc.get("port").is_none());
+    assert!(svc.get("pid").is_none());
+    assert!(svc.get("runnerPaneId").is_none());
+
+    // Start again and test stop --all --compact
+    run_compact_raw(&["start", "app=local", "--no-verify", "--compact", "--json"], 0);
+    let (stop_all_raw, stopped_all) =
+        run_compact_raw(&["stop", "--all", "--compact", "--json"], 0);
+    assert_eq!(stopped_all["compact"], true);
+    assert_eq!(stop_all_raw.trim().lines().count(), 1);
+    let first_stopped = &stopped_all["stopped"][0];
+    assert_eq!(first_stopped["selections"]["app"], "local");
+    assert_eq!(first_stopped["services"]["app"]["environment"], "local");
+    assert!(first_stopped["services"]["app"].get("pid").is_none());
+}
+
+#[test]
+fn doctor_compact_validates_all_presets_identically_to_full_doctor() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: doctor-parity
+defaultPreset: good
+presets:
+  good:
+    app: local
+  broken:
+    app: bad
+services:
+  app:
+    environments:
+      local:
+        command: "true"
+      bad:
+        command: "true"
+        env:
+          BAD_JSON: "not-valid-json"
+        envJsonPatch:
+          BAD_JSON:
+            key: "val"
+"#,
+    )
+    .unwrap();
+
+    let full = cli_json(&repo, &state, &["doctor", "--json"], 0);
+    let compact = cli_json(&repo, &state, &["doctor", "--compact", "--json"], 0);
+
+    assert_eq!(full["healthy"], compact["healthy"]);
+    assert!(
+        full["checks"]["envErrorsByEnv"].get("broken").is_some(),
+        "full doctor should report broken preset: {full}"
+    );
+    let warnings = compact["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["selection"].as_str() == Some("broken")),
+        "compact doctor should also validate and report broken preset: {compact}"
+    );
+}

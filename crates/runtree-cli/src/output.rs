@@ -578,8 +578,86 @@ pub fn deployment_json(mut deployment: Value) -> Value {
     deployment
 }
 
+fn parse_selection_pairs(env_name: &str) -> BTreeMap<String, String> {
+    env_name
+        .split(',')
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
 pub fn stop_json(result: &StopDeploymentResult) -> Value {
-    deployment_json(json!(result))
+    let selections = parse_selection_pairs(&result.env_name);
+    let mut payload = deployment_json(json!(result));
+    if !selections.is_empty() {
+        payload["selections"] = json!(selections);
+    }
+    if let Some(services) = payload.get_mut("services").and_then(Value::as_object_mut) {
+        for svc in &result.services {
+            if let Some(row) = services
+                .get_mut(&svc.service_id)
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(env) = selections.get(&svc.service_id) {
+                    row.insert("environment".into(), json!(env));
+                }
+                if let Some(origin) = svc.origin {
+                    row.insert("ownership".into(), json!(origin.ownership(svc.scope)));
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn compact_stop_entry(result: &StopDeploymentResult) -> Map<String, Value> {
+    let selections = parse_selection_pairs(&result.env_name);
+    let mut services = Map::new();
+    for svc in &result.services {
+        let mut entry = Map::new();
+        entry.insert("action".into(), json!(svc.action));
+        entry.insert("scope".into(), json!(svc.scope));
+        if let Some(env) = selections.get(&svc.service_id) {
+            entry.insert("environment".into(), json!(env));
+        }
+        if let Some(origin) = svc.origin {
+            entry.insert("ownership".into(), json!(origin.ownership(svc.scope)));
+        }
+        if let Some(ref note) = svc.note {
+            entry.insert("note".into(), json!(note));
+        }
+        services.insert(svc.service_id.clone(), Value::Object(entry));
+    }
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(result.deployment_id));
+    obj.insert("worktree".into(), json!(result.worktree_slug));
+    if !selections.is_empty() {
+        obj.insert("selections".into(), json!(selections));
+    } else if !result.env_name.is_empty() {
+        obj.insert("env".into(), json!(result.env_name));
+    }
+    if result.cleaned_panes > 0 {
+        obj.insert("cleanedPanes".into(), json!(result.cleaned_panes));
+    }
+    obj.insert("services".into(), Value::Object(services));
+    obj
+}
+
+pub fn compact_stop_json(result: &StopDeploymentResult) -> Value {
+    let mut obj = compact_stop_entry(result);
+    obj.insert("compact".into(), json!(true));
+    Value::Object(obj)
+}
+
+pub fn compact_stop_all_json(results: &[StopDeploymentResult]) -> Value {
+    json!({
+        "compact": true,
+        "stopped": results
+            .iter()
+            .map(|r| Value::Object(compact_stop_entry(r)))
+            .collect::<Vec<_>>(),
+    })
 }
 
 pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {

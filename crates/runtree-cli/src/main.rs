@@ -316,6 +316,9 @@ enum Commands {
         /// Send SIGKILL immediately instead of graceful stopSignal
         #[arg(long)]
         force: bool,
+        /// Emit concise minified JSON omitting empty fields
+        #[arg(long)]
+        compact: bool,
     },
 
     /// Re-evaluate preparation, then restart a run or named managed services (named restarts skip launch hooks and verification)
@@ -343,7 +346,7 @@ enum Commands {
         /// Also print the active reverse-proxy routing table
         #[arg(long)]
         routes: bool,
-        /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, port, url } }`)
+        /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, environment, ownership, scope, port, url, startupReadiness } }`, plus `lastVerify` when active)
         #[arg(long)]
         compact: bool,
         /// Show active runs, including runs made up entirely of configured providers
@@ -359,6 +362,9 @@ enum Commands {
         /// Run only this exact project check ID or service.check ID
         #[arg(long)]
         check: Option<String>,
+        /// Emit concise minified JSON omitting verbose timing on passing checks
+        #[arg(long)]
+        compact: bool,
     },
 
     /// Read clean scrollback logs from a managed service pane
@@ -2915,6 +2921,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             services,
             all,
             force,
+            compact,
         }) => {
             let opts = StopOptions {
                 force,
@@ -2924,10 +2931,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if all {
                 let list = stop_all_deployments(&ctx, None, &opts).await?;
                 if should_emit_json(g_json) {
-                    print_json_ok(
-                        json!({ "stopped": list.iter().map(output::stop_json).collect::<Vec<_>>() }),
-                        &[],
-                    );
+                    if compact {
+                        print_json_ok(output::compact_stop_all_json(&list), &[]);
+                    } else {
+                        print_json_ok(
+                            json!({ "stopped": list.iter().map(output::stop_json).collect::<Vec<_>>() }),
+                            &[],
+                        );
+                    }
                 } else if !g_quiet {
                     let stopped_deps = list
                         .iter()
@@ -2961,7 +2972,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 stop_deployment(&ctx, &loaded.config, &loaded.config_path, &wt, &env, &opts).await?
             };
             if should_emit_json(g_json) {
-                print_json_ok(output::stop_json(&res), &[]);
+                if compact {
+                    print_json_ok(output::compact_stop_json(&res), &[]);
+                } else {
+                    print_json_ok(output::stop_json(&res), &[]);
+                }
             } else if !g_quiet {
                 if res.services.is_empty() {
                     println!(
@@ -3076,7 +3091,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Verify { check }) => {
+        Some(Commands::Verify { check, compact }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -3102,16 +3117,18 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             if resolved.verify.is_empty() {
                 if should_emit_json(g_json) {
-                    print_json_ok(
-                        json!({
-                            "worktree": wt.slug,
-                            "env": env,
-                            "passed": 0,
-                            "failed": 0,
-                            "checks": [],
-                        }),
-                        &[],
-                    );
+                    let mut payload = json!({
+                        "id": resolved.deployment_id,
+                        "worktree": wt.slug,
+                        "env": env,
+                        "passed": 0,
+                        "failed": 0,
+                        "checks": [],
+                    });
+                    if compact {
+                        payload["compact"] = json!(true);
+                    }
+                    print_json_ok(payload, &[]);
                 } else if !g_quiet {
                     println!(
                         "No `verify:` smoke checks configured for {} ({}).",
@@ -3135,6 +3152,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if let Some(first) = checks.iter().find(|c| !c.ok) {
                 let retry = first.retry_hint(&resolved.deployment_id);
                 let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
+                let reported_checks: Vec<_> = if compact {
+                    checks
+                        .iter()
+                        .map(|c| {
+                            let mut cloned = c.clone();
+                            if cloned.ok {
+                                cloned.timing = None;
+                            }
+                            cloned
+                        })
+                        .collect()
+                } else {
+                    checks.clone()
+                };
                 if should_emit_json(g_json) {
                     return Err(RuntreeError::new(
                         "VERIFY_FAILED",
@@ -3152,7 +3183,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .with_detail("failed", json!(failed))
                     .with_detail("phase", "verification".into())
                     .with_detail("serviceLogs", json!(logs))
-                    .with_detail("checks", json!(checks))
+                    .with_detail("checks", json!(reported_checks))
                     .with_hint(retry));
                 }
                 println!(
@@ -3180,16 +3211,39 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
 
             if should_emit_json(g_json) {
-                print_json_ok(
-                    json!({
-                        "worktree": wt.slug,
-                        "env": env,
-                        "passed": passed,
-                        "failed": 0,
-                        "checks": checks,
-                    }),
-                    &[],
-                );
+                if compact {
+                    let compact_checks: Vec<_> = checks
+                        .iter()
+                        .map(|c| {
+                            let mut cloned = c.clone();
+                            cloned.timing = None;
+                            cloned
+                        })
+                        .collect();
+                    print_json_ok(
+                        json!({
+                            "compact": true,
+                            "id": resolved.deployment_id,
+                            "worktree": wt.slug,
+                            "env": env,
+                            "passed": passed,
+                            "failed": 0,
+                            "checks": compact_checks,
+                        }),
+                        &[],
+                    );
+                } else {
+                    print_json_ok(
+                        json!({
+                            "worktree": wt.slug,
+                            "env": env,
+                            "passed": passed,
+                            "failed": 0,
+                            "checks": checks,
+                        }),
+                        &[],
+                    );
+                }
             } else if !g_quiet {
                 println!(
                     "Verified {} ({env}) — {passed}/{} check(s) passed:",
@@ -5651,9 +5705,7 @@ async fn handle_doctor_cmd(
             if !target_env.is_empty() {
                 profiles.insert(&target_env);
             }
-            if !compact {
-                profiles.extend(loaded.config.presets.keys());
-            }
+            profiles.extend(loaded.config.presets.keys());
             for env_key in profiles {
                 let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
                     &loaded.config,
@@ -6114,13 +6166,19 @@ async fn handle_doctor_cmd(
     if compact {
         let target = service_check_env.as_deref().unwrap_or_default();
         let mut summary = output::DoctorSummary::default();
-        if let Some(err) = config_err
-            .as_ref()
-            .or_else(|| env_error_details.get(target))
-        {
+        if let Some(err) = config_err.as_ref() {
             let issue = summary.issue(true, &err.code, &err.message, err.hint.as_deref());
-            if config_err.is_some() {
-                issue.details = err.details.clone();
+            issue.details = err.details.clone();
+        } else {
+            for (env_k, err) in &env_error_details {
+                let blocking = env_k == target;
+                let msg = if blocking {
+                    err.message.clone()
+                } else {
+                    format!("{env_k}: {}", err.message)
+                };
+                let issue = summary.issue(blocking, &err.code, &msg, err.hint.as_deref());
+                issue.selection = Some(env_k.clone());
             }
         }
         if proxy_port_conflict {
