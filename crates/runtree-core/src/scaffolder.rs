@@ -28,7 +28,7 @@ pub fn render_starter_yaml(project: &str) -> String {
     format!(
         "# yaml-language-server: $schema={HOSTED_SCHEMA_URL}\n\
          # Replace the example command, then run `runtree start app=local` or `runtree start -i`.\n\
-         # Personal overrides live out-of-tree in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` (no `.gitignore` edits required).\n\
+         # See `runtree docs --section authoring` for configuration and `--section walkthrough` for a connected example.\n\
          {body}"
     )
 }

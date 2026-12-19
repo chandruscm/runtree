@@ -617,6 +617,89 @@ fn yaml_errors_locate_commands_without_exposing_source() {
 }
 
 #[test]
+fn walkthrough_and_advanced_example_deliver_selected_values_to_the_client() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let install_example = |section| {
+        let doc = runtree_core::docs::render_doc_section(section).unwrap();
+        let yaml = doc.split_once("```yaml\n").unwrap().1.split_once("```").unwrap().0;
+        fs::write(root.join("runtree.yaml"), yaml).unwrap();
+    };
+    for tool in ["serve-api", "serve-client"] {
+        fs::write(
+            root.join(tool),
+            r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type","application/json")
+        self.end_headers()
+        settings = os.getenv("ENDPOINTS") or json.dumps({"api": os.getenv("API_URL")})
+        self.wfile.write((settings if self.path == "/settings" else "{}").encode())
+http.server.HTTPServer(("127.0.0.1",int(sys.argv[2])),Handler).serve_forever()
+"#,
+        )
+        .unwrap();
+        assert!(
+            Command::new("chmod")
+                .current_dir(root)
+                .args(["+x", tool])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let run = |args: &[&str]| cli_json(root, &state, args, 0);
+    install_example("walkthrough");
+    let missing = cli_json(root, &state, &["explain", "client=local"], 2);
+    assert_eq!(missing["error"]["code"], "INCOMPLETE_SELECTION");
+    let mut ids = Vec::new();
+    for api in ["api=hosted", "api=local"] {
+        let dry = run(&["start", "client=local", api, "--dry-run"]);
+        let live = run(&["start", "client=local", api, "--compact"]);
+        assert_eq!(dry["id"], live["id"]);
+        assert_eq!(live["verify"]["passed"], 1);
+        let id = live["id"].as_str().unwrap();
+        let trace = run(&["env", "client", "--id", id, "--explain", "API_URL"]);
+        let expected = if api == "api=hosted" {
+            "https://api.example.test".to_owned()
+        } else {
+            format!("http://127.0.0.1:{}", live["services"]["api"]["port"])
+        };
+        assert_eq!(trace["value"], expected);
+        ids.push(id.to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    for id in ids {
+        assert_eq!(run(&["verify", "--id", &id, "--check", "client.settings"])["passed"], 1);
+        run(&["stop", "--id", &id]);
+    }
+    install_example("templates");
+    for (slot, key) in [("slot=first", "primary"), ("slot=second", "secondary")] {
+        let dry = run(&["start", "api=local", slot, "client=local", "--dry-run"]);
+        let live = run(&["start", "client=local", "api=local", slot, "--compact"]);
+        assert_eq!(dry["id"], live["id"]);
+        assert_eq!(live["verify"]["passed"], 1);
+        let id = live["id"].as_str().unwrap();
+        let trace = run(&["env", "client", "--id", id, "--explain", "ENDPOINTS"]);
+        let mut expected = serde_json::json!({"primary":"https://one.example.test","secondary":"https://two.example.test"});
+        expected[key] = format!("http://127.0.0.1:{}", live["services"]["api"]["port"]).into();
+        assert_eq!(
+            serde_json::from_str::<Value>(trace["value"].as_str().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            run(&["verify", "--id", id, "--check", "client.settings"])["passed"],
+            1
+        );
+        run(&["stop", "--id", id]);
+    }
+}
+
+#[test]
 fn derived_endpoints_are_validated_offline_and_used_live() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -3469,8 +3552,10 @@ defaultPreset: local
     let docs_out = Command::new(runtree_bin()).arg("docs").output().unwrap();
     assert!(docs_out.status.success());
     let docs_txt = String::from_utf8_lossy(&docs_out.stdout);
-    assert!(docs_txt.contains("changeOrigin: true"));
-    assert!(docs_txt.contains("built-in HTTP/1.1"));
+    for obsolete in ["changeOrigin:", "postCreate", "last hydration", "scope: shared", "--section recipes"] {
+        assert!(!docs_txt.contains(obsolete), "{obsolete}");
+    }
+    assert!(runtree_core::docs::render_doc_section("recipes").is_none());
 
     let schema_flag_out = Command::new(runtree_bin())
         .args(["docs", "--schema"])

@@ -80,8 +80,8 @@ use crate::output::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ROOT_HELP_TEXT: &str = "\
-Worktree-aware multi-environment local stack orchestrator with built-in PTY panes,
-reverse proxy, and 60fps interactive TUI.
+Agent-first, application-agnostic development orchestration across Git worktrees.
+Configure once in runtree.yaml; compose and run services from the CLI or TUI.
 Offline reference & JSON Schema: `runtree docs` (`--section list` | `--schema list`).
 
 Usage: runtree [OPTIONS] [COMMAND]
@@ -101,7 +101,7 @@ Core Workflow:
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
   restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
   verify [--check ID]    Run all smoke checks or retry one exact check against the active stack
-  status                 Live status, ports & routes (--compact, --active, --routes) [aliases: ps, ls]
+  status                 Inspect runs (--compact, --active, --routes, --logs N) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
   exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
@@ -112,7 +112,7 @@ Interactive & Inspection:
   shell [SERVICE]        Open interactive $SHELL in service dir        [alias: sh]
   open [LINK]            Open configured URL or native app link (interactive picker in TTY)
   url [TARGET]           Print live resolved URL for a service/link (or list all)
-  env [SERVICE]          Inspect resolved environment variables (secrets redacted)
+  env [SERVICE]          Inspect redacted variables or trace one with --explain KEY
 
 Setup & Worktrees:
   init                   Interactive setup / onboarding wizard (writes only runtree.yaml by default)
@@ -127,9 +127,9 @@ System & Agents:
 
 Global Options:
   -w, --worktree <WT>    Target worktree slug, branch, path, or \"current\"
-  -p, --preset <NAME>    Select a named preset
-      --id <ID>          Target a run from status
-      --select <SVC=ENV> Select a service environment (repeatable)
+  -p, --preset <NAME>    Choose a complete preset
+      --id <ID>          Target an existing run from status
+      --select <SVC=ENV> Supply explicit choices (repeatable, including for doctor --services)
       --json             Emit machine-readable JSON output
   -q, --quiet            Suppress non-essential human output
       --config <PATH>    Explicit YAML configuration path (.yaml or .yml)
@@ -244,7 +244,7 @@ enum Commands {
         /// Save this selection as a personal preset outside the checkout
         #[arg(long, conflicts_with = "dry_run", value_name = "NAME")]
         save_preset: Option<String>,
-        /// Preview resolved routes, commands, and redacted env vars without starting (exit 0; never requires --yes)
+        /// Preview resolution without starting services or running tasks. May evaluate envCommand. No --yes required.
         #[arg(long)]
         dry_run: bool,
         /// With `--dry-run`, tolerate missing `required: true` envFiles and unset `${VAR:?}` guards to inspect remote env structure
@@ -256,10 +256,10 @@ enum Commands {
         /// Ignore reuseExternal rules; compatible managed services are always reused
         #[arg(long = "no-external-reuse")]
         no_reuse: bool,
-        /// Confirm protected/remote environments (`confirm: true`)
+        /// Confirm protected environments and attached tasks
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Return immediately without waiting for `ready` probes
+        /// Skip readiness, verification and the final process check
         #[arg(long)]
         no_wait: bool,
         /// Skip prepare, beforeStart, afterReady and new task subscriptions
@@ -298,7 +298,7 @@ enum Commands {
         force: bool,
     },
 
-    /// Restart an entire deployment (re-runs beforeStart/afterReady/verify) or hot-restart specific service(s)
+    /// Re-evaluate preparation, then restart a run or named managed services (named restarts skip launch hooks and verification)
     #[command(alias = "rs")]
     Restart {
         /// Optional specific service ID(s) to hot-restart (omit to restart full deployment including tasks/verify)
@@ -309,7 +309,7 @@ enum Commands {
         /// Do not wait for `ready` probes
         #[arg(long)]
         no_wait: bool,
-        /// Auto-confirm environments marked with `confirm: true`
+        /// Confirm protected environments and attached tasks
         #[arg(short = 'y', long)]
         yes: bool,
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
@@ -317,7 +317,7 @@ enum Commands {
         refresh_env: bool,
     },
 
-    /// Show live 4-signal status, ports, and proxy routes across worktrees and environments
+    /// Show observed service state, ports and routes across worktrees and runs
     #[command(aliases = ["ps", "ls"])]
     Status {
         /// Also print the active reverse-proxy routing table
@@ -326,7 +326,7 @@ enum Commands {
         /// Emit concise agent-friendly JSON omitting pane metadata (`services: { <id>: { state, port, url } }`)
         #[arg(long)]
         compact: bool,
-        /// Show only active worktrees/deployments with running or external services
+        /// Show active runs, including runs made up entirely of configured providers
         #[arg(long)]
         active: bool,
         /// Include up to N recent redacted lines per managed runner (8 KiB maximum)
@@ -404,7 +404,7 @@ enum Commands {
         /// Optional execution timeout (e.g. `30s`, `2m`; defaults to unlimited in passthrough mode, `5m` in --json mode)
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
-        /// Preview resolved CWD, command, and redacted env without executing (exit 0; never requires --yes)
+        /// Preview resolved directory, command and redacted env without running the task
         #[arg(long)]
         dry_run: bool,
         /// Confirm execution against protected environments (`confirm: true`)
@@ -437,7 +437,7 @@ enum Commands {
         configured: bool,
     },
 
-    /// Open a configured link (browser URL or native app like TablePlus)
+    /// Open a configured browser URL or native app link
     Open {
         /// Link ID (omit in a TTY to pick interactively, or pass --list)
         target: Option<String>,
@@ -509,9 +509,9 @@ enum Commands {
         action: WtCommands,
     },
 
-    /// Verify git, daemon, proxy port, config, duplicate links, SKILL.md sync, and optional service binaries (pass `-p <PRESET>` to check a specific environment)
+    /// Inspect repository and machine configuration. Use -p PRESET or repeat --select SERVICE=ENV to check a selection.
     Doctor {
-        /// Check selected service executables on PATH without running them
+        /// Inspect current executables and run configured prerequisite checks. Preparation is skipped.
         #[arg(long)]
         services: bool,
         /// Summarize failures, warnings and recovery hints for the selected composition
@@ -540,7 +540,7 @@ enum Commands {
 
     /// Print the compact self-contained runtree reference (or JSON Schema with --schema)
     Docs {
-        /// Output a single documentation section (e.g. `routing`, `env`, `tasks`, `recipes`) or `list`
+        /// Read one section (try `authoring` or `walkthrough`) or `list`
         #[arg(long, value_name = "SECTION")]
         section: Option<String>,
         /// Emit the full JSON Schema (or a single `$defs` entry when DEF is given)
@@ -583,7 +583,7 @@ enum WtCommands {
         #[arg(long)]
         disk: bool,
     },
-    /// Bootstrap `main` or hydrate a linked worktree (copy, CoW clone, symlink)
+    /// Seed files. Include explicit pairs or a preset to evaluate preparation without launching.
     Setup {
         /// Prepare selected service=environment pairs without starting services
         #[arg(value_name = "SERVICE=ENVIRONMENT")]
@@ -600,7 +600,7 @@ enum WtCommands {
         /// Run only a single phase: copy | clone | symlink
         #[arg(long, value_name = "STEP")]
         only: Option<String>,
-        /// Preview what would be copied/run without modifying files (exit 0)
+        /// Preview file operations and selected preparation without evaluating task checks
         #[arg(long)]
         dry_run: bool,
     },
@@ -3212,7 +3212,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             format_clickable_url(&link.url)
                         );
                         println!(
-                            "  Tip: set your preferred client in `~/.runtree/config.yaml` (e.g. `open: {{ schemes: {{ postgresql: DBeaver }} }}` or `\"none\"`)."
+                            "  Tip: set a preferred client or \"none\" under `open.schemes` in `~/.runtree/config.yaml`."
                         );
                     }
                 }
@@ -4208,7 +4208,7 @@ async fn handle_init_cmd(
                         "repo-aware setup"
                     };
                     println!(
-                        "✓ Copied {label} prompt to clipboard via {tool} ({} chars).\nPaste it into Antigravity, Claude Code, Codex, or Cursor.",
+                        "✓ Copied {label} prompt to clipboard via {tool} ({} chars).\nPaste it into your coding agent.",
                         prompt.len()
                     );
                 }
@@ -4289,7 +4289,7 @@ async fn handle_init_cmd(
                         ).await;
                         match copy_to_clipboard(&prompt) {
                             Ok(tool) => println!(
-                                "✓ Copied machine-onboarding prompt to clipboard via {tool} ({} chars).\nPaste it into Antigravity, Claude Code, Codex, or Cursor to onboard this machine.",
+                                "✓ Copied onboarding prompt via {tool} ({} chars).\nGive it to your coding agent to prepare this machine.",
                                 prompt.len()
                             ),
                             Err(_) => println!("{prompt}"),
@@ -4359,7 +4359,7 @@ async fn handle_init_cmd(
                         let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
                         match copy_to_clipboard(&prompt) {
                             Ok(tool) => println!(
-                                "✓ Copied repo-aware config-authoring prompt to clipboard via {tool} ({} chars).\nPaste it into Antigravity, Claude Code, Codex, or Cursor to update runtree.yaml.",
+                                "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to update runtree.yaml.",
                                 prompt.len()
                             ),
                             Err(_) => println!("{prompt}"),
@@ -4407,7 +4407,7 @@ async fn handle_init_cmd(
                 let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
                 match copy_to_clipboard(&prompt) {
                     Ok(tool) => println!(
-                        "✓ Copied repo-aware setup prompt to clipboard via {tool} ({} chars).\nPaste it into Antigravity, Claude Code, Codex, or Cursor to configure this repository.",
+                        "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to configure this repository.",
                         prompt.len()
                     ),
                     Err(_) => println!("{prompt}"),

@@ -1301,12 +1301,12 @@ async fn trigger_toolbar_action(
         ToolbarAction::StopAll => {
             let ctx_c = ctx.clone();
             let tx = bg_tx.clone();
-            *busy_label = Some("Stopping all deployments...".into());
+            *busy_label = Some("Stopping all runs...".into());
             tokio::spawn(async move {
                 match stop_all_deployments(&ctx_c, None, &StopOptions::default()).await {
                     Ok(list) => {
                         let _ = tx.send(BgOutcome::ActionDone {
-                            message: format!("Stopped {} active deployment(s)", list.len()),
+                            message: format!("Stopped {} active run(s)", list.len()),
                             refresh: true,
                         });
                     }
@@ -1336,7 +1336,7 @@ fn launch_restart(
     let wt_c = worktree.clone();
     let env_c = env.to_owned();
     let tx = bg_tx.clone();
-    let label = svc_id.as_deref().unwrap_or("deployment").to_string();
+    let label = svc_id.as_deref().unwrap_or("run").to_string();
     *busy_label = Some(format!("Restarting {label}..."));
     let svc_list: Vec<String> = svc_id.clone().into_iter().collect();
     tokio::spawn(async move {

@@ -578,13 +578,13 @@ impl StringOrVec {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadyCheckConfig {
-    /// TCP `host:port` readiness target (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:6379"`).
+    /// TCP `host:port` readiness target (e.g. `"127.0.0.1:{{ ports.rpc }}"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<String>,
-    /// Optional payload sent after connecting to `tcp` (e.g. `"PING\r\n"`; supports `{{ ... }}` templates unless `interpolate: false`). Requires `tcp`.
+    /// Optional payload sent after connecting to `tcp`. Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_send: Option<String>,
-    /// Optional substring expected in the TCP response or greeting banner (e.g. `"PONG"`). Works with or without `tcpSend`. Requires `tcp`.
+    /// Optional substring expected in the TCP response or greeting banner. Works with or without `tcpSend`. Requires `tcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_expect: Option<String>,
     /// HTTP/HTTPS readiness URL template (e.g. `"{{ internalUrl }}/api/health"`).
@@ -614,7 +614,7 @@ pub struct ReadyCheckConfig {
     /// Optional service ID whose resolved environment variables `command` probes inherit (merged on top of this service's env).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_from: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
+    /// When `false`, passes `command`, `tcpSend` and `tcpExpect` verbatim (default `true`).
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Expected HTTP status code for `http` readiness checks (default 200).
@@ -754,10 +754,11 @@ pub struct VerifyCheckConfig {
     /// Working directory relative to worktree root for `command` checks (default `"."`).
     #[serde(default = "default_dot")]
     pub dir: String,
-    /// Optional service ID whose resolved environment variables this check inherits.
+    /// Inherit configured variables from this service (defaults to the owning service for environment checks).
+    /// Pass live endpoints via templates; launch-time route overrides are separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_from: Option<String>,
-    /// When `false`, passes `command` verbatim without `{{ ... }}` or `${VAR}` expansion (default `true`).
+    /// When `false`, leaves `command` and `body` literal. URLs, headers and assertions still interpolate.
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Maximum runtime for this check before failing (default `"15s"`).
@@ -775,7 +776,7 @@ pub struct DetectRuleConfig {
     /// Case-insensitive substring or `/regex/` matched against the OS command line. With `port`, the listener itself must match, including any port-forwarding process. Readiness never enables external detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<String>,
-    /// Require the external process CWD to be inside the service directory. Defaults to true except for shared services with a fixed detection port.
+    /// Require the external process CWD to be inside the service directory. Defaults to true except with both `scope: repository` and `reuseExternal.port`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_cwd: Option<bool>,
 }
@@ -861,7 +862,7 @@ pub struct EnvironmentConfig {
     /// Structured JSON environment variables (recursively interpolates `{{ ... }}` / `${...}` strings and serializes as compact JSON).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json: BTreeMap<String, Value>,
-    /// RFC 7396 JSON merge patches applied onto existing JSON-encoded environment variables from `envFiles` / inherited `env`.
+    /// RFC 7396 merge patches applied to the current JSON strings after `envJson`. A missing base starts as an empty object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
     /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.
@@ -1000,7 +1001,7 @@ pub struct TaskConfig {
     /// Inline check. skipOn defaults to [0], runOn to [1]. Unmapped codes fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<TaskCheckConfig>,
-    /// Working directory relative to the worktree root.
+    /// Working directory relative to the checkout root (main checkout for `scope: repository`).
     #[serde(default = "default_dot")]
     pub dir: String,
     /// One-shot command or inline multiline script executed to completion (must exit 0 on success). Specify either `command` or `file`.
@@ -1012,7 +1013,7 @@ pub struct TaskConfig {
     /// Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// When `false`, passes `command` verbatim without expanding `{{ ... }}` or `${VAR}` (useful for inline scripts; default `true`).
+    /// When `false`, leaves the task and check commands literal. Environment fields still interpolate.
     #[serde(default = "default_true")]
     pub interpolate: bool,
     /// Short description shown in `runtree run` help and dry-run previews.
@@ -1039,7 +1040,7 @@ pub struct TaskConfig {
     /// Maximum runtime allowed for this one-shot task before timing out.
     #[serde(default = "default_task_timeout")]
     pub timeout: String,
-    /// Override whether this task requires confirmation (defaults to the target environment `confirm` setting).
+    /// `true` requires confirmation for this task and selections that attach it. `false` preserves selection-level protection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<bool>,
 }
@@ -1198,9 +1199,8 @@ impl RoutingGlobalConfig {
     }
 }
 
-/// Worktree hydration and removal automation hooks executed by `runtree start` (lazy auto-hydration),
-/// Worktree lifecycle hooks executed automatically on first `runtree start` (lazy hydration),
-/// `runtree wt setup`, `runtree wt new`, `runtree wt rm`, and `runtree wt gc`.
+/// Seed missing paths on `wt new`, `wt setup` and each automatic setup during `start`.
+/// Removal hooks apply to `wt rm` and `wt gc`. Attach recurring preparation via environment `prepare`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeHooksConfig {

@@ -884,7 +884,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             let popup = centered_rect(65, (cur_links.len() as u16 + 5).max(8), area);
             frame.render_widget(Clear, popup);
             let items: Vec<ListItem> = if cur_links.is_empty() {
-                vec![ListItem::new("No links configured for this deployment")]
+                vec![ListItem::new("No links configured for this run")]
             } else {
                 cur_links
                     .iter()
@@ -948,16 +948,16 @@ Navigation Mode (NAV):
   ↑/↓ or j/k    Move selection in Worktrees / Services
   ←/→           Switch service tab (or between split panes)
   Tab           Cycle focus: Worktrees → Services → Active Pane
-  e             Cycle deployments in the selected worktree
+  e             Cycle runs in the selected worktree
   d             Inspect selected service logs, exit status and failed tasks
   Enter / i     Enter Terminal Input Mode on focused PTY pane (or click pane)
-  s / x / r     Start / Stop / Restart deployment or service
+  s / x / r     Start / Stop / Restart run or service
   t             Run one-shot task (`tasks:` in runtree.yaml)
-  o             Open browser URL or native app link (TablePlus, etc.)
+  o             Open browser URL or native app link
   + / w         Add interactive $SHELL split pane / Close extra split pane
   z             Zoom focused PTY pane full-width (toggle)
   v / ]         Compare 2 services side-by-side / Cycle right compare service
-  n / / / X     New git worktree / Filter worktrees / Stop ALL deployments
+  n / / / X     New git worktree / Filter worktrees / Stop ALL runs
   m             Toggle mouse capture (turn OFF for native terminal text copy)
   q             Detach & quit TUI (services keep running in background daemon!)
 
