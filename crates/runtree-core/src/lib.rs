@@ -2355,7 +2355,10 @@ defaultPreset: local
             origin: AgentOrigin::Main,
         };
 
-        let onboard = prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path);
+        let home = TempDir::new().unwrap();
+        let onboard = paths::with_test_home(home.path(), || {
+            prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path)
+        });
         assert!(onboard.contains("Do NOT rewrite `runtree.yaml`"));
         assert!(onboard.contains(".env.example"));
         assert!(onboard.contains("~/.runtree/config.yaml"));
@@ -2987,7 +2990,10 @@ worktree:
             is_prunable: false,
             origin: AgentOrigin::Git,
         };
-        let onboard = prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path);
+        let home = TempDir::new().unwrap();
+        let onboard = paths::with_test_home(home.path(), || {
+            prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path)
+        });
         assert!(onboard.contains("runtree wt setup -p local --dry-run"));
         let operate = prompt::build_operate_prompt(&cfg, &cfg_path);
         assert!(operate.contains("`worktree.autoHydrate` is disabled"));
