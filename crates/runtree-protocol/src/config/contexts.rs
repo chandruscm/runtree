@@ -1,11 +1,18 @@
 use super::*;
 use crate::{SensitiveValues, is_secret_key};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Public configuration established by explicit environment bindings.
 /// An empty record (`{}`) establishes agreement alone.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextRecord {
+    /// Require confirmation whenever any selected environment binds this context record.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirm: bool,
     /// Literal public data. Read with `{{ contexts.<id>.values.<key> }}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: BTreeMap<String, Value>,
@@ -168,5 +175,34 @@ mod tests {
             err.details.unwrap()["field"],
             "services.view.environments.one.bind.palette"
         );
+    }
+
+    #[test]
+    fn context_record_confirm_defaults_false_and_round_trips() {
+        let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "sample",
+            "contexts": {
+                "tier": {
+                    "dev": {},
+                    "prod": { "confirm": true, "values": { "mode": "live" } }
+                }
+            },
+            "services": {
+                "api": {
+                    "environments": {
+                        "dev": { "command": "run", "bind": { "tier": "dev" } },
+                        "prod": { "command": "run", "bind": { "tier": "prod" } }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.contexts["tier"]["dev"].confirm);
+        assert!(cfg.contexts["tier"]["prod"].confirm);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert!(serialized["contexts"]["tier"]["dev"].get("confirm").is_none());
+        assert_eq!(serialized["contexts"]["tier"]["prod"]["confirm"], true);
     }
 }

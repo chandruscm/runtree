@@ -548,6 +548,7 @@ mod tests {
                     (
                         name.into(),
                         runtree_protocol::ContextRecord {
+                            confirm: false,
                             values: Default::default(),
                         },
                     )
@@ -818,5 +819,49 @@ mod tests {
             panic!("compatible selection did not start");
         };
         assert_eq!(plan.key(), "backend=local,db=staging,functions=staging");
+    }
+
+    #[test]
+    fn context_confirm_marks_bound_rows_protected() {
+        let mut cfg = runtree_core::scaffolder::starter_config("sample");
+        cfg.contexts.insert(
+            "tier".into(),
+            [
+                (
+                    "staging".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: false,
+                        values: Default::default(),
+                    },
+                ),
+                (
+                    "production".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: true,
+                        values: Default::default(),
+                    },
+                ),
+            ]
+            .into(),
+        );
+        let mut prod = cfg.services["app"].environments["local"].clone();
+        prod.bind.insert("tier".into(), Some("production".into()));
+        let mut staging = cfg.services["app"].environments["local"].clone();
+        staging.bind.insert("tier".into(), Some("staging".into()));
+        cfg.services.insert(
+            "api".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("staging".into(), staging), ("production".into(), prod)].into(),
+            },
+        );
+        let editor = Composer::new(
+            &cfg,
+            "main",
+            Request::explicit(["api=production"]).unwrap(),
+        );
+        // Row 1 is api (alphabetically before app)
+        assert!(editor.rows[1].contains("protected"));
+        assert!(editor.relationships[1].contains("production (protected)"));
+        assert!(!editor.relationships[1].contains("staging (protected)"));
     }
 }

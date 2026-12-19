@@ -4,6 +4,14 @@
       "additionalProperties": false,
       "description": "Public configuration established by explicit environment bindings.\nAn empty record (`{}`) establishes agreement alone.",
       "properties": {
+        "confirm": {
+          "description": "Require confirmation whenever any selected environment binds this context record.",
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "values": {
           "additionalProperties": true,
           "description": "Literal public data. Read with `{{ contexts.<id>.values.<key> }}`.",

@@ -284,4 +284,56 @@ services:
             2
         );
     }
+
+    #[test]
+    fn context_record_confirm_protects_all_binders_and_missing_context_candidates() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: deploy
+contexts:
+  tier:
+    staging: {values: {region: eu}}
+    production: {confirm: true, values: {region: eu}}
+services:
+  app:
+    environments:
+      local: {command: run, env: {TIER: "{{ contexts.tier.name }}"}}
+  api:
+    environments:
+      staging: {url: https://staging.example.test, bind: {tier: staging}}
+      production: {url: https://prod.example.test, bind: {tier: production}}
+      local: {command: run, bind: {tier: null}}
+  db:
+    environments:
+      staging: {command: tunnel, bind: {tier: staging}}
+      production-us: {command: tunnel-us, bind: {tier: production}}
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let cat = catalog(&config);
+
+        let staging = cat.resolve("app=local,api=local,db=staging").unwrap();
+        assert!(staging.protected.is_empty());
+
+        let prod_local = cat.resolve("app=local,api=local,db=production-us").unwrap();
+        assert_eq!(prod_local.protected, ["db=production-us"]);
+        assert_eq!(
+            cat.protection_sources(&config.services["db"].environments["production-us"]),
+            ["context:tier=production"]
+        );
+        assert!(
+            cat.protection_sources(&config.services["api"].environments["local"])
+                .is_empty()
+        );
+
+        let err = cat.resolve("app=local").unwrap_err();
+        assert_eq!(err.code, "INCOMPLETE_SELECTION");
+        let missing = &err.details.unwrap()["missingContexts"]["tier"];
+        assert_eq!(
+            missing["protected"],
+            serde_json::json!(["api=production", "db=production-us"])
+        );
+    }
 }

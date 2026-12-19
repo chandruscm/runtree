@@ -988,6 +988,46 @@ impl Catalog<'_> {
                 .chain(&env.before_start)
                 .chain(&env.after_ready)
                 .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
+            || env.bind.iter().any(|(id, record)| {
+                record.as_ref().is_some_and(|name| {
+                    self.contexts
+                        .get(id)
+                        .and_then(|records| records.get(name))
+                        .is_some_and(|entry| entry.confirm)
+                })
+            })
+    }
+
+    pub fn protection_sources(&self, env: &EnvironmentConfig) -> Vec<String> {
+        let mut sources = Vec::new();
+        if env.confirm {
+            sources.push("environment".into());
+        }
+        for id in env
+            .prepare
+            .iter()
+            .chain(&env.before_start)
+            .chain(&env.after_ready)
+        {
+            if self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)) {
+                let label = format!("task:{id}");
+                if !sources.contains(&label) {
+                    sources.push(label);
+                }
+            }
+        }
+        for (id, record) in &env.bind {
+            if let Some(name) = record
+                && self
+                    .contexts
+                    .get(id)
+                    .and_then(|records| records.get(name))
+                    .is_some_and(|entry| entry.confirm)
+            {
+                sources.push(format!("context:{id}={name}"));
+            }
+        }
+        sources
     }
 
     pub fn compose(&self, request: &Request) -> RuntreeResult<Composition> {
