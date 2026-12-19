@@ -18,7 +18,9 @@ use std::process::{Command, ExitCode as StdExitCode};
 
 use runtree_core::clipboard::copy_to_clipboard;
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
-use runtree_core::command::{ServicePreflightResult, inspect_service_executable, runner_command};
+use runtree_core::command::{
+    ServicePreflightResult, inspect_service_executable, runner_command, shell_arg, worktree_arg,
+};
 use runtree_core::config::{find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot};
@@ -1445,8 +1447,8 @@ async fn handle_exec_cmd(
             ExitCode::ConfirmationRequired,
         )
         .with_hint(format!(
-            "Re-run with `runtree exec -w {} {} --yes ...`.",
-            wt.slug, selector_arg(&env)
+            "Re-run with `runtree exec {} {} --yes ...`.",
+            worktree_arg(&wt.path), selector_arg(&env)
         )));
     }
 
@@ -1800,20 +1802,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             };
             let env = plan.key();
 
-            // Check protected environment confirmation BEFORE running lazy worktree hydration
+            let selection = format!("{} {}", env.replace(',', " "), worktree_arg(&wt.path));
+            // Confirm before setup can change files.
             let env_requires_confirm = !plan.protected.is_empty();
             if !dry_run && env_requires_confirm && !yes {
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
                     format!(
-                        "Environment \"{env}\" has confirm: true. Pass --yes to confirm starting against this target."
+                        "Selection \"{env}\" includes a protected environment or task."
                     ),
                     ExitCode::ConfirmationRequired,
                 )
                 .with_detail("protected", json!(plan.protected))
                 .with_hint(format!(
-                    "Re-run with `runtree start -w {} --select {env} --yes`.",
-                    wt.slug
+                    "If authorized, run `runtree start {selection} --yes`."
                 )));
             }
 
@@ -1951,8 +1953,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     if !preview.unverified.is_empty() {
                         err = err.with_hint(format!(
-                            "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup -w {}` and retry, or preview with `--dry-run --allow-missing-env`.",
-                            wt.slug,
+                            "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup {selection}` and retry, or preview with `--dry-run --allow-missing-env`."
                         ));
                     }
                 }
@@ -2215,11 +2216,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     }
                     payload["validation"] = dry_validation;
-                    let next_start = if resolved.confirm {
-                        format!("runtree start -w {} --select {} --yes", wt.slug, env)
-                    } else {
-                        format!("runtree start -w {} --select {}", wt.slug, env)
-                    };
+                    let confirm = if resolved.confirm { " --yes" } else { "" };
+                    let next_start = format!("runtree start {selection}{confirm}");
                     print_json_ok(payload, &[next_start]);
                 } else if !g_quiet {
                     println!(
@@ -2280,7 +2278,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .map(|(dst, tpl)| format!("{dst} (found {tpl})"))
                             .collect();
                         println!(
-                            "  tip: initialize missing env files via `runtree wt setup --from-example`: {}",
+                            "  tip: initialize missing env files via `runtree wt setup --from-example {selection}`: {}",
                             pairs.join(", ")
                         );
                     }
@@ -2374,7 +2372,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     ),
                     ExitCode::ConfirmationRequired,
                 )
-                .with_hint(format!("Re-run with `runtree start -w {} --select {env} --yes`.", wt.slug)));
+                .with_hint(format!("If authorized, run `runtree start {selection} --yes`.")));
             }
 
             let res = match start_deployment(
@@ -2406,9 +2404,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         )
                     {
                         if !resolved.missing_env_templates.is_empty() {
-                            let bootstrap_cmd = "runtree wt setup --from-example";
                             let extra = format!(
-                                "Fresh clone? Run `{bootstrap_cmd}` (or `runtree init` to copy the AI onboarding prompt) before `runtree start`."
+                                "Review missing environment templates with `runtree wt setup --from-example {selection} --dry-run` before retrying."
                             );
                             err.hint = Some(match err.hint {
                                 Some(existing) => format!("{existing}\n{extra}"),
@@ -2436,7 +2433,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             let mut next_actions: Vec<String> = vec![
                 "runtree".to_string(),
-                format!("runtree status -w {} --compact --json", wt.slug),
+                format!("runtree status --id {} --compact --json", res.deployment_id),
             ];
             for link in res.links.iter().take(3) {
                 next_actions.push(format!(
@@ -2590,16 +2587,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
             let env_confirm = !plan.protected.is_empty();
             if env_confirm && !yes {
+                let selected = services
+                    .iter()
+                    .map(|id| format!(" {}", shell_arg(id)))
+                    .collect::<String>();
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
                     format!(
-                        "Environment \"{env}\" has confirm: true. Pass --yes to confirm restarting against this target."
+                        "Selection \"{env}\" includes a protected environment or task."
                     ),
                     ExitCode::ConfirmationRequired,
                 )
                 .with_hint(format!(
-                    "Re-run with `runtree restart -w {} {} --yes`.",
-                    wt.slug, selector_arg(&env)
+                    "If authorized, run `runtree restart{selected} {} {} --yes`.",
+                    worktree_arg(&wt.path), selector_arg(&env)
                 )));
             }
             let wt_setup_result = if services.is_empty() && loaded.config.worktree.auto_hydrate {
@@ -2881,21 +2882,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             if dry_run {
                 if should_emit_json(g_json) {
-                    let next_run = if resolved_task.confirm {
-                        format!(
-                            "runtree run {} -w {} {} --yes",
-                            task_id,
-                            wt.slug,
-                            selector_arg(&env)
-                        )
-                    } else {
-                        format!(
-                            "runtree run {} -w {} {}",
-                            task_id,
-                            wt.slug,
-                            selector_arg(&env)
-                        )
-                    };
+                    let confirm = if resolved_task.confirm { " --yes" } else { "" };
+                    let next_run = format!(
+                        "runtree run {task_id} {} {}{confirm}",
+                        worktree_arg(&wt.path), selector_arg(&env)
+                    );
                     print_json_ok(
                         json!({
                             "dryRun": true,
@@ -3158,7 +3149,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     ExitCode::NotFound,
                 )
                 .with_detail("link", json!(link.id))
-                .with_hint(format!("Run `runtree start -w {} {}` first.", wt.slug, selector_arg(&env))));
+                .with_hint(format!("Run `runtree start {} {}` first.", worktree_arg(&wt.path), selector_arg(&env))));
             }
             let outcome = open_link_with_preferences(
                 &link.url,
@@ -3287,7 +3278,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     )
                     .with_detail("target", json!(target_id))
                     .with_detail("urlTemplate", json!(url))
-                    .with_hint(format!("Run `runtree start -w {} {}` first.", wt.slug, selector_arg(&env))));
+                    .with_hint(format!("Run `runtree start {} {}` first.", worktree_arg(&wt.path), selector_arg(&env))));
                 }
                 if g_json {
                     print_json_ok(
@@ -5426,13 +5417,14 @@ async fn handle_doctor_cmd(
             };
 
             let clone_hint = if target_wt.is_main && !target_missing_templates.is_empty() {
-                let cmd = if !target_missing_templates.is_empty() {
-                    "runtree wt setup --from-example"
+                let selection = if target_env.is_empty() {
+                    String::new()
                 } else {
-                    "runtree wt setup"
+                    format!(" {}", selector_arg(&target_env))
                 };
                 Some(format!(
-                    "Fresh clone detected — run `{cmd}` (or `runtree init` to copy the AI onboarding prompt) before `runtree start`."
+                    "Review missing templates with `runtree wt setup --from-example {}{selection} --dry-run`. Remove --dry-run to apply.",
+                    worktree_arg(&target_wt.path)
                 ))
             } else {
                 None
@@ -6194,7 +6186,9 @@ async fn handle_wt_cmd(
                     }
                 }
             }
-            let next_actions = vec![format!("runtree start -w {}", target.slug)];
+            let choices = plan.as_ref().map(|plan| plan.key().replace(',', " "))
+                .unwrap_or_else(|| "-i".into());
+            let next_actions = vec![format!("runtree start {choices} {}", worktree_arg(&target.path))];
             if should_emit_json(json_flag) {
                 print_json_ok(payload, &next_actions);
             } else if !quiet {
@@ -6287,6 +6281,7 @@ async fn handle_wt_cmd(
                         }
                     }
                 }
+                println!("Next: {}", next_actions[0]);
             }
             Ok(ExitCode::Ok)
         }
@@ -6313,7 +6308,7 @@ async fn handle_wt_cmd(
                         "cloned": created.cloned,
                         "symlinked": created.symlinked,
                     }),
-                    &[format!("runtree start -w {}", created.worktree.slug)],
+                    &[format!("runtree start -i {}", worktree_arg(&created.worktree.path))],
                 );
             } else if !quiet {
                 println!(
@@ -7217,7 +7212,10 @@ fn build_dry_run_validation(
     if wt_setup_result.is_some_and(|s| {
         !s.would_copy.is_empty() || !s.would_clone.is_empty() || !s.would_symlink.is_empty()
     }) {
-        unverified.push("pending worktree setup hooks (run `runtree wt setup`)".to_string());
+        unverified.push(format!(
+            "pending worktree setup (run `runtree wt setup {} {}`)",
+            plan.key().replace(',', " "), worktree_arg(&resolved.worktree.path)
+        ));
     }
     let selected_env_names: BTreeSet<&str> =
         plan.selections.values().map(String::as_str).collect();
@@ -7245,7 +7243,8 @@ fn build_dry_run_validation(
             .collect::<Vec<_>>()
             .join(" ");
         unverified.push(format!(
-            "prerequisites ({prereq_count} configured; run `runtree doctor --services {select_flags}`)"
+            "prerequisites ({prereq_count} configured; run `runtree doctor --services {select_flags} {}`)",
+            worktree_arg(&resolved.worktree.path)
         ));
     }
     let lifecycle_tasks: BTreeSet<&str> = resolved

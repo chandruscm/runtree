@@ -1335,7 +1335,13 @@ services:
     .unwrap();
     let run = |args: &[&str], code| cli_json(repo, &state, args, code);
     run(&["wt", "setup", "app=protected"], 4);
+    let protected = run(&["wt", "setup", "app=protected", "--dry-run"], 0);
+    let suggestion = protected["nextActions"][0].as_str().unwrap();
+    assert!(suggestion.contains("app=protected") && !suggestion.contains("--yes"));
+    let files = run(&["wt", "setup", "--dry-run"], 0);
+    assert!(files["nextActions"][0].as_str().unwrap().starts_with("runtree start -i "));
     let dry = run(&["wt", "setup", "app=local", "second=dev", "--dry-run"], 0);
+    assert!(dry["nextActions"][0].as_str().unwrap().contains("app=local second=dev"));
     assert_eq!(dry["prepare"].as_array().unwrap().len(), 1);
     assert!(!repo.join("checks").exists() && !repo.join("unexpected").exists());
     std::thread::scope(|s| {
@@ -2504,8 +2510,8 @@ fn targeted_commands_use_the_selected_checkouts_config_and_overrides() {
     run_git(&repo, &["config", "user.email", "dev@example.com"]);
     run_git(&repo, &["config", "user.name", "Dev"]);
     run_git(&repo, &["commit", "--allow-empty", "-m", "fixture"]);
-    run_git(&repo, &["worktree", "add", "-b", "feat/app", "../app"]);
-    let app = tmp.path().join("app");
+    run_git(&repo, &["worktree", "add", "-b", "feat/app", "../team's app"]);
+    let app = tmp.path().join("team's app");
     let config = r#"
 version: 1
 project: selected
@@ -2536,10 +2542,23 @@ defaultPreset: dev
     .unwrap();
     let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
     assert_eq!(run(&["start"], 3)["error"]["code"], "CONFIG_NOT_FOUND");
-    run(&["wt", "setup", "-w", "feat/app", "api=dev"], 0);
+    let setup = run(&["wt", "setup", "-w", "feat/app", "api=dev"], 0);
+    let next = setup["nextActions"][0].as_str().unwrap();
+    let command = format!("{} --dry-run --json", next.replacen("runtree", "\"$1\" --state-dir \"$2\"", 1));
+    let output = Command::new("/bin/sh")
+        .current_dir(&repo)
+        .args(["-c", &command, "sh"])
+        .arg(runtree_bin())
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{next}: {output:?}");
+    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["selections"]["api"], "dev");
     assert!(app.join("prepared").is_file());
     assert!(!repo.join("prepared").exists());
     let start = run(&["start", "-w", "feat-app", "--compact"], 0);
+    assert_eq!(preview["id"], start["id"]);
     assert_eq!(start["preset"], "dev");
     assert_eq!(start["services"]["api"]["action"], "started");
     let exec = run(

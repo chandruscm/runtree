@@ -133,6 +133,15 @@ pub struct ServicePreflightResult {
     pub hint: Option<String>,
 }
 
+/// Quote one literal argument for a copyable shell command.
+pub fn shell_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub fn worktree_arg(path: &str) -> String {
+    format!("-w {}", shell_arg(path))
+}
+
 /// Inspect the current filesystem. Preparation may supply a missing executable,
 /// but the check cannot establish what an arbitrary task will produce.
 pub fn inspect_service_executable(
@@ -159,8 +168,8 @@ pub fn inspect_service_executable(
             .collect::<Vec<_>>()
             .join(" ");
         check.hint = Some(format!(
-            "Checked before preparation. Review whether the configured tasks ({}) supply this executable. In a Git checkout, run `runtree wt setup {pairs}` to prepare without launching, then retry doctor.",
-            prepare.join(", ")
+            "Checked before preparation. Review whether the configured tasks ({}) supply this executable. In a Git checkout, run `runtree wt setup {pairs} {}` to prepare without launching, then retry doctor.",
+            prepare.join(", "), worktree_arg(&deployment.worktree.path)
         ));
     }
     check
