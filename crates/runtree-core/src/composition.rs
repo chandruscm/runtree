@@ -287,7 +287,44 @@ impl ServicePlan {
             name,
             "exports" | "exportsPatch" | "envJson" | "envJsonPatch"
         );
-        if (keys || name == "env" || name == "links")
+        if name == "links"
+            && let Some(map) = value.as_object()
+        {
+            for (key, child) in map {
+                let target = format!("{path}.{key}");
+                if let Some(obj) = child.as_object() {
+                    for field in ["url", "label"] {
+                        if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                            self.references(text, &format!("{target}.{field}"), before_launch);
+                        }
+                    }
+                    if let Some(query) = obj.get("query").and_then(Value::as_object) {
+                        for (param, val) in query {
+                            if let Some(text) = val.as_str() {
+                                self.references(
+                                    text,
+                                    &format!("{target}.query.{param}"),
+                                    before_launch,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.scan(child, &target, before_launch, false);
+                }
+            }
+        } else if name == "envFiles"
+            && let Some(items) = value.as_array()
+        {
+            for (i, item) in items.iter().enumerate() {
+                let target = format!("{path}[{i}]");
+                if let Some(text) = item.get("path").and_then(Value::as_str) {
+                    self.references(text, &format!("{target}.path"), before_launch);
+                } else {
+                    self.scan(item, &target, before_launch, false);
+                }
+            }
+        } else if (keys || name == "env" || name == "headers")
             && let Some(map) = value.as_object()
         {
             for (key, child) in map {

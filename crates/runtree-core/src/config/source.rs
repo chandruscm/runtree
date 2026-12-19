@@ -76,29 +76,49 @@ fn trace(node: &Value, path: &[String], steps: &mut Vec<usize>) -> Option<()> {
 
 struct Locate<'a>(&'a [usize]);
 
+impl Locate<'_> {
+    fn mark<E: serde::de::Error>() -> Result<(), E> {
+        Err(E::custom("runtree key position"))
+    }
+}
+
 impl<'de> DeserializeSeed<'de> for Locate<'_> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        if self.0.is_empty() {
-            // Stop at the scalar key. Only the parser's mark leaves this module.
-            de.deserialize_str(self)
-        } else {
-            de.deserialize_any(self)
-        }
+        // Stop at the target key or node. Only the parser's mark leaves this module.
+        de.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Locate<'_> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a mapping or sequence")
+        f.write_str("a YAML node")
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Self::mark()
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Self::mark()
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Self::mark()
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Self::mark()
     }
     fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
-        Err(E::custom("runtree key position"))
+        Self::mark()
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Self::mark()
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        Self::mark()
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         let Some((&index, rest)) = self.0.split_first() else {
-            return Ok(());
+            return Self::mark();
         };
         for _ in 0..index {
             map.next_entry::<IgnoredAny, IgnoredAny>()?;
@@ -113,7 +133,7 @@ impl<'de> Visitor<'de> for Locate<'_> {
     }
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
         let Some((&index, rest)) = self.0.split_first() else {
-            return Ok(());
+            return Self::mark();
         };
         for _ in 0..index {
             seq.next_element::<IgnoredAny>()?;

@@ -786,6 +786,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn locations_cover_non_string_items_links_and_structured_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let file = dir.path().join("runtree.yaml");
+        crate::paths::with_test_home(home.path(), || {
+            let load = || load_config(dir.path(), dir.path(), None);
+            // Non-string sequence element keeps its YAML line/column.
+            fs::write(
+                &file,
+                "version: 1\nproject: example\nservices:\n  app:\n    environments:\n      dev:\n        command: run\n        dependsOn:\n          - 123\n",
+            )
+            .unwrap();
+            let err = load().unwrap_err();
+            let details = err.details.unwrap();
+            assert_eq!(details["path"], "services.app.environments.dev.dependsOn[0]");
+            assert_eq!(details["line"], 9);
+            assert!(details["column"].is_number());
+
+            // Structured reference errors resolve to their enclosing key, while keeping the opaque path.
+            fs::write(
+                &file,
+                "version: 1\nproject: example\nservices:\n  app:\n    environments:\n      dev:\n        command: run\n        envJson:\n          DATA:\n            k: \"{{ services.missing.origin }}\"\n",
+            )
+            .unwrap();
+            let err = load().unwrap_err();
+            assert_eq!(err.code, "SERVICE_NOT_FOUND");
+            let details = err.details.unwrap();
+            assert_eq!(details["path"], "services.app.environments.dev.envJson.DATA/~k0");
+            assert_eq!(details["line"], 9);
+
+            // LinkTargetObject uses real schema paths and ignores non-interpolated `app`.
+            fs::write(
+                &file,
+                "version: 1\nproject: example\nservices:\n  app:\n    environments:\n      dev:\n        command: run\n        links:\n          dash:\n            url: \"{{ services.missing.origin }}/ui\"\n            app: \"{{ services.ignored.origin }}\"\n",
+            )
+            .unwrap();
+            let err = load().unwrap_err();
+            assert_eq!(err.code, "SERVICE_NOT_FOUND");
+            let details = err.details.unwrap();
+            assert_eq!(details["path"], "services.app.environments.dev.links.dash.url");
+            assert_eq!(details["line"], 10);
+
+            fs::write(
+                &file,
+                "version: 1\nproject: example\nservices:\n  app:\n    environments:\n      dev:\n        command: run\n        links:\n          dash:\n            url: https://example.test\n            app: \"{{ services.ignored.origin }}\"\n",
+            )
+            .unwrap();
+            load().expect("link.app is literal and must not require a provider");
+        });
+    }
+
+    #[test]
     fn locations_follow_aliases_and_personal_restrictions() {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
