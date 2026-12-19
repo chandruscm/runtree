@@ -19,31 +19,47 @@ Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepar
 const AUTHORING_SECTION: &str = r#"## Authoring runtree.yaml (`authoring`)
 
 Start with the repository's development instructions and the commands people actually use.
-Find the required inputs, how the application consumes them, and how to observe it working.
-Replace the example command with the real executable and arguments:
+Before picking primitives, answer three questions from repository evidence:
+
+1. **What can run together?** Each independently selectable capability is a `service`; each complete
+   way to provide it is an `environment` (`command`, declared `url`, or `exports` alone).
+2. **What must agree?** If several providers establish the same public settings and must agree,
+   use `contexts` and `bind`; use `compatibleWith` for other pairwise limits.
+3. **What does each selection supply?** Commands, routes, public `exports`/`exportsPatch` and
+   process `env`.
+
+### Simple setup fast path
+
+For a 1–2 service repository without multiple tiers, shared infrastructure or fresh-worktree
+hydration, this section and `walkthrough` are usually enough. Replace the example command and
+checks with the real executable and observable behavior:
 
 ```yaml
 version: 1
 project: sample
+routing: {mode: direct, host: 127.0.0.1}
 services:
   app:
     environments:
       local:
-        command: ./serve
+        command: ./serve --port {{ port }}
+        route: true
+        ready: {http: "{{ origin }}/health"}
+        verify:
+          home: {http: "{{ origin }}/", status: 200}
 ```
 
-Preview with `runtree start app=local --dry-run --json`. When safe, run
-`runtree start app=local --compact --json` and check application behavior.
-Use the returned ID for `runtree stop --id ID`. See `walkthrough` for a connected example.
+Preview with `runtree start app=local --dry-run --text` (or `--compact --json`). When safe, run
+`runtree start app=local --compact --json` and check application behavior. Use the returned ID for
+`runtree stop --id ID`. See `walkthrough` when one service reads another's endpoint.
 
-Unknown configuration fields fail on load. Follow the reported file, field path and schema hint.
-In JSON, `error.details.issues` groups independent field errors in the same file.
+Unknown configuration fields and unsupported templates in literal fields fail on load. Follow the
+reported file, field path and schema hint. In JSON, `error.details.issues` groups independent field
+errors (and identical YAML-anchor errors across environments) in the same file.
 
 ### Review the commands people will use
 
-A service provides a capability. Each environment fully defines one way to provide it:
-`command` manages a process, `url` declares an existing HTTP(S) endpoint, and `exports` alone
-supplies values. Names are arbitrary. List every required `service=environment` pair explicitly.
+Names are arbitrary. List every required `service=environment` pair explicitly.
 
 For each pair, what capability or independent choice does it provide? What could change while
 the other choices stay fixed? Check the repository for evidence before restricting combinations.
@@ -52,6 +68,14 @@ Two services can legitimately use the same environment name. Each pair can ident
 different endpoint. For a shared process, check that simultaneous consumers of the same
 pair would request compatible launches (`concepts`).
 
+- **Selection vs. startup order:** Template references (`{{ services.<id>.* }}`) require selecting
+  a peer without serializing startup; mutual endpoint references work because addresses resolve
+  before launch. `dependsOn` both requires the peer and waits for it to start and pass `ready` —
+  use it only when startup order is genuinely required by the application, not to group workflows
+  or require a peer that can start in parallel.
+- **Avoid redundant choices:** Avoid adding alias environments that resolve to identical behavior
+  unless operators genuinely need separate choices, because extra options expand run identities
+  and interactive menus.
 - Repeated literals can use YAML anchors. Keep the expanded environments self-contained and
   review any expanded definition with `runtree inspect config --service SVC --env ENV --text`.
 - Enumerate every operational variant present in repository scripts and docs (tiers, zones,
@@ -65,10 +89,13 @@ pair would request compatible launches (`concepts`).
 - When several providers can establish the same public settings and must agree, consider
   `contexts` and `bind` (`composition`). Check combinations with each provider alone and together.
 
-### Follow the application's needs
+### Deeper topics (read only when needed)
+
+Read `--section model` and `--section patterns` only when multiple tiers, shared infrastructure,
+contexts or linked-worktree setup warrant them:
 
 - Execution phases and choosing between neighboring primitives: `model`.
-- Connections and ordering: `composition`, `routing`. Isolation and sharing: `concepts`.
+- Connections, contexts and ordering: `composition`, `routing`. Isolation and sharing: `concepts`.
 - Process inputs and structured values: `env`, `templates`. Multi-feature example: `patterns`.
 - Missing checkout files: `worktrees`. Recurring work or synchronization: `tasks`.
 - Availability: `ready`. Machine prerequisites and application checks: `verify`.
@@ -447,12 +474,13 @@ to run them on demand.
   and live endpoint templates. Forward launch-time route values explicitly, for example
   `command: APP_PORT={{ port }} ./check`. Compare `env SERVICE --configured` with `env SERVICE`.
 
-`VERIFY_FAILED` (exit 6) retains the run and records `lastVerify` on the active run. Inspect
-`error.details.checks[]` for the failing `id`, `failure.kind`, `failure.field`, `httpStatus`,
-`timing` or `failure.processExitCode`. `error.details.serviceLogs` contains available excerpts
-from related managed services. Give short, non-secret explanations on stderr. After repair, retry
-`runtree verify --id ID --check SERVICE.CHECK --compact --json` using the exact returned ID
-(project checks have no service prefix).
+`VERIFY_FAILED` (exit 6) retains the run and records `lastVerify` on the active run.
+`error.details.checks[]` places failing checks first (with full `timing`, `failure.kind`,
+`failure.field`, `httpStatus` or `failure.processExitCode`) and omits verbose `timing` on passing
+checks so truncated or filtered output leads with the failure. `error.details.serviceLogs` contains
+available excerpts from related managed services. Give short, non-secret explanations on stderr.
+After repair, retry `runtree verify --id ID --check SERVICE.CHECK --compact --json` using the exact
+returned ID (project checks have no service prefix).
 
 ### Machine access
 
@@ -462,11 +490,14 @@ executables **as they exist now** and evaluates applicable checks. For shell scr
 the interpreter only. It never runs the service command. A task may supply a missing
 executable; inspect preparation before installing anything. Omit `--compact` for successful checks.
 
-Use `file` (supports `~/` and checkout-relative paths), `host` with optional `expectLoopback`, or
-`command` with optional `shell` and `timeout`. Provide a recovery `hint`. `environments` matches
-selected environment names. `skipIfReused` can skip a check for an externally reused service.
-Required failures exit 1; `required: false` produces a warning. A successful preflight establishes
-only the conditions checked."#;
+Prerequisite fields are literal: Runtree `{{ ... }}` templates are rejected on load with
+`TEMPLATE_NOT_SUPPORTED` (use `prepare`, `beforeStart` or `verify` for templated or derived checks;
+POSIX `${VAR}` expansion still works inside `command`). Use `file` (supports `~/` and
+checkout-relative paths), `host` with optional `expectLoopback`, or `command` with optional `shell`
+and `timeout`. Provide a recovery `hint`. `environments` matches selected environment names.
+`skipIfReused: <service-id>` takes a **service ID string** (for example `skipIfReused: relay`), not
+a boolean, and skips the check when that service is reused externally. Required failures exit 1;
+`required: false` produces a warning. A successful preflight establishes only the conditions checked."#;
 
 const TASKS_SECTION: &str = r#"## Tasks and active triggers (`tasks`)
 
@@ -850,26 +881,33 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
 ### Preview and launch
 
 `runtree start client=local api=hosted --dry-run --compact --json` shows selected providers,
-endpoints, reuse, planned launch override keys, protection, warnings and validation. Omit `--compact`
-for redacted effective launch inputs (`services.<id>.env`), `launchOverrides` (`configured`,
-`effective`, `source`, `provisional`), commands, startup order, routes and setup details. Pass
-`--dry-run --configured` to preview pre-override configured inputs instead. A preview can evaluate
-`envCommand` and inspect live bindings. It skips preparation checks, launch, readiness and verification.
-For offline selection inspection use `explain`. Use `doctor --services` for machine checks (`verify`).
+endpoints (`url`, plus top-level `originUrl` in full JSON and in `--compact` whenever it differs
+from `url`), reuse, planned launch override keys, protection, warnings and validation.
+Omit `--compact` for redacted effective launch inputs (`services.<id>.env`), `launchOverrides`
+(`configured`, `effective`, `source`, `provisional`), commands, startup order, routes and setup
+details. Pass `--dry-run --configured` to preview pre-override configured inputs instead. A preview
+can evaluate `envCommand` and inspect live bindings. It skips preparation checks, launch, readiness
+and verification. For offline selection inspection use `explain` (which also reports configured
+`prerequisites` and `verify` check counts and which command runs each phase). Use
+`doctor --services` for machine checks (`verify`).
 
 `validation.status` describes input resolution: `complete` means no outstanding required input gaps,
 `deferred` uses pending file sources, `unverified` indicates uncertain setup outputs and `missing`
 indicates unavailable inputs. `--allow-missing-env` tolerates missing required inputs for inspection.
-Read `validated`, `assumed` and `unverified` separately: even a complete preview can have symbolic
-ports and untested behavior.
+Inspect `validation.inputs` (`checked`, `configured`, `deferred`, `unchecked`) alongside
+`validated`, `assumed` and `unverified` to distinguish what the preview actually checked from
+configured overrides, deferred setup/preparation and unchecked runtime phases. Even a complete
+preview can have symbolic ports and untested behavior.
 
 Remove `--dry-run` to start. Add `--foreground` to stream logs and stop on SIGINT/SIGTERM.
 `--no-wait` skips readiness, verification and the final process check. `--no-verify` skips verification.
 With `--json`, `ok` describes the requested operation. Inspect:
 
-- `id`, `worktree`, `selections` and `services` keyed by ID. `action` describes what Runtree did,
-  `state` what it observed, `readiness` the startup probe and `health` ongoing monitoring.
-  A process can exit after observation. There is no grace period or log-based success test.
+- `id`, `worktree`, `selections` and `services` keyed by ID. Each routed or remote service reports
+  `url` (display/routed URL) and top-level `originUrl` (scheme + authority origin or declared
+  endpoint; omitted in `--compact` when identical to `url`). `action` describes what Runtree did,
+  `state` what it observed, `readiness` the startup probe and `health` ongoing monitoring. A process
+  can exit after observation. There is no grace period or log-based success test.
 - `passed` means the check succeeded, `not-configured` that no check was specified, and `skipped`
   that checks did not run. Inspect `verify.status` separately from readiness.
 - Compact starts and restarts summarize `tasks` by ID and `setup` when applicable. Full output
@@ -879,11 +917,14 @@ With `--json`, `ok` describes the requested operation. Inspect:
 ### Target an existing run
 
 `runtree status --active --compact --json` returns `deployments[]`, even for zero or one run.
-Each active run includes ephemeral RAM-only `startupReadiness` per service and `lastVerify`
-(`status`, `passed`, `failed`, `configured`, `failedChecks`, `observedAt`, plus `stale`/`staleReason`
-after targeted restarts, auto-restarts or runner exits). `lastVerify` clears on `stop` or daemon
-shutdown. Full status groups runs under `worktrees[]`. Omit `--active` to include retained exited
-runners. Passive status never evaluates secret commands. Use `--id` whenever several runs could match.
+In compact status, read ephemeral RAM-only verification and startup-readiness state at
+`deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness`; in full
+`runtree status --json` (which groups runs under `worktrees[]`), read
+`worktrees[].deployments[].lastVerify` and `worktrees[].deployments[].services.<id>.startupReadiness`.
+`lastVerify` reports `status`, `passed`, `failed`, `configured`, `failedChecks`, `observedAt` plus
+`stale`/`staleReason` after targeted restarts, auto-restarts or runner exits, and clears on `stop`
+or daemon shutdown. Omit `--active` to include retained exited runners. Passive status never
+evaluates secret commands. Use `--id` whenever several runs could match.
 
 | Command | Purpose |
 |---|---|
@@ -1037,6 +1078,39 @@ mod tests {
                     );
                 }
             }
+        }
+
+        let authoring = render_doc_section("authoring").unwrap();
+        for needle in [
+            "What can run together?",
+            "What must agree?",
+            "What does each selection supply?",
+            "Simple setup fast path",
+            "Selection vs. startup order",
+            "Avoid redundant choices",
+        ] {
+            assert!(authoring.contains(needle), "authoring missing {needle}");
+        }
+
+        let verify = render_doc_section("verify").unwrap();
+        for needle in [
+            "places failing checks first",
+            "Prerequisite fields are literal",
+            "TEMPLATE_NOT_SUPPORTED",
+            "skipIfReused: <service-id>",
+        ] {
+            assert!(verify.contains(needle), "verify missing {needle}");
+        }
+
+        let commands = render_doc_section("commands").unwrap();
+        for needle in [
+            "top-level `originUrl`",
+            "validation.inputs",
+            "deployments[].lastVerify",
+            "worktrees[].deployments[].lastVerify",
+            "deployments[].services.<id>.startupReadiness",
+        ] {
+            assert!(commands.contains(needle), "commands missing {needle}");
         }
     }
 }

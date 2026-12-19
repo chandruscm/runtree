@@ -1252,6 +1252,8 @@ services:
             "protected",
             "runtree run seed --id ID",
             "runtree start PAIRS",
+            "deployments[].lastVerify",
+            "originUrl",
         ] {
             assert!(guide.contains(expected), "{expected}");
         }
@@ -1268,12 +1270,23 @@ services:
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
         for expected in [
             "only `runtree.yaml`",
+            "--section authoring",
+            "fast path for simple setups",
             "--section model",
             "--section patterns",
+            "what can run together",
+            "what must agree",
+            "dependsOn",
+            "{{ services.<id>.* }}",
+            "without serializing startup",
             "runtree inspect --text",
             "runtree wt setup --dry-run --text",
             "runtree explain PAIRS",
             "runtree start PAIRS",
+            "validation.inputs",
+            "deployments[].lastVerify",
+            "proves versus what it misses",
+            "dry-run/preview-only",
             "service=environment",
             "repository evidence",
             "Omit `presets` and `defaultPreset`",
