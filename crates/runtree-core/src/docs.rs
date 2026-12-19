@@ -45,13 +45,17 @@ supplies values. Names are arbitrary. List every required `service=environment` 
 
 For each pair, what capability or independent choice does it provide? What could change while
 the other choices stay fixed? Check the repository for evidence before restricting combinations.
-Two services can legitimately use the same environment name.
+Which concrete providers need to be addressed separately or run at the same time?
+Two services can legitimately use the same environment name. Each pair can identify a
+different endpoint. For a shared process, check that simultaneous consumers of the same
+pair would request compatible launches (`concepts`).
 
 - Repeated literals can use YAML anchors. Keep the expanded environments self-contained.
 - Values that follow from a choice can use its endpoint, environment name or declared exports.
   Sharing a value between consumers doesn't by itself require another selection.
 - If an operator has to decide the same thing twice, try deriving the second value.
-  A separate configuration provider is useful when the operator needs an independent choice.
+  Once the concrete providers are fixed, what can the operator still change independently?
+  A separate configuration provider is useful for such a choice.
 
 ### Follow the application's needs
 
