@@ -1082,6 +1082,16 @@ pub struct HydrateOptions {
     pub from_example: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitVisibilityIssue {
+    pub path: String,
+    pub operation: String,
+    /// `"untracked"` | `"tracked"`
+    pub status: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeHydrateResult {
@@ -1109,6 +1119,8 @@ pub struct WorktreeHydrateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_visibility: Vec<GitVisibilityIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_copy: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_clone: Vec<String>,
@@ -1117,6 +1129,183 @@ pub struct WorktreeHydrateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_symlink: Vec<String>,
     pub duration_ms: u64,
+}
+
+fn normalize_git_rel(raw: &str) -> String {
+    raw.trim().trim_start_matches("./").trim_end_matches('/').to_string()
+}
+
+fn git_ignored_set(wt_dir: &Path, queries: &[String]) -> Option<std::collections::BTreeSet<String>> {
+    if queries.is_empty() {
+        return Some(std::collections::BTreeSet::new());
+    }
+    let mut child = Command::new("git")
+        .args(["check-ignore", "--no-index", "--stdin", "-z"])
+        .current_dir(wt_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for q in queries {
+            let _ = stdin.write_all(q.as_bytes());
+            let _ = stdin.write_all(&[0]);
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    // `git check-ignore` exits 0 when >=1 path is ignored, 1 when 0 paths are ignored, 128 on fatal error.
+    let code = output.status.code().unwrap_or(128);
+    if code != 0 && code != 1 {
+        return None;
+    }
+    let set = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Some(set)
+}
+
+fn git_tracked_set(wt_dir: &Path, rels: &[String]) -> Option<std::collections::BTreeSet<String>> {
+    if rels.is_empty() {
+        return Some(std::collections::BTreeSet::new());
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["ls-files", "-z", "--"]).current_dir(wt_dir);
+    for rel in rels {
+        cmd.arg(rel);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let set = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Some(set)
+}
+
+fn collect_sample_files(root: &Path, rel: &str, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let dir = root.join(rel);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let child_rel = format!("{rel}/{name}");
+        if meta.file_type().is_dir() {
+            collect_sample_files(root, &child_rel, out, limit);
+        } else {
+            out.push(child_rel);
+        }
+    }
+}
+
+struct PlannedHydrateEntry {
+    path: String,
+    operation: &'static str,
+    /// True only when the destination will be a real directory (`copy` / `clone` of a dir).
+    /// Symlinks are always mode `120000` blobs in Git, never directories.
+    is_real_dir: bool,
+}
+
+fn inspect_planned_git_visibility(
+    ctx: &RepoContext,
+    main_repo_root: &Path,
+    wt_dir: &Path,
+    planned: &[PlannedHydrateEntry],
+) -> Vec<GitVisibilityIssue> {
+    if !ctx.is_git_repo || ctx.git_sandbox_restricted || planned.is_empty() {
+        return vec![];
+    }
+    let rels: Vec<String> = planned.iter().map(|p| normalize_git_rel(&p.path)).collect();
+    let Some(tracked) = git_tracked_set(wt_dir, &rels) else {
+        return vec![];
+    };
+    let queries: Vec<String> = planned
+        .iter()
+        .zip(&rels)
+        .map(|(p, rel)| {
+            if p.is_real_dir {
+                format!("{rel}/")
+            } else {
+                rel.clone()
+            }
+        })
+        .collect();
+    let Some(ignored) = git_ignored_set(wt_dir, &queries) else {
+        return vec![];
+    };
+
+    let mut issues = Vec::new();
+    for ((entry, rel), query) in planned.iter().zip(&rels).zip(&queries) {
+        if rel.is_empty() {
+            continue;
+        }
+        let dir_prefix = format!("{rel}/");
+        let is_tracked = tracked.contains(rel)
+            || tracked.iter().any(|t| t.starts_with(&dir_prefix));
+        if is_tracked {
+            issues.push(GitVisibilityIssue {
+                path: entry.path.clone(),
+                operation: entry.operation.into(),
+                status: "tracked".into(),
+                message: format!(
+                    "Planned {} `{}` overlaps path(s) already tracked by Git.",
+                    entry.operation, entry.path
+                ),
+            });
+            continue;
+        }
+        if ignored.contains(query) {
+            continue;
+        }
+        if entry.is_real_dir {
+            // A real directory is invisible to Git if every file copied into it is gitignored
+            // (e.g. `.gitignore` ignores `certs/*.pem` rather than `certs/`).
+            let mut sample_files = Vec::new();
+            collect_sample_files(main_repo_root, rel, &mut sample_files, 128);
+            if !sample_files.is_empty()
+                && let Some(ignored_children) = git_ignored_set(wt_dir, &sample_files)
+                && sample_files.iter().all(|f| ignored_children.contains(f))
+            {
+                continue;
+            }
+        }
+        let advice = if entry.operation == "symlink" && main_repo_root.join(rel).is_dir() {
+            " Symlinking a directory whose children are ignored still creates an untracked symlink; consider symlinking individual ignored files instead."
+        } else {
+            ""
+        };
+        issues.push(GitVisibilityIssue {
+            path: entry.path.clone(),
+            operation: entry.operation.into(),
+            status: "untracked".into(),
+            message: format!(
+                "Planned {} `{}` is not ignored by Git and would appear untracked in `git status`.{advice}",
+                entry.operation, entry.path
+            ),
+        });
+    }
+    issues
 }
 
 /// Checkout setup is independent of the run selection. Only declared env files
@@ -1244,6 +1433,7 @@ pub fn hydrate_worktree(
             skipped_existing: vec![],
             missing_sources: vec![],
             warnings: vec![],
+            git_visibility: vec![],
             would_copy: vec![],
             would_clone: vec![],
             would_init_from_example: vec![],
@@ -1258,13 +1448,21 @@ pub fn hydrate_worktree(
     if opts.dry_run {
         let mut would_copy = Vec::new();
         let mut would_clone = Vec::new();
+        let mut clone_skipped_unsupported = Vec::new();
         let mut would_init_from_example = Vec::new();
         let mut would_symlink = Vec::new();
         let mut skipped_existing = Vec::new();
         let mut missing_sources = Vec::new();
+        let mut warnings = Vec::new();
+        let mut planned_visibility = Vec::new();
         if run_copy {
             for (target_rel, tpl_rel) in &missing_example_pairs {
                 would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
+                planned_visibility.push(PlannedHydrateEntry {
+                    path: target_rel.clone(),
+                    operation: "from-example",
+                    is_real_dir: false,
+                });
             }
             for rel in &effective_copy_entries {
                 let src = resolve_confined_path(main_repo_root, rel)?;
@@ -1275,6 +1473,11 @@ pub fn hydrate_worktree(
                     skipped_existing.push(rel.clone());
                 } else {
                     would_copy.push(rel.clone());
+                    planned_visibility.push(PlannedHydrateEntry {
+                        path: rel.clone(),
+                        operation: "copy",
+                        is_real_dir: src.is_dir(),
+                    });
                 }
             }
         }
@@ -1288,6 +1491,16 @@ pub fn hydrate_worktree(
                     skipped_existing.push(rel.clone());
                 } else if is_same_filesystem(&src, wt_dir) {
                     would_clone.push(rel.clone());
+                    planned_visibility.push(PlannedHydrateEntry {
+                        path: rel.clone(),
+                        operation: "clone",
+                        is_real_dir: src.is_dir(),
+                    });
+                } else {
+                    clone_skipped_unsupported.push(rel.clone());
+                    warnings.push(format!(
+                        "worktree.clone `{rel}` cannot be CoW-cloned across filesystems; seed will be skipped."
+                    ));
                 }
             }
         }
@@ -1301,8 +1514,19 @@ pub fn hydrate_worktree(
                     skipped_existing.push(rel.clone());
                 } else {
                     would_symlink.push(rel.clone());
+                    planned_visibility.push(PlannedHydrateEntry {
+                        path: rel.clone(),
+                        operation: "symlink",
+                        is_real_dir: false,
+                    });
                 }
             }
+        }
+
+        let git_visibility =
+            inspect_planned_git_visibility(ctx, main_repo_root, wt_dir, &planned_visibility);
+        for issue in &git_visibility {
+            warnings.push(issue.message.clone());
         }
 
         return Ok(WorktreeHydrateResult {
@@ -1316,12 +1540,13 @@ pub fn hydrate_worktree(
                 && would_init_from_example.is_empty(),
             copied: vec![],
             cloned: vec![],
-            clone_skipped_unsupported: vec![],
+            clone_skipped_unsupported,
             initialized_from_example: vec![],
             symlinked: vec![],
             skipped_existing,
             missing_sources,
-            warnings: Vec::new(),
+            warnings,
+            git_visibility,
             would_copy,
             would_clone,
             would_init_from_example,
@@ -1572,6 +1797,7 @@ pub fn hydrate_worktree(
         skipped_existing,
         missing_sources,
         warnings,
+        git_visibility: vec![],
         would_copy: vec![],
         would_clone: vec![],
         would_init_from_example: vec![],

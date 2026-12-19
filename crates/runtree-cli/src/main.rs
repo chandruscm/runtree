@@ -623,6 +623,9 @@ enum WtCommands {
         /// Preview file operations and selected preparation without evaluating task checks
         #[arg(long)]
         dry_run: bool,
+        /// Emit concise single-line JSON output
+        #[arg(long)]
+        compact: bool,
     },
     /// Create a new git worktree and run copy, CoW clone, symlink
     New {
@@ -6641,6 +6644,7 @@ async fn handle_wt_cmd(
             from_example,
             only,
             dry_run,
+            compact,
         } => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
@@ -6727,7 +6731,20 @@ async fn handle_wt_cmd(
                 worktree_arg(&target.path)
             )];
             if should_emit_json(json_flag) {
-                print_json_ok(payload, &next_actions);
+                if compact {
+                    let mut compact_payload = output::compact_setup(&res);
+                    compact_payload["compact"] = json!(true);
+                    compact_payload["worktree"] = json!(res.worktree_slug);
+                    if let Some(sel) = payload.get("selections") {
+                        compact_payload["selections"] = sel.clone();
+                    }
+                    if let Some(prep) = payload.get("prepare") {
+                        compact_payload["prepare"] = prep.clone();
+                    }
+                    print_json_ok(compact_payload, &next_actions);
+                } else {
+                    print_json_ok(payload, &next_actions);
+                }
             } else if !quiet {
                 match res.status.as_str() {
                     "skipped-main" => {
@@ -6768,8 +6785,19 @@ async fn handle_wt_cmd(
                         if !res.would_clone.is_empty() {
                             println!("  would CoW-clone: {}", res.would_clone.join(", "));
                         }
+                        if !res.clone_skipped_unsupported.is_empty() {
+                            println!(
+                                "  would skip clone (non-CoW FS): {}",
+                                res.clone_skipped_unsupported.join(", ")
+                            );
+                        }
                         if !res.would_symlink.is_empty() {
                             println!("  would symlink: {}", res.would_symlink.join(", "));
+                        }
+                        if !res.git_visibility.is_empty() {
+                            for issue in &res.git_visibility {
+                                println!("  git visibility ({}): {} [{}]", issue.operation, issue.path, issue.status);
+                            }
                         }
                         if !res.skipped_existing.is_empty() {
                             println!("  would skip existing: {}", res.skipped_existing.join(", "));

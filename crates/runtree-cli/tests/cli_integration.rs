@@ -11674,3 +11674,138 @@ services:
         "services.api.environments.local.envFiles[0].PORT"
     );
 }
+
+#[test]
+fn worktree_setup_dry_run_reports_advisory_git_visibility_for_symlinks_and_copies() {
+    let tmp = TempDir::new().unwrap();
+    let main_repo = tmp.path().join("repo");
+    let linked_wt = tmp.path().join("repo-feat");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(main_repo.join("certs")).unwrap();
+    run_git(&main_repo, &["init", "-q"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.test"]);
+    run_git(&main_repo, &["config", "user.name", "Test"]);
+    fs::write(main_repo.join(".gitignore"), "certs/*.pem\n").unwrap();
+    fs::write(main_repo.join("tracked.txt"), "tracked\n").unwrap();
+    fs::write(
+        main_repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: git-vis
+worktree:
+  symlink: [certs]
+services:
+  app:
+    environments:
+      local: { command: ./run }
+"#,
+    )
+    .unwrap();
+    run_git(&main_repo, &["add", ".gitignore", "tracked.txt", "runtree.yaml"]);
+    run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+    // Create ignored cert file only in main checkout
+    fs::write(main_repo.join("certs/dev.pem"), "CERT").unwrap();
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Symlinking `certs` directory warns untracked because `.gitignore` only ignores `certs/*.pem`
+    let sym_dir = cli_json(&linked_wt, &state, &["wt", "setup", "--dry-run"], 0);
+    let vis = sym_dir["gitVisibility"].as_array().unwrap();
+    assert_eq!(vis.len(), 1);
+    assert_eq!(vis[0]["path"], "certs");
+    assert_eq!(vis[0]["operation"], "symlink");
+    assert_eq!(vis[0]["status"], "untracked");
+    assert!(vis[0]["message"].as_str().unwrap().contains("individual ignored files"));
+
+    // 2. Compact output returns single-line minified JSON including gitVisibility
+    let compact_raw = Command::new(runtree_bin())
+        .current_dir(&linked_wt)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "wt",
+            "setup",
+            "--dry-run",
+            "--compact",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_raw.status.success());
+    let compact_text = String::from_utf8_lossy(&compact_raw.stdout);
+    assert_eq!(compact_text.lines().count(), 1);
+    let compact_json: Value = serde_json::from_str(compact_text.trim()).unwrap();
+    assert_eq!(compact_json["compact"], true);
+    assert_eq!(compact_json["gitVisibility"].as_array().unwrap().len(), 1);
+
+    // 3. Switching to per-file symlink (`certs/dev.pem`) is clean (zero gitVisibility warnings)
+    fs::write(
+        linked_wt.join("runtree.yaml"),
+        r#"
+version: 1
+project: git-vis
+worktree:
+  symlink: [certs/dev.pem]
+services:
+  app:
+    environments:
+      local: { command: ./run }
+"#,
+    )
+    .unwrap();
+    let sym_file = cli_json(&linked_wt, &state, &["wt", "setup", "--dry-run"], 0);
+    assert!(sym_file.get("gitVisibility").is_none());
+
+    // 4. Copying `certs` directory containing only ignored `dev.pem` is also clean (no false positive)
+    fs::write(
+        linked_wt.join("runtree.yaml"),
+        r#"
+version: 1
+project: git-vis
+worktree:
+  copy: [certs]
+services:
+  app:
+    environments:
+      local: { command: ./run }
+"#,
+    )
+    .unwrap();
+    let copy_dir = cli_json(&linked_wt, &state, &["wt", "setup", "--dry-run"], 0);
+    assert!(copy_dir.get("gitVisibility").is_none());
+
+    // 5. Force-copying over a tracked file warns `tracked`
+    fs::write(
+        linked_wt.join("runtree.yaml"),
+        r#"
+version: 1
+project: git-vis
+worktree:
+  copy: [tracked.txt]
+services:
+  app:
+    environments:
+      local: { command: ./run }
+"#,
+    )
+    .unwrap();
+    let copy_tracked = cli_json(
+        &linked_wt,
+        &state,
+        &["wt", "setup", "--dry-run", "--force"],
+        0,
+    );
+    let vis_tracked = copy_tracked["gitVisibility"].as_array().unwrap();
+    assert_eq!(vis_tracked.len(), 1);
+    assert_eq!(vis_tracked[0]["status"], "tracked");
+}

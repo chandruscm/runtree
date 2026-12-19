@@ -596,6 +596,9 @@ pub fn compact_setup(setup: &WorktreeHydrateResult) -> Value {
     if !setup.warnings.is_empty() {
         summary["warnings"] = json!(setup.warnings);
     }
+    if !setup.git_visibility.is_empty() {
+        summary["gitVisibility"] = json!(setup.git_visibility);
+    }
     if !setup.missing_sources.is_empty() {
         summary["missingSources"] = json!(setup.missing_sources);
     }
