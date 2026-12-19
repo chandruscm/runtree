@@ -4,7 +4,8 @@ use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use runtree_core::{
@@ -14,7 +15,7 @@ use runtree_core::{
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, IsTerminal},
     path::Path,
 };
@@ -26,6 +27,31 @@ enum RowState {
     Conflict,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextBarState {
+    Agreed,
+    Protected,
+    Missing,
+    Conflict,
+    Unbound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContextBarEntry {
+    label: String,
+    state: ContextBarState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OptionChip {
+    environment: String,
+    label: String,
+    selected: bool,
+    compatible: bool,
+    protected: bool,
+    conflict_peers: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composer {
     pub worktree: String,
@@ -33,6 +59,9 @@ pub struct Composer {
     cursor: usize,
     rows: Vec<String>,
     row_states: Vec<RowState>,
+    context_bar: Vec<ContextBarEntry>,
+    row_options: Vec<Vec<OptionChip>>,
+    row_notes: Vec<Vec<String>>,
     relationships: Vec<String>,
     detail_offset: Cell<u16>,
     preview: String,
@@ -66,6 +95,9 @@ impl Composer {
             cursor: 0,
             rows: vec![],
             row_states: vec![],
+            context_bar: vec![],
+            row_options: vec![],
+            row_notes: vec![],
             relationships: vec![],
             detail_offset: Cell::new(0),
             preview: String::new(),
@@ -161,10 +193,100 @@ impl Composer {
             .as_ref()
             .err()
             .and_then(|e| e.details.as_ref()?.get("missing")?.as_object());
+        let missing_contexts = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.details.as_ref()?.get("missingContexts")?.as_object());
+        let mut missing_ctx_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Some(mc) = missing_contexts {
+            for (ctx_id, info) in mc {
+                if let Some(providers) = info.get("providers").and_then(|v| v.as_array()) {
+                    for pair in providers.iter().filter_map(|v| v.as_str()) {
+                        if let Some((svc, _)) = pair.split_once('=') {
+                            missing_ctx_candidates
+                                .entry(svc.to_owned())
+                                .or_default()
+                                .insert(ctx_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        self.context_bar.clear();
+        for (ctx_id, records) in &config.contexts {
+            let ctx_conflicts: Vec<String> = active_conflicts
+                .iter()
+                .filter_map(|c| {
+                    let b = c.binding.as_ref()?;
+                    (b.context == *ctx_id).then(|| {
+                        format!(
+                            "{}={} ({}) ≠ {}={} ({})",
+                            c.service,
+                            c.environment,
+                            b.record,
+                            c.target_service,
+                            c.target_environment,
+                            b.target_record
+                        )
+                    })
+                })
+                .collect();
+            if !ctx_conflicts.is_empty() {
+                let extra = ctx_conflicts.len().saturating_sub(1);
+                let label = if extra > 0 {
+                    format!("{ctx_id}: conflict ({} +{extra})", ctx_conflicts[0])
+                } else {
+                    format!("{ctx_id}: conflict ({})", ctx_conflicts[0])
+                };
+                self.context_bar.push(ContextBarEntry {
+                    label,
+                    state: ContextBarState::Conflict,
+                });
+            } else if let Some(binding) = bindings.get(ctx_id) {
+                let is_protected = records
+                    .get(&binding.name)
+                    .is_some_and(|rec| rec.confirm);
+                let suffix = if is_protected { " [protected]" } else { "" };
+                self.context_bar.push(ContextBarEntry {
+                    label: format!(
+                        "{ctx_id}: {} ({}){suffix}",
+                        binding.name,
+                        binding.bound_by.join(", ")
+                    ),
+                    state: if is_protected {
+                        ContextBarState::Protected
+                    } else {
+                        ContextBarState::Agreed
+                    },
+                });
+            } else if missing_contexts.is_some_and(|mc| mc.contains_key(ctx_id)) {
+                self.context_bar.push(ContextBarEntry {
+                    label: format!("{ctx_id}: missing (select provider)"),
+                    state: ContextBarState::Missing,
+                });
+            } else {
+                self.context_bar.push(ContextBarEntry {
+                    label: format!("{ctx_id}: —"),
+                    state: ContextBarState::Unbound,
+                });
+            }
+        }
+
+        self.row_options = vec![vec![]];
+        self.row_notes = vec![
+            self.relationships[0]
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ];
+
         for (id, service) in &config.services {
             let mut relationships = vec![];
             let has_conflict = conflicting_services.contains(id.as_str());
             let mut row_state = RowState::Normal;
+            let selected_env = choices.and_then(|map| map.get(id)).map(String::as_str);
             let label = match choices
                 .and_then(|map| map.get(id))
                 .and_then(|name| service.environments.get(name).map(|env| (name, env)))
@@ -181,7 +303,16 @@ impl Composer {
                                 .join(", ")
                         )
                     }
-                    None => "—".into(),
+                    None => match missing_ctx_candidates.get(id) {
+                        Some(ctxs) if !ctxs.is_empty() => {
+                            row_state = RowState::Missing;
+                            format!(
+                                "—  Can bind {}",
+                                ctxs.iter().cloned().collect::<Vec<_>>().join(", ")
+                            )
+                        }
+                        _ => "—".into(),
+                    },
                 },
                 Some((name, env)) => {
                     for (context, record) in &env.bind {
@@ -253,7 +384,32 @@ impl Composer {
                 }
             };
             let option_compat = cat.service_option_compatibility(active_choices, id);
+            let notes_only = relationships.clone();
+            let mut chips = Vec::with_capacity(option_compat.len());
             if !option_compat.is_empty() {
+                for opt in &option_compat {
+                    let peers: Vec<String> = opt
+                        .conflicts
+                        .iter()
+                        .map(|c| {
+                            if c.service == *id {
+                                format!("{}={}", c.target_service, c.target_environment)
+                            } else {
+                                format!("{}={}", c.service, c.environment)
+                            }
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    chips.push(OptionChip {
+                        environment: opt.environment.clone(),
+                        label: opt.label(),
+                        selected: selected_env == Some(opt.environment.as_str()),
+                        compatible: opt.conflicts.is_empty(),
+                        protected: opt.protected,
+                        conflict_peers: peers,
+                    });
+                }
                 let compat_names: Vec<_> = option_compat
                     .iter()
                     .filter(|opt| opt.conflicts.is_empty())
@@ -299,6 +455,8 @@ impl Composer {
             }
             self.rows.push(format!("{id}: {label}"));
             self.row_states.push(row_state);
+            self.row_options.push(chips);
+            self.row_notes.push(notes_only);
             self.relationships.push(relationships.join(" · "));
         }
     }
@@ -379,6 +537,79 @@ impl Composer {
                 }
                 self.update(config);
             }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let forward = key.code == KeyCode::Tab;
+                if self.cursor == 0 {
+                    let names: Vec<_> = config.presets.keys().cloned().collect();
+                    let current = match &self.request {
+                        Request::Preset(name) => Some(name),
+                        Request::Explicit(_) => None,
+                    };
+                    self.request = match cycle(&names, current, forward) {
+                        Some(name) => Request::Preset(name),
+                        None => Request::Explicit(Selections::new()),
+                    };
+                    self.update(config);
+                } else {
+                    let (id, _) = config.services.iter().nth(self.cursor - 1).unwrap();
+                    let mut choices = match &self.request {
+                        Request::Preset(name) => {
+                            config.presets.get(name).cloned().unwrap_or_default()
+                        }
+                        Request::Explicit(map) => map.clone(),
+                    };
+                    let cat = catalog(config);
+                    let compat_names: Vec<String> = cat
+                        .service_option_compatibility(&choices, id)
+                        .into_iter()
+                        .filter(|opt| opt.conflicts.is_empty())
+                        .map(|opt| opt.environment)
+                        .collect();
+                    if compat_names.is_empty() {
+                        self.message = format!(
+                            "No compatible environment for `{id}` — use ←→ to switch and repair peers"
+                        );
+                    } else {
+                        let mut without = choices.clone();
+                        without.remove(id);
+                        let is_required = match cat.compose(&Request::Explicit(without)) {
+                            Err(err) if err.code == "INCOMPLETE_SELECTION" => err
+                                .details
+                                .as_ref()
+                                .and_then(|d| d.get("missing")?.as_object())
+                                .is_some_and(|m| m.contains_key(id)),
+                            _ => false,
+                        };
+                        let current = choices.get(id);
+                        let next = match current
+                            .and_then(|cur| compat_names.iter().position(|n| n == cur))
+                        {
+                            Some(pos) if is_required => {
+                                let idx = if forward {
+                                    (pos + 1) % compat_names.len()
+                                } else {
+                                    (pos + compat_names.len() - 1) % compat_names.len()
+                                };
+                                Some(compat_names[idx].clone())
+                            }
+                            Some(_) => cycle(&compat_names, current, forward),
+                            None => {
+                                if forward {
+                                    Some(compat_names[0].clone())
+                                } else {
+                                    Some(compat_names[compat_names.len() - 1].clone())
+                                }
+                            }
+                        };
+                        match next {
+                            Some(name) => choices.insert(id.clone(), name),
+                            None => choices.remove(id),
+                        };
+                        self.request = Request::Explicit(choices);
+                        self.update(config);
+                    }
+                }
+            }
             KeyCode::Enter => match self.plan(config) {
                 Ok(plan) => return Action::Start(plan),
                 Err(e) => self.message = e.message,
@@ -388,6 +619,96 @@ impl Composer {
         Action::Edit
     }
 
+    fn build_context_bar_line(&self) -> Line<'_> {
+        let mut spans = vec![Span::styled(
+            "Contexts: ",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )];
+        for (idx, entry) in self.context_bar.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            }
+            let style = match entry.state {
+                ContextBarState::Agreed => Style::default().fg(Color::Green),
+                ContextBarState::Protected => Style::default().fg(Color::Yellow),
+                ContextBarState::Missing => Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+                ContextBarState::Conflict => {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                }
+                ContextBarState::Unbound => Style::default().fg(Color::DarkGray),
+            };
+            spans.push(Span::styled(entry.label.as_str(), style));
+        }
+        Line::from(spans)
+    }
+
+    fn build_detail_lines(&self) -> Vec<Line<'_>> {
+        let mut lines = Vec::new();
+        if let Some(chips) = self.row_options.get(self.cursor)
+            && !chips.is_empty()
+        {
+            let mut spans = vec![Span::styled(
+                "Options: ",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            for (idx, chip) in chips.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled("  ", Style::default()));
+                }
+                let text = if chip.compatible {
+                    if chip.selected {
+                        format!("[{}]", chip.label)
+                    } else {
+                        chip.label.clone()
+                    }
+                } else {
+                    let body = format!("{} ({})", chip.label, chip.conflict_peers.join(", "));
+                    if chip.selected {
+                        format!("[{body}]")
+                    } else {
+                        body
+                    }
+                };
+                let mut style = if !chip.compatible {
+                    Style::default().fg(Color::Red)
+                } else if chip.protected {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::Green)
+                };
+                if chip.selected {
+                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                }
+                spans.push(Span::styled(text, style));
+            }
+            lines.push(Line::from(spans));
+        }
+        if let Some(notes) = self.row_notes.get(self.cursor)
+            && !notes.is_empty()
+        {
+            if self.cursor == 0 {
+                for note in notes {
+                    lines.push(Line::from(Span::styled(
+                        note.as_str(),
+                        Style::default().fg(Color::Cyan),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    notes.join(" · "),
+                    Style::default().fg(Color::Cyan),
+                )));
+            }
+        }
+        lines
+    }
+
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
         frame.render_widget(Clear, area);
         let block = Block::default()
@@ -395,21 +716,69 @@ impl Composer {
             .title(format!(" Start · {} ", self.worktree));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let detail = &self.relationships[self.cursor];
-        let detail_height = if detail.is_empty() || inner.height < 9 {
-            0
-        } else if inner.height >= 12 {
-            3
-        } else {
-            2
+
+        let context_para = (!self.context_bar.is_empty()).then(|| {
+            Paragraph::new(self.build_context_bar_line()).wrap(Wrap { trim: true })
+        });
+        let context_height = match &context_para {
+            Some(p) if inner.height >= 10 => p.line_count(inner.width).clamp(1, 2) as u16,
+            _ => 0,
         };
-        let [list, relationships, preview, help] = Layout::vertical([
+
+        let detail_lines = self.build_detail_lines();
+        let detail_para = Paragraph::new(detail_lines.clone()).wrap(Wrap { trim: true });
+        let preview_para = Paragraph::new(self.preview.as_str()).wrap(Wrap { trim: true });
+
+        let help_base_hint = if let Some(name) = &self.save_name {
+            format!("Save personal preset: {name}▏")
+        } else if self.message.is_empty() {
+            "↑↓ move · ←→ all · Tab compatible · s save · Enter continue · Esc cancel".into()
+        } else {
+            self.message.clone()
+        };
+        let help_height = Paragraph::new(help_base_hint.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(inner.width)
+            .clamp(1, 2) as u16;
+
+        let min_list_height = (self.rows.len() as u16).min(inner.height / 2).max(2);
+        let avail = inner
+            .height
+            .saturating_sub(context_height + help_height + min_list_height);
+        let preview_needed = preview_para.line_count(inner.width).max(1) as u16;
+        let detail_needed = if detail_lines.is_empty() {
+            0
+        } else {
+            detail_para.line_count(inner.width).max(1) as u16
+        };
+        let preview_cap = avail
+            .saturating_sub(detail_needed.min(2))
+            .max(avail.min(2))
+            .min(6);
+        let preview_height = preview_needed.min(preview_cap).max(avail.min(1));
+        let detail_height = if detail_lines.is_empty() || inner.height < 9 {
+            0
+        } else {
+            detail_needed
+                .min(avail.saturating_sub(preview_height))
+                .min(8)
+        };
+
+        let [ctx_area, list, relationships, preview, help] = Layout::vertical([
+            Constraint::Length(context_height),
             Constraint::Min(2),
             Constraint::Length(detail_height),
-            Constraint::Length(3),
-            Constraint::Length(2),
+            Constraint::Length(preview_height),
+            Constraint::Length(help_height),
         ])
         .areas(inner);
+
+        if let Some(para) = context_para
+            && context_height > 0
+        {
+            frame.render_widget(para, ctx_area);
+        }
+
         let list_items: Vec<ListItem<'_>> = self
             .rows
             .iter()
@@ -431,22 +800,24 @@ impl Composer {
             list,
             &mut ListState::default().with_selected(Some(self.cursor)),
         );
-        let paragraph = Paragraph::new(detail.as_str())
-            .style(Style::default().fg(Color::Cyan))
-            .wrap(Wrap { trim: true });
-        let limit = paragraph
-            .line_count(relationships.width)
-            .saturating_sub(relationships.height as usize)
-            .min(u16::MAX as usize) as u16;
+
+        let limit = if detail_height > 0 {
+            detail_para
+                .line_count(relationships.width)
+                .saturating_sub(relationships.height as usize)
+                .min(u16::MAX as usize) as u16
+        } else {
+            0
+        };
         self.detail_offset.set(self.detail_offset.get().min(limit));
-        frame.render_widget(
-            paragraph.scroll((self.detail_offset.get(), 0)),
-            relationships,
-        );
-        frame.render_widget(
-            Paragraph::new(self.preview.as_str()).wrap(Wrap { trim: true }),
-            preview,
-        );
+        if detail_height > 0 {
+            frame.render_widget(
+                detail_para.scroll((self.detail_offset.get(), 0)),
+                relationships,
+            );
+        }
+
+        frame.render_widget(preview_para, preview);
         let hint = if let Some(name) = &self.save_name {
             format!("Save personal preset: {name}▏")
         } else if self.message.is_empty() {
@@ -455,7 +826,9 @@ impl Composer {
             } else {
                 ""
             };
-            format!("↑↓ move · ←→ change · s save · Enter continue · Esc cancel{scroll}")
+            format!(
+                "↑↓ move · ←→ all · Tab compatible · s save · Enter continue · Esc cancel{scroll}"
+            )
         } else {
             self.message.clone()
         };
@@ -863,5 +1236,276 @@ mod tests {
         assert!(editor.rows[1].contains("protected"));
         assert!(editor.relationships[1].contains("production (protected)"));
         assert!(!editor.relationships[1].contains("staging (protected)"));
+        assert_eq!(editor.context_bar.len(), 1);
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Protected);
+        assert!(editor.context_bar[0].label.contains("production"));
+        assert!(editor.context_bar[0].label.contains("[protected]"));
+    }
+
+    #[test]
+    fn missing_contexts_highlight_candidate_providers_and_update_context_bar() {
+        let mut cfg = runtree_core::scaffolder::starter_config("ctx-ui");
+        cfg.contexts.insert(
+            "tier".into(),
+            [
+                (
+                    "staging".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: false,
+                        values: Default::default(),
+                    },
+                ),
+                (
+                    "production".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: true,
+                        values: Default::default(),
+                    },
+                ),
+            ]
+            .into(),
+        );
+        let base = cfg.services["app"].environments["local"].clone();
+        cfg.services
+            .get_mut("app")
+            .unwrap()
+            .environments
+            .get_mut("local")
+            .unwrap()
+            .env
+            .insert("TIER".into(), "{{ contexts.tier.name }}".into());
+
+        let mut api_staging = base.clone();
+        api_staging.command.clear();
+        api_staging.url = Some("https://staging.example.test".into());
+        api_staging.bind.insert("tier".into(), Some("staging".into()));
+        let mut api_prod = base.clone();
+        api_prod.command.clear();
+        api_prod.url = Some("https://prod.example.test".into());
+        api_prod.bind.insert("tier".into(), Some("production".into()));
+        let mut api_local = base.clone();
+        api_local.bind.insert("tier".into(), None);
+        cfg.services.insert(
+            "api".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("staging".into(), api_staging),
+                    ("production".into(), api_prod),
+                    ("local".into(), api_local),
+                ]
+                .into(),
+            },
+        );
+
+        let mut db_staging = base.clone();
+        db_staging.command = "tunnel".into();
+        db_staging.bind.insert("tier".into(), Some("staging".into()));
+        let mut db_prod = base.clone();
+        db_prod.command = "tunnel-prod".into();
+        db_prod.bind.insert("tier".into(), Some("production".into()));
+        cfg.services.insert(
+            "db".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("staging".into(), db_staging),
+                    ("production".into(), db_prod),
+                ]
+                .into(),
+            },
+        );
+        cfg.validate().unwrap();
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
+        };
+
+        // Only app=local is selected -> tier context is missing; api and db can bind tier!
+        let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
+        // Row order: 0=Preset, 1=api, 2=app, 3=db
+        assert_eq!(editor.context_bar.len(), 1);
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Missing);
+        assert!(editor.context_bar[0].label.contains("tier: missing"));
+        assert_eq!(editor.row_states[1], RowState::Missing);
+        assert!(editor.rows[1].contains("—  Can bind tier"));
+        assert_eq!(editor.row_states[3], RowState::Missing);
+        assert!(editor.rows[3].contains("—  Can bind tier"));
+
+        // Render with TestBackend while cursor is on app (row 2) -> Context bar still visible
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Down);
+        let backend = ratatui::backend::TestBackend::new(100, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| editor.draw(f, f.area())).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Contexts:"));
+        assert!(rendered.contains("tier: missing"));
+        assert!(rendered.contains("Can bind tier"));
+
+        // Move to db (row 3) and press Tab -> selects first compatible option (production)
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Tab);
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Protected);
+        assert!(
+            editor.context_bar[0]
+                .label
+                .contains("tier: production (db=production)")
+        );
+        assert_eq!(editor.row_states[1], RowState::Normal);
+
+        // Move to api (row 1) and verify option chips show staging conflicting with db=production
+        press(&mut editor, KeyCode::Up);
+        press(&mut editor, KeyCode::Up);
+        let staging_chip = editor.row_options[1]
+            .iter()
+            .find(|c| c.environment == "staging")
+            .unwrap();
+        assert!(!staging_chip.compatible);
+        assert_eq!(staging_chip.conflict_peers, vec!["db=production".to_string()]);
+        let prod_chip = editor.row_options[1]
+            .iter()
+            .find(|c| c.environment == "production")
+            .unwrap();
+        assert!(prod_chip.compatible);
+        assert!(prod_chip.protected);
+
+        // Tab skips staging, cycles compatible options: local -> production
+        press(&mut editor, KeyCode::Tab);
+        assert!(editor.rows[1].starts_with("api: local"));
+        press(&mut editor, KeyCode::Tab);
+        assert!(editor.rows[1].starts_with("api: production"));
+
+        // Full cycling via Right still reaches staging (creating a visible conflict in context bar)
+        press(&mut editor, KeyCode::Right);
+        assert!(editor.rows[1].starts_with("api: staging"));
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Conflict);
+        assert!(editor.context_bar[0].label.contains("tier: conflict"));
+
+        // Pressing BackTab from conflicting api=staging jumps directly to last compatible option (`production`)
+        press(&mut editor, KeyCode::BackTab);
+        assert!(editor.rows[1].starts_with("api: production"));
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Protected);
+
+        // Enter produces exact explicit selection parity
+        let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
+            panic!("expected valid composition after BackTab repair");
+        };
+        assert_eq!(plan.key(), "api=production,app=local,db=production");
+        assert_eq!(plan.protected, ["api=production", "db=production"]);
+    }
+
+    #[test]
+    fn tab_on_required_service_skips_unselected_and_incompatible_options() {
+        let mut cfg = runtree_core::scaffolder::starter_config("tab-req");
+        let base = cfg
+            .services
+            .remove("app")
+            .unwrap()
+            .environments
+            .remove("local")
+            .unwrap();
+        cfg.contexts.insert(
+            "tier".into(),
+            [
+                (
+                    "staging".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: false,
+                        values: Default::default(),
+                    },
+                ),
+                (
+                    "testing".into(),
+                    runtree_protocol::ContextRecord {
+                        confirm: false,
+                        values: Default::default(),
+                    },
+                ),
+            ]
+            .into(),
+        );
+        let mut be_local = base.clone();
+        be_local.depends_on.push("db".into());
+        be_local.bind.insert("tier".into(), None);
+        cfg.services.insert(
+            "backend".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("local".into(), be_local)].into(),
+            },
+        );
+        let mut fn_staging = base.clone();
+        fn_staging.command.clear();
+        fn_staging.url = Some("https://f-staging.example.test".into());
+        fn_staging.bind.insert("tier".into(), Some("staging".into()));
+        let mut fn_testing = base.clone();
+        fn_testing.command.clear();
+        fn_testing.url = Some("https://f-testing.example.test".into());
+        fn_testing.bind.insert("tier".into(), Some("testing".into()));
+        cfg.services.insert(
+            "functions".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("staging".into(), fn_staging),
+                    ("testing".into(), fn_testing),
+                ]
+                .into(),
+            },
+        );
+        let mut db_staging = base.clone();
+        db_staging.command = "tunnel-s".into();
+        db_staging.bind.insert("tier".into(), Some("staging".into()));
+        let mut db_testing = base;
+        db_testing.command = "tunnel-t".into();
+        db_testing.bind.insert("tier".into(), Some("testing".into()));
+        cfg.services.insert(
+            "db".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [
+                    ("staging".into(), db_staging),
+                    ("testing".into(), db_testing),
+                ]
+                .into(),
+            },
+        );
+        cfg.validate().unwrap();
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
+        };
+        // backend=local requires db; functions=staging binds tier=staging -> only db=staging is compatible
+        let mut editor = Composer::new(
+            &cfg,
+            "main",
+            Request::explicit(["backend=local", "functions=staging"]).unwrap(),
+        );
+        // Row order: 0=Preset, 1=backend, 2=db, 3=functions
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Down);
+        assert_eq!(editor.row_states[2], RowState::Missing);
+        // First Tab picks db=staging
+        press(&mut editor, KeyCode::Tab);
+        assert!(editor.rows[2].starts_with("db: staging"));
+        // Second Tab keeps db=staging because db is required and staging is the only compatible option
+        press(&mut editor, KeyCode::Tab);
+        assert!(editor.rows[2].starts_with("db: staging"));
+
+        // Draw on tall terminal verifies unclipped Options strip and preview
+        let backend = ratatui::backend::TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| editor.draw(f, f.area())).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Options:"));
+        assert!(rendered.contains("[staging]"));
+        assert!(rendered.contains("testing (functions=staging)"));
+        assert!(rendered.contains("runtree start -w main backend=local db=staging functions=staging"));
     }
 }
