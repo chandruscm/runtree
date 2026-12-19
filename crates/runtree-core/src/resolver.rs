@@ -1,3 +1,5 @@
+mod trace;
+pub use trace::EnvironmentTrace;
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -820,13 +822,14 @@ fn interpolate_json_value(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<serde_json::Value> {
-    render_json(val, ctx, false)
+    render_json(val, ctx, false, None)
 }
 
 fn render_json(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
     render_keys: bool,
+    mut trace: Option<(&mut Vec<serde_json::Value>, String)>,
 ) -> RuntreeResult<serde_json::Value> {
     match val {
         serde_json::Value::String(s) => {
@@ -837,16 +840,24 @@ fn render_json(
         }
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                out.push(render_json(v, ctx, render_keys)?);
+            for (i, v) in arr.iter().enumerate() {
+                let child = trace.as_mut().map(|(changes, path)| (&mut **changes, format!("{path}[{i}]")));
+                out.push(render_json(v, ctx, render_keys, child)?);
             }
             Ok(serde_json::Value::Array(out))
         }
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
+            let mut seen = BTreeMap::new();
+            for (i, (k, v)) in map.iter().enumerate() {
                 let key = if render_keys { interpolate_string(k, ctx)? } else { k.clone() };
-                out.insert(key, render_json(v, ctx, render_keys)?);
+                let child = trace.as_mut().map(|(changes, path)| {
+                    if let Some(prior) = seen.insert(key.clone(), i) {
+                        changes.push(crate::composition::fields::overwrite(path, prior, i));
+                    }
+                    (&mut **changes, format!("{path}[{i}]"))
+                });
+                out.insert(key, render_json(v, ctx, render_keys, child)?);
             }
             Ok(serde_json::Value::Object(out))
         }
@@ -891,16 +902,22 @@ fn apply_env_json_and_patch(
     assumed_patch_targets: &mut Vec<String>,
     owner_label: &str,
     base_ctx: &TemplateCtx<'_>,
+    mut trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<()> {
     let scope_label = base_ctx.scope;
     for (k, raw_val) in env_json {
-        let rendered = render_json(raw_val, &base_ctx.with_env(env_map), true)?;
+        let changes = trace.as_deref_mut().map(|t|
+            (t.changes.entry(format!("{scope_label}.envJson.{k}")).or_default(), "envJson".into()));
+        let rendered = render_json(raw_val, &base_ctx.with_env(env_map), true, changes)?;
         let serialized = compact_json(rendered);
         env_map.insert(k.clone(), serialized);
         explicit_keys.insert(k.clone());
     }
     for (k, raw_patch) in env_json_patch {
-        let rendered_patch = render_json(raw_patch, &base_ctx.with_env(env_map), true)?;
+        let mut changes = trace.as_deref_mut().map(|t|
+            t.changes.entry(format!("{scope_label}.envJsonPatch.{k}")).or_default());
+        let rendered_patch = render_json(raw_patch, &base_ctx.with_env(env_map), true,
+            changes.as_deref_mut().map(|c| (c, "envJsonPatch".into())))?;
         let mut base_val = match env_map.get(k) {
             Some(existing_str) if !existing_str.trim().is_empty() => {
                 *applied_patches += 1;
@@ -926,6 +943,9 @@ fn apply_env_json_and_patch(
                 serde_json::Value::Object(serde_json::Map::new())
             }
         };
+        if let Some(changes) = changes {
+            crate::composition::fields::patch_changes(Some(&base_val), &rendered_patch, &[], changes);
+        }
         json_merge_patch(&mut base_val, rendered_patch);
         let serialized = compact_json(base_val);
         env_map.insert(k.clone(), serialized);
@@ -1099,11 +1119,12 @@ fn resolve_env_files(
     loaded_files_out: &mut BTreeSet<String>,
     mut preview: Option<&mut EnvFilePreview<'_>>,
     sensitive: &runtree_protocol::SensitiveValues,
+    mut trace: Option<(&mut EnvironmentTrace, &str, &str)>,
 ) -> RuntreeResult<(BTreeMap<String, String>, Vec<String>)> {
     let [worktree, main] = *allowed_roots;
     let mut out = BTreeMap::new();
     let mut missing = Vec::new();
-    for entry in files {
+    for (index, entry) in files.iter().enumerate() {
         let rel = entry.path().trim();
         let p1 = base_dir.join(rel);
         let p2 = fallback_dir.join(rel);
@@ -1135,6 +1156,9 @@ fn resolve_env_files(
                 loaded_files_out.insert(sensitive.hide(&label));
             }
             for (k, v) in load_dotenv_file(&target) {
+                if let Some((trace, id, scope)) = trace.as_mut() {
+                    trace.file(id, scope, index, &k, &sensitive.scrub(rel));
+                }
                 out.insert(k, v);
             }
         } else {
@@ -1296,10 +1320,25 @@ pub fn resolve_deployment_with_preview(
     env_name: &str,
     repo_root: &str,
     options: &ResolveOptions,
+    preview: Option<&mut EnvFilePreview<'_>>,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_inputs(config, worktree, env_name, repo_root, options, preview, None)
+}
+
+pub fn resolve_inputs(
+    config: &RuntreeConfig,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    repo_root: &str,
+    options: &ResolveOptions,
     mut preview: Option<&mut EnvFilePreview<'_>>,
+    mut trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<ResolvedDeployment> {
     let catalog = crate::composition::catalog(config);
     let selection = catalog.resolve(env_name)?;
+    if let Some(t) = trace.as_deref_mut() {
+        t.begin(&selection, config);
+    }
     let key = selection.key();
     let env_name = key.as_str();
     let run_id = crate::composition::run_id(repo_root, &worktree.path, env_name);
@@ -1690,6 +1729,9 @@ pub fn resolve_deployment_with_preview(
             missing_required_vars: missing_vars_sink,
         };
 
+        if let (Some(t), Some(step)) = (trace.as_deref_mut(), step) {
+            t.step(path.as_deref().unwrap(), step, base_svc);
+        }
         if let Some(step @ ValueStep::Export { source, name, .. }) = step
         {
             let env = environments
@@ -1741,6 +1783,7 @@ pub fn resolve_deployment_with_preview(
                     &mut assumed_json_patch_targets,
                     svc_id,
                     &base_svc_tctx,
+                    trace.as_deref_mut(),
                 ).map_err(|err| err.with_detail("field", scope.into()))?;
             }
             sensitive.borrow_mut().record_env(env);
@@ -1758,6 +1801,9 @@ pub fn resolve_deployment_with_preview(
             let mut svc_missing_files = Vec::new();
             let mut svc_missing_templates = BTreeMap::new();
             svc_env.insert("RUNTREE_ENV".into(), selected_env.clone());
+            if let Some(t) = trace.as_deref_mut() {
+                t.base(svc_id, &svc_scope, svc_env.keys());
+            }
             let file_error = |err, scope: &str| {
                 with_resolution_context(
                     err,
@@ -1797,6 +1843,7 @@ pub fn resolve_deployment_with_preview(
                 &mut loaded_env_files,
                 preview.as_deref_mut(),
                 &sensitive.borrow(),
+                trace.as_deref_mut().map(|t| (t, svc_id.as_str(), svc_scope.as_str())),
             )
             .map_err(|err| file_error(sensitive.borrow().error(err), &svc_scope))?;
             svc_env.extend(base_file_vars);
@@ -1817,6 +1864,9 @@ pub fn resolve_deployment_with_preview(
 
             // Apply per-service `envExclude` before applying service-owned `envCommand` & explicit `env:` maps
             if !base_svc.env_exclude.is_empty() {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.exclude(svc_id, &base_svc.env_exclude);
+                }
                 svc_env.retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
                 svc_explicit_keys.retain(|k| !matches_env_exclude(k, &base_svc.env_exclude));
             }
@@ -1826,6 +1876,11 @@ pub fn resolve_deployment_with_preview(
                 .env_command_values
                 .get(&env_cmd_scope_service(svc_id))
             {
+                if let Some(t) = trace.as_deref_mut() {
+                    for key in svc_cmd_vars.keys() {
+                        t.command(svc_id, &svc_scope, key);
+                    }
+                }
                 svc_env.extend(svc_cmd_vars.clone());
             }
             let mut runtime_notes = Vec::new();
@@ -2554,6 +2609,9 @@ pub fn resolve_deployment_with_preview(
         .into_iter()
         .collect();
 
+    if let Some(t) = trace {
+        t.finish(&graph.published, &buffers);
+    }
     Ok(ResolvedDeployment {
         sensitive: sensitive.into_inner(),
         project: config.project.clone(),
@@ -2786,6 +2844,7 @@ fn resolve_task_context(
         &mut BTreeSet::new(),
         None,
         &sensitive.borrow(),
+        None,
     )
     .map_err(|err| {
         with_resolution_context(
@@ -2817,6 +2876,7 @@ fn resolve_task_context(
         &mut task_assumed_patches,
         task_id,
         &base_task_tctx,
+        None,
     )?;
 
     for (k, v) in env_overrides {

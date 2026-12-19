@@ -1,6 +1,6 @@
 //! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
 mod endpoint;
-mod fields;
+pub(crate) mod fields;
 pub(crate) use fields::{ExportBuffers, PublishedFields, ValueGraph};
 
 use regex::Regex;

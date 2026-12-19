@@ -3,7 +3,8 @@ use crate::{client::DaemonClient, orchestrator::resolve_env_commands_for_config}
 use runtree_core::{
     detector::RuntimeSnapshot,
     resolver::{
-        ResolveOptions, apply_route_environment, extract_live_allocated_ports, resolve_deployment,
+        EnvironmentTrace, ResolveOptions, apply_route_environment, extract_live_allocated_ports,
+        resolve_inputs,
     },
 };
 use runtree_protocol::{ResolvedDeployment, RuntreeConfig, RuntreeResult, WorktreeInfo};
@@ -17,6 +18,19 @@ pub async fn resolve_service_context(
     selector: &str,
     refresh: bool,
     configured: bool,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_service_context_with_trace(config, repo_root, wt, selector, refresh, configured, None)
+        .await
+}
+
+pub async fn resolve_service_context_with_trace(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    wt: &WorktreeInfo,
+    selector: &str,
+    refresh: bool,
+    configured: bool,
+    mut trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<ResolvedDeployment> {
     let mut client = DaemonClient::try_connect().await?;
     let (panes, routes) = match &mut client {
@@ -45,12 +59,28 @@ pub async fn resolve_service_context(
         missing_env_commands,
         ..Default::default()
     };
-    let mut resolved = resolve_deployment(config, wt, selector, repo_root, &inputs)?;
+    let mut resolved = resolve_inputs(
+        config,
+        wt,
+        selector,
+        repo_root,
+        &inputs,
+        None,
+        trace.as_deref_mut(),
+    )?;
     if resolved.services.iter().any(|svc| svc.detect.is_some()) {
         let observed =
             RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&resolved);
         RuntimeSnapshot::external_ports(&resolved, &observed, &mut inputs, |_| true)?;
-        resolved = resolve_deployment(config, wt, selector, repo_root, &inputs)?;
+        resolved = resolve_inputs(
+            config,
+            wt,
+            selector,
+            repo_root,
+            &inputs,
+            None,
+            trace.as_deref_mut(),
+        )?;
     }
     if !configured {
         for svc in resolved
@@ -59,8 +89,9 @@ pub async fn resolve_service_context(
             .filter(|s| managed.contains(&s.id))
         {
             if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id)) {
+                let mut overrides = std::collections::BTreeMap::new();
                 apply_route_environment(
-                    &mut svc.env,
+                    &mut overrides,
                     port,
                     route.mode,
                     &route.hostname,
@@ -68,6 +99,17 @@ pub async fn resolve_service_context(
                     route.port_var.as_deref(),
                     route.host_var.as_deref(),
                 );
+                if let Some(t) = trace.as_deref_mut() {
+                    for key in overrides.keys() {
+                        let property = if key == route.port_var.as_deref().unwrap_or("PORT") {
+                            "port"
+                        } else {
+                            "hostname"
+                        };
+                        t.route_override(&svc.id, key, property);
+                    }
+                }
+                svc.env.extend(overrides);
             }
         }
     }

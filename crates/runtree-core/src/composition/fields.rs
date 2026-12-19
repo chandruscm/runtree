@@ -70,6 +70,34 @@ impl Name {
 }
 
 impl Shape {
+    fn collisions(&self, buffer: &ExportBuffers, path: &str, tail: &str, changes: &mut Vec<Value>) {
+        match self {
+            Self::Object(entries) => {
+                let mut seen = BTreeMap::new();
+                for (i, (key, child)) in entries.iter().enumerate() {
+                    let Some(name) = key.get(buffer) else {
+                        continue;
+                    };
+                    let Some(rest) = suffix(tail, name) else {
+                        continue;
+                    };
+                    if let Some(prior) = seen.insert(name, i) {
+                        changes.push(overwrite(path, prior, i));
+                    }
+                    child.collisions(buffer, &format!("{path}[{i}]"), rest, changes);
+                }
+            }
+            Self::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    if let Some(rest) = suffix(tail, &i.to_string()) {
+                        child.collisions(buffer, &format!("{path}[{i}]"), rest, changes);
+                    }
+                }
+            }
+            Self::Leaf(_) => {}
+        }
+    }
+
     fn build(value: &Value, path: String, visit: &mut impl FnMut(String, Value, bool)) -> Self {
         match value {
             Value::Object(map) if !map.is_empty() => {
@@ -190,7 +218,53 @@ impl Shape {
     }
 }
 
+fn suffix<'a>(tail: &'a str, name: &str) -> Option<&'a str> {
+    if tail.is_empty() || tail == name {
+        Some("")
+    } else {
+        tail.strip_prefix(name)?.strip_prefix('.')
+    }
+}
+
 impl PublishedFields {
+    fn lookup<'a>(&'a self, reference: &'a str) -> Option<(&'a [Shape], &'a str)> {
+        std::iter::once(reference.len())
+            .chain(reference.rmatch_indices('.').map(|(i, _)| i))
+            .find_map(|end| {
+                self.0.get(&reference[..end]).map(|shapes| {
+                    (
+                        shapes.as_slice(),
+                        reference.get(end + 1..).unwrap_or_default(),
+                    )
+                })
+            })
+    }
+
+    pub fn changes(&self, reference: &str, buffer: &ExportBuffers) -> Vec<Value> {
+        let mut changes = vec![];
+        if let Some((shapes, tail)) = self.lookup(reference) {
+            shapes[0].collisions(buffer, "exports", tail, &mut changes);
+            if let Some(patch) = shapes.get(1) {
+                patch.collisions(buffer, "exportsPatch", tail, &mut changes);
+                patch_changes(
+                    Some(&shapes[0].render(buffer)),
+                    &patch.render(buffer),
+                    &[],
+                    &mut changes,
+                );
+                changes.retain(|change| {
+                    change["path"].as_array().is_none_or(|parts| {
+                        parts
+                            .iter()
+                            .try_fold(tail, |rest, key| suffix(rest, key.as_str()?))
+                            .is_some()
+                    })
+                });
+            }
+        }
+        changes
+    }
+
     pub fn add(
         &mut self,
         id: &str,
@@ -207,17 +281,43 @@ impl PublishedFields {
 
     pub fn inputs(&self, reference: &str, buffer: &ExportBuffers, out: &mut BTreeSet<String>) {
         // Match the longest declared export, including dotted export names.
-        for end in
-            std::iter::once(reference.len()).chain(reference.rmatch_indices('.').map(|(i, _)| i))
-        {
-            if let Some(shapes) = self.0.get(&reference[..end]) {
-                let tail = reference.get(end + 1..).unwrap_or_default();
-                for shape in shapes {
-                    shape.inputs(tail, buffer, out);
-                }
-                break;
+        if let Some((shapes, tail)) = self.lookup(reference) {
+            for shape in shapes {
+                shape.inputs(tail, buffer, out);
             }
         }
+    }
+}
+
+// Use declaration indices so key templates (including shell defaults) stay private.
+pub(crate) fn overwrite(object: &str, prior: usize, index: usize) -> Value {
+    serde_json::json!({"operation":"overwrite","object":object,"declaration":index,"overwrites":prior})
+}
+
+pub(crate) fn patch_changes(
+    base: Option<&Value>,
+    patch: &Value,
+    path: &[String],
+    changes: &mut Vec<Value>,
+) {
+    if let Value::Object(map) = patch {
+        if !base.is_some_and(Value::is_object) {
+            changes.push(serde_json::json!({"operation":if base.is_some() {"replace"} else {"add"}, "path":path}));
+        }
+        for (k, v) in map {
+            let mut child = path.to_vec();
+            child.push(k.clone());
+            patch_changes(base.and_then(|b| b.get(k)), v, &child, changes);
+        }
+    } else {
+        let operation = if patch.is_null() && !path.is_empty() {
+            if base.is_some() { "remove" } else { "absent" }
+        } else if base.is_some() {
+            "replace"
+        } else {
+            "add"
+        };
+        changes.push(serde_json::json!({"operation":operation,"path":path}));
     }
 }
 

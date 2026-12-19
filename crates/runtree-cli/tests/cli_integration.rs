@@ -125,6 +125,74 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn environment_explanations_follow_live_bindings_and_redact_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    fs::write(root.join(".settings"), "SETTINGS={}\nPRIVATE_KEY=canary-from-file\n").unwrap();
+    fs::write(root.join("runtree.yaml"), r#"
+version: 1
+project: provenance
+routing: {mode: direct}
+services:
+  data:
+    environments:
+      one: {exports: {base: {url: 'https://one.test'}, base.url: 'https://override.test'}}
+      two: {exports: {base: {url: 'https://two.test'}}}
+  api:
+    environments:
+      net:
+        url: "{{ services.data.exports.base.url }}"
+        exports: {map: "{{ services.data.exports.base }}"}
+        exportsPatch: {map: {host: "{{ hostname }}"}}
+  app:
+    environments:
+      dev:
+        command: sleep 50
+        route: true
+        envFiles: [.settings]
+        envCommand: 'echo fetch >> count; echo SETTINGS={}'
+        env: {PORT: '123', ALIAS: '{{ env.PRIVATE_KEY }}', SETTINGS: '{}'}
+        envJson: {SETTINGS: "{{ services.api.exports.map }}"}
+        envJsonPatch: {SETTINGS: {enabled: true}}
+"#).unwrap();
+    let result = run(&["env", "app", "--select", "app=dev", "--select", "api=net",
+        "--select", "data=one", "--explain", "SETTINGS"], 0);
+    assert_eq!(result["basis"], "currentConfiguration");
+    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
+    assert!(result["value"].as_str().unwrap().contains("one.test"));
+    let sources = result["sources"].to_string();
+    for field in [".settings", "envCommand.SETTINGS", "env.SETTINGS", "envJson.SETTINGS",
+        "envJsonPatch.SETTINGS", "exportsPatch.map/host", "services.api.environments.net.url",
+        "services.data.environments.one.exports.base/url"] {
+        assert!(sources.contains(field), "{field}: {sources}");
+    }
+    assert!(!result.to_string().contains("canary"));
+    let live = run(&["start", "app=dev", "data=one", "api=net", "--compact"], 0);
+    let id = live["id"].as_str().unwrap();
+    let other = run(&["start", "app=dev", "data=two", "api=net", "--compact"], 0);
+    assert_ne!(other["id"], id);
+    let err = run(&["env", "app", "--explain", "PORT"], 5);
+    assert_eq!(err["error"]["code"], "AMBIGUOUS_RUN");
+    let port = run(&["env", "app", "--id", id, "--explain", "PORT"], 0);
+    assert_eq!(port["sources"][0]["source"], "live.app.route.PORT");
+    assert_eq!(port["value"], live["services"]["app"]["port"].to_string());
+    let configured = run(&["env", "app", "--id", id, "--explain", "PORT", "--configured"], 0);
+    assert_eq!(configured["value"], "123");
+    let alias = run(&["env", "app", "--id", id, "--explain", "ALIAS"], 0);
+    assert!(!alias.to_string().contains("canary"));
+    assert_eq!(alias["value"], "***REDACTED***");
+    let injected = run(&["env", "app", "--id", id, "--explain", "RUNTREE_URL_API"], 0);
+    assert!(injected["sources"].to_string().contains("services.data.exports.base.url"));
+    assert_eq!(injected["value"], "https://override.test");
+    assert!(!injected["sources"].to_string().contains("exports.base/url"));
+    assert_eq!(run(&["env", "app", "--id", id, "--explain", "MISSING"], 3)["error"]["code"], "ENV_VARIABLE_NOT_FOUND");
+    run(&["stop", "--all"], 0);
+}
+
+#[test]
 fn live_computed_keys_are_isolated_across_selections_and_visible_to_tasks() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -180,6 +248,9 @@ tasks:
     assert_ne!(runs[0]["services"]["app"]["ports"], runs[1]["services"]["app"]["ports"]);
     for live in runs {
         let id = live["id"].as_str().unwrap();
+        let port = live["services"]["app"]["ports"]["stream"].as_u64().unwrap();
+        let trace = run(&["env", "app", "--id", id, "--explain", "MAP"], 0);
+        assert_eq!(trace["value"], format!(r#"{{"worker-{port}":"{id}"}}"#));
         run(&["stop", "--id", id], 0);
     }
     let preparation = yaml.split_once("\ntasks:").unwrap().0.replace("beforeStart", "prepare");
@@ -253,6 +324,14 @@ services:
     assert_eq!(env["A"], r#"{"b":2}"#);
     assert_eq!(env["B"], r#"{"a":1}"#);
     assert!(!result.to_string().contains("canary-key"));
+    for (variable, expected) in [("MAP", "replace"), ("B", "overwrite")] {
+        let trace = run(&["env", "app", "--select", "region=us", "--select", "settings=dev",
+            "--select", "app=dev", "--select", "api=dev", "--explain", variable], 0);
+        assert!(trace["sources"].to_string().contains("~name"));
+        assert!(trace["sources"].to_string().contains("region.exports.id"));
+        assert!(trace["sources"].to_string().contains(expected));
+        assert!(!trace.to_string().contains("canary-key"));
+    }
     let err = run(&["explain", "app=dev", "region=eu", "settings=dev", "api=dev"], 2);
     assert_eq!(err["error"]["code"], "CYCLIC_DEPENDENCY");
     let replaced = |key| fs::write(&file, yaml.replace("{{ services.settings.exports.names.0.slot-2 }}", key)).unwrap();
@@ -262,7 +341,7 @@ services:
     let err = run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 2);
     assert_eq!(err["error"]["code"], "TEMPLATE_CONTEXT_UNAVAILABLE");
     assert!(!err.to_string().contains("canary"));
-    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
+    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\nfetch\nfetch\n");
 }
 
 #[test]
@@ -305,6 +384,15 @@ services:
     assert_eq!(env["DOC"], r#"{"${MISSING}":true,"api-dev-us":[1,true]}"#);
     assert_eq!(env["HIDDEN"], "***REDACTED***");
     assert!(!result.to_string().contains("canary-key"));
+    let trace = run(&["env", "app", "--select", "region=us", "--select", "app=dev",
+        "--explain", "LIST"], 0);
+    assert!(trace["sources"].to_string().contains("region.exports.id"));
+    assert!(trace["sources"].to_string().contains("overwrites"));
+    let trace = run(&["env", "app", "--select", "region=us", "--select", "app=dev",
+        "--explain", "DOC"], 0);
+    for op in ["remove", "add"] {
+        assert!(trace["sources"].to_string().contains(op));
+    }
 }
 
 #[test]

@@ -450,6 +450,9 @@ enum Commands {
     Env {
         /// Specific service ID (defaults to first service)
         service: Option<String>,
+        /// Explain one redacted variable from current configuration with available live bindings
+        #[arg(long, value_name = "VARIABLE", conflicts_with = "reveal")]
+        explain: Option<String>,
         /// Show configured values before live route port/host injection
         #[arg(long)]
         configured: bool,
@@ -3265,6 +3268,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         }
         Some(Commands::Env {
             service,
+            explain,
             configured,
             format,
             reveal,
@@ -3274,8 +3278,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let resolved = resolve_service_context(
-                &loaded.config, &ctx.repo_root, &wt, &env, refresh_env, configured,
+            let mut trace = explain.as_ref().map(|_| runtree_core::resolver::EnvironmentTrace::default());
+            let resolved = runtree_daemon::live::resolve_service_context_with_trace(
+                &loaded.config, &ctx.repo_root, &wt, &env, refresh_env, configured, trace.as_mut(),
             ).await?;
             let svc = match service.as_deref() {
                 Some(id) => resolved
@@ -3294,7 +3299,37 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 })?,
             };
             let env_map = resolved.sensitive.env(&svc.env, reveal);
-            if g_json || format == "json" {
+            if let (Some(key), Some(trace)) = (explain, trace) {
+                let value = env_map.get(&key).ok_or_else(|| {
+                    RuntreeError::new("ENV_VARIABLE_NOT_FOUND", "Variable is absent from the resolved service environment", ExitCode::NotFound)
+                        .with_detail("service", svc.id.clone().into())
+                        .with_hint("Inspect `runtree env <service> --json` for available case-sensitive names and check envExclude.")
+                })?;
+                let sources = trace.sources(&svc.id, &key, &resolved.sensitive);
+                let result = resolved.sensitive.scrub(value);
+                if g_json || format == "json" {
+                    print_json_ok(json!({
+                        "worktree": wt.slug, "env": env, "service": svc.id, "environment": svc.environment,
+                        "variable": key, "value": result, "redacted": true, "sources": sources,
+                        "basis": "currentConfiguration", "configured": configured,
+                    }), &[]);
+                } else {
+                    println!("{}={} · current configuration (launch values may differ)", svc.id, svc.environment);
+                    println!("{key}={result}");
+                    for node in sources {
+                        println!("  {}", node["source"].as_str().unwrap());
+                        if let Some(prior) = node["previous"].as_str() {
+                            println!("    previous: {prior}");
+                        }
+                        for input in node["inputs"].as_array().into_iter().flatten() {
+                            println!("    reads: {}", input.as_str().unwrap());
+                        }
+                        for change in node["changes"].as_array().into_iter().flatten() {
+                            println!("    change: {change}");
+                        }
+                    }
+                }
+            } else if g_json || format == "json" {
                 print_json_ok(
                     json!({
                         "worktree": wt.slug,
