@@ -12170,3 +12170,92 @@ services:
         "compact doctor should also validate and report broken preset: {compact}"
     );
 }
+
+#[test]
+fn literal_prerequisite_templates_and_anchored_skip_if_reused_errors_are_clear_and_grouped() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Anchored `skipIfReused: true` merged into 8 environments collapses into 1 grouped error
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: anchor-err
+services:
+  db:
+    environments:
+      e1: &db_base
+        command: ./tunnel 1
+        prerequisites:
+          auth:
+            command: "test -n \"${CLOUD_PROFILE:-ok}\""
+            skipIfReused: true
+      e2: { <<: *db_base, command: ./tunnel 2 }
+      e3: { <<: *db_base, command: ./tunnel 3 }
+      e4: { <<: *db_base, command: ./tunnel 4 }
+      e5: { <<: *db_base, command: ./tunnel 5 }
+      e6: { <<: *db_base, command: ./tunnel 6 }
+      e7: { <<: *db_base, command: ./tunnel 7 }
+      e8: { <<: *db_base, command: ./tunnel 8 }
+"#,
+    )
+    .unwrap();
+    let err = cli_json(&repo, &state, &["explain", "db=e1"], 2);
+    assert_eq!(err["error"]["code"], "CONFIG_INVALID");
+    let issues = err["error"]["details"]["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "expected 8 anchored copies grouped into 1 issue: {err}");
+    let affected = issues[0]["affectedPaths"].as_array().unwrap();
+    assert_eq!(affected.len(), 8, "{issues:?}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("7 other anchored paths"),
+        "{err}"
+    );
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("service ID string"),
+        "{err}"
+    );
+
+    // 2. Templated prerequisite command & file fail at config load with TEMPLATE_NOT_SUPPORTED
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: prereq-tpl
+contexts:
+  tier:
+    alpha: {}
+services:
+  app:
+    environments:
+      local:
+        command: ./run
+        bind: { tier: alpha }
+        prerequisites:
+          cfg:
+            command: "test -f settings.{{ contexts.tier.name }}"
+"#,
+    )
+    .unwrap();
+    let tpl_err = cli_json(&repo, &state, &["explain", "app=local"], 2);
+    assert_eq!(tpl_err["error"]["code"], "TEMPLATE_NOT_SUPPORTED");
+    assert!(
+        tpl_err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("prepare"),
+        "{tpl_err}"
+    );
+    assert!(
+        !tpl_err.to_string().contains("settings."),
+        "must not echo raw command input: {tpl_err}"
+    );
+}

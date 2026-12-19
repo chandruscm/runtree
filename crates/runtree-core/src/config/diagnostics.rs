@@ -134,24 +134,67 @@ fn display_path(parts: &[String]) -> String {
     path
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralMode {
+    None,
+    /// Reject Runtree `{{ ... }}` templates while permitting POSIX shell `${VAR}` syntax.
+    NoRuntreeTemplates,
+    /// Reject both `{{ ... }}` and `${...}` syntax.
+    Strict,
+}
+
+impl LiteralMode {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Strict, _) | (_, Self::Strict) => Self::Strict,
+            (Self::NoRuntreeTemplates, _) | (_, Self::NoRuntreeTemplates) => {
+                Self::NoRuntreeTemplates
+            }
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+
+    fn rejects(self, raw: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::NoRuntreeTemplates => raw.contains("{{"),
+            Self::Strict => runtree_protocol::has_interpolation(raw),
+        }
+    }
+}
+
+struct IssueRecord {
+    file: Option<String>,
+    line: Option<usize>,
+    column: Option<usize>,
+    code: String,
+    definition: String,
+    raw_message: String,
+    location_prefix: String,
+    path: String,
+    affected_paths: Vec<String>,
+    hint: String,
+    details: Value,
+}
+
 struct Diagnostics<'a> {
     sources: &'a [Source],
     path: Vec<String>,
-    issues: Vec<Value>,
+    issues: Vec<IssueRecord>,
     complete: bool,
 }
 
 impl Diagnostics<'_> {
     fn issue(&mut self, def: &str, message: &str, hint: &str, mut details: Value) {
-        if self.issues.len() >= MAX_ERRORS {
-            return;
-        }
         let path = if self.path.is_empty() {
             "<root>".into()
         } else {
             display_path(&self.path)
         };
-        let mut location = String::new();
+        let mut location_prefix = String::new();
+        let mut file = None;
+        let mut line = None;
+        let mut column = None;
         let source_path = if details["missing"] == true {
             &self.path[..self.path.len() - 1]
         } else {
@@ -166,30 +209,69 @@ impl Diagnostics<'_> {
                 continue;
             }
             if let Some(mark) = source.location(source_path) {
-                location = source.file.display().to_string();
-                details["file"] = json!(location);
-                if let Some((line, column)) = mark {
-                    details["line"] = json!(line);
-                    details["column"] = json!(column);
-                    location.push_str(&format!(":{line}:{column}"));
+                let file_str = source.file.display().to_string();
+                location_prefix = file_str.clone();
+                details["file"] = json!(file_str);
+                file = Some(file_str);
+                if let Some((ln, col)) = mark {
+                    details["line"] = json!(ln);
+                    details["column"] = json!(col);
+                    line = Some(ln);
+                    column = Some(col);
+                    location_prefix.push_str(&format!(":{ln}:{col}"));
                 }
-                location.push_str(": ");
+                location_prefix.push_str(": ");
                 break;
             }
         }
-        details["path"] = json!(path);
+        let code = details
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("CONFIG_INVALID")
+            .to_string();
         if details.get("code").is_none() {
-            details["code"] = json!("CONFIG_INVALID");
+            details["code"] = json!(code);
         }
+        if line.is_some()
+            && column.is_some()
+            && let Some(existing) = self.issues.iter_mut().find(|existing| {
+                existing.file == file
+                    && existing.line == line
+                    && existing.column == column
+                    && existing.code == code
+                    && existing.definition == def
+                    && existing.raw_message == message
+            })
+        {
+            if !existing.affected_paths.contains(&path) {
+                existing.affected_paths.push(path);
+            }
+            return;
+        }
+        if self.issues.len() >= MAX_ERRORS {
+            return;
+        }
+        details["path"] = json!(path);
         details["definition"] = json!(def);
-        details["message"] = json!(format!("{location}{path}: {message}"));
         let docs = if def == "PersonalRuntime" {
             "Use runtime.allowExternalReuse: true or false in personal preferences.".into()
         } else {
             format!("See `runtree docs --schema {def} --fields-only`.")
         };
-        details["hint"] = json!(format!("{hint} {docs}"));
-        self.issues.push(details);
+        let full_hint = format!("{hint} {docs}");
+        self.issues.push(IssueRecord {
+            file,
+            line,
+            column,
+            code,
+            definition: def.to_string(),
+            raw_message: message.to_string(),
+            location_prefix,
+            affected_paths: vec![path.clone()],
+            path,
+            hint: full_hint,
+            details,
+        });
     }
 
     fn unknown(&mut self, def: &str, key: &str, fields: Vec<&str>) {
@@ -233,18 +315,28 @@ impl Diagnostics<'_> {
         );
     }
 
-    fn visit(&mut self, value: &Value, schema: &Value, parent: &str, literal: bool) {
+    fn visit(&mut self, value: &Value, schema: &Value, parent: &str, literal: LiteralMode) {
         if self.issues.len() >= MAX_ERRORS || schema == true {
             return;
         }
-        if literal
-            && value
-                .as_str()
-                .is_some_and(runtree_protocol::has_interpolation)
-        {
-            self.issue(parent, "does not support interpolation",
-                "Use a literal here. See `runtree docs --section templates` for supported contexts.",
-                json!({"code":"TEMPLATE_NOT_SUPPORTED","field":display_path(&self.path)}));
+        if value.as_str().is_some_and(|raw| literal.rejects(raw)) {
+            let hint = match (parent, self.path.last().map(String::as_str)) {
+                ("PrerequisiteCheckConfig", _) => {
+                    "Prerequisites run statically during `runtree doctor --services` and do not expand Runtree templates. Use a literal check here, or move context/selection-dependent checks into a `prepare` task (supports `{{ contexts.* }}` and `{{ worktree.* }}`) or `beforeStart`/`verify` (supports `{{ services.* }}`)."
+                }
+                ("EnvCommandObject", _) | (_, Some("envCommand")) => {
+                    "`envCommand` runs literally before service template expansion and does not expand `{{ ... }}` templates. Pass shell variables directly (`$VAR` / `${VAR}`) or supply derived values via `env:` or `exports:`."
+                }
+                _ => {
+                    "Use a literal here. See `runtree docs --section templates` for supported contexts."
+                }
+            };
+            self.issue(
+                parent,
+                "does not support interpolation",
+                hint,
+                json!({"code":"TEMPLATE_NOT_SUPPORTED","field":display_path(&self.path)}),
+            );
             return;
         }
         // An unconstrained serde_json::Value (e.g. a verification request
@@ -267,16 +359,19 @@ impl Diagnostics<'_> {
                 .iter()
                 .flat_map(|(s, _)| types(s))
                 .collect::<Vec<_>>();
+            let type_hint = if self.path.last().is_some_and(|k| k == "shell")
+                && schema.get("x-runtree").is_some()
+            {
+                "Supply the interpreter and arguments as one string, e.g. `shell: /bin/sh -c`."
+            } else if self.path.last().is_some_and(|k| k == "skipIfReused") && actual == "boolean" {
+                "`skipIfReused` expects a service ID string (e.g. `skipIfReused: db`), not a boolean — it skips this prerequisite when that named service is reused externally."
+            } else {
+                "Use the declared YAML type."
+            };
             self.issue(
                 parent,
                 &format!("expected {}, got {actual}", expected.join(" or ")),
-                if self.path.last().is_some_and(|k| k == "shell")
-                    && schema.get("x-runtree").is_some()
-                {
-                    "Supply the interpreter and arguments as one string, e.g. `shell: /bin/sh -c`."
-                } else {
-                    "Use the declared YAML type."
-                },
+                type_hint,
                 json!({"expected":expected,"actual":actual}),
             );
             return;
@@ -338,9 +433,16 @@ impl Diagnostics<'_> {
             }
             self.path.push(key.clone());
             if let Some(property) = schema["properties"].get(key) {
-                // Structural inputs must be literal even when their YAML
-                // type is a string. Avoid interpreting arbitrary script text.
-                let structural = matches!(
+                // Structural inputs must be literal even when their YAML type is a string.
+                // Literal shell commands disallow Runtree `{{ ... }}` templates while allowing
+                // POSIX shell `${VAR}` expansion; prose fields (`description`, `hint`, `notes`)
+                // remain unchecked.
+                let field_mode = if (def == "PrerequisiteCheckConfig" && key == "command")
+                    || (def == "EnvCommandObject" && key == "command")
+                    || (key == "envCommand" && child.is_string())
+                {
+                    LiteralMode::NoRuntreeTemplates
+                } else if matches!(
                     key.as_str(),
                     "dir"
                         | "scope"
@@ -361,8 +463,26 @@ impl Diagnostics<'_> {
                         | "interval"
                         | "stopTimeout"
                 ) || (def == "TaskConfig" && key == "file")
-                    || def == "RoutingGlobalConfig";
-                self.visit(child, property, def, literal || structural);
+                    || (def == "PrerequisiteCheckConfig"
+                        && matches!(
+                            key.as_str(),
+                            "file" | "host" | "shell" | "environments" | "skipIfReused" | "timeout"
+                        ))
+                    || (def == "WorktreeHooksConfig"
+                        && matches!(
+                            key.as_str(),
+                            "baseDir" | "setupTimeout" | "copy" | "clone" | "symlink"
+                        ))
+                    || (def == "EnvCommandObject"
+                        && matches!(key.as_str(), "shell" | "ttl" | "timeout"))
+                    || def == "DetectRuleConfig"
+                    || def == "RoutingGlobalConfig"
+                {
+                    LiteralMode::Strict
+                } else {
+                    LiteralMode::None
+                };
+                self.visit(child, property, def, literal.combine(field_mode));
             } else if schema["additionalProperties"] == false {
                 let fields = schema["properties"]
                     .as_object()
@@ -399,11 +519,33 @@ impl Diagnostics<'_> {
     }
 
     fn finish(self) -> RuntreeResult<()> {
-        let Some(first) = self.issues.first() else {
+        if self.issues.is_empty() {
             return Ok(());
-        };
-        let message = self
+        }
+        let rendered: Vec<Value> = self
             .issues
+            .into_iter()
+            .map(|mut rec| {
+                let extra = rec.affected_paths.len().saturating_sub(1);
+                let msg = if extra > 0 {
+                    rec.details["affectedPaths"] = json!(rec.affected_paths);
+                    format!(
+                        "{}{} (and {extra} other anchored path{}): {}",
+                        rec.location_prefix,
+                        rec.path,
+                        if extra == 1 { "" } else { "s" },
+                        rec.raw_message
+                    )
+                } else {
+                    format!("{}{}: {}", rec.location_prefix, rec.path, rec.raw_message)
+                };
+                rec.details["message"] = json!(msg);
+                rec.details["hint"] = json!(rec.hint);
+                rec.details
+            })
+            .collect();
+        let first = &rendered[0];
+        let message = rendered
             .iter()
             .enumerate()
             .map(|(i, issue)| {
@@ -427,7 +569,7 @@ impl Diagnostics<'_> {
                 error = error.with_detail(key, value.clone());
             }
         }
-        Err(error.with_detail("issues", Value::Array(self.issues)))
+        Err(error.with_detail("issues", Value::Array(rendered)))
     }
 }
 
@@ -438,7 +580,7 @@ pub(super) fn check(raw: &Value, sources: &[Source], complete: bool) -> RuntreeR
         path: vec![],
         issues: vec![],
     };
-    diagnostics.visit(raw, &SCHEMA, "RuntreeConfig", false);
+    diagnostics.visit(raw, &SCHEMA, "RuntreeConfig", LiteralMode::None);
     diagnostics.finish()
 }
 
@@ -452,7 +594,7 @@ pub(super) fn check_runtime(raw: &Value, source: &Source) -> RuntreeResult<()> {
     diagnostics.visit(raw, &json!({
         "type":"object", "additionalProperties":false,
         "properties":{"allowExternalReuse":{"type":"boolean"}}, "required":["allowExternalReuse"]
-    }), "PersonalRuntime", false);
+    }), "PersonalRuntime", LiteralMode::None);
     diagnostics.finish()
 }
 
@@ -478,7 +620,12 @@ mod tests {
                 path: vec![],
                 issues: vec![],
             };
-            diagnostics.visit(&json!({"undeclared":"private-value"}), schema, def, false);
+            diagnostics.visit(
+                &json!({"undeclared":"private-value"}),
+                schema,
+                def,
+                LiteralMode::None,
+            );
             let error = diagnostics.finish().unwrap_err();
             assert_eq!(error.code, "CONFIG_UNKNOWN_FIELD", "{def}");
             assert_eq!(error.details.as_ref().unwrap()["definition"], def);
@@ -496,5 +643,63 @@ mod tests {
             "verify":{"probe":{"body":payload,"json":{"x":payload},"headers":{"X-Flag":"true"}}}
         }}}}});
         check(&raw, &[], false).unwrap();
+    }
+
+    #[test]
+    fn literal_prerequisites_reject_runtree_templates_but_allow_shell_vars() {
+        let valid = json!({
+            "version": 1,
+            "project": "demo",
+            "prerequisites": {
+                "auth": {
+                    "command": "test -n \"${CLOUD_PROFILE:-default}\"",
+                    "hint": "Set ${CLOUD_PROFILE} or use {{ contexts.tier.name }} in prepare",
+                    "description": "Checks ${CLOUD_PROFILE}"
+                }
+            },
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "./run",
+                            "envCommand": "echo TOKEN=${HOST_TOKEN}"
+                        }
+                    }
+                }
+            }
+        });
+        check(&valid, &[], true).unwrap();
+
+        let invalid = json!({
+            "version": 1,
+            "project": "demo",
+            "prerequisites": {
+                "cmd_tpl": { "command": "test -f {{ worktree.path }}/cfg" },
+                "file_tpl": { "file": "{{ contexts.tier.name }}.cfg" }
+            },
+            "worktree": {
+                "copy": ["{{ worktree.slug }}/.env"]
+            },
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "./run",
+                            "envCommand": "./fetch {{ contexts.tier.name }}"
+                        }
+                    }
+                }
+            }
+        });
+        let err = check(&invalid, &[], true).unwrap_err();
+        assert_eq!(err.code, "TEMPLATE_NOT_SUPPORTED");
+        let issues = err.details.as_ref().unwrap()["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 4, "{issues:?}");
+        assert!(
+            issues[0]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("prepare")
+        );
     }
 }

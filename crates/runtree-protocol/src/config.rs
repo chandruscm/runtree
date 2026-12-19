@@ -1128,7 +1128,7 @@ pub struct PrerequisiteCheckConfig {
     /// Run if any selected service uses one of these environment names (empty = always).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
-    /// Skip this check when the specified service is reused externally.
+    /// Service ID (string, not boolean) whose external reuse skips this check (e.g. "db").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_if_reused: Option<String>,
     /// Recovery instructions shown when this check fails.

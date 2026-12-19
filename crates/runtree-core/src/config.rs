@@ -626,13 +626,14 @@ pub fn load_config(
     } else if let Some(p) = find_config_file(repo_root) {
         p
     } else {
+        let searched = if worktree_dir == repo_root {
+            worktree_dir.display().to_string()
+        } else {
+            format!("{} or {}", worktree_dir.display(), repo_root.display())
+        };
         return Err(RuntreeError::new(
             "CONFIG_NOT_FOUND",
-            format!(
-                "No runtree.yaml or runtree.yml found in {} or {}",
-                worktree_dir.display(),
-                repo_root.display()
-            ),
+            format!("No runtree.yaml or runtree.yml found in {searched}"),
             ExitCode::NotFound,
         )
         .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));

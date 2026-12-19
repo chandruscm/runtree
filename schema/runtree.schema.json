@@ -871,7 +871,7 @@
           }
         },
         "skipIfReused": {
-          "description": "Skip this check when the specified service is reused externally.",
+          "description": "Service ID (string, not boolean) whose external reuse skips this check (e.g. \"db\").",
           "type": [
             "string",
             "null"
