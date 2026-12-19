@@ -16,7 +16,6 @@ nix.workspace = true
 notify = "8.2"
 portable-pty.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
 runtree-core.workspace = true
 runtree-protocol.workspace = true
 rustls.workspace = true
@@ -29,4 +28,5 @@ url.workspace = true
 vt100.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile.workspace = true
