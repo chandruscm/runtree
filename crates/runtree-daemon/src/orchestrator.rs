@@ -1599,6 +1599,7 @@ async fn start_prepared(
                 .as_deref()
                 .unwrap_or("verification check failed");
             let logs = crate::diagnostics::verification_logs(&resolved, &checks).await;
+            let ordered_checks = prioritize_failed_checks(&checks);
             return Err(RuntreeError::new(
                 "VERIFY_FAILED",
                 format!(
@@ -1611,7 +1612,7 @@ async fn start_prepared(
             .with_detail("phase", "verification".into())
             .with_detail("runRecorded", true.into())
             .with_detail("serviceLogs", serde_json::json!(logs))
-            .with_detail("checks", serde_json::json!(checks))
+            .with_detail("checks", serde_json::json!(ordered_checks))
             .with_detail("services", serde_json::json!(actions))
             .with_hint(format!(
                 "The run was retained. {}",
@@ -1998,6 +1999,21 @@ pub async fn restart_service_or_deployment_with_refresh(
         client,
     )
     .await
+}
+
+/// Stably places failing checks ahead of passing checks and omits verbose HTTP
+/// timing on passing checks so truncated failure outputs always surface the failing check first.
+pub fn prioritize_failed_checks(checks: &[VerifyCheckResult]) -> Vec<VerifyCheckResult> {
+    let mut ordered = Vec::with_capacity(checks.len());
+    for c in checks.iter().filter(|c| !c.ok) {
+        ordered.push(c.clone());
+    }
+    for c in checks.iter().filter(|c| c.ok) {
+        let mut slim = c.clone();
+        slim.timing = None;
+        ordered.push(slim);
+    }
+    ordered
 }
 
 pub async fn record_verify_results(

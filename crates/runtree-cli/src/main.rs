@@ -1919,6 +1919,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     if !prep.is_empty() {
                         payload["prepare"] = json!(prep);
                     }
+                    let prereq_count =
+                        runtree_core::composition::applicable_prerequisite_count(&loaded.config, &plan);
+                    if prereq_count > 0 {
+                        payload["prerequisitesCount"] = json!(prereq_count);
+                    }
+                    let verify_count =
+                        runtree_core::composition::applicable_verify_count(&loaded.config, &plan);
+                    if verify_count > 0 {
+                        payload["verifyCount"] = json!(verify_count);
+                    }
                     if !plan.protected.is_empty() {
                         payload["protected"] = json!(plan.protected);
                     }
@@ -1968,6 +1978,26 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             println!("{id} {phase}: {task} ({scope}{watch}{interval})");
                         }
                     }
+                }
+                let prereq_count =
+                    runtree_core::composition::applicable_prerequisite_count(&loaded.config, &plan);
+                if prereq_count > 0 {
+                    let select_flags = plan
+                        .selections
+                        .iter()
+                        .map(|(k, v)| format!("--select {k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "Checks (prerequisites): {prereq_count} configured — run `runtree doctor --services {select_flags}`"
+                    );
+                }
+                let verify_count =
+                    runtree_core::composition::applicable_verify_count(&loaded.config, &plan);
+                if verify_count > 0 {
+                    println!(
+                        "Checks (verify): {verify_count} configured — runs after startup readiness (or via `runtree verify --id {id}`)"
+                    );
                 }
                 for warning in loaded.user_config_warnings {
                     eprintln!("Warning: {warning}");
@@ -2466,10 +2496,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 }
                             }
                         }
+                        let origin_url = s
+                            .origin_url()
+                            .map(|origin| resolved.sensitive.scrub(&origin))
+                            .or_else(|| url.clone());
                         let mut row = if compact {
                             let mut obj = output::compact_service_fields(
-                                port, &ports, url.as_deref(),
-                                s.origin_url().map(|origin| resolved.sensitive.scrub(&origin)).as_deref(),
+                                port,
+                                &ports,
+                                url.as_deref(),
+                                origin_url.as_deref(),
                                 reuse.and_then(|r| r.pid),
                             );
                             obj.insert("environment".into(), json!(s.environment));
@@ -2494,6 +2530,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "environment": s.environment,
                                 "ownership": ownership,
                                 "url": url,
+                                "originUrl": origin_url,
                                 "port": port,
                                 "dir": s.dir,
                                 "cwd": s.cwd,
@@ -2607,6 +2644,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .as_object_mut()
                             .unwrap()
                             .retain(|_, value| match value {
+                                serde_json::Value::Null => false,
                                 serde_json::Value::Array(items) => !items.is_empty(),
                                 serde_json::Value::Object(items) => !items.is_empty(),
                                 _ => true,
@@ -2646,23 +2684,43 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                     output::print_contexts(&plan);
                     println!("  Validation coverage ({val_status}):");
-                    if !val_validated.is_empty() {
-                        println!(
-                            "    Validated:  {}",
-                            resolved.sensitive.hide(&val_validated.join(", "))
-                        );
-                    }
-                    if !val_assumed.is_empty() {
-                        println!(
-                            "    Assumed:    {}",
-                            resolved.sensitive.hide(&val_assumed.join("; "))
-                        );
-                    }
-                    if !val_unverified.is_empty() {
-                        println!(
-                            "    Unverified: {}",
-                            resolved.sensitive.hide(&val_unverified.join("; "))
-                        );
+                    if let Some(inputs) = dry_validation.get("inputs").and_then(|v| v.as_object()) {
+                        for (label, key) in [
+                            ("Checked:   ", "checked"),
+                            ("Configured:", "configured"),
+                            ("Deferred:  ", "deferred"),
+                            ("Unchecked: ", "unchecked"),
+                        ] {
+                            if let Some(items) = inputs.get(key).and_then(|v| v.as_array())
+                                && !items.is_empty()
+                            {
+                                let joined: Vec<&str> =
+                                    items.iter().filter_map(|v| v.as_str()).collect();
+                                println!(
+                                    "    {label} {}",
+                                    resolved.sensitive.hide(&joined.join("; "))
+                                );
+                            }
+                        }
+                    } else {
+                        if !val_validated.is_empty() {
+                            println!(
+                                "    Validated:  {}",
+                                resolved.sensitive.hide(&val_validated.join(", "))
+                            );
+                        }
+                        if !val_assumed.is_empty() {
+                            println!(
+                                "    Assumed:    {}",
+                                resolved.sensitive.hide(&val_assumed.join("; "))
+                            );
+                        }
+                        if !val_unverified.is_empty() {
+                            println!(
+                                "    Unverified: {}",
+                                resolved.sensitive.hide(&val_unverified.join("; "))
+                            );
+                        }
                     }
                     if !preview.pending.is_empty() {
                         println!(
@@ -3192,20 +3250,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if let Some(first) = checks.iter().find(|c| !c.ok) {
                 let retry = first.retry_hint(&resolved.deployment_id);
                 let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
-                let reported_checks: Vec<_> = if compact {
-                    checks
-                        .iter()
-                        .map(|c| {
-                            let mut cloned = c.clone();
-                            if cloned.ok {
-                                cloned.timing = None;
-                            }
-                            cloned
-                        })
-                        .collect()
-                } else {
-                    checks.clone()
-                };
+                let reported_checks = runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
                 if should_emit_json(g_json) {
                     return Err(RuntreeError::new(
                         "VERIFY_FAILED",
@@ -3231,14 +3276,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     wt.slug,
                     checks.len()
                 );
-                for c in &checks {
+                for c in &reported_checks {
                     if c.ok {
                         println!("  ✓ {:<18} ({}ms)", c.id, c.duration_ms);
                     } else {
+                        let phase_note = c
+                            .timing
+                            .as_ref()
+                            .map(|t| format!(" [phase: {}]", t.reached_phase))
+                            .unwrap_or_default();
                         println!(
-                            "  ✖ {:<18} ({}ms) — {}",
+                            "  ✖ {:<18} ({}ms){} — {}",
                             c.id,
                             c.duration_ms,
+                            phase_note,
                             c.error.as_deref().unwrap_or("failed")
                         );
                     }
@@ -7932,23 +7983,7 @@ fn build_dry_run_validation(
             worktree_arg(&resolved.worktree.path)
         ));
     }
-    let selected_env_names: BTreeSet<&str> = plan.selections.values().map(String::as_str).collect();
-    let root_prereq_count = config
-        .prerequisites
-        .values()
-        .filter(|p| {
-            p.environments.is_empty()
-                || p.environments
-                    .iter()
-                    .any(|e| selected_env_names.contains(e.as_str()))
-        })
-        .count();
-    let env_prereq_count: usize = plan
-        .selections
-        .keys()
-        .map(|id| plan.environment(&config.services, id).prerequisites.len())
-        .sum();
-    let prereq_count = root_prereq_count + env_prereq_count;
+    let prereq_count = runtree_core::composition::applicable_prerequisite_count(config, plan);
     if prereq_count > 0 {
         let select_flags = plan
             .selections
@@ -7987,6 +8022,49 @@ fn build_dry_run_validation(
         unverified.push(runtime_parts.join(", "));
     }
 
+    let mut inputs_checked = validated.clone();
+    if !plan.contexts.is_empty() {
+        inputs_checked.push(format!("{} context(s)", plan.contexts.len()));
+    }
+    let mut inputs_configured = Vec::new();
+    let override_keys: Vec<String> = resolved
+        .services
+        .iter()
+        .flat_map(|s| s.launch_overrides.keys().map(move |k| format!("{}.{k}", s.id)))
+        .collect();
+    if !override_keys.is_empty() {
+        inputs_configured.push(format!("planned launch overrides ({})", override_keys.join(", ")));
+    }
+    if !resolved.missing_env_files.is_empty() {
+        inputs_configured.push(format!(
+            "optional missing envFiles ({})",
+            resolved.missing_env_files.join(", ")
+        ));
+    }
+    let mut inputs_deferred = Vec::new();
+    if !preview.pending.is_empty() {
+        inputs_deferred.push(format!(
+            "pending setup envFiles ({})",
+            preview.pending.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if preview.preparation_pending {
+        inputs_deferred.push("selected prepare tasks (unevaluated)".to_string());
+    }
+    let mut inputs_obj = serde_json::Map::new();
+    if !inputs_checked.is_empty() || !compact {
+        inputs_obj.insert("checked".into(), json!(inputs_checked));
+    }
+    if !inputs_configured.is_empty() || !compact {
+        inputs_obj.insert("configured".into(), json!(inputs_configured));
+    }
+    if !inputs_deferred.is_empty() || !compact {
+        inputs_obj.insert("deferred".into(), json!(inputs_deferred));
+    }
+    if !unverified.is_empty() || !compact {
+        inputs_obj.insert("unchecked".into(), json!(unverified));
+    }
+
     let mut obj = serde_json::Map::new();
     obj.insert("status".into(), json!(status));
     if !preview.pending.is_empty() || (!compact && status == "deferred") {
@@ -8005,6 +8083,7 @@ fn build_dry_run_validation(
     if !unverified.is_empty() || !compact {
         obj.insert("unverified".into(), json!(unverified));
     }
+    obj.insert("inputs".into(), serde_json::Value::Object(inputs_obj));
     (
         status,
         validated,

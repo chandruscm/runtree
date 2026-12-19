@@ -488,6 +488,50 @@ pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTr
     plan.reads_from
 }
 
+pub fn applicable_prerequisite_count(
+    config: &runtree_protocol::RuntreeConfig,
+    plan: &Composition,
+) -> usize {
+    let selected_env_names: BTreeSet<&str> = plan.selections.values().map(String::as_str).collect();
+    let root_count = config
+        .prerequisites
+        .values()
+        .filter(|p| {
+            p.environments.is_empty()
+                || p.environments
+                    .iter()
+                    .any(|e| selected_env_names.contains(e.as_str()))
+        })
+        .count();
+    let env_count: usize = plan
+        .selections
+        .keys()
+        .map(|id| plan.environment(&config.services, id).prerequisites.len())
+        .sum();
+    root_count + env_count
+}
+
+pub fn applicable_verify_count(
+    config: &runtree_protocol::RuntreeConfig,
+    plan: &Composition,
+) -> usize {
+    let env_checks: usize = plan
+        .selections
+        .keys()
+        .map(|id| plan.environment(&config.services, id).verify.len())
+        .sum();
+    let root_checks = config
+        .verify
+        .values()
+        .filter(|chk| {
+            check_services(chk)
+                .iter()
+                .all(|svc| plan.selections.contains_key(svc))
+        })
+        .count();
+    env_checks + root_checks
+}
+
 fn ordered<T>(
     services: &BTreeMap<String, T>,
     selections: &Selections,

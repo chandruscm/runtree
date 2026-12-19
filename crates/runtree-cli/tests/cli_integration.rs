@@ -12318,3 +12318,134 @@ services:
         );
     }
 }
+
+#[test]
+fn verify_failure_orders_failed_checks_first_and_dry_run_aligns_origin_url_and_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let proxy_port = free_port();
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/a", "/b"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"fail")
+    def log_message(self, *args): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: phase-order
+routing:
+  mode: direct
+  port: {proxy_port}
+  https: false
+services:
+  app:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route:
+          path: /app
+        prerequisites:
+          py:
+            command: "python3 --version"
+        ready:
+          http: "{{{{ origin }}}}/a"
+          status: 200
+        verify:
+          a_pass:
+            http: "{{{{ origin }}}}/a"
+            status: 200
+          b_pass:
+            http: "{{{{ origin }}}}/b"
+            status: 200
+          z_fail:
+            http: "{{{{ origin }}}}/fail"
+            status: 200
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. explain --compact & --text expose prerequisite and verify counts
+    let exp_compact = cli_json(&repo, &state, &["explain", "app=local", "--compact"], 0);
+    assert_eq!(exp_compact["prerequisitesCount"], 1);
+    assert_eq!(exp_compact["verifyCount"], 3);
+    assert!(exp_compact.get("preset").is_none());
+
+    let exp_text = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "explain", "app=local", "--text"])
+        .output()
+        .unwrap();
+    let exp_stdout = String::from_utf8_lossy(&exp_text.stdout);
+    assert!(exp_stdout.contains("Checks (prerequisites): 1 configured"), "{exp_stdout}");
+    assert!(exp_stdout.contains("Checks (verify): 3 configured"), "{exp_stdout}");
+
+    // 2. Full start --dry-run aligns top-level originUrl with compact dry-run & exposes validation.inputs
+    let dry_full = cli_json(&repo, &state, &["start", "app=local", "--dry-run"], 0);
+    let dry_compact = cli_json(
+        &repo,
+        &state,
+        &["start", "app=local", "--dry-run", "--compact"],
+        0,
+    );
+    assert!(dry_compact.get("preset").is_none());
+    assert_eq!(
+        dry_full["services"]["app"]["originUrl"],
+        dry_compact["services"]["app"]["originUrl"]
+    );
+    assert_eq!(
+        dry_full["services"]["app"]["url"],
+        "http://localhost:<app-port>/app"
+    );
+    assert_eq!(
+        dry_full["services"]["app"]["originUrl"],
+        "http://localhost:<app-port>"
+    );
+    assert!(dry_full["validation"]["inputs"]["checked"].is_array());
+    assert!(dry_full["validation"]["inputs"]["configured"].is_array());
+    assert!(dry_full["validation"]["inputs"]["unchecked"].is_array());
+
+    // 3. VERIFY_FAILED puts z_fail (failing) at index 0 with full timing, and strips timing on a_pass/b_pass
+    let fail = cli_json(&repo, &state, &["start", "app=local", "--compact"], 6);
+    assert_eq!(fail["error"]["code"], "VERIFY_FAILED");
+    let run_id = fail["error"]["details"]["id"].as_str().unwrap().to_string();
+    let checks = fail["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["id"], "app.z_fail");
+    assert_eq!(checks[0]["ok"], false);
+    assert!(checks[0]["timing"]["totalMs"].is_u64());
+    assert_eq!(checks[1]["ok"], true);
+    assert!(checks[1].get("timing").is_none());
+    assert_eq!(checks[2]["ok"], true);
+    assert!(checks[2].get("timing").is_none());
+
+    // Standalone verify failure also orders failing check first
+    let v_fail = cli_json(&repo, &state, &["verify", "--id", &run_id], 6);
+    let v_checks = v_fail["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(v_checks[0]["id"], "app.z_fail");
+    assert!(v_checks[0]["timing"]["totalMs"].is_u64());
+    assert!(v_checks[1].get("timing").is_none());
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}
