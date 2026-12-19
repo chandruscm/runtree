@@ -250,6 +250,16 @@ services:
         "{sources}"
     );
     assert!(sources.contains("contexts.size.values.dims"));
+    run(&["verify", "--id", id, "--check", "view.size"], 0);
+    let file_trace = run(
+        &["env", "view", "--id", id, "--explain", "READ_FROM_FILE"],
+        0,
+    );
+    assert!(
+        file_trace["sources"]
+            .to_string()
+            .contains("contexts.size.name")
+    );
     run(&["stop", "--id", id], 0);
     fs::write(
         &file,
@@ -1611,29 +1621,30 @@ fn live_tasks_watch_recover_share_schedule_and_stop_with_their_consumers() {
         r#"
 version: 1
 project: triggers
+contexts: {channel: {first: {values: {dest: output}}}}
 services:
   app:
     environments:
-      dev: {command: sleep 40, prepare: [sync, refresh, alert]}
+      dev: {command: sleep 40, prepare: [sync, refresh, alert], bind: {channel: first}}
   extra:
     environments:
-      dev: {exports: {value: choice}}
+      dev: {exports: {value: choice}, bind: {channel: first}}
 tasks:
   sync:
     scope: worktree
     watch: {paths: [input], debounce: 80ms}
-    check: cmp -s input/nested/item output || exit 1
+    check: cmp -s input/nested/item {{ contexts.channel.values.dest }} || exit 1
     command: |
       test ! -f blocked || { echo "blocked TOKEN=hidden-test-value"; exit 3; }
       mkdir exclusive || { touch overlap; exit 1; }
       trap 'rmdir exclusive' EXIT
       sleep 0.1
-      cp input/nested/item output
+      cp input/nested/item {{ contexts.channel.values.dest }}
       echo ran >> log
   refresh:
     scope: worktree
     interval: 200ms
-    command: echo tick >> ticks
+    command: echo {{ contexts.channel.name }} >> ticks
   alert:
     scope: worktree
     watch: {paths: manifest, notifyOnly: true}
@@ -1670,6 +1681,7 @@ tasks:
         fs::write(&source, i.to_string()).unwrap();
     }
     wait(&|| read("output") == "14" && read("ticks").lines().count() > 2);
+    assert!(read("ticks").lines().all(|line| line == "first"));
     wait(&|| status()["alert"]["status"] == "pending");
     assert!(status()["sync"].get("failure").is_none());
     assert_eq!(read("baseline"), "initial");
@@ -1809,15 +1821,17 @@ fn targeted_restart_preflights_shared_after_ready_tasks_before_stopping_service(
     let base = r#"
 version: 1
 project: restart-preflight
+contexts: {channel: {first: {values: {label: original}}}}
 tasks:
   watch_after:
     scope: worktree
     watch: [watched]
-    command: "true"
+    command: "echo {{ contexts.channel.values.label }}"
 services:
   app:
     environments:
       dev:
+        bind: {channel: first}
         command: "sleep 60"
         afterReady: [watch_after]
   extra:
@@ -1834,11 +1848,7 @@ services:
     let pid_before = a["services"]["app"]["pid"].as_u64().unwrap();
 
     // Mutate the shared afterReady subscription so a targeted restart conflicts with run `b`.
-    fs::write(
-        &config,
-        base.replace("command: \"true\"", "command: \"echo changed\""),
-    )
-    .unwrap();
+    fs::write(&config, base.replace("label: original", "label: changed")).unwrap();
     let conflict = run(&["restart", "app", "--id", a["id"].as_str().unwrap()], 5);
     assert_eq!(conflict["error"]["code"], "TASK_CONFIG_CHANGED");
 
@@ -2059,17 +2069,19 @@ fn scopes_follow_run_checkout_and_repository_with_last_owner_cleanup() {
         r#"
 version: 1
 project: scopes
+contexts: {channel: {first: {}, second: {}}}
 services:
   app:
     environments:
-      a: {command: sleep 40}
-      b: {command: sleep 40}
+      a: {command: sleep 40, bind: {channel: first}, ports: [stream]}
+      b: {command: sleep 40, bind: {channel: second}, ports: [stream]}
   builder:
     environments:
       dev: {command: sleep 40, scope: worktree, ports: [rpc]}
   tunnel:
     environments:
       dev: {command: sleep 40, scope: repository}
+      same: {command: sleep 40, scope: repository, env: {NAME: "{{ contexts.channel.name }}"}}
 "#,
     )
     .unwrap();
@@ -2096,11 +2108,28 @@ services:
     let a = start(&repo, "app=a");
     let b = start(&repo, "app=b");
     let c = start(&linked, "app=a");
+    let d = start(&linked, "app=b");
     let pid = |v: &Value, id: &str| v["services"][id]["pid"].as_u64().unwrap();
-    assert_ne!(pid(&a, "app"), pid(&b, "app"));
+    let runs = [&a, &b, &c, &d];
+    for (i, run) in runs.iter().enumerate() {
+        let port = |v: &Value| v["services"]["app"]["ports"]["stream"].as_u64().unwrap();
+        for other in &runs[..i] {
+            assert_ne!(run["id"], other["id"]);
+            assert_ne!(pid(run, "app"), pid(other, "app"));
+            assert_ne!(port(run), port(other));
+        }
+    }
+    assert_eq!(pid(&c, "builder"), pid(&d, "builder"));
     assert_eq!(pid(&a, "builder"), pid(&b, "builder"));
     assert_ne!(pid(&a, "builder"), pid(&c, "builder"));
     assert_eq!(pid(&a, "tunnel"), pid(&c, "tunnel"));
+    assert_eq!(pid(&a, "tunnel"), pid(&d, "tunnel"));
+    // Sharing depends on the resolved launch, even when a context is the only difference.
+    let e = cli_json(&repo, &state, &["start", "app=a", "tunnel=same"], 0);
+    let conflict = cli_json(&linked, &state, &["start", "app=b", "tunnel=same"], 5);
+    assert_eq!(conflict["error"]["code"], "SERVICE_CONFIG_CHANGED");
+    let f = cli_json(&linked, &state, &["start", "app=a", "tunnel=same"], 0);
+    assert_eq!(pid(&e, "tunnel"), pid(&f, "tunnel"));
     let stop = |dir: &Path, v: &Value| {
         cli_json(
             dir,
@@ -2114,7 +2143,65 @@ services:
         "kept-shared"
     );
     assert_eq!(stop(&repo, &b)["services"]["builder"]["action"], "stopped");
+    assert_eq!(
+        stop(&linked, &d)["services"]["builder"]["action"],
+        "kept-shared"
+    );
     assert_eq!(stop(&linked, &c)["services"]["tunnel"]["action"], "stopped");
+    assert_eq!(
+        stop(&repo, &e)["services"]["tunnel"]["action"],
+        "kept-shared"
+    );
+    assert_eq!(stop(&linked, &f)["services"]["tunnel"]["action"], "stopped");
+}
+
+#[test]
+fn contexts_do_not_transfer_ownership_of_external_listeners() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    run_git(
+        &repo,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let config = r#"
+version: 1
+project: reuse
+contexts: {channel: {first: {}}}
+services:
+  device:
+    environments:
+      one:
+        bind: {channel: first}
+        command: exit 1
+        scope: repository
+        reuseExternal: {port: PORT, matchCwd: false}
+        ready: {command: 'test "{{ contexts.channel.name }}" = first'}
+"#
+    .replace("PORT", &address.port().to_string());
+    let roots = [&repo, &linked];
+    let runs = roots.map(|dir| {
+        fs::write(dir.join("runtree.yaml"), &config).unwrap();
+        let run = cli_json(dir, &state, &["start", "device=one"], 0);
+        assert_eq!(run["services"]["device"]["ownership"], "external");
+        run
+    });
+    for (dir, run) in roots.into_iter().zip(runs) {
+        let stopped = cli_json(
+            dir,
+            &state,
+            &["stop", "--id", run["id"].as_str().unwrap(), "--force"],
+            0,
+        );
+        assert_eq!(stopped["services"]["device"]["action"], "kept-external");
+        std::net::TcpStream::connect(address).unwrap();
+    }
 }
 
 #[test]
