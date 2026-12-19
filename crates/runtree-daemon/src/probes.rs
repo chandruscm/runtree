@@ -13,7 +13,7 @@ const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
     ExitCode, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck, ResolvedVerifyCheck,
-    RpcPushEvent, RuntreeError, RuntreeResult, scrub_text,
+    RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues, scrub_text,
 };
 
 use crate::client::DaemonClient;
@@ -147,7 +147,7 @@ fn evaluate_single_json_assertion(
                 "$ne" => match actual_opt {
                     None => {
                         return Err(format!(
-                            "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected $ne {arg})"
+                            "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected $ne)"
                         ));
                     }
                     Some(actual) if actual == arg => {
@@ -169,7 +169,7 @@ fn evaluate_single_json_assertion(
                     Some(serde_json::Value::Array(arr)) => {
                         if !arr.contains(arg) {
                             return Err(format!(
-                                "HTTP {actual_status}, JSON array \"{dot_path}\" did not contain {arg}"
+                                "HTTP {actual_status}, JSON array \"{dot_path}\" did not match $contains"
                             ));
                         }
                     }
@@ -180,7 +180,7 @@ fn evaluate_single_json_assertion(
                     }
                     None => {
                         return Err(format!(
-                            "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected $contains {arg})"
+                            "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected $contains)"
                         ));
                     }
                 },
@@ -196,7 +196,7 @@ fn evaluate_single_json_assertion(
             "HTTP {actual_status}, JSON field \"{dot_path}\" did not match the expected value"
         )),
         None => Err(format!(
-            "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected {expected})"
+            "HTTP {actual_status}, JSON field \"{dot_path}\" missing"
         )),
     }
 }
@@ -263,6 +263,7 @@ pub struct ReadyProbeContext<'a> {
     pub routing_tld: &'a str,
     pub cwd: &'a str,
     pub env: &'a BTreeMap<String, String>,
+    pub sensitive: &'a SensitiveValues,
     pub ready: &'a ResolvedReadyCheck,
 }
 
@@ -453,6 +454,7 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
             ctx.ready,
             ctx.cwd,
             ctx.env,
+            ctx.sensitive,
             prepared_http.as_ref(),
             Duration::from_secs(5),
             false,
@@ -596,6 +598,15 @@ pub async fn check_tcp_ready_probe(
     send: Option<&str>,
     expect: Option<&str>,
 ) -> Result<(), String> {
+    check_tcp_ready_probe_with_redaction(addr, send, expect, &SensitiveValues::default()).await
+}
+
+async fn check_tcp_ready_probe_with_redaction(
+    addr: &str,
+    send: Option<&str>,
+    expect: Option<&str>,
+    sensitive: &SensitiveValues,
+) -> Result<(), String> {
     let mut stream = match tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(format!("TCP connect {addr} failed: {e}")),
@@ -645,11 +656,14 @@ pub async fn check_tcp_ready_probe(
         if text.contains(expected) {
             return Ok(());
         }
-        let snippet: String = scrub_text(text.trim()).chars().take(120).collect();
+        let expected_display = sensitive.scrub(expected);
+        let snippet: String = sensitive.scrub(text.trim()).chars().take(120).collect();
         return Err(if snippet.is_empty() {
-            format!("TCP {addr} returned no response matching \"{expected}\"")
+            format!("TCP {addr} returned no response matching \"{expected_display}\"")
         } else {
-            format!("TCP {addr} response did not contain \"{expected}\" (got: \"{snippet}\")")
+            format!(
+                "TCP {addr} response did not contain \"{expected_display}\" (got: \"{snippet}\")"
+            )
         });
     }
 
@@ -658,10 +672,12 @@ pub async fn check_tcp_ready_probe(
 
 /// Executes a single continuous post-start health check (`tcp`, `http`, and/or `command`),
 /// honoring `health.timeout_ms` across all probe types and returning a scrubbed error reason on failure.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_health_probe_once(
     health: &ResolvedHealthCheck,
     cwd: &str,
     env: &BTreeMap<String, String>,
+    sensitive: &SensitiveValues,
     route_hostname: Option<&str>,
     proxy_port: Option<u16>,
     proxy_https: bool,
@@ -682,12 +698,20 @@ pub(crate) async fn run_health_probe_once(
     });
     match tokio::time::timeout(
         timeout + Duration::from_millis(500),
-        check_probe_once(&ready_view, cwd, env, prepared_http.as_ref(), timeout, true),
+        check_probe_once(
+            &ready_view,
+            cwd,
+            env,
+            sensitive,
+            prepared_http.as_ref(),
+            timeout,
+            true,
+        ),
     )
     .await
     {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => Err(scrub_text(&reason)),
+        Ok(Err(reason)) => Err(sensitive.scrub(&reason)),
         Err(_) => Err(format!("Health probe timed out after {}ms", health.timeout_ms)),
     }
 }
@@ -696,6 +720,7 @@ async fn check_probe_once(
     ready: &ResolvedReadyCheck,
     cwd: &str,
     env: &BTreeMap<String, String>,
+    sensitive: &SensitiveValues,
     prepared_http: Option<&PreparedHttpProbe>,
     command_timeout: Duration,
     in_daemon: bool,
@@ -709,10 +734,11 @@ async fn check_probe_once(
         } else {
             tcp_target.clone()
         };
-        check_tcp_ready_probe(
+        check_tcp_ready_probe_with_redaction(
             &addr,
             ready.tcp_send.as_deref(),
             ready.tcp_expect.as_deref(),
+            sensitive,
         )
         .await?;
     }
@@ -751,7 +777,7 @@ async fn check_probe_once(
             &ready.body_not_contains,
             &ready.json,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| sensitive.scrub(&e.message))?;
     }
 
     if let Some(ref cmd_str) = ready.command {
@@ -767,7 +793,7 @@ async fn check_probe_once(
             in_daemon,
         )
         .await
-        .map_err(|e| e.message.chars().take(256).collect::<String>())?;
+        .map_err(|e| sensitive.scrub(&e.message).chars().take(256).collect::<String>())?;
     }
 
     if ran_any {
@@ -1264,4 +1290,78 @@ async fn run_single_verify_check(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ready_command_probe_redacts_before_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "renamed-boundary-secret-value-987654321";
+        let mut sensitive = SensitiveValues::default();
+        sensitive.record("API_SECRET", secret);
+        let padding = "x".repeat(210);
+        let ready = ResolvedReadyCheck {
+            tcp: None,
+            tcp_send: None,
+            tcp_expect: None,
+            http: None,
+            headers: BTreeMap::new(),
+            body_contains: vec![],
+            body_not_contains: vec![],
+            json: BTreeMap::new(),
+            command: Some(format!("printf '%s%s' '{padding}' '{secret}' >&2; exit 1")),
+            shell: None,
+            cwd: None,
+            command_env: None,
+            status: 200,
+            timeout_ms: 5_000,
+            interval_ms: 100,
+        };
+        let err = check_probe_once(
+            &ready,
+            dir.path().to_str().unwrap(),
+            &BTreeMap::new(),
+            &sensitive,
+            None,
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("renamed-boundary"), "leaked secret prefix: {err}");
+        assert!(err.contains("***REDACTED***"), "expected redaction marker: {err}");
+    }
+
+    #[test]
+    fn json_assertions_omit_expected_values_on_missing_and_array_failures() {
+        let secret = "canary-expected-value";
+        let cases = [
+            evaluate_single_json_assertion(200, "token", None, &serde_json::json!(secret)),
+            evaluate_single_json_assertion(
+                200,
+                "token",
+                None,
+                &serde_json::json!({ "$ne": secret }),
+            ),
+            evaluate_single_json_assertion(
+                200,
+                "token",
+                None,
+                &serde_json::json!({ "$contains": secret }),
+            ),
+            evaluate_single_json_assertion(
+                200,
+                "tokens",
+                Some(&serde_json::json!(["other"])),
+                &serde_json::json!({ "$contains": secret }),
+            ),
+        ];
+        for err in cases {
+            let msg = err.unwrap_err();
+            assert!(!msg.contains(secret), "leaked expected value: {msg}");
+        }
+    }
 }

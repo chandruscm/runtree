@@ -1114,6 +1114,7 @@ impl<'a> LaunchBatch<'a> {
                 routing_tld: &resolved.routing_tld,
                 cwd: &svc.cwd,
                 env: &svc.env,
+                sensitive: &resolved.sensitive,
                 ready,
             })
             .await?;
@@ -1308,6 +1309,7 @@ async fn start_prepared(
                         routing_tld: &resolved.routing_tld,
                         cwd: &svc.cwd,
                         env: &svc.env,
+                        sensitive: &resolved.sensitive,
                         ready,
                     })
                     .await?;
@@ -1357,6 +1359,7 @@ async fn start_prepared(
                                     routing_tld: &resolved.routing_tld,
                                     cwd: &svc.cwd,
                                     env: &svc.env,
+                                    sensitive: &resolved.sensitive,
                                     ready,
                                 })
                                 .await?;

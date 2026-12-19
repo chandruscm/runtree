@@ -796,6 +796,7 @@ impl PtyManager {
                     .and_then(|r| r.proxy_tld.clone())
                     .unwrap_or_else(|| "localhost".into());
                 let max_restarts = req.max_restarts;
+                let health_sensitive = req.sensitive.clone();
                 let mon_pane_arc = Arc::clone(&pane_arc);
 
                 let handle = tokio::spawn(async move {
@@ -844,6 +845,7 @@ impl PtyManager {
                             &health_chk,
                             &health_cwd,
                             &health_env,
+                            &health_sensitive,
                             route_hostname.as_deref(),
                             proxy_port,
                             proxy_https,
