@@ -102,7 +102,12 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     }
     if matches!(
         cli.command,
-        Some(Commands::Start { .. } | Commands::Explain { .. } | Commands::Stop { all: true, .. })
+        Some(
+            Commands::Start { .. }
+                | Commands::Explain { .. }
+                | Commands::Inspect { .. }
+                | Commands::Stop { all: true, .. }
+        )
     ) {
         if explicit {
             return Err(RuntreeError::new(
@@ -110,6 +115,16 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 "Use --id with a single existing run",
                 ExitCode::InvalidArgs,
             ));
+        }
+        if matches!(cli.command, Some(Commands::Inspect { .. }))
+            && (preset.is_some() || !args.select.is_empty())
+        {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`runtree inspect` examines the whole configuration; omit --preset and --select",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint("Use `runtree explain <PAIRS>` to inspect one selection, or `runtree inspect --config --service <SVC> --env <ENV>` to expand one environment."));
         }
         return Ok(preset.cloned());
     }

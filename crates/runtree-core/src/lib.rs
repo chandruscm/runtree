@@ -5,6 +5,7 @@ pub mod config;
 pub mod cow;
 pub mod detector;
 pub mod docs;
+pub mod inspect;
 pub mod opener;
 pub mod paths;
 pub mod process_probe;

@@ -110,6 +110,7 @@ Interactive & Inspection:
   open [LINK]            Open configured URL or native app link (interactive picker in TTY)
   url [TARGET]           Print live resolved URL for a service/link (or list all)
   env [SERVICE]          Inspect redacted variables or trace one with --explain KEY
+  inspect [design|config] Review whole-config design or expanded effective config offline
 
 Setup & Worktrees:
   init                   Interactive setup / onboarding wizard (writes only runtree.yaml by default)
@@ -239,6 +240,14 @@ enum Commands {
         /// Include exhaustive per-field YAML requirement paths in text output
         #[arg(long)]
         verbose: bool,
+    },
+    /// Inspect whole-configuration design (`design`, default) or expanded effective YAML/JSON (`config`) offline
+    Inspect {
+        #[command(subcommand)]
+        action: Option<InspectAction>,
+        /// Emit concise single-line JSON output (for default `design` review)
+        #[arg(long)]
+        compact: bool,
     },
     /// Start the default preset, a named preset, or a complete explicit selection
     #[command(alias = "up")]
@@ -642,6 +651,28 @@ enum WtCommands {
         /// Force removal of dirty, unpushed, mounted, or active stale worktrees when used with --stale
         #[arg(short = 'f', long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum InspectAction {
+    /// Review contexts, coupling, reachability, protection symmetry and sharing hazards
+    Design {
+        /// Emit concise single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Show the anchor-expanded, layer-merged effective configuration (redacted)
+    Config {
+        /// Limit output to one service
+        #[arg(long, value_name = "SERVICE")]
+        service: Option<String>,
+        /// Limit output to one environment (requires `--service`)
+        #[arg(long, requires = "service", value_name = "ENV")]
+        env: Option<String>,
+        /// Emit concise single-line JSON output
+        #[arg(long)]
+        compact: bool,
     },
 }
 
@@ -1913,6 +1944,114 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 }
                 for warning in loaded.user_config_warnings {
                     eprintln!("Warning: {warning}");
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Some(Commands::Inspect { action, compact }) => {
+            let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
+            match action {
+                Some(InspectAction::Config {
+                    service,
+                    env,
+                    compact: sub_compact,
+                }) => {
+                    let compact = compact || sub_compact;
+                    let effective =
+                        loaded.effective_config_view(service.as_deref(), env.as_deref())?;
+                    let layers = loaded.layer_paths();
+                    if should_emit_json(g_json) {
+                        let scope = match (service.as_deref(), env.as_deref()) {
+                            (Some(_), Some(_)) => "environment",
+                            (Some(_), None) => "service",
+                            _ => "config",
+                        };
+                        let mut payload = json!({
+                            "mode": "config",
+                            "scope": scope,
+                            "layers": layers,
+                            "config": effective,
+                        });
+                        if compact {
+                            payload["compact"] = json!(true);
+                        }
+                        if let Some(svc) = &service {
+                            payload["service"] = json!(svc);
+                        }
+                        if let Some(env_name) = &env {
+                            payload["environment"] = json!(env_name);
+                        }
+                        print_json_ok(payload, &[]);
+                    } else if !g_quiet {
+                        println!("# Effective configuration (layers: {})", layers.join(" -> "));
+                        let yaml =
+                            loaded.effective_config_yaml(service.as_deref(), env.as_deref())?;
+                        print!("{yaml}");
+                    }
+                }
+                None | Some(InspectAction::Design { .. }) => {
+                    let compact = compact
+                        || matches!(action, Some(InspectAction::Design { compact: true }));
+                    let report = runtree_core::inspect::inspect_design(&loaded.config);
+                    if should_emit_json(g_json) {
+                        if compact {
+                            let mut payload = json!({
+                                "compact": true,
+                                "mode": "design",
+                                "project": report.project,
+                                "coverage": {
+                                    "serviceCount": report.coverage.service_count,
+                                    "environmentCount": report.coverage.environment_count,
+                                    "presetCount": report.coverage.preset_count,
+                                    "exhaustive": report.coverage.exhaustive,
+                                    "validCompositions": report.coverage.valid_compositions,
+                                    "protectedCompositions": report.coverage.protected_compositions,
+                                    "unreachableEnvironments": report.coverage.unreachable_environments,
+                                    "representativeCommands": report
+                                        .coverage
+                                        .representative_compositions
+                                        .iter()
+                                        .map(|r| r.command.as_str())
+                                        .collect::<Vec<_>>(),
+                                },
+                                "observations": report.observations,
+                            });
+                            if !report.contexts.is_empty() {
+                                let ctx_summary: BTreeMap<_, _> = report
+                                    .contexts
+                                    .iter()
+                                    .map(|(id, c)| {
+                                        let recs: BTreeMap<_, _> = c
+                                            .records
+                                            .iter()
+                                            .map(|(r, d)| {
+                                                (
+                                                    r.as_str(),
+                                                    json!({
+                                                        "confirm": d.confirm,
+                                                        "boundBy": d.bound_by,
+                                                        "mixedProtection": d.mixed_protection,
+                                                    }),
+                                                )
+                                            })
+                                            .collect();
+                                        (id.as_str(), json!({ "records": recs, "readers": c.readers }))
+                                    })
+                                    .collect();
+                                payload["contexts"] = json!(ctx_summary);
+                            }
+                            if !report.deferred_issues.is_empty() {
+                                payload["deferredIssues"] = json!(report.deferred_issues);
+                            }
+                            print_json_ok(payload, &[]);
+                        } else {
+                            let mut payload = json!(report);
+                            payload["mode"] = json!("design");
+                            print_json_ok(payload, &[]);
+                        }
+                    } else if !g_quiet {
+                        output::print_design_inspection(&report);
+                    }
                 }
             }
             Ok(ExitCode::Ok)

@@ -396,6 +396,131 @@ pub fn print_explanation(
     }
 }
 
+pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection) {
+    let completeness = if report.coverage.exhaustive {
+        format!(
+            "{} valid compositions ({} protected)",
+            report.coverage.valid_compositions, report.coverage.protected_compositions
+        )
+    } else {
+        format!(
+            "at least {} valid compositions (bounded search)",
+            report.coverage.valid_compositions
+        )
+    };
+    println!(
+        "{} · {} service(s) · {} environment(s) · {} preset(s) · {completeness}",
+        report.project,
+        report.coverage.service_count,
+        report.coverage.environment_count,
+        report.coverage.preset_count,
+    );
+
+    if !report.contexts.is_empty() {
+        println!("\nContexts");
+        for (ctx_id, ctx) in &report.contexts {
+            let names: Vec<&str> = ctx.records.keys().map(String::as_str).collect();
+            println!("  {ctx_id}: {}", names.join(" | "));
+            for (rec_name, rec) in &ctx.records {
+                let binders = if rec.bound_by.is_empty() {
+                    "(unbound)".to_string()
+                } else {
+                    rec.bound_by.join(", ")
+                };
+                let flags = match (rec.confirm, rec.mixed_protection) {
+                    (true, _) => " [confirm]",
+                    (false, true) => " [mixed protection]",
+                    _ => "",
+                };
+                println!("    {rec_name}: {binders}{flags}");
+            }
+            if !ctx.unbound_siblings.is_empty() {
+                println!("    unbound (null): {}", ctx.unbound_siblings.join(", "));
+            }
+            if !ctx.readers.is_empty() {
+                println!("    read by: {}", ctx.readers.join(", "));
+            }
+        }
+    }
+
+    println!("\nServices & choices");
+    for (svc_id, svc) in &report.services {
+        let envs: Vec<String> = svc
+            .environments
+            .iter()
+            .map(|(name, e)| {
+                let mut tags = vec![e.ownership.to_string()];
+                if e.protected {
+                    tags.push("protected".into());
+                } else if e.transitively_protected {
+                    tags.push("transitively protected".into());
+                }
+                if !e.reachable {
+                    tags.push("unreachable".into());
+                }
+                format!("{name} ({})", tags.join(", "))
+            })
+            .collect();
+        println!("  {svc_id}: {}", envs.join(" | "));
+        for (name, e) in &svc.environments {
+            if !e.always_requires.is_empty() {
+                println!(
+                    "    {svc_id}={name} always requires: {}",
+                    e.always_requires.join(", ")
+                );
+            }
+        }
+    }
+
+    if !report.sharing.worktree_scoped.is_empty()
+        || !report.sharing.repository_scoped.is_empty()
+        || !report.sharing.external_reuse_declared.is_empty()
+    {
+        println!("\nSharing");
+        if !report.sharing.repository_scoped.is_empty() {
+            println!(
+                "  repository: {}",
+                report.sharing.repository_scoped.join(", ")
+            );
+        }
+        if !report.sharing.worktree_scoped.is_empty() {
+            println!("  worktree:   {}", report.sharing.worktree_scoped.join(", "));
+        }
+        if !report.sharing.external_reuse_declared.is_empty() {
+            println!(
+                "  external reuse declared: {}",
+                report.sharing.external_reuse_declared.join(", ")
+            );
+        }
+    }
+
+    if !report.coverage.representative_compositions.is_empty() {
+        println!("\nRepresentative valid commands");
+        for rep in &report.coverage.representative_compositions {
+            let prot = if rep.protected.is_empty() {
+                ""
+            } else {
+                "  [protected]"
+            };
+            println!("  {}{prot}", rep.command);
+        }
+    }
+
+    if !report.coverage.unattached_tasks.is_empty() {
+        println!(
+            "\nManual / unattached tasks: {}",
+            report.coverage.unattached_tasks.join(", ")
+        );
+    }
+
+    if !report.observations.is_empty() {
+        println!("\nReview observations");
+        for obs in &report.observations {
+            println!("  - [{}] {}", obs.kind, obs.message);
+        }
+    }
+}
+
 pub fn compact_service_fields(
     port: Option<u16>,
     ports: &BTreeMap<String, impl serde::Serialize>,

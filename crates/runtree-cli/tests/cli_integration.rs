@@ -11372,3 +11372,146 @@ services:
         .unwrap();
     assert!(!conflict.status.success());
 }
+
+#[test]
+fn inspect_design_and_effective_config_report_structure_and_expand_anchors() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: inspect-cli
+contexts:
+  tier:
+    staging: { values: { host: "staging.example.test" } }
+    production: { values: { host: "prod.example.test" } }
+services:
+  api:
+    environments:
+      staging:
+        url: "https://staging.example.test"
+        bind: { tier: staging }
+      production:
+        url: "https://prod.example.test"
+        bind: { tier: production }
+        confirm: true
+      base: &server_defaults
+        dir: apps/api
+        command: ./serve-api-base
+        bind: { tier: null }
+        env:
+          LOG_LEVEL: info
+          API_SECRET: super-secret-literal-12345
+      local:
+        <<: *server_defaults
+        command: ./serve-api
+  db:
+    environments:
+      staging:
+        scope: repository
+        command: ./tunnel-staging
+        bind: { tier: staging }
+      production:
+        scope: repository
+        command: ./tunnel-prod
+        bind: { tier: production }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.local.yaml"),
+        "services:\n  api:\n    environments:\n      local:\n        env:\n          LOCAL_OVERRIDE: yes\n",
+    )
+    .unwrap();
+
+    // 1. Default `runtree inspect` runs design review (JSON in pipe)
+    let design = cli_json(&repo, &state, &["inspect"], 0);
+    assert_eq!(design["mode"], "design");
+    assert_eq!(design["coverage"]["exhaustive"], true);
+    assert_eq!(
+        design["contexts"]["tier"]["records"]["production"]["mixedProtection"],
+        true
+    );
+    assert!(
+        design["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["kind"] == "mixedProtection")
+    );
+
+    // 2. `runtree inspect design --compact --json` emits minified summary
+    let compact_raw = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "design",
+            "--compact",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_raw.status.success());
+    let compact_text = String::from_utf8_lossy(&compact_raw.stdout);
+    assert_eq!(compact_text.lines().count(), 1);
+    let compact_val: Value = serde_json::from_str(compact_text.trim()).unwrap();
+    assert_eq!(compact_val["compact"], true);
+    assert_eq!(compact_val["mode"], "design");
+
+    // 3. `runtree --text inspect` emits concise human design review
+    let text_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "--text", "inspect"])
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("Contexts"));
+    assert!(text.contains("[mixed protection]"));
+    assert!(text.contains("Representative valid commands"));
+
+    // 4. `runtree inspect config --service api --env local` expands anchors, merges local override & redacts secrets
+    let cfg = cli_json(
+        &repo,
+        &state,
+        &["inspect", "config", "--service", "api", "--env", "local"],
+        0,
+    );
+    assert_eq!(cfg["mode"], "config");
+    assert_eq!(cfg["scope"], "environment");
+    assert_eq!(cfg["config"]["dir"], "apps/api");
+    assert_eq!(cfg["config"]["env"]["LOG_LEVEL"], "info");
+    assert_eq!(cfg["config"]["env"]["LOCAL_OVERRIDE"], "yes");
+    assert_eq!(cfg["config"]["env"]["API_SECRET"], "***REDACTED***");
+    assert_eq!(cfg["layers"].as_array().unwrap().len(), 2);
+
+    // 5. `runtree --text inspect config --service api --env local` emits YAML with layers header
+    let yaml_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--text",
+            "inspect",
+            "config",
+            "--service",
+            "api",
+            "--env",
+            "local",
+        ])
+        .output()
+        .unwrap();
+    assert!(yaml_out.status.success());
+    let yaml_text = String::from_utf8_lossy(&yaml_out.stdout);
+    assert!(yaml_text.starts_with("# Effective configuration (layers:"));
+    assert!(yaml_text.contains("dir: apps/api"));
+    assert!(!yaml_text.contains("super-secret-literal-12345"));
+}

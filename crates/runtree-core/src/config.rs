@@ -59,6 +59,132 @@ impl LoadedConfig {
         }
         config
     }
+
+    /// Contributing configuration layers in merge order (lowest to highest precedence).
+    pub fn layer_paths(&self) -> Vec<String> {
+        let mut layers = vec![self.config_path.to_string_lossy().into_owned()];
+        for path in [
+            self.user_config_path.as_ref(),
+            self.project_override_path.as_ref(),
+            self.local_override_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            layers.push(path.to_string_lossy().into_owned());
+        }
+        layers
+    }
+
+    /// Returns the anchor-expanded, layer-merged configuration (or a scoped service/environment slice)
+    /// with accidental inline credentials or secret-looking literal values redacted.
+    pub fn effective_config_view(
+        &self,
+        service: Option<&str>,
+        env: Option<&str>,
+    ) -> RuntreeResult<Value> {
+        let mut raw = match (service, env) {
+            (None, Some(_)) => {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    "`--env` requires `--service`",
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint("Pass `--service <SERVICE> --env <ENV>` to inspect one environment."));
+            }
+            (None, None) => serde_json::to_value(&self.config).unwrap_or(Value::Null),
+            (Some(svc_id), None) => {
+                let Some(svc) = self.config.services.get(svc_id) else {
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_FOUND",
+                        format!("Unknown service `{svc_id}`"),
+                        ExitCode::NotFound,
+                    )
+                    .with_detail(
+                        "available",
+                        serde_json::json!(self.config.services.keys().collect::<Vec<_>>()),
+                    ));
+                };
+                serde_json::to_value(svc).unwrap_or(Value::Null)
+            }
+            (Some(svc_id), Some(env_name)) => {
+                let Some(svc) = self.config.services.get(svc_id) else {
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_FOUND",
+                        format!("Unknown service `{svc_id}`"),
+                        ExitCode::NotFound,
+                    )
+                    .with_detail(
+                        "available",
+                        serde_json::json!(self.config.services.keys().collect::<Vec<_>>()),
+                    ));
+                };
+                let Some(env_cfg) = svc.environments.get(env_name) else {
+                    let available: Vec<&String> = svc.environments.keys().collect();
+                    return Err(RuntreeError::new(
+                        "ENV_NOT_FOUND",
+                        format!("Unknown selection `{svc_id}={env_name}`"),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("available", serde_json::json!(available))
+                    .with_hint(format!(
+                        "Available environments for {svc_id}: {}",
+                        available
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                };
+                serde_json::to_value(env_cfg).unwrap_or(Value::Null)
+            }
+        };
+        scrub_effective_config_json(&mut raw, false);
+        Ok(raw)
+    }
+
+    pub fn effective_config_yaml(
+        &self,
+        service: Option<&str>,
+        env: Option<&str>,
+    ) -> RuntreeResult<String> {
+        let value = self.effective_config_view(service, env)?;
+        Ok(serde_yaml_ng::to_string(&value).unwrap_or_default())
+    }
+}
+
+fn scrub_effective_config_json(val: &mut Value, in_secret_map: bool) {
+    match val {
+        Value::String(s) => {
+            let mut sensitive = runtree_protocol::SensitiveValues::default();
+            sensitive.record_url(s);
+            *s = sensitive.scrub(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_effective_config_json(item, false);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if in_secret_map && runtree_protocol::is_secret_key(k) {
+                    if let Value::String(s) = v
+                        && !s.is_empty()
+                        && !runtree_protocol::has_interpolation(s)
+                    {
+                        *s = runtree_protocol::REDACTED.to_string();
+                        continue;
+                    }
+                }
+                let child_secret_map = matches!(
+                    k.as_str(),
+                    "env" | "envJson" | "envJsonPatch" | "headers" | "responseHeaders"
+                );
+                scrub_effective_config_json(v, child_secret_map);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
