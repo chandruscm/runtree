@@ -26,8 +26,9 @@ pub async fn resolve_service_context(
 }
 
 /// Inspection variant (`runtree env [--explain]`) that also overlays planned route
-/// overrides (including symbolic `<svc-port>` previews) for stopped managed services
-/// when `configured` is false.
+/// overrides (including symbolic `<svc-port>` previews) when tracing provenance (`--explain`)
+/// for stopped managed services with `configured == false`. Plain `runtree env` keeps
+/// concrete configured values until the service has a live allocated port.
 pub async fn resolve_service_context_with_trace(
     config: &RuntreeConfig,
     repo_root: &str,
@@ -37,8 +38,16 @@ pub async fn resolve_service_context_with_trace(
     configured: bool,
     trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<ResolvedDeployment> {
+    let include_planned = trace.is_some();
     resolve_service_context_inner(
-        config, repo_root, wt, selector, refresh, configured, true, trace,
+        config,
+        repo_root,
+        wt,
+        selector,
+        refresh,
+        configured,
+        include_planned,
+        trace,
     )
     .await
 }
