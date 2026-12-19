@@ -14,6 +14,7 @@ pub struct EnvironmentTrace {
     previous: BTreeMap<String, String>,
     edges: BTreeMap<String, BTreeSet<String>>,
     injections: BTreeMap<String, String>,
+    loaded_files: BTreeMap<String, Vec<String>>,
     pub(super) changes: BTreeMap<String, Vec<Value>>,
 }
 
@@ -64,6 +65,98 @@ impl EnvironmentTrace {
         let path = format!("planned.{id}.route.{key}");
         self.write(id, key, &path);
         self.connect(&path, format!("services.{id}.{property}"));
+    }
+
+    pub(super) fn loaded_file(&mut self, id: &str, path: &str) {
+        let list = self.loaded_files.entry(id.into()).or_default();
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.into());
+        }
+    }
+
+    pub fn loaded_files(&self, id: &str) -> &[String] {
+        self.loaded_files
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn is_injected(&self, id: &str, key: &str) -> bool {
+        self.writes
+            .get(&(id.into(), key.into()))
+            .is_some_and(|p| p.contains(".injected."))
+    }
+
+    fn describe_write_path(&self, path: &str) -> String {
+        if path.starts_with("planned.") {
+            return "planned route override".into();
+        }
+        if path.starts_with("live.") {
+            return "live route override".into();
+        }
+        if path.contains(".injected.") {
+            return "runtree".into();
+        }
+        if path.contains(".envCommand.") {
+            return "envCommand".into();
+        }
+        if path.contains(".envFiles[") {
+            if let Some(file_edge) = self
+                .edges
+                .get(path)
+                .and_then(|s| s.iter().find_map(|e| e.strip_prefix("file: ")))
+            {
+                return format!("envFile: {file_edge}");
+            }
+            return "envFile".into();
+        }
+        let phase = if path.contains(".envJsonPatch.") {
+            "envJsonPatch"
+        } else if path.contains(".envJson.") {
+            "envJson"
+        } else if path.contains(".env.") {
+            "env"
+        } else {
+            return path.into();
+        };
+        if let Some(inputs) = self.edges.get(path) {
+            let refs: Vec<&str> = inputs
+                .iter()
+                .map(String::as_str)
+                .filter(|s| {
+                    !s.starts_with("file: ")
+                        && !s.contains("/~k")
+                        && !s.contains("/~name")
+                })
+                .collect();
+            if !refs.is_empty() {
+                let shown = if refs.len() > 2 {
+                    format!("{}, {} (+{})", refs[0], refs[1], refs.len() - 2)
+                } else {
+                    refs.join(", ")
+                };
+                return format!("{phase} ← {shown}");
+            }
+        }
+        phase.into()
+    }
+
+    /// Returns a concise, redacted provenance label for `(id, key)` suitable for
+    /// human-readable dry-run previews and selection diffs.
+    pub fn compact_source(
+        &self,
+        id: &str,
+        key: &str,
+        sensitive: &SensitiveValues,
+    ) -> Option<String> {
+        let path = self.writes.get(&(id.into(), key.into()))?;
+        let mut label = self.describe_write_path(path);
+        if (path.starts_with("planned.") || path.starts_with("live."))
+            && let Some(prior) = self.previous.get(path)
+        {
+            label.push_str(&format!(" (was {})", self.describe_write_path(prior)));
+        }
+        Some(sensitive.scrub(&label))
     }
 
     fn connect(&mut self, node: &str, input: String) {

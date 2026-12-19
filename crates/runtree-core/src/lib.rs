@@ -4366,4 +4366,102 @@ services:
         let ctx = worktrees::discover_repo_context(&main_dir).unwrap();
         assert_eq!(ctx.repo_name, "condens");
     }
+
+    #[test]
+    fn compact_trace_sources_track_env_files_contexts_overrides_and_redaction() {
+        let dir = TempDir::new().unwrap();
+        let backend_dir = dir.path().join("backend");
+        fs::create_dir_all(&backend_dir).unwrap();
+        fs::write(
+            backend_dir.join(".env.staging"),
+            "PORT=3100\nAWS_PROFILE=eu-default\nAPI_SECRET=canary-secret-42\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: trace-demo
+routing: { mode: direct, host: 127.0.0.1 }
+contexts:
+  tier:
+    staging: { values: { label: stage } }
+services:
+  db:
+    environments:
+      us:
+        bind: { tier: staging }
+        exports: { region: us }
+  api:
+    environments:
+      local:
+        dir: backend
+        command: ./serve --port {{ port }}
+        route: true
+        bind: { tier: null }
+        envFiles: [.env.staging]
+        env:
+          TIER: "{{ contexts.tier.name }}"
+          REGION: "{{ services.db.exports.region }}"
+"#,
+        )
+        .unwrap();
+
+        let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "deadbeef".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut trace = resolver::EnvironmentTrace::default();
+        let resolved = resolver::resolve_inputs(
+            &loaded.config,
+            &wt,
+            "api=local,db=us",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+            None,
+            Some(&mut trace),
+        )
+        .unwrap();
+        trace.planned_route_override("api", "PORT", "port");
+
+        assert_eq!(trace.loaded_files("api"), &["backend/.env.staging"]);
+        assert_eq!(
+            trace
+                .compact_source("api", "AWS_PROFILE", &resolved.sensitive)
+                .as_deref(),
+            Some("envFile: backend/.env.staging")
+        );
+        assert_eq!(
+            trace
+                .compact_source("api", "TIER", &resolved.sensitive)
+                .as_deref(),
+            Some("env ← contexts.tier.name")
+        );
+        assert_eq!(
+            trace
+                .compact_source("api", "REGION", &resolved.sensitive)
+                .as_deref(),
+            Some("env ← services.db.exports.region")
+        );
+        assert_eq!(
+            trace
+                .compact_source("api", "PORT", &resolved.sensitive)
+                .as_deref(),
+            Some("planned route override (was envFile: backend/.env.staging)")
+        );
+        assert!(trace.is_injected("api", "RUNTREE_URL_API"));
+        assert!(!trace.is_injected("api", "AWS_PROFILE"));
+        let secret_src = trace
+            .compact_source("api", "API_SECRET", &resolved.sensitive)
+            .unwrap();
+        assert!(!secret_src.contains("canary-secret-42"));
+    }
 }

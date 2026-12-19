@@ -32,7 +32,7 @@ use runtree_core::prompt::{
 };
 use runtree_core::resolver::{
     EnvFilePreview, ResolveOptions, contains_unallocated_port, extract_live_allocated_ports,
-    get_default_env_name, resolve_deployment, resolve_deployment_with_preview, resolve_exec_target,
+    get_default_env_name, resolve_deployment, resolve_exec_target,
     resolve_task_with_overrides,
 };
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
@@ -2339,13 +2339,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 missing_env_commands: missing_env_cmds,
                 ..Default::default()
             };
-            let resolution = resolve_deployment_with_preview(
+            let mut dry_trace = dry_run.then(runtree_core::resolver::EnvironmentTrace::default);
+            let resolution = runtree_core::resolver::resolve_inputs(
                 &loaded.config,
                 &wt,
                 &env,
                 &ctx.repo_root,
                 &inputs,
                 dry_run.then_some(&mut preview),
+                dry_trace.as_mut(),
             );
             let validation_status = if !preview.missing.is_empty() {
                 Some("missing")
@@ -2393,13 +2395,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     RuntimeSnapshot::external_ports(&resolved, &existing_dep, &mut inputs, |_| {
                         true
                     })?;
-                    resolve_deployment_with_preview(
+                    runtree_core::resolver::resolve_inputs(
                         &loaded.config,
                         &wt,
                         &env,
                         &ctx.repo_root,
                         &inputs,
                         Some(&mut preview),
+                        dry_trace.as_mut(),
                     )?
                 } else {
                     resolved
@@ -2420,6 +2423,24 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     })
                 };
 
+                if let Some(trace) = dry_trace.as_mut() {
+                    if !configured {
+                        for s in &resolved.services {
+                            let is_ext = reusable(&s.id)
+                                .is_some_and(|r| r.origin == ServiceOrigin::External);
+                            if !is_ext {
+                                for (k, ov) in &s.launch_overrides {
+                                    let prop = if ov.source.contains("host") {
+                                        "bindHost"
+                                    } else {
+                                        "port"
+                                    };
+                                    trace.planned_route_override(&s.id, k, prop);
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut detect_warnings = resolved.detect_warnings.clone();
                 let redacted_services: serde_json::Map<String, serde_json::Value> = resolved
                     .services
@@ -2541,6 +2562,24 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             }
                             serde_json::Value::Object(obj)
                         } else {
+                            let redacted_env = resolved.sensitive.env(&preview_env, false);
+                            let env_sources: BTreeMap<String, String> = dry_trace
+                                .as_ref()
+                                .map(|trace| {
+                                    redacted_env
+                                        .keys()
+                                        .filter_map(|k| {
+                                            trace
+                                                .compact_source(&s.id, k, &resolved.sensitive)
+                                                .map(|src| (k.clone(), src))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let loaded_files: Vec<String> = dry_trace
+                                .as_ref()
+                                .map(|trace| trace.loaded_files(&s.id).to_vec())
+                                .unwrap_or_default();
                             let mut obj = json!({
                                 "environment": s.environment,
                                 "ownership": ownership,
@@ -2561,11 +2600,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "restart": s.restart,
                                 "maxRestarts": s.max_restarts,
                                 "wouldReuse": would_reuse,
-                                "env": resolved.sensitive.env(&preview_env, false),
+                                "env": redacted_env,
+                                "envSources": env_sources,
                                 "runtimeNotes": s.runtime_notes,
                                 "missingEnvFiles": s.missing_env_files,
                                 "links": resolved.sensitive.links(&s.links),
                             });
+                            if !loaded_files.is_empty() {
+                                obj["loadedEnvFiles"] = json!(loaded_files);
+                            }
+                            if !s.exports.is_empty() {
+                                let mut exp = json!(s.exports);
+                                resolved.sensitive.hide_json(&mut exp);
+                                obj["exports"] = exp;
+                            }
                             if !launch_overrides_json.is_empty() {
                                 obj["launchOverrides"] =
                                     serde_json::Value::Object(launch_overrides_json);
@@ -2693,12 +2741,52 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     let next_start = format!("runtree start {selection}{confirm}");
                     print_json_ok(payload, &[next_start]);
                 } else if !g_quiet {
-                    println!(
+                    output::writeln_stdout(&format!(
                         "Dry run for {} ({}) [deployment: {}]",
                         wt.slug, env, resolved.deployment_id
-                    );
+                    ));
                     output::print_contexts(&plan);
-                    println!("  Validation coverage ({val_status}):");
+                    output::writeln_stdout(&format!(
+                        "  Launch waves: {}",
+                        plan.format_launch_waves()
+                    ));
+                    let non_proc = plan.non_process_services();
+                    if !non_proc.is_empty() {
+                        let items: Vec<String> = non_proc
+                            .into_iter()
+                            .map(|(id, kind)| format!("{id} ({kind})"))
+                            .collect();
+                        output::writeln_stdout(&format!("  Non-process:  {}", items.join(", ")));
+                    }
+                    if let Some(ref setup) = wt_setup_result
+                        && (!setup.would_copy.is_empty()
+                            || !setup.would_clone.is_empty()
+                            || !setup.would_symlink.is_empty())
+                    {
+                        output::writeln_stdout("  Pending worktree hydration (applied before launch):");
+                        if !setup.would_copy.is_empty() {
+                            output::writeln_stdout(&format!(
+                                "    copy:    {}",
+                                setup.would_copy.join(", ")
+                            ));
+                        }
+                        if !setup.would_clone.is_empty() {
+                            output::writeln_stdout(&format!(
+                                "    clone:   {}",
+                                setup.would_clone.join(", ")
+                            ));
+                        }
+                        if !setup.would_symlink.is_empty() {
+                            output::writeln_stdout(&format!(
+                                "    symlink: {}",
+                                setup.would_symlink.join(", ")
+                            ));
+                        }
+                        output::writeln_stdout(
+                            "    Note: materializing these files before launch can change runtime behavior (such as local TLS, certificates or env loading) relative to the current checkout.",
+                        );
+                    }
+                    output::writeln_stdout(&format!("  Validation coverage ({val_status}):"));
                     if let Some(inputs) = dry_validation.get("inputs").and_then(|v| v.as_object()) {
                         for (label, key) in [
                             ("Checked:   ", "checked"),
@@ -2760,18 +2848,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                     for task in &preparation {
-                        println!("  would evaluate prepare task `{task}`");
-                    }
-                    if let Some(ref setup) = wt_setup_result {
-                        if !setup.would_copy.is_empty()
-                            || !setup.would_clone.is_empty()
-                            || !setup.would_symlink.is_empty()
-                        {
-                            println!(
-                                "  worktree setup (auto-hydrate on start): copy={:?}, clone={:?}, symlink={:?}",
-                                setup.would_copy, setup.would_clone, setup.would_symlink,
-                            );
-                        }
+                        output::writeln_stdout(&format!("  would evaluate prepare task `{task}`"));
                     }
                     if !resolved.missing_env_files.is_empty() {
                         println!(
@@ -2810,43 +2887,88 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     for s in &resolved.services {
                         let url_part = s
-                            .route
-                            .as_ref()
-                            .map(|r| {
-                                if r.paths.is_empty() {
-                                    format!(" -> {}", r.url)
-                                } else {
-                                    format!(" -> {} [{}]", r.url, r.paths.join(", "))
-                                }
+                            .endpoint
+                            .as_deref()
+                            .map(|u| format!(" -> {}", resolved.sensitive.scrub(u)))
+                            .or_else(|| {
+                                s.route.as_ref().map(|r| {
+                                    if r.paths.is_empty() {
+                                        format!(" -> {}", r.url)
+                                    } else {
+                                        format!(" -> {} [{}]", r.url, r.paths.join(", "))
+                                    }
+                                })
                             })
                             .unwrap_or_default();
-                        println!(
-                            "  - {} ({:?}): `{}`{}",
-                            s.id,
-                            s.scope,
-                            resolved.sensitive.scrub(runner_command(s)),
-                            url_part
-                        );
+                        let header_cmd = if s.endpoint.is_some() {
+                            "remote".to_string()
+                        } else if !s.managed {
+                            "configuration".to_string()
+                        } else {
+                            format!("`{}`", resolved.sensitive.scrub(runner_command(s)))
+                        };
+                        output::writeln_stdout(&format!(
+                            "  - {}={} ({:?}): {}{}",
+                            s.id, s.environment, s.scope, header_cmd, url_part
+                        ));
+                        if let Some(origin) = s.origin_url() {
+                            let scrubbed_origin = resolved.sensitive.scrub(&origin);
+                            let display_url = s
+                                .endpoint
+                                .as_deref()
+                                .or_else(|| s.route.as_ref().map(|r| r.url.as_str()))
+                                .map(|u| resolved.sensitive.scrub(u));
+                            if display_url.as_deref() != Some(scrubbed_origin.as_str()) {
+                                output::writeln_stdout(&format!(
+                                    "      originUrl: {scrubbed_origin}"
+                                ));
+                            }
+                        }
+                        if !s.named_ports.is_empty() {
+                            let port_list: Vec<String> = s
+                                .named_ports
+                                .iter()
+                                .map(|(name, fixed)| {
+                                    let val = s
+                                        .allocated_ports
+                                        .get(name)
+                                        .copied()
+                                        .or(*fixed)
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| format!("<{}-{name}-port>", s.id));
+                                    format!("{name}={val}")
+                                })
+                                .collect();
+                            output::writeln_stdout(&format!(
+                                "      ports: {}",
+                                port_list.join(", ")
+                            ));
+                        }
                         if !s.before_start.is_empty() {
-                            println!("      beforeStart: [{}]", s.before_start.join(", "));
+                            output::writeln_stdout(&format!(
+                                "      beforeStart: [{}]",
+                                s.before_start.join(", ")
+                            ));
                         }
                         if !s.after_ready.is_empty() {
-                            println!("      afterReady:  [{}]", s.after_ready.join(", "));
+                            output::writeln_stdout(&format!(
+                                "      afterReady:  [{}]",
+                                s.after_ready.join(", ")
+                            ));
                         }
                         if let Some(st) = reusable(&s.id) {
                             if st.origin == ServiceOrigin::External {
-                                println!(
+                                output::writeln_stdout(&format!(
                                     "      wouldReuse: external PID {:?} (configured command will NOT run; pass --no-external-reuse to force)",
                                     st.pid
-                                );
+                                ));
                             } else {
-                                println!("      wouldReuse: already running in runtree");
+                                output::writeln_stdout("      wouldReuse: already running in runtree");
                             }
                         }
-                        if !configured
-                            && !reusable(&s.id)
-                                .is_some_and(|st| st.origin == ServiceOrigin::External)
-                        {
+                        let is_external = reusable(&s.id)
+                            .is_some_and(|st| st.origin == ServiceOrigin::External);
+                        if !configured && !is_external {
                             for (key, ov) in &s.launch_overrides {
                                 let suffix = if ov.provisional {
                                     format!("{}, provisional", ov.source)
@@ -2854,25 +2976,107 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     ov.source.clone()
                                 };
                                 match &ov.configured {
-                                    Some(prev) => println!(
-                                        "      launch override: {key}={} (configured) → {} ({suffix})",
-                                        resolved.sensitive.scrub(prev),
-                                        resolved.sensitive.scrub(&ov.effective),
-                                    ),
-                                    None => println!(
-                                        "      launch override: {key} → {} ({suffix})",
-                                        resolved.sensitive.scrub(&ov.effective),
-                                    ),
+                                    Some(prev) => {
+                                        output::writeln_stdout(&format!(
+                                            "      launch override: {key}={} (configured) → {} ({suffix})",
+                                            resolved.sensitive.scrub(prev),
+                                            resolved.sensitive.scrub(&ov.effective),
+                                        ));
+                                    }
+                                    None => {
+                                        output::writeln_stdout(&format!(
+                                            "      launch override: {key} → {} ({suffix})",
+                                            resolved.sensitive.scrub(&ov.effective),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if !compact {
+                            if !s.exports.is_empty() {
+                                let mut exp = json!(s.exports);
+                                resolved.sensitive.hide_json(&mut exp);
+                                if let Some(map) = exp.as_object() {
+                                    output::writeln_stdout("      exports:");
+                                    for (k, v) in map {
+                                        let rendered = match v {
+                                            serde_json::Value::String(s) => s.clone(),
+                                            other => serde_json::to_string(other).unwrap_or_default(),
+                                        };
+                                        output::writeln_stdout(&format!("        {k}={rendered}"));
+                                    }
+                                }
+                            }
+                            if let Some(trace) = dry_trace.as_ref() {
+                                let loaded_files = trace.loaded_files(&s.id);
+                                if !loaded_files.is_empty() {
+                                    output::writeln_stdout(&format!(
+                                        "      envFiles loaded: {}",
+                                        loaded_files.join(", ")
+                                    ));
+                                }
+                            }
+                            if s.managed || !s.env.is_empty() {
+                                let mut eff_env = s.env.clone();
+                                if !configured && !is_external {
+                                    for (k, ov) in &s.launch_overrides {
+                                        eff_env.insert(k.clone(), ov.effective.clone());
+                                    }
+                                }
+                                let redacted = resolved.sensitive.env(&eff_env, false);
+                                let mut injected_count = 0usize;
+                                let mut visible_lines = Vec::new();
+                                for (k, v) in &redacted {
+                                    if dry_trace
+                                        .as_ref()
+                                        .is_some_and(|t| t.is_injected(&s.id, k))
+                                    {
+                                        injected_count += 1;
+                                        continue;
+                                    }
+                                    let src = dry_trace
+                                        .as_ref()
+                                        .and_then(|t| {
+                                            t.compact_source(&s.id, k, &resolved.sensitive)
+                                        })
+                                        .map(|label| format!("  [{label}]"))
+                                        .unwrap_or_default();
+                                    visible_lines.push(format!("        {k}={v}{src}"));
+                                }
+                                if !visible_lines.is_empty() || (s.managed && injected_count > 0) {
+                                    let header = if configured {
+                                        "      env (configured):"
+                                    } else {
+                                        "      env (effective):"
+                                    };
+                                    output::writeln_stdout(header);
+                                    for line in visible_lines {
+                                        output::writeln_stdout(&line);
+                                    }
+                                    if injected_count > 0 {
+                                        output::writeln_stdout(&format!(
+                                            "        (+{injected_count} RUNTREE_* auto-injected vars)"
+                                        ));
+                                    }
                                 }
                             }
                         }
                         for note in &s.runtime_notes {
-                            println!("      note: {}", resolved.sensitive.scrub(&note));
+                            output::writeln_stdout(&format!(
+                                "      note: {}",
+                                resolved.sensitive.scrub(note)
+                            ));
                         }
                         if !s.missing_env_files.is_empty() {
-                            println!("      missing envFiles: {}", s.missing_env_files.join(", "));
+                            output::writeln_stdout(&format!(
+                                "      missing envFiles: {}",
+                                s.missing_env_files.join(", ")
+                            ));
                         }
                     }
+                    output::writeln_stdout(
+                        "  Boundary: shows inputs supplied by Runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.",
+                    );
                     for warn in &resolved.link_warnings {
                         println!("  warning: {warn}");
                     }
@@ -8067,18 +8271,10 @@ fn build_dry_run_validation(
         inputs_deferred.push("selected prepare tasks (unevaluated)".to_string());
     }
     let mut inputs_obj = serde_json::Map::new();
-    if !inputs_checked.is_empty() || !compact {
-        inputs_obj.insert("checked".into(), json!(inputs_checked));
-    }
-    if !inputs_configured.is_empty() || !compact {
-        inputs_obj.insert("configured".into(), json!(inputs_configured));
-    }
-    if !inputs_deferred.is_empty() || !compact {
-        inputs_obj.insert("deferred".into(), json!(inputs_deferred));
-    }
-    if !unverified.is_empty() || !compact {
-        inputs_obj.insert("unchecked".into(), json!(unverified));
-    }
+    inputs_obj.insert("checked".into(), json!(inputs_checked));
+    inputs_obj.insert("configured".into(), json!(inputs_configured));
+    inputs_obj.insert("deferred".into(), json!(inputs_deferred));
+    inputs_obj.insert("unchecked".into(), json!(unverified));
 
     let mut obj = serde_json::Map::new();
     obj.insert("status".into(), json!(status));

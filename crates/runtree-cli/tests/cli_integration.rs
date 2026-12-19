@@ -12548,3 +12548,138 @@ services:
         "{stdout}"
     );
 }
+
+#[test]
+fn dry_run_text_and_json_show_provenance_exports_hydration_and_redaction() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    let main_repo = dir.path().join("main");
+    let wt_repo = dir.path().join("feat");
+    fs::create_dir_all(main_repo.join("certs")).unwrap();
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.test"]);
+    run_git(&main_repo, &["config", "user.name", "Test"]);
+    fs::write(main_repo.join(".gitignore"), ".env.staging\ncerts/\n").unwrap();
+    fs::write(
+        main_repo.join(".env.staging"),
+        "PORT=3100\nPROFILE=eu-default\nAPI_TOKEN=super-secret-canary\n",
+    )
+    .unwrap();
+    fs::write(main_repo.join("certs/local.pem"), "CERT").unwrap();
+    fs::write(
+        main_repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: dry-preview
+routing: { mode: direct, host: 127.0.0.1 }
+worktree:
+  copy: [.env.staging]
+  symlink: [certs/local.pem]
+services:
+  db:
+    environments:
+      us:
+        exports: { region: us }
+  api:
+    environments:
+      local:
+        command: echo serve --port {{ port }}
+        route: true
+        envFiles: [.env.staging]
+        env:
+          REGION: "{{ services.db.exports.region }}"
+        exports:
+          urls: { eu: "https://eu.example.test", us: "https://us.example.test" }
+        exportsPatch:
+          urls:
+            "{{ services.db.exports.region }}": "{{ origin }}"
+"#,
+    )
+    .unwrap();
+    run_git(&main_repo, &["add", ".gitignore", "runtree.yaml"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat", wt_repo.to_str().unwrap()],
+    );
+
+    // 1. Full dry-run --text shows pending hydration, exports, provenance-tagged env, redaction, and boundary.
+    let txt = Command::new(runtree_bin())
+        .current_dir(&wt_repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "start",
+            "api=local",
+            "db=us",
+            "--dry-run",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(txt.status.success(), "{}", String::from_utf8_lossy(&txt.stderr));
+    let stdout = String::from_utf8_lossy(&txt.stdout);
+    assert!(
+        stdout.contains("Pending worktree hydration (applied before launch):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("copy:    .env.staging"), "{stdout}");
+    assert!(stdout.contains("symlink: certs/local.pem"), "{stdout}");
+    assert!(stdout.contains("exports:"), "{stdout}");
+    assert!(stdout.contains("PROFILE=eu-default  [envFile: .env.staging (pending setup)]"), "{stdout}");
+    assert!(stdout.contains("REGION=us  [env ← services.db.exports.region]"), "{stdout}");
+    assert!(stdout.contains("API_TOKEN=***REDACTED***"), "{stdout}");
+    assert!(!stdout.contains("super-secret-canary"), "{stdout}");
+    assert!(stdout.contains("Boundary: shows inputs supplied by Runtree"), "{stdout}");
+
+    // 2. Compact dry-run --text omits full env listing.
+    let compact_txt = Command::new(runtree_bin())
+        .current_dir(&wt_repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "start",
+            "api=local",
+            "db=us",
+            "--dry-run",
+            "--compact",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_txt.status.success());
+    let compact_out = String::from_utf8_lossy(&compact_txt.stdout);
+    assert!(!compact_out.contains("env (effective):"), "{compact_out}");
+
+    // 3. Full dry-run --json includes exports, envSources, loadedEnvFiles, and consistent validation.inputs.
+    let dry_full = cli_json(&wt_repo, &state, &["start", "api=local", "db=us", "--dry-run"], 0);
+    assert_eq!(
+        dry_full["services"]["api"]["envSources"]["PROFILE"],
+        "envFile: .env.staging (pending setup)"
+    );
+    assert_eq!(
+        dry_full["services"]["api"]["envSources"]["REGION"],
+        "env ← services.db.exports.region"
+    );
+    assert_eq!(
+        dry_full["services"]["api"]["exports"]["urls"]["us"],
+        "http://127.0.0.1:<api-port>"
+    );
+    assert!(!dry_full.to_string().contains("super-secret-canary"));
+
+    let dry_compact = cli_json(
+        &main_repo,
+        &state,
+        &["start", "api=local", "db=us", "--dry-run", "--compact"],
+        0,
+    );
+    for key in ["checked", "configured", "deferred", "unchecked"] {
+        assert!(
+            dry_compact["validation"]["inputs"][key].is_array(),
+            "missing validation.inputs.{key} in compact dry-run: {}",
+            dry_compact["validation"]
+        );
+    }
+}

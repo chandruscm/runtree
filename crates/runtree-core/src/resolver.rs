@@ -1258,18 +1258,27 @@ fn resolve_env_files(
             }
         }
         if let Some(target) = target {
+            let norm = normalize_lexical_path(&target);
+            let label = norm
+                .strip_prefix(normalize_lexical_path(worktree))
+                .or_else(|_| norm.strip_prefix(normalize_lexical_path(main)))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| rel.to_string());
+            let clean_label = sensitive.hide(&label);
             if !from_pending {
-                let norm = normalize_lexical_path(&target);
-                let label = norm
-                    .strip_prefix(normalize_lexical_path(worktree))
-                    .or_else(|_| norm.strip_prefix(normalize_lexical_path(main)))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| rel.to_string());
-                loaded_files_out.insert(sensitive.hide(&label));
+                loaded_files_out.insert(clean_label.clone());
+            }
+            let trace_label = if from_pending {
+                format!("{clean_label} (pending setup)")
+            } else {
+                clean_label
+            };
+            if let Some((trace, id, _)) = trace.as_mut() {
+                trace.loaded_file(id, &trace_label);
             }
             for (k, v) in load_dotenv_file(&target) {
                 if let Some((trace, id, scope)) = trace.as_mut() {
-                    trace.file(id, scope, index, &k, &sensitive.scrub(rel));
+                    trace.file(id, scope, index, &k, &trace_label);
                 }
                 out.insert(k, v);
             }
