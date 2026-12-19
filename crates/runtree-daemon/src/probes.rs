@@ -30,6 +30,43 @@ pub struct VerifyCheckResult {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ProbeFailure>,
+}
+
+impl VerifyCheckResult {
+    pub fn retry_hint(&self, run_id: &str) -> String {
+        format!(
+            "After correcting the failure, retry `runtree verify --id {run_id} --check {}`.",
+            self.id
+        )
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeFailure {
+    pub kind: &'static str,
+    pub field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_exit_code: Option<i32>,
+    #[serde(skip)]
+    message: String,
+}
+
+impl ProbeFailure {
+    fn new(kind: &'static str, field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            field: field.into(),
+            process_exit_code: None,
+            message: message.into(),
+        }
+    }
+
+    fn assertion(field: impl Into<String>, message: String) -> Self {
+        Self::new("assertion", field, message)
+    }
 }
 
 /// Traverses a JSON value using a dot-separated path (e.g. `"info.database.status"` or `"checks.0.ok"`).
@@ -114,7 +151,7 @@ fn evaluate_single_json_assertion(
                     }
                     Some(actual) if actual == arg => {
                         return Err(format!(
-                            "HTTP {actual_status}, JSON field \"{dot_path}\" was {actual} (expected $ne {arg})"
+                            "HTTP {actual_status}, JSON field \"{dot_path}\" matched the excluded value ($ne)"
                         ));
                     }
                     Some(_) => {}
@@ -124,7 +161,7 @@ fn evaluate_single_json_assertion(
                         let sub = arg.as_str().unwrap_or("");
                         if !s.contains(sub) {
                             return Err(format!(
-                                "HTTP {actual_status}, JSON field \"{dot_path}\" ({s:?}) did not contain {sub:?}"
+                                "HTTP {actual_status}, JSON field \"{dot_path}\" did not match $contains"
                             ));
                         }
                     }
@@ -135,9 +172,9 @@ fn evaluate_single_json_assertion(
                             ));
                         }
                     }
-                    Some(other) => {
+                    Some(_) => {
                         return Err(format!(
-                            "HTTP {actual_status}, JSON field \"{dot_path}\" ({other}) cannot match $contains {arg}"
+                            "HTTP {actual_status}, JSON field \"{dot_path}\" must be a string or array for $contains"
                         ));
                     }
                     None => {
@@ -154,8 +191,8 @@ fn evaluate_single_json_assertion(
 
     match actual_opt {
         Some(actual) if actual == expected => Ok(()),
-        Some(actual) => Err(format!(
-            "HTTP {actual_status}, JSON field \"{dot_path}\" was {actual} (expected {expected})"
+        Some(_) => Err(format!(
+            "HTTP {actual_status}, JSON field \"{dot_path}\" did not match the expected value"
         )),
         None => Err(format!(
             "HTTP {actual_status}, JSON field \"{dot_path}\" missing (expected {expected})"
@@ -170,41 +207,43 @@ fn evaluate_http_assertions(
     body_contains: &[String],
     body_not_contains: &[String],
     json_assertions: &BTreeMap<String, serde_json::Value>,
-) -> Result<(), String> {
+) -> Result<(), ProbeFailure> {
     if actual_status != expected_status {
-        let snippet = scrub_text(body.trim());
-        let short: String = snippet.chars().take(160).collect();
-        return Err(if short.is_empty() {
-            format!("HTTP {actual_status} (expected {expected_status})")
-        } else {
-            format!("HTTP {actual_status} (expected {expected_status}): {short}")
-        });
+        return Err(ProbeFailure::assertion(
+            "status",
+            format!("HTTP {actual_status} (expected {expected_status})"),
+        ));
     }
 
-    for needle in body_contains {
+    for (i, needle) in body_contains.iter().enumerate() {
         if !body.contains(needle.as_str()) {
-            return Err(format!(
-                "HTTP {actual_status}, body missing expected substring \"{needle}\""
+            return Err(ProbeFailure::assertion(
+                format!("bodyContains[{i}]"),
+                format!("HTTP {actual_status}, body missing expected substring \"{needle}\""),
             ));
         }
     }
 
-    for forbidden in body_not_contains {
+    for (i, forbidden) in body_not_contains.iter().enumerate() {
         if body.contains(forbidden.as_str()) {
-            return Err(format!(
-                "HTTP {actual_status}, body matched forbidden substring \"{forbidden}\""
+            return Err(ProbeFailure::assertion(
+                format!("bodyNotContains[{i}]"),
+                format!("HTTP {actual_status}, body matched forbidden substring \"{forbidden}\""),
             ));
         }
     }
 
     if !json_assertions.is_empty() {
         let parsed: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-            let snippet: String = scrub_text(body.trim()).chars().take(120).collect();
-            format!("HTTP {actual_status}, expected JSON body but parse failed ({e}): {snippet}")
+            ProbeFailure::assertion(
+                "json",
+                format!("HTTP {actual_status}, expected JSON body but parse failed ({e})"),
+            )
         })?;
         for (dot_path, expected) in json_assertions {
             let actual_opt = lookup_json_path(&parsed, dot_path);
-            evaluate_single_json_assertion(actual_status, dot_path, actual_opt, expected)?;
+            evaluate_single_json_assertion(actual_status, dot_path, actual_opt, expected)
+                .map_err(|e| ProbeFailure::assertion(format!("json.{dot_path}"), e))?;
         }
     }
 
@@ -708,7 +747,8 @@ async fn check_probe_once(
             &ready.body_contains,
             &ready.body_not_contains,
             &ready.json,
-        )?;
+        )
+        .map_err(|e| e.message)?;
     }
 
     if let Some(ref cmd_str) = ready.command {
@@ -723,7 +763,8 @@ async fn check_probe_once(
             command_timeout,
             in_daemon,
         )
-        .await?;
+        .await
+        .map_err(|e| e.message.chars().take(256).collect::<String>())?;
     }
 
     if ran_any {
@@ -756,25 +797,47 @@ pub(crate) struct BoundedCommandOutput {
 pub(crate) enum CommandTimeoutError {
     Spawn(std::io::Error),
     Wait(std::io::Error),
-    TimedOut,
+    TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
 }
 
-async fn read_stream_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut collected = Vec::new();
+async fn finish_capture(
+    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    pid: Option<u32>,
+) -> Vec<u8> {
+    let Some(mut handle) = task else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            // A detached descendant may still hold the pipe open.
+            if let Some(pid) = pid {
+                kill_child_process_group(pid, Signal::SIGKILL);
+            }
+            handle.abort();
+            Vec::new()
+        }
+    }
+}
+
+async fn read_stream_bounded<R: AsyncRead + Unpin>(mut reader: R, keep_tail: bool) -> Vec<u8> {
+    let cap = MAX_CAPTURED_OUTPUT_BYTES;
+    let mut collected = std::collections::VecDeque::new();
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if collected.len() < cap {
-                    let take = (cap - collected.len()).min(n);
-                    collected.extend_from_slice(&chunk[..take]);
+                if keep_tail {
+                    collected.drain(..(collected.len() + n).saturating_sub(cap));
                 }
+                let take = (cap - collected.len()).min(n);
+                collected.extend(&chunk[..take]);
                 // Continue draining pipe past cap so the child never stalls on a full OS pipe.
             }
         }
     }
-    collected
+    collected.into()
 }
 
 pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
@@ -819,8 +882,18 @@ pub(crate) fn build_exec_command(exec: &runtree_protocol::ResolvedExec) -> Runtr
 /// On timeout, escalates `SIGTERM -> SIGKILL` across the entire process group and reaps the child
 /// so timed-out probes and tasks never leak orphaned `node`/subshell processes or zombies.
 pub(crate) async fn run_command_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+) -> Result<BoundedCommandOutput, CommandTimeoutError> {
+    capture_command(cmd, timeout, false).await
+}
+
+/// Task diagnostics need the last bytes even if an earlier build step
+/// filled the capture buffer. Preserve normal stdout semantics for envCommand and exec.
+pub(crate) async fn capture_command(
     mut cmd: Command,
     timeout: Duration,
+    keep_tail: bool,
 ) -> Result<BoundedCommandOutput, CommandTimeoutError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -846,42 +919,19 @@ pub(crate) async fn run_command_with_timeout(
     let stdout_task = child
         .stdout
         .take()
-        .map(|s| tokio::spawn(read_stream_bounded(s, MAX_CAPTURED_OUTPUT_BYTES)));
+        .map(|s| tokio::spawn(read_stream_bounded(s, keep_tail)));
     let stderr_task = child
         .stderr
         .take()
-        .map(|s| tokio::spawn(read_stream_bounded(s, MAX_CAPTURED_OUTPUT_BYTES)));
+        .map(|s| tokio::spawn(read_stream_bounded(s, keep_tail)));
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             group.0 = None;
-            // Collect captured output (bounded wait in case a detached grandchild inherited pipes)
-            let stdout = match stdout_task {
-                Some(mut h) => match tokio::time::timeout(Duration::from_millis(500), &mut h).await {
-                    Ok(Ok(v)) => v,
-                    _ => {
-                        if let Some(pid) = child_pid {
-                            kill_child_process_group(pid, Signal::SIGKILL);
-                        }
-                        h.abort();
-                        Vec::new()
-                    }
-                },
-                None => Vec::new(),
-            };
-            let stderr = match stderr_task {
-                Some(mut h) => match tokio::time::timeout(Duration::from_millis(500), &mut h).await {
-                    Ok(Ok(v)) => v,
-                    _ => {
-                        if let Some(pid) = child_pid {
-                            kill_child_process_group(pid, Signal::SIGKILL);
-                        }
-                        h.abort();
-                        Vec::new()
-                    }
-                },
-                None => Vec::new(),
-            };
+            let (stdout, stderr) = tokio::join!(
+                finish_capture(stdout_task, child_pid),
+                finish_capture(stderr_task, child_pid)
+            );
             Ok(BoundedCommandOutput {
                 status,
                 stdout,
@@ -910,13 +960,20 @@ pub(crate) async fn run_command_with_timeout(
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
-            if let Some(h) = stdout_task {
-                h.abort();
-            }
-            if let Some(h) = stderr_task {
-                h.abort();
-            }
-            Err(CommandTimeoutError::TimedOut)
+            // Terminate remaining descendants before draining task diagnostics.
+            drop(group);
+            let (stdout, stderr) = if keep_tail {
+                tokio::join!(
+                    finish_capture(stdout_task, None),
+                    finish_capture(stderr_task, None)
+                )
+            } else {
+                for task in [stdout_task, stderr_task].into_iter().flatten() {
+                    task.abort();
+                }
+                (Vec::new(), Vec::new())
+            };
+            Err(CommandTimeoutError::TimedOut { stdout, stderr })
         }
     }
 }
@@ -928,8 +985,9 @@ async fn run_probe_command(
     env: &BTreeMap<String, String>,
     timeout: Duration,
     in_daemon: bool,
-) -> Result<(), String> {
-    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| e.message)?;
+) -> Result<(), ProbeFailure> {
+    let execution = |msg: String| ProbeFailure::new("execution", "command", msg);
+    let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| execution(e.message))?;
     if in_daemon {
         cmd.env_clear();
     }
@@ -937,24 +995,35 @@ async fn run_probe_command(
     match run_command_with_timeout(cmd, timeout).await {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
-            let code = out.status.code().unwrap_or(1);
+            let code = out.status.code();
             let combined = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stderr),
                 String::from_utf8_lossy(&out.stdout)
             );
-            let snippet: String = scrub_text(combined.trim()).chars().take(200).collect();
-            if snippet.is_empty() {
-                Err(format!("command exited with code {code}"))
-            } else {
-                Err(format!("command exited with code {code}: {snippet}"))
+            let mut message = match code {
+                Some(n) => format!("command exited with code {n}"),
+                None => "command terminated by signal".into(),
+            };
+            if !combined.trim().is_empty() {
+                message.push_str(": ");
+                message.push_str(&scrub_text(combined.trim()));
             }
+            let mut failure = ProbeFailure::new("command", "command", message);
+            failure.process_exit_code = code;
+            Err(failure)
         }
-        Err(CommandTimeoutError::Spawn(e)) => Err(format!("Failed spawning probe command: {e}")),
-        Err(CommandTimeoutError::Wait(e)) => Err(format!("probe command wait error: {e}")),
-        Err(CommandTimeoutError::TimedOut) => {
-            Err(format!("command timed out after {}ms", timeout.as_millis()))
+        Err(CommandTimeoutError::Spawn(e)) => {
+            Err(execution(format!("Failed spawning probe command: {e}")))
         }
+        Err(CommandTimeoutError::Wait(e)) => {
+            Err(execution(format!("probe command wait error: {e}")))
+        }
+        Err(CommandTimeoutError::TimedOut { .. }) => Err(ProbeFailure::new(
+            "timeout",
+            "command",
+            format!("command timed out after {}ms", timeout.as_millis()),
+        )),
     }
 }
 
@@ -1009,7 +1078,7 @@ pub async fn eval_env_command_direct(
             }
             Err(err)
         }
-        Err(CommandTimeoutError::TimedOut) => {
+        Err(CommandTimeoutError::TimedOut { .. }) => {
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_TIMEOUT",
                 format!("envCommand timed out after {timeout_ms}ms"),
@@ -1061,7 +1130,7 @@ pub async fn run_prerequisite_command(
         }
         Err(CommandTimeoutError::Spawn(e)) => Err(format!("Failed spawning prerequisite command: {e}")),
         Err(CommandTimeoutError::Wait(e)) => Err(format!("prerequisite command wait error: {e}")),
-        Err(CommandTimeoutError::TimedOut) => {
+        Err(CommandTimeoutError::TimedOut { .. }) => {
             Err(format!("command timed out after {}ms", timeout.as_millis()))
         }
     }
@@ -1078,9 +1147,34 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
 
     let mut results = Vec::with_capacity(resolved.verify.len());
     for chk in &resolved.verify {
-        let mut result = run_single_verify_check(chk, resolved, default_hostname).await;
-        result.error = result.error.map(|s| resolved.sensitive.hide(&s));
-        results.push(result);
+        let started = std::time::Instant::now();
+        let mut http_status = None;
+        let mut failure =
+            run_single_verify_check(chk, resolved, default_hostname, &mut http_status)
+                .await
+                .err();
+        let error = failure.as_mut().map(|e| {
+            e.field = format!("{}.{}", chk.config_path, e.field);
+            // Redact before truncation, including secrets spanning the snippet boundary.
+            let message = resolved.sensitive.scrub(&std::mem::take(&mut e.message));
+            format!(
+                "{}: {}",
+                e.field,
+                message.chars().take(256).collect::<String>()
+            )
+        });
+        results.push(VerifyCheckResult {
+            id: chk.id.clone(),
+            description: chk
+                .description
+                .as_ref()
+                .map(|s| resolved.sensitive.scrub(s)),
+            ok: failure.is_none(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            http_status,
+            error,
+            failure,
+        });
     }
     results
 }
@@ -1089,10 +1183,9 @@ async fn run_single_verify_check(
     chk: &ResolvedVerifyCheck,
     resolved: &ResolvedDeployment,
     default_hostname: Option<&str>,
-) -> VerifyCheckResult {
-    let started = std::time::Instant::now();
+    http_status: &mut Option<u16>,
+) -> Result<(), ProbeFailure> {
     let timeout = Duration::from_millis(chk.timeout_ms.max(1000));
-    let mut http_status: Option<u16> = None;
 
     if let Some(ref raw_url) = chk.http {
         let probe = build_container_safe_http_probe(
@@ -1104,16 +1197,14 @@ async fn run_single_verify_check(
             &resolved.routing_tld,
             timeout,
         );
-        let method = reqwest::Method::from_bytes(chk.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        let method =
+            reqwest::Method::from_bytes(chk.method.as_bytes()).unwrap_or(reqwest::Method::GET);
         let Some(client) = probe.client else {
-            return VerifyCheckResult {
-                id: chk.id.clone(),
-                description: chk.description.clone(),
-                ok: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-                http_status: None,
-                error: Some("Failed initializing HTTP client for verify check".into()),
-            };
+            return Err(ProbeFailure::new(
+                "execution",
+                "http",
+                "Failed initializing HTTP client for verify check",
+            ));
         };
         let mut req = client.request(method, &probe.url);
         if let Some(ref h) = probe.host_header {
@@ -1132,63 +1223,42 @@ async fn run_single_verify_check(
             }
             req = req.body(body_str.clone());
         }
-        match req.send().await {
-            Ok(resp) => {
-                let st = resp.status().as_u16();
-                http_status = Some(st);
-                let body = resp.text().await.unwrap_or_default();
-                if let Err(err_msg) = evaluate_http_assertions(
-                    st,
-                    chk.status,
-                    &body,
-                    &chk.body_contains,
-                    &chk.body_not_contains,
-                    &chk.json,
-                ) {
-                    return VerifyCheckResult {
-                        id: chk.id.clone(),
-                        description: chk.description.clone(),
-                        ok: false,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        http_status,
-                        error: Some(err_msg),
-                    };
-                }
-            }
-            Err(e) => {
-                return VerifyCheckResult {
-                    id: chk.id.clone(),
-                    description: chk.description.clone(),
-                    ok: false,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    http_status: None,
-                    error: Some(format_http_transport_error(&chk.method, raw_url, &e)),
-                };
-            }
-        }
+        let transport = |e: reqwest::Error| {
+            ProbeFailure::new(
+                if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport"
+                },
+                "http",
+                format_http_transport_error(&chk.method, raw_url, &e),
+            )
+        };
+        let resp = req.send().await.map_err(transport)?;
+        let st = resp.status().as_u16();
+        *http_status = Some(st);
+        let body = resp.text().await.map_err(transport)?;
+        evaluate_http_assertions(
+            st,
+            chk.status,
+            &body,
+            &chk.body_contains,
+            &chk.body_not_contains,
+            &chk.json,
+        )?;
     }
 
     if let Some(ref cmd_str) = chk.command {
-        if let Err(err_msg) =
-            run_probe_command(cmd_str, chk.shell.as_deref(), &chk.cwd, &chk.env, timeout, false).await
-        {
-            return VerifyCheckResult {
-                id: chk.id.clone(),
-                description: chk.description.clone(),
-                ok: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-                http_status,
-                error: Some(err_msg),
-            };
-        }
+        run_probe_command(
+            cmd_str,
+            chk.shell.as_deref(),
+            &chk.cwd,
+            &chk.env,
+            timeout,
+            false,
+        )
+        .await?;
     }
 
-    VerifyCheckResult {
-        id: chk.id.clone(),
-        description: chk.description.clone(),
-        ok: true,
-        duration_ms: started.elapsed().as_millis() as u64,
-        http_status,
-        error: None,
-    }
+    Ok(())
 }

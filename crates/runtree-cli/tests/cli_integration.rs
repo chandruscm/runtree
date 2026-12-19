@@ -1373,10 +1373,18 @@ tasks:
       runOn: [8]
     command: touch supplied
   broken: {check: "exit 2", command: touch unexpected}
-  timeout: {check: {command: sleep 5, timeout: 50ms}, command: touch unexpected}
-  unsatisfied: {check: "false", command: echo trial >> attempts}
+  timeout: {check: {command: "echo checking; sleep 5", timeout: 300ms}, command: touch unexpected}
+  slow: {command: "echo waiting TOKEN=hidden-test-value >&2; sleep 5", timeout: 300ms}
+  signal: {command: "echo interrupted; kill -TERM $$"}
+  unsatisfied: {check: "echo still-missing >&2; exit 1", command: echo trial >> attempts}
   posterror: {check: "test ! -f changed || exit 8; exit 1", command: touch changed}
   badwork: {command: "echo wrong >&2; exit 8"}
+  verbose:
+    command: |
+      head -c 2200000 /dev/zero | tr '\000' x
+      echo last-stdout
+      printf '\033[31mlast-stderr\033[0m TOKEN=private-value\n' >&2
+      exit 22
 "#,
     )
     .unwrap();
@@ -1387,6 +1395,14 @@ tasks:
     assert_eq!(run("materialize", 0)["status"], "completed");
     for task in ["broken", "timeout"] {
         let failed = run(task, 7);
+        if task == "timeout" {
+            assert!(
+                failed["error"]["details"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("checking")
+            );
+        }
         assert_eq!(failed["error"]["code"], "TASK_CHECK_FAILED");
         assert_eq!(failed["error"]["details"]["phase"], "check");
         assert_eq!(
@@ -1395,14 +1411,31 @@ tasks:
         );
     }
     let post = run("posterror", 7);
+    let timeout = run("slow", 6);
+    assert_eq!(timeout["error"]["code"], "TASK_TIMEOUT");
+    assert!(
+        timeout["error"]["details"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("waiting TOKEN=***REDACTED***")
+    );
+    let signal = run("signal", 7);
+    assert_eq!(signal["error"]["details"]["output"], "interrupted");
+    assert!(signal["error"]["details"]["processExitCode"].is_null());
     assert_eq!(post["error"]["details"]["phase"], "validation");
     assert_eq!(post["error"]["details"]["processExitCode"], 8);
     assert_eq!(run("badwork", 7)["error"]["details"]["phase"], "execution");
+    let verbose = run("verbose", 7);
+    let details = &verbose["error"]["details"];
+    assert_eq!(details["outputTruncated"], true);
+    let text = details["output"].as_str().unwrap();
+    assert!(text.len() <= 8192 && text.contains("last-stdout\nlast-stderr"));
+    assert!(!text.contains("private-value") && !text.contains('\x1b'));
     assert!(!repo.join("unexpected").exists());
-    assert_eq!(
-        run("unsatisfied", 7)["error"]["code"],
-        "TASK_VALIDATION_FAILED"
-    );
+    let failed = run("unsatisfied", 7);
+    assert_eq!(failed["error"]["code"], "TASK_VALIDATION_FAILED");
+    assert_eq!(failed["error"]["details"]["output"], "still-missing");
+    assert_eq!(failed["error"]["details"]["processExitCode"], 1);
     assert_eq!(
         fs::read_to_string(repo.join("attempts")).unwrap(),
         "trial\n"
@@ -5080,6 +5113,20 @@ defaultPreset: local
     );
     let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
     assert_eq!(start_json["error"]["code"], "VERIFY_FAILED");
+    let failed = &start_json["error"]["details"];
+    assert_eq!(
+        failed["checks"][0]["failure"]["field"],
+        "verify.app-home.bodyNotContains[0]"
+    );
+    assert_eq!(failed["checks"][0]["failure"]["kind"], "assertion");
+    assert_eq!(failed["checks"][0]["httpStatus"], 200);
+    let id = failed["id"].as_str().unwrap();
+    assert!(
+        start_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--id {id} --check app-home"))
+    );
     assert!(
         start_json["error"]["details"]["checks"][0]["error"]
             .as_str()
@@ -9662,6 +9709,66 @@ services:
     assert_eq!(lines[2], expected_origin);
 
     run(&["stop", "--all"], 0);
+}
+
+#[test]
+fn targeted_verify_runs_only_the_requested_check_and_redacts_before_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: retry
+services:
+  app:
+    environments:
+      dev:
+        command: sleep 40
+        env: {API_TOKEN: private-marker-never-print-this-value}
+        verify:
+          inspect:
+            command: |
+              printf '%0220d%s' 0 "$API_TOKEN" >&2
+              exit 9
+verify:
+  inspect: {command: touch unrelated}
+"#,
+    )
+    .unwrap();
+    let run = cli_json(repo, &state, &["start", "app=dev", "--no-verify"], 0);
+    let retry = |name: &str, code| {
+        cli_json(
+            repo,
+            &state,
+            &[
+                "verify",
+                "--id",
+                run["id"].as_str().unwrap(),
+                "--check",
+                name,
+            ],
+            code,
+        )
+    };
+    assert_eq!(
+        retry("missing", 3)["error"]["code"],
+        "VERIFY_CHECK_NOT_FOUND"
+    );
+    let failed = retry("app.inspect", 6);
+    assert!(!failed.to_string().contains("private-marker"));
+    let checks = failed["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(
+        checks[0]["failure"]["field"],
+        "services.app.environments.dev.verify.inspect.command"
+    );
+    assert_eq!(checks[0]["failure"]["processExitCode"], 9);
+    assert!(!repo.join("unrelated").exists());
+    assert_eq!(retry("inspect", 0)["passed"], 1);
+    assert!(repo.join("unrelated").exists());
 }
 
 #[test]

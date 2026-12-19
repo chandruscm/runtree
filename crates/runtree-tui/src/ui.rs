@@ -35,6 +35,7 @@ pub enum FocusArea {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
+    Diagnostic(String),
     Compose(crate::composer::Composer),
     ConfirmEnv {
         plan: runtree_core::composition::Composition,
@@ -767,6 +768,19 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
+        ActiveModal::Diagnostic(text) => {
+            let popup = centered_rect(85, 15, area);
+            frame.render_widget(Clear, popup);
+            let message = Paragraph::new(text.as_str())
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Red))
+                        .title(" Diagnostics · Esc to close "),
+                );
+            frame.render_widget(message, popup);
+        }
         ActiveModal::Compose(editor) => editor.draw(
             frame,
             centered_rect(85, area.height.saturating_sub(4), area),

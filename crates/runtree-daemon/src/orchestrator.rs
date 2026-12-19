@@ -18,6 +18,7 @@ use runtree_protocol::{
 };
 
 use crate::client::DaemonClient;
+use crate::diagnostics::task_output;
 use crate::probes::{
     CommandTimeoutError, ReadyProbeContext, VerifyCheckResult, build_exec_command,
     build_interpreter_command, kill_child_process_group, run_command_with_timeout,
@@ -311,9 +312,20 @@ fn task_error(task: &ResolvedTask, phase: &str, err: RuntreeError) -> RuntreeErr
     task.sensitive
         .error(err)
         .with_detail("task", task.id.clone().into())
+        .with_detail("cwd", task.sensitive.scrub(&task.cwd).into())
         .with_detail("phase", phase.into())
         .with_detail("field", format!("tasks.{}.{field}", task.id).into())
         .with_detail("scope", serde_json::json!(task.scope))
+}
+
+fn task_text(task: &ResolvedTask, stdout: &[u8], stderr: &[u8]) -> String {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout).trim_end(),
+        String::from_utf8_lossy(stderr)
+    );
+    task.sensitive
+        .scrub(&runtree_protocol::strip_ansi_escapes(text.trim()))
 }
 
 async fn task_satisfied(task: &ResolvedTask, phase: &str) -> RuntreeResult<bool> {
@@ -340,36 +352,46 @@ async fn task_satisfied(task: &ResolvedTask, phase: &str) -> RuntreeResult<bool>
     let mut cmd = build_interpreter_command(check.shell.as_deref(), &check.command)
         .map_err(|e| failure(&e.message))?;
     cmd.current_dir(&task.cwd).envs(&task.env);
-    let output = run_command_with_timeout(cmd, Duration::from_millis(timeout))
+    let output = crate::probes::capture_command(cmd, Duration::from_millis(timeout), true)
         .await
-        .map_err(|e| {
-            failure(match e {
-                CommandTimeoutError::Spawn(_) => "could not start",
-                CommandTimeoutError::Wait(_) => "could not wait for command",
-                CommandTimeoutError::TimedOut => "timed out",
-            })
+        .map_err(|e| match e {
+            CommandTimeoutError::Spawn(_) => failure("could not start"),
+            CommandTimeoutError::Wait(_) => failure("could not wait for command"),
+            CommandTimeoutError::TimedOut { stdout, stderr } => {
+                task_output(failure("timed out"), &task_text(task, &stdout, &stderr))
+            }
         })?;
-    let code = output
-        .status
-        .code()
-        .ok_or_else(|| failure("terminated by signal"))? as u8;
+    let text = || task_text(task, &output.stdout, &output.stderr);
+    let Some(code) = output.status.code() else {
+        return Err(task_output(failure("terminated by signal"), &text()));
+    };
+    let code = code as u8;
     if check.skip_on.contains(&code) {
         return Ok(true);
     }
-    if check.run_on.contains(&code) {
+    let requested = check.run_on.contains(&code);
+    if requested && phase == "check" {
         return Ok(false);
     }
-    Err(failure(&format!("unexpected exit code {code}"))
-        .with_detail("processExitCode", serde_json::json!(code))
-        .with_detail(
-            "stderr",
-            task.sensitive
-                .scrub(&String::from_utf8_lossy(&output.stderr))
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .into(),
-        ))
+    let err = if requested {
+        task_error(
+            task,
+            phase,
+            RuntreeError::new(
+                "TASK_VALIDATION_FAILED",
+                format!(
+                    "Task `{}` completed but its check still requests execution",
+                    task.id
+                ),
+                ExitCode::ServiceExited,
+            ),
+        )
+        .with_hint("Inspect the check output and task results. The task was not retried.")
+    } else {
+        failure(&format!("unexpected exit code {code}"))
+    }
+    .with_detail("processExitCode", serde_json::json!(code));
+    Err(task_output(err, &text()))
 }
 
 pub async fn prepare_selection(
@@ -519,25 +541,7 @@ async fn evaluate_locked(
     })?;
     if task.check.is_some() {
         progress("checking");
-        if !task_satisfied(task, "validation").await? {
-            return Err(task_error(
-                task,
-                "validation",
-                RuntreeError::new(
-                    "TASK_VALIDATION_FAILED",
-                    format!(
-                        "Task `{}` completed but its check still requests execution",
-                        task.id
-                    ),
-                    ExitCode::ServiceExited,
-                ),
-            )
-            .with_detail(
-                "output",
-                scrubbed.chars().take(512).collect::<String>().into(),
-            )
-            .with_hint("Compare the task output with its check. The task was not retried."));
-        }
+        task_satisfied(task, "validation").await?;
     }
     Ok(TaskExecutionResult {
         status: "completed",
@@ -570,7 +574,7 @@ async fn run_task_command(task: &ResolvedTask) -> RuntreeResult<(i32, String)> {
     };
     cmd.current_dir(&task.cwd).envs(&task.env);
 
-    let output = run_command_with_timeout(cmd, Duration::from_millis(task.timeout_ms))
+    let output = crate::probes::capture_command(cmd, Duration::from_millis(task.timeout_ms), true)
         .await
         .map_err(|e| match e {
             CommandTimeoutError::Spawn(err) => RuntreeError::new(
@@ -578,13 +582,14 @@ async fn run_task_command(task: &ResolvedTask) -> RuntreeResult<(i32, String)> {
                 format!("Failed to start task \"{}\": {err}", task.id),
                 ExitCode::GeneralError,
             ),
-            CommandTimeoutError::TimedOut => RuntreeError::new(
-                "TASK_TIMEOUT",
-                format!(
-                    "Task \"{}\" timed out after {}ms",
-                    task.id, task.timeout_ms
-                ),
-                ExitCode::ReadyTimeout,
+            CommandTimeoutError::TimedOut { stdout, stderr } => task_output(
+                RuntreeError::new(
+                    "TASK_TIMEOUT",
+                    format!("Task \"{}\" timed out after {}ms", task.id, task.timeout_ms),
+                    ExitCode::ReadyTimeout,
+                )
+                .with_detail("timeoutMs", task.timeout_ms.into()),
+                &task_text(task, &stdout, &stderr),
             ),
             CommandTimeoutError::Wait(err) => RuntreeError::new(
                 "TASK_WAIT_ERROR",
@@ -593,26 +598,22 @@ async fn run_task_command(task: &ResolvedTask) -> RuntreeResult<(i32, String)> {
             ),
         })?;
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let scrubbed = task.sensitive.scrub(combined.trim());
-    let code = output.status.code().unwrap_or(1);
+    let scrubbed = task_text(task, &output.stdout, &output.stderr);
     if !output.status.success() {
-        return Err(RuntreeError::new(
+        let code = output.status.code();
+        let reason = code.map_or_else(
+            || "terminated by signal".into(),
+            |code| format!("exited with code {code}"),
+        );
+        let err = RuntreeError::new(
             "TASK_FAILED",
-            format!("Task \"{}\" exited with code {code}", task.id),
+            format!("Task \"{}\" {reason}", task.id),
             ExitCode::ServiceExited,
         )
-        .with_detail("processExitCode", serde_json::json!(code))
-        .with_detail(
-            "output",
-            scrubbed.chars().take(512).collect::<String>().into(),
-        ));
+        .with_detail("processExitCode", serde_json::json!(code));
+        return Err(task_output(err, &scrubbed));
     }
-    Ok((code, scrubbed))
+    Ok((0, scrubbed))
 }
 
 fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
@@ -719,7 +720,7 @@ pub async fn execute_adhoc_captured(
                 ExitCode::GeneralError,
             )
             .with_hint("Check the working directory, executable permissions and PATH."),
-            CommandTimeoutError::TimedOut => RuntreeError::new(
+            CommandTimeoutError::TimedOut { .. } => RuntreeError::new(
                 "EXEC_TIMEOUT",
                 format!("Command `{display_cmd}` timed out after {timeout_ms}ms"),
                 ExitCode::ReadyTimeout,
@@ -1376,36 +1377,31 @@ async fn start_prepared(
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
         let checks = run_verify_checks(&resolved).await;
         let failed_count = checks.iter().filter(|c| !c.ok).count();
-        if failed_count > 0 {
-            let first_err = checks
-                .iter()
-                .find(|c| !c.ok)
-                .map(|c| {
-                    format!(
-                        "{}: {}",
-                        c.id,
-                        c.error.as_deref().unwrap_or("verification check failed")
-                    )
-                })
-                .unwrap_or_default();
+        if let Some(first) = checks.iter().find(|c| !c.ok) {
+            let first_err = first
+                .error
+                .as_deref()
+                .unwrap_or("verification check failed");
             return Err(RuntreeError::new(
-                    "VERIFY_FAILED",
-                    format!(
-                        "Post-start verification failed ({failed_count}/{} checks failed): {first_err}",
-                        checks.len()
-                    ),
-                    ExitCode::ReadyTimeout,
-                )
-                .with_detail("checks", serde_json::json!(checks))
-                .with_detail("services", serde_json::json!(actions))
-                .with_hint(
-                    "Services remain running — inspect logs with `runtree logs <service> --plain --grep error`, fix the issue, and re-run `runtree verify`.",
-                ));
-            }
-            checks
-        } else {
-            vec![]
-        };
+                "VERIFY_FAILED",
+                format!(
+                    "Post-start verification failed ({failed_count}/{} checks failed): {first_err}",
+                    checks.len()
+                ),
+                ExitCode::ReadyTimeout,
+            )
+            .with_detail("id", serde_json::json!(resolved.deployment_id))
+            .with_detail("checks", serde_json::json!(checks))
+            .with_detail("services", serde_json::json!(actions))
+            .with_hint(format!(
+                "Services remain running. {}",
+                first.retry_hint(&resolved.deployment_id)
+            )));
+        }
+        checks
+    } else {
+        vec![]
+    };
 
     Ok(StartDeploymentResult {
         deployment_id: resolved.deployment_id,

@@ -129,7 +129,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                         | Commands::Shell { .. }
                         | Commands::Exec { .. }
                         | Commands::Run { .. }
-                        | Commands::Verify
+                        | Commands::Verify { .. }
                 )
             ))
     {

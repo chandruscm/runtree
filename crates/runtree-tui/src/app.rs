@@ -75,10 +75,24 @@ enum BgOutcome {
         refresh: bool,
     },
     ActionError(String),
+    Diagnostic(String),
     PaneSnapshot {
         pane_id: String,
         replay: Vec<u8>,
     },
+}
+
+fn action_failure(error: RuntreeError) -> BgOutcome {
+    if error.code == "VERIFY_FAILED" || error.code.starts_with("TASK_") {
+        let mut text = error.to_string();
+        if let Some(hint) = error.hint {
+            text.push_str("\n\n");
+            text.push_str(&hint);
+        }
+        BgOutcome::Diagnostic(text)
+    } else {
+        BgOutcome::ActionError(error.message)
+    }
 }
 
 enum RunAction {
@@ -229,7 +243,7 @@ fn launch_action(
                 message,
                 refresh: true,
             },
-            Err(e) => BgOutcome::ActionError(e.message),
+            Err(e) => action_failure(e),
         });
     });
 }
@@ -858,7 +872,7 @@ pub async fn run_tui(
                             .position(|s| Some(&s.id) == old_service.as_ref())).unwrap_or(0);
                         if (same.is_none() || group.is_some_and(|g| g.config_path.is_none())
                             || dep.map(|d| &d.env_name) != old_env.as_ref())
-                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help)
+                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help | ActiveModal::Diagnostic(_))
                         {
                             modal = ActiveModal::None;
                         }
@@ -897,6 +911,14 @@ pub async fn run_tui(
                         if refresh {
                             spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                         }
+                        dirty = true;
+                        render_deadline = None;
+                    }
+                    BgOutcome::Diagnostic(text) => {
+                        busy_label = None;
+                        status_message = text.lines().next().unwrap_or_default().into();
+                        modal = ActiveModal::Diagnostic(text);
+                        spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                         dirty = true;
                         render_deadline = None;
                     }
@@ -1316,7 +1338,7 @@ fn launch_restart(
                 });
             }
             Err(e) => {
-                let _ = tx.send(BgOutcome::ActionError(e.message));
+                let _ = tx.send(action_failure(e));
             }
         }
     });
@@ -1386,7 +1408,7 @@ fn launch_start(
         {
             Ok(tasks) => tasks,
             Err(e) => {
-                let _ = tx.send(BgOutcome::ActionError(e.message));
+                let _ = tx.send(action_failure(e));
                 return;
             }
         };
@@ -1428,7 +1450,7 @@ fn launch_start(
                 });
             }
             Err(e) => {
-                let _ = tx.send(BgOutcome::ActionError(e.message));
+                let _ = tx.send(action_failure(e));
             }
         }
     });
@@ -1762,7 +1784,7 @@ fn handle_modal_key(
 
     match modal.clone() {
         ActiveModal::None => {}
-        ActiveModal::Help => {
+        ActiveModal::Help | ActiveModal::Diagnostic(_) => {
             if matches!(
                 key.code,
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter

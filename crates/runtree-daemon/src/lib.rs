@@ -1,4 +1,5 @@
 pub mod client;
+pub mod diagnostics;
 pub mod live;
 pub mod orchestrator;
 pub mod port_allocator;
@@ -26,6 +27,41 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::broadcast;
+
+    #[tokio::test]
+    async fn cancelling_a_probe_releases_the_entire_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("child");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "sleep 30 & echo $! > child; wait"]);
+        let probe = tokio::spawn(probes::run_command_with_timeout(cmd, Duration::from_secs(60)));
+        let child = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&marker).ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break nix::unistd::Pid::from_raw(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("probe should start its child");
+        assert!(nix::sys::signal::kill(child, None).is_ok());
+        probe.abort();
+        assert!(matches!(probe.await, Err(e) if e.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while nix::sys::signal::kill(child, None).is_ok() {
+                // In minimal containers PID 1 may leave an exited orphan unreaped.
+                #[cfg(target_os = "linux")]
+                if std::fs::read_to_string(format!("/proc/{child}/stat"))
+                    .is_ok_and(|s| s.contains(") Z "))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("cancelled probe left a running subprocess");
+    }
 
     async fn spawn_echo_http_server(body: &'static str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -856,6 +892,7 @@ mod tests {
             verify: vec![
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "json-ok".into(),
+                    config_path: "verify.json-ok".into(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/health")),
                     method: "GET".into(),
@@ -874,6 +911,7 @@ mod tests {
                 },
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "db-up".into(),
+                    config_path: "verify.db-up".into(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/health")),
                     method: "GET".into(),
@@ -895,6 +933,7 @@ mod tests {
                 },
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "no-error-page".into(),
+                    config_path: "verify.no-error-page".into(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/")),
                     method: "GET".into(),
@@ -943,6 +982,10 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert!(results[0].ok, "json-ok should pass: {:?}", results[0]);
         assert!(!results[1].ok);
+        assert_eq!(
+            results[1].failure.as_ref().unwrap().field,
+            "verify.db-up.json.info.database.status"
+        );
         assert!(
             results[1]
                 .error
@@ -1210,6 +1253,7 @@ print(msg)
         let mk_check = |id: &str, json_map: BTreeMap<String, serde_json::Value>| {
             runtree_protocol::ResolvedVerifyCheck {
                 id: id.into(),
+                config_path: format!("verify.{id}"),
                 description: None,
                 http: Some(format!("http://127.0.0.1:{port}/api/workspace")),
                 method: "POST".into(),

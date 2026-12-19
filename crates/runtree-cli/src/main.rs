@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
+use runtree_protocol::strip_ansi_escapes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -97,7 +98,7 @@ Core Workflow:
   start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
   stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
   restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
-  verify                 Run post-start `verify:` smoke checks against the active stack
+  verify [--check ID]    Run all smoke checks or retry one exact check against the active stack
   status                 Live status, ports & routes (--compact, --active, --routes) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
@@ -329,7 +330,11 @@ enum Commands {
     },
 
     /// Run configured post-start `verify:` smoke checks against the active deployment
-    Verify,
+    Verify {
+        /// Run only this exact project check ID or service.check ID
+        #[arg(long)]
+        check: Option<String>,
+    },
 
     /// Read clean scrollback logs from a managed service pane
     Logs {
@@ -2655,15 +2660,28 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Verify) => {
+        Some(Commands::Verify { check }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let resolved =
+            let mut resolved =
                 resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
                     .await?;
 
+            if let Some(id) = check {
+                if !resolved.verify.iter().any(|c| c.id == id) {
+                    let ids: Vec<_> = resolved.verify.iter().map(|c| &c.id).collect();
+                    return Err(RuntreeError::new(
+                        "VERIFY_CHECK_NOT_FOUND",
+                        format!("No verification check `{id}` in this selection"),
+                        ExitCode::NotFound,
+                    )
+                    .with_detail("availableChecks", json!(ids))
+                    .with_hint("Use the exact ID from `start --dry-run --json` for this selection, including the service prefix."));
+                }
+                resolved.verify.retain(|c| c.id == id);
+            }
             if resolved.verify.is_empty() {
                 if should_emit_json(g_json) {
                     print_json_ok(
@@ -2689,7 +2707,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let failed = checks.iter().filter(|c| !c.ok).count();
             let passed = checks.len() - failed;
 
-            if failed > 0 {
+            if let Some(first) = checks.iter().find(|c| !c.ok) {
+                let retry = first.retry_hint(&resolved.deployment_id);
                 if should_emit_json(g_json) {
                     return Err(RuntreeError::new(
                         "VERIFY_FAILED",
@@ -2701,13 +2720,12 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         ExitCode::ReadyTimeout,
                     )
                     .with_detail("worktree", json!(wt.slug))
+                    .with_detail("id", json!(resolved.deployment_id))
                     .with_detail("env", json!(env))
                     .with_detail("passed", json!(passed))
                     .with_detail("failed", json!(failed))
                     .with_detail("checks", json!(checks))
-                    .with_hint(
-                        "Inspect failing service logs with `runtree logs <service> --plain --grep error`.",
-                    ));
+                    .with_hint(retry));
                 }
                 println!(
                     "Verification failed for {} ({env}) — {passed}/{} passed:",
@@ -2726,6 +2744,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                 }
+                println!("{retry}");
                 return Ok(ExitCode::ReadyTimeout);
             }
 
@@ -3784,15 +3803,6 @@ async fn handle_status_cmd(
         }
     }
     Ok(ExitCode::Ok)
-}
-
-fn strip_ansi_escapes(text: &str) -> String {
-    use std::sync::LazyLock;
-    static ANSI_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-            .expect("valid ansi regex")
-    });
-    ANSI_RE.replace_all(text, "").into_owned()
 }
 
 enum GrepMatcher {

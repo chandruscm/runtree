@@ -303,6 +303,14 @@ pub fn is_secret_key(key: &str) -> bool {
     SECRET_KEY_RE.is_match(target) && !NON_SECRET_METADATA_SUFFIX_RE.is_match(target)
 }
 
+pub fn strip_ansi_escapes(text: &str) -> String {
+    static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("valid ansi regex")
+    });
+    ANSI_RE.replace_all(text, "").into_owned()
+}
+
 /// Scrubs credentials embedded in URLs, Bearer headers, known API token prefixes,
 /// webhook URLs, and inline `KEY=value` secret assignments.
 pub fn scrub_text(input: &str) -> String {

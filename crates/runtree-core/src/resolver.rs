@@ -2451,7 +2451,7 @@ pub fn resolve_inputs(
     }
 
     // Merge root `verify:` and environment-specific `verify:` smoke checks
-    let mut merged_verify: BTreeMap<String, VerifyCheckConfig> = BTreeMap::new();
+    let mut merged_verify: BTreeMap<String, (String, VerifyCheckConfig)> = BTreeMap::new();
     for (id, chk) in &config.verify {
         // A project check must never pull in additional services. Keep typos
         // visible: only a known, unselected provider can make a check inapplicable.
@@ -2474,14 +2474,18 @@ pub fn resolve_inputs(
             config_warnings.push(format!("Skipped verify.{id}: `{absent}` is not selected."));
             continue;
         }
-        merged_verify.insert(id.clone(), chk.clone());
+        merged_verify.insert(id.clone(), (format!("verify.{id}"), chk.clone()));
     }
     for svc in &resolved_services {
         for (id, chk) in &selection.environment(&config.services, &svc.id).verify {
             let mut check = chk.clone();
             check.env_from.get_or_insert_with(|| svc.id.clone());
             let key = format!("{}.{id}", svc.id);
-            if merged_verify.insert(key.clone(), check).is_some() {
+            let path = format!(
+                "services.{}.environments.{}.verify.{id}",
+                svc.id, svc.environment
+            );
+            if merged_verify.insert(key.clone(), (path, check)).is_some() {
                 return Err(RuntreeError::new(
                     "DUPLICATE_VERIFY_CHECK",
                     format!("More than one selected verification check resolves to `{key}`"),
@@ -2493,7 +2497,7 @@ pub fn resolve_inputs(
         }
     }
     let mut resolved_verify = Vec::with_capacity(merged_verify.len());
-    for (check_id, chk) in merged_verify {
+    for (check_id, (config_path, chk)) in merged_verify {
         let mut chk_env = env_resolved.clone();
         let mut src_ep: Option<&ServiceEndpointRef> = None;
         if let Some(ref env_from) = chk.env_from {
@@ -2506,7 +2510,7 @@ pub fn resolve_inputs(
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
-            scope: &format!("verify.{check_id}"),
+            scope: &config_path,
             service_id: chk.env_from.as_deref(),
             worktree,
             worktree_db_slug: &wt_db_slug,
@@ -2586,6 +2590,7 @@ pub fn resolve_inputs(
         };
         resolved_verify.push(ResolvedVerifyCheck {
             id: check_id,
+            config_path,
             description: chk.description.clone(),
             http,
             method: chk.method.trim().to_ascii_uppercase(),
