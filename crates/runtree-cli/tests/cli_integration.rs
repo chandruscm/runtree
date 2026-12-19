@@ -163,6 +163,7 @@ services:
     environments:
       one: {bind: {size: card}, exports: {type: fixed}}
       two: {bind: {size: wide}, exports: {type: full}, confirm: true}
+      guarded: {bind: {size: card}, exports: {type: fixed}, confirm: true}
   view:
     environments:
       local:
@@ -213,7 +214,23 @@ services:
         assert_eq!(err["error"]["code"], "INCOMPLETE_SELECTION");
         assert_eq!(
             err["error"]["details"]["missingContexts"]["size"]["providers"],
-            serde_json::json!(["device=desk", "template=one"])
+            serde_json::json!(["device=desk", "template=guarded", "template=one"])
+        );
+        assert_eq!(
+            err["error"]["details"]["missingContexts"]["size"]["protected"],
+            serde_json::json!(["template=guarded"])
+        );
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("template=guarded (protected)")
+        );
+        assert!(
+            err["error"]["details"]["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("tasks.prepare.command"))
         );
     }
     let conflict = run(&["start", "device=desk", "template=two", "view=local"], 2);
@@ -223,7 +240,7 @@ services:
     );
     assert_eq!(
         conflict["error"]["details"]["suggestions"],
-        serde_json::json!(["template=one"])
+        serde_json::json!(["template=guarded", "template=one"])
     );
     let unavailable = run(&["explain", "view=local", "device=wall"], 2);
     assert_eq!(unavailable["error"]["code"], "CONTEXT_PROPERTY_UNAVAILABLE");

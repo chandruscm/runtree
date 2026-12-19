@@ -85,15 +85,20 @@ impl Catalog<'_> {
         bindings: &Bindings,
         selections: &Selections,
     ) -> RuntreeResult<()> {
-        let mut missing = BTreeMap::<&str, BTreeSet<&String>>::new();
-        let mut properties = BTreeMap::<&str, BTreeSet<&str>>::new();
+        #[derive(Default)]
+        struct Missing<'a> {
+            fields: BTreeSet<&'a String>,
+            properties: BTreeSet<&'a str>,
+        }
+        let mut missing = BTreeMap::<&str, Missing<'_>>::new();
         for plan in plans {
             self.check_context_reads(plan, Some(bindings))?;
             for (reference, fields) in &plan.context_reads {
                 let (id, key) = reference["contexts.".len()..].split_once('.').unwrap();
                 if !bindings.contains_key(id) {
-                    missing.entry(id).or_default().extend(fields);
-                    properties.entry(id).or_default().insert(key);
+                    let requirement = missing.entry(id).or_default();
+                    requirement.fields.extend(fields);
+                    requirement.properties.insert(key);
                 }
             }
         }
@@ -102,9 +107,12 @@ impl Catalog<'_> {
         }
         let mut message = "Missing context bindings:".to_owned();
         let mut details = BTreeMap::new();
-        for (id, fields) in missing {
+        let mut sites = BTreeSet::new();
+        for (id, Missing { fields, properties }) in missing {
+            sites.extend(fields.iter().copied());
             let mut candidates = Vec::new();
             let mut protected = Vec::new();
+            let mut labels = Vec::new();
             for (svc, def) in self.services {
                 for (name, env) in &def.environments {
                     let Some(record) = env
@@ -115,7 +123,7 @@ impl Catalog<'_> {
                     else {
                         continue;
                     };
-                    if properties[id]
+                    if properties
                         .iter()
                         .any(|key| *key != "name" && property(record, key).is_none())
                     {
@@ -124,26 +132,38 @@ impl Catalog<'_> {
                     let mut trial = selections.clone();
                     trial.insert(svc.clone(), name.clone());
                     if self.compatibility_conflicts(&trial).is_empty() {
-                        candidates.push(format!("{svc}={name}"));
+                        let pair = format!("{svc}={name}");
                         if self.protected(env) {
-                            protected.push(format!("{svc}={name}"));
+                            protected.push(pair.clone());
+                            labels.push(format!("{pair} (protected)"));
+                        } else {
+                            labels.push(pair.clone());
                         }
+                        candidates.push(pair);
                     }
                 }
             }
-            message.push_str(&format!("\n  {id} required by {}", fields.first().unwrap()));
-            if !candidates.is_empty() {
-                message.push_str(&format!("; providers: {}", candidates.join(", ")));
-            }
+            let choices = if labels.is_empty() {
+                "no matching provider".to_owned()
+            } else {
+                labels.join(", ")
+            };
+            message.push_str(&format!(
+                "\n  {id}: {choices}; required by {}",
+                fields.first().unwrap()
+            ));
             details.insert(
                 id,
                 serde_json::json!({"fields":fields,"providers":candidates,"protected":protected}),
             );
         }
-        Err(invalid("INCOMPLETE_SELECTION",message)
-            .with_detail("missingContexts",serde_json::json!(details))
+        Err(invalid("INCOMPLETE_SELECTION", message)
+            .with_detail("field", serde_json::json!(sites.first()))
+            .with_detail("fields", serde_json::json!(sites))
+            .with_detail("missingContexts", serde_json::json!(details))
             .with_hint("Select an environment that binds each missing context, or declare its binding under services."))
     }
+
     /// Collect all sources, including redundant agreements. A disagreement has
     /// no winner, even while the interactive selection is incomplete.
     pub fn bindings(&self, selections: &Selections) -> Bindings {
