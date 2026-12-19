@@ -4,6 +4,7 @@ pub mod composition;
 pub mod config;
 pub mod cow;
 pub mod detector;
+pub mod diff;
 pub mod docs;
 pub mod inspect;
 pub mod opener;

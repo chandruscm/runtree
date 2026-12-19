@@ -12683,3 +12683,191 @@ services:
         );
     }
 }
+
+#[test]
+fn inspect_diff_compares_selections_with_provenance_redaction_and_pipe_safety() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("backend")).unwrap();
+    fs::write(
+        repo.join("backend/.env.staging"),
+        "PROFILE=eu-default\nTLS_VERIFY=0\nAPI_SECRET=diff-secret-canary\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: diff-demo
+routing: { mode: direct, host: 127.0.0.1 }
+contexts:
+  tier:
+    staging: { values: { urls: { eu: "https://eu.example.test", us: "https://us.example.test" } } }
+services:
+  db:
+    environments:
+      staging-eu:
+        command: echo tunnel-eu
+        bind: { tier: staging }
+        ports: { pg: 5432 }
+        exports: { region: eu }
+      staging-us:
+        command: echo tunnel-us
+        bind: { tier: staging }
+        ports: { pg: 5433 }
+        exports: { region: us }
+  api:
+    environments:
+      local:
+        dir: backend
+        command: echo serve --port {{ port }}
+        route: true
+        bind: { tier: null }
+        envFiles: [.env.staging]
+        env:
+          DB_PORT: "{{ services.db.ports.pg }}"
+          REGION: "{{ services.db.exports.region }}"
+        exports:
+          urls: "{{ contexts.tier.values.urls }}"
+        exportsPatch:
+          urls:
+            "{{ services.db.exports.region }}": "{{ origin }}"
+"#,
+    )
+    .unwrap();
+
+    // Missing --vs fails with INVALID_SELECTION and helpful hint.
+    let err = cli_json(&repo, &state, &["inspect", "diff", "api=local", "db=staging-eu"], 2);
+    assert_eq!(err["error"]["code"], "INVALID_SELECTION");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--vs")
+    );
+
+    // Text diff highlights changed inputs AND unchanged .env.staging keys without leaking secrets.
+    let txt = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "diff",
+            "api=local",
+            "db=staging-eu",
+            "--vs",
+            "api=local",
+            "db=staging-us",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(txt.status.success(), "{}", String::from_utf8_lossy(&txt.stderr));
+    let stdout = String::from_utf8_lossy(&txt.stdout);
+    assert!(stdout.contains("~ DB_PORT: 5432"), "{stdout}");
+    assert!(stdout.contains("→ 5433"), "{stdout}");
+    assert!(stdout.contains("~ REGION: eu"), "{stdout}");
+    assert!(stdout.contains("→ us"), "{stdout}");
+    assert!(stdout.contains("[envFile: backend/.env.staging]:"), "{stdout}");
+    assert!(stdout.contains("PROFILE"), "{stdout}");
+    assert!(stdout.contains("TLS_VERIFY"), "{stdout}");
+    assert!(stdout.contains("Boundary:"), "{stdout}");
+    assert!(!stdout.contains("diff-secret-canary"), "{stdout}");
+
+    // --service api --all --text prints redacted values for unchanged keys.
+    let all_txt = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "diff",
+            "api=local",
+            "db=staging-eu",
+            "--vs",
+            "api=local",
+            "db=staging-us",
+            "--service",
+            "api",
+            "--all",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(all_txt.status.success());
+    let all_out = String::from_utf8_lossy(&all_txt.stdout);
+    assert!(all_out.contains("PROFILE=eu-default"), "{all_out}");
+    assert!(all_out.contains("TLS_VERIFY=0"), "{all_out}");
+    assert!(all_out.contains("API_SECRET=***REDACTED***"), "{all_out}");
+    assert!(!all_out.contains("diff-secret-canary"), "{all_out}");
+    assert!(!all_out.contains("\ndb:"), "{all_out}");
+
+    // Full and compact JSON modes work and preserve redaction.
+    let full_json = cli_json(
+        &repo,
+        &state,
+        &[
+            "inspect",
+            "diff",
+            "api=local",
+            "db=staging-eu",
+            "--vs",
+            "api=local",
+            "db=staging-us",
+        ],
+        0,
+    );
+    assert_eq!(full_json["mode"], "diff");
+    assert_eq!(full_json["services"]["api"]["status"], "changed");
+    assert!(!full_json.to_string().contains("diff-secret-canary"));
+
+    let compact_json = cli_json(
+        &repo,
+        &state,
+        &[
+            "inspect",
+            "diff",
+            "api=local",
+            "db=staging-eu",
+            "--vs",
+            "api=local",
+            "db=staging-us",
+            "--compact",
+        ],
+        0,
+    );
+    assert_eq!(compact_json["compact"], true);
+    assert_eq!(compact_json["mode"], "diff");
+
+    // Closed stdout pipe exits 0 cleanly without panic.
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let child = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "diff",
+            "api=local",
+            "db=staging-eu",
+            "--vs",
+            "api=local",
+            "db=staging-us",
+            "--text",
+        ])
+        .stdout(std::process::Stdio::from(writer))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut one = [0u8; 1];
+    let _ = std::io::Read::read(&mut reader, &mut one);
+    drop(reader);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+}

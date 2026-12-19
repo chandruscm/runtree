@@ -241,7 +241,7 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
-    /// Inspect whole-configuration design (`design`, default) or expanded effective YAML/JSON (`config`) offline
+    /// Inspect whole-configuration design (`design`, default), expanded YAML/JSON (`config`), or side-by-side input diffs (`diff`)
     Inspect {
         #[command(subcommand)]
         action: Option<InspectAction>,
@@ -682,6 +682,36 @@ enum InspectAction {
         /// Limit output to one environment (requires `--service`)
         #[arg(long, requires = "service", value_name = "ENV")]
         env: Option<String>,
+        /// Emit concise single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Compare resolved endpoints, exports and process inputs between two selections
+    Diff {
+        /// Left selection as explicit service=environment pairs (exclusive with --preset-left)
+        #[arg(value_name = "SERVICE=ENV")]
+        left: Vec<String>,
+        /// Right selection as explicit service=environment pairs (exclusive with --preset-right)
+        #[arg(long = "vs", num_args = 1.., value_name = "SERVICE=ENV")]
+        right: Vec<String>,
+        /// Preset name for the left selection
+        #[arg(long = "preset-left", conflicts_with = "left", value_name = "NAME")]
+        preset_left: Option<String>,
+        /// Preset name for the right selection
+        #[arg(long = "preset-right", conflicts_with = "right", value_name = "NAME")]
+        preset_right: Option<String>,
+        /// Limit comparison to one service
+        #[arg(long, value_name = "SERVICE")]
+        service: Option<String>,
+        /// Include unchanged variable values (still redacted) alongside changed inputs
+        #[arg(long)]
+        all: bool,
+        /// Compare pre-override configured inputs instead of effective launch values
+        #[arg(long)]
+        configured: bool,
+        /// Tolerate missing required envFiles and unset ${VAR:?} guards
+        #[arg(long)]
+        allow_missing_env: bool,
         /// Emit concise single-line JSON output
         #[arg(long)]
         compact: bool,
@@ -2058,6 +2088,158 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         let yaml =
                             loaded.effective_config_yaml(service.as_deref(), env.as_deref())?;
                         output::write_stdout(&yaml);
+                    }
+                }
+                Some(InspectAction::Diff {
+                    left,
+                    right,
+                    preset_left,
+                    preset_right,
+                    service,
+                    all,
+                    configured,
+                    allow_missing_env,
+                    compact: sub_compact,
+                }) => {
+                    let compact = compact || sub_compact;
+                    let catalog = runtree_core::composition::catalog(&loaded.config);
+                    let build_req = |pairs: Vec<String>,
+                                     preset: Option<String>,
+                                     side: &str|
+                     -> RuntreeResult<runtree_core::composition::Request> {
+                        if let Some(name) = preset {
+                            Ok(runtree_core::composition::Request::Preset(name))
+                        } else if !pairs.is_empty() {
+                            runtree_core::composition::Request::explicit(
+                                pairs.iter().map(String::as_str),
+                            )
+                        } else {
+                            Err(RuntreeError::new(
+                                "INVALID_SELECTION",
+                                format!("Missing {side} selection for `runtree inspect diff`"),
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_hint(
+                                "Specify both sides: `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> --text` (or `--preset-left` / `--preset-right`).",
+                            ))
+                        }
+                    };
+                    let left_req = build_req(left, preset_left, "left")?;
+                    let right_req = build_req(right, preset_right, "right")?;
+                    let left_plan = catalog.compose(&left_req)?;
+                    let right_plan = catalog.compose(&right_req)?;
+
+                    let wt_setup_preview = if loaded.config.worktree.auto_hydrate {
+                        Some(hydrate_worktree(
+                            &ctx,
+                            &loaded.config,
+                            Some(&loaded.config_path),
+                            &wt,
+                            &HydrateOptions {
+                                force: false,
+                                only: None,
+                                dry_run: true,
+                                show_progress: false,
+                                allow_main: false,
+                                from_example: false,
+                            },
+                        )?)
+                        .filter(|r| r.status != "skipped-main")
+                    } else {
+                        None
+                    };
+
+                    let resolve_side = |plan: &runtree_core::composition::Composition,
+                                        env_cmd_values: BTreeMap<String, BTreeMap<String, String>>,
+                                        missing_env_cmds: Vec<String>|
+                     -> RuntreeResult<(
+                        ResolvedDeployment,
+                        runtree_core::resolver::EnvironmentTrace,
+                    )> {
+                        let key = plan.key();
+                        let mut preview = EnvFilePreview {
+                            setup: wt_setup_preview.as_ref(),
+                            ..Default::default()
+                        };
+                        let inputs = ResolveOptions {
+                            allow_missing_required_env: allow_missing_env,
+                            env_command_values: env_cmd_values,
+                            missing_env_commands: missing_env_cmds,
+                            ..Default::default()
+                        };
+                        let mut trace = runtree_core::resolver::EnvironmentTrace::default();
+                        let resolved = runtree_core::resolver::resolve_inputs(
+                            &loaded.config,
+                            &wt,
+                            &key,
+                            &ctx.repo_root,
+                            &inputs,
+                            Some(&mut preview),
+                            Some(&mut trace),
+                        )?;
+                        if !configured {
+                            for s in &resolved.services {
+                                for (k, ov) in &s.launch_overrides {
+                                    let prop = if ov.source.contains("host") {
+                                        "bindHost"
+                                    } else {
+                                        "port"
+                                    };
+                                    trace.planned_route_override(&s.id, k, prop);
+                                }
+                            }
+                        }
+                        Ok((resolved, trace))
+                    };
+
+                    let (l_cmd_vals, l_cmd_missing) = eval_env_commands_cli(
+                        &loaded.config,
+                        &ctx.repo_root,
+                        &wt,
+                        &left_plan.key(),
+                        false,
+                        allow_missing_env,
+                    )
+                    .await?;
+                    let (r_cmd_vals, r_cmd_missing) = eval_env_commands_cli(
+                        &loaded.config,
+                        &ctx.repo_root,
+                        &wt,
+                        &right_plan.key(),
+                        false,
+                        allow_missing_env,
+                    )
+                    .await?;
+                    let (l_resolved, l_trace) = resolve_side(&left_plan, l_cmd_vals, l_cmd_missing)?;
+                    let (r_resolved, r_trace) =
+                        resolve_side(&right_plan, r_cmd_vals, r_cmd_missing)?;
+
+                    let include_unchanged_vals = all || (should_emit_json(g_json) && !compact);
+                    let diff = runtree_core::diff::compare_resolutions(
+                        &runtree_core::diff::DiffSide {
+                            plan: &left_plan,
+                            resolved: &l_resolved,
+                            trace: &l_trace,
+                        },
+                        &runtree_core::diff::DiffSide {
+                            plan: &right_plan,
+                            resolved: &r_resolved,
+                            trace: &r_trace,
+                        },
+                        &loaded.config,
+                        service.as_deref(),
+                        configured,
+                        include_unchanged_vals,
+                    )?;
+                    if should_emit_json(g_json) {
+                        let mut payload = json!(diff);
+                        payload["mode"] = json!("diff");
+                        if compact {
+                            payload["compact"] = json!(true);
+                        }
+                        print_json_ok(payload, &[]);
+                    } else if !g_quiet {
+                        output::print_selection_diff(&diff, all);
                     }
                 }
                 None | Some(InspectAction::Design { .. }) => {

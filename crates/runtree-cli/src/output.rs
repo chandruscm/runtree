@@ -600,6 +600,188 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
     }
 }
 
+pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_all: bool) {
+    let left_label = runtree_core::composition::selection_key(&diff.left.selections)
+        .replace(',', " ");
+    let right_label = runtree_core::composition::selection_key(&diff.right.selections)
+        .replace(',', " ");
+    let left_prot = if diff.left.protected.is_empty() {
+        ""
+    } else {
+        " [protected]"
+    };
+    let right_prot = if diff.right.protected.is_empty() {
+        ""
+    } else {
+        " [protected]"
+    };
+    let mode_tag = if diff.configured {
+        " · configured (pre-override)"
+    } else {
+        " · effective"
+    };
+    outln!("Diff ({}{mode_tag})", diff.worktree);
+    outln!("  Left:  {left_label} [{}]{left_prot}", diff.left.id);
+    outln!("  Right: {right_label} [{}]{right_prot}", diff.right.id);
+
+    if !diff.contexts.is_empty() {
+        outln!("\nContexts");
+        for ctx in &diff.contexts {
+            let l = ctx.left.as_deref().unwrap_or("—");
+            let r = ctx.right.as_deref().unwrap_or("—");
+            let lp = if ctx.left_protected { " [protected]" } else { "" };
+            let rp = if ctx.right_protected { " [protected]" } else { "" };
+            if ctx.status == "unchanged" {
+                outln!("  {}: {l}{lp} (unchanged)", ctx.context);
+            } else {
+                outln!("  {}: {l}{lp} → {r}{rp}", ctx.context);
+            }
+        }
+    }
+
+    for (svc_id, svc) in &diff.services {
+        let env_hdr = match (&svc.left_environment, &svc.right_environment) {
+            (Some(l), Some(r)) if l == r => format!("{svc_id}={l}"),
+            (Some(l), Some(r)) => format!("{svc_id}: {l} → {r}"),
+            (None, Some(r)) => format!("{svc_id}: (absent) → {r}"),
+            (Some(l), None) => format!("{svc_id}: {l} → (absent)"),
+            (None, None) => svc_id.clone(),
+        };
+        outln!("\n{env_hdr} ({})", svc.status);
+
+        if let Some(cmd) = &svc.command {
+            outln!("  command: `{}` → `{}`", cmd.left, cmd.right);
+        }
+        if let Some(url) = &svc.url {
+            outln!(
+                "  url:     {} → {}",
+                url.left.as_deref().unwrap_or("—"),
+                url.right.as_deref().unwrap_or("—")
+            );
+        }
+        if let Some(origin) = &svc.origin_url {
+            outln!(
+                "  origin:  {} → {}",
+                origin.left.as_deref().unwrap_or("—"),
+                origin.right.as_deref().unwrap_or("—")
+            );
+        }
+        if let Some(ports) = &svc.ports {
+            let fmt_ports = |m: &BTreeMap<String, Option<u16>>| {
+                if m.is_empty() {
+                    "—".into()
+                } else {
+                    m.iter()
+                        .map(|(k, v)| match v {
+                            Some(p) => format!("{k}={p}"),
+                            None => format!("{k}=auto"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            outln!(
+                "  ports:   {} → {}",
+                fmt_ports(&ports.left),
+                fmt_ports(&ports.right)
+            );
+        }
+        if !svc.env_files_left.is_empty() || !svc.env_files_right.is_empty() {
+            if svc.env_files_left == svc.env_files_right {
+                outln!("  envFiles: {}", svc.env_files_left.join(", "));
+            } else {
+                outln!(
+                    "  envFiles: [{}] → [{}]",
+                    svc.env_files_left.join(", "),
+                    svc.env_files_right.join(", ")
+                );
+            }
+        }
+
+        let fmt_json = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        if svc.exports.has_differences() {
+            outln!("  exports:");
+            for (k, v) in &svc.exports.added {
+                outln!("    + {k}={}", fmt_json(v));
+            }
+            for (k, v) in &svc.exports.removed {
+                outln!("    - {k}={}", fmt_json(v));
+            }
+            for (k, ch) in &svc.exports.changed {
+                outln!("    ~ {k}: {} → {}", fmt_json(&ch.left), fmt_json(&ch.right));
+            }
+        }
+
+        if svc.env.has_differences() {
+            outln!("  env changes:");
+            for ch in &svc.env.changed {
+                let ls = ch
+                    .left_source
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                let rs = ch
+                    .right_source
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                outln!(
+                    "    ~ {}: {}{ls} → {}{rs}",
+                    ch.key, ch.left_value, ch.right_value
+                );
+            }
+            for a in &svc.env.added {
+                let src = a
+                    .source
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                outln!("    + {}={}{src}", a.key, a.value);
+            }
+            for r in &svc.env.removed {
+                let src = r
+                    .source
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                outln!("    - {}={}{src}", r.key, r.value);
+            }
+        }
+
+        if !svc.env.unchanged_by_source.is_empty() {
+            let suffix = if include_all {
+                ""
+            } else {
+                " (pass --all for values)"
+            };
+            outln!("  env unchanged by source{suffix}:");
+            for (source, entries) in &svc.env.unchanged_by_source {
+                if include_all {
+                    outln!("    [{source}]");
+                    for e in entries {
+                        let val = e.value.as_deref().unwrap_or("");
+                        outln!("      {}={val}", e.key);
+                    }
+                } else {
+                    let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+                    outln!("    [{source}]: {}", keys.join(", "));
+                }
+            }
+        }
+        if svc.env.unchanged_injected_count > 0 {
+            outln!(
+                "  (+{} unchanged RUNTREE_* auto-injected vars)",
+                svc.env.unchanged_injected_count
+            );
+        }
+    }
+
+    outln!("\nBoundary: {}", diff.boundary_note);
+}
+
 pub fn compact_service_fields(
     port: Option<u16>,
     ports: &BTreeMap<String, impl serde::Serialize>,
