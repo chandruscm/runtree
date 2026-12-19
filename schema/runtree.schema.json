@@ -1060,6 +1060,18 @@
             "templates": "recursive"
           }
         },
+        "responseHeaders": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP response headers asserted on `http` readiness probes (case-insensitive header names, supports `{{ ... }}` templates).",
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
+          }
+        },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
@@ -1477,6 +1489,18 @@
             "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
             "phase": "launch",
             "templates": "recursive"
+          }
+        },
+        "responseHeaders": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP response headers asserted on `http` health probes (case-insensitive header names, supports `{{ ... }}` templates).",
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
           }
         },
         "shell": {
@@ -2306,6 +2330,18 @@
           "x-runtree": {
             "phase": "config",
             "templates": "no"
+          }
+        },
+        "responseHeaders": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP response headers asserted on `http` verification checks (case-insensitive header names, supports `{{ ... }}` templates).",
+          "type": "object",
+          "x-runtree": {
+            "context": "Run, selected services and available environment and endpoint values. See `runtree docs --section templates`.",
+            "phase": "launch",
+            "templates": "values"
           }
         },
         "shell": {

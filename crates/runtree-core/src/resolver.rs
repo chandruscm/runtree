@@ -2158,6 +2158,10 @@ pub fn resolve_inputs(
                 for (k, v) in &r.headers {
                     headers.insert(k.clone(), interpolate_string(v, &tctx)?);
                 }
+                let mut response_headers = BTreeMap::new();
+                for (k, v) in &r.response_headers {
+                    response_headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                }
                 let mut body_contains = Vec::new();
                 if let Some(sv) = &r.body_contains {
                     for s in sv.to_vec() {
@@ -2212,6 +2216,7 @@ pub fn resolve_inputs(
                     tcp_expect,
                     http,
                     headers,
+                    response_headers,
                     body_contains,
                     body_not_contains,
                     json,
@@ -2238,6 +2243,7 @@ pub fn resolve_inputs(
                     tcp_expect: r.tcp_expect.clone(),
                     http: r.http.clone(),
                     headers: r.headers.clone(),
+                    response_headers: r.response_headers.clone(),
                     body_contains: r.body_contains.clone(),
                     body_not_contains: r.body_not_contains.clone(),
                     json: r.json.clone(),
@@ -2265,6 +2271,7 @@ pub fn resolve_inputs(
                         tcp_expect: r.tcp_expect.clone(),
                         http: r.http.clone(),
                         headers: r.headers.clone(),
+                        response_headers: r.response_headers.clone(),
                         body_contains: r.body_contains.clone(),
                         body_not_contains: r.body_not_contains.clone(),
                         json: r.json.clone(),
@@ -2288,6 +2295,10 @@ pub fn resolve_inputs(
                     let mut headers = BTreeMap::new();
                     for (k, v) in &h.headers {
                         headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                    }
+                    let mut response_headers = BTreeMap::new();
+                    for (k, v) in &h.response_headers {
+                        response_headers.insert(k.clone(), interpolate_string(v, &tctx)?);
                     }
                     let mut body_contains = Vec::new();
                     if let Some(sv) = &h.body_contains {
@@ -2350,6 +2361,7 @@ pub fn resolve_inputs(
                         tcp_expect,
                         http,
                         headers,
+                        response_headers,
                         body_contains,
                         body_not_contains,
                         json,
@@ -2721,6 +2733,10 @@ pub fn resolve_inputs(
         for (k, v) in &chk.headers {
             headers.insert(k.clone(), interpolate_string(v, &chk_tctx)?);
         }
+        let mut response_headers = BTreeMap::new();
+        for (k, v) in &chk.response_headers {
+            response_headers.insert(k.clone(), interpolate_string(v, &chk_tctx)?);
+        }
         let (body, body_is_json) = match &chk.body {
             None => (None, false),
             Some(serde_json::Value::String(s)) => {
@@ -2774,6 +2790,7 @@ pub fn resolve_inputs(
             http,
             method: chk.method.trim().to_ascii_uppercase(),
             headers,
+            response_headers,
             body,
             body_is_json,
             status: chk.status,

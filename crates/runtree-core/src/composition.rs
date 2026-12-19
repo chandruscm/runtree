@@ -380,7 +380,7 @@ impl ServicePlan {
                     self.scan(item, &target, before_launch, false);
                 }
             }
-        } else if (keys || name == "env" || name == "headers")
+        } else if (keys || name == "env" || name == "headers" || name == "responseHeaders")
             && let Some(map) = value.as_object()
         {
             for (key, child) in map {
@@ -476,7 +476,7 @@ fn template_fields(fields: &mut Value) {
         fields.retain(|name, _| match name.as_str() {
             "command" | "body" | "tcpSend" | "tcpExpect" => interpolate,
             "env" | "envJson" | "envJsonPatch" | "envFiles" | "tcp" | "http" | "headers"
-            | "bodyContains" | "bodyNotContains" | "json" => true,
+            | "responseHeaders" | "bodyContains" | "bodyNotContains" | "json" => true,
             _ => false,
         });
     }

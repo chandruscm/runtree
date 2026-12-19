@@ -1,19 +1,27 @@
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgrp};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio_rustls::TlsConnector;
 
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 10;
 
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
-    ExitCode, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck, ResolvedVerifyCheck,
-    RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues, scrub_text,
+    ExitCode, HttpProbeTiming, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck,
+    ResolvedVerifyCheck, RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues, scrub_text,
 };
 
 use crate::client::DaemonClient;
@@ -29,6 +37,8 @@ pub struct VerifyCheckResult {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<HttpProbeTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,11 +200,32 @@ fn evaluate_single_json_assertion(
         return Ok(());
     }
 
+fn json_value_kind(val: &serde_json::Value) -> &'static str {
+    match val {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
     match actual_opt {
         Some(actual) if actual == expected => Ok(()),
-        Some(_) => Err(format!(
-            "HTTP {actual_status}, JSON field \"{dot_path}\" did not match the expected value"
-        )),
+        Some(actual) => {
+            let expected_kind = json_value_kind(expected);
+            let actual_kind = json_value_kind(actual);
+            if expected_kind != actual_kind {
+                Err(format!(
+                    "HTTP {actual_status}, JSON field \"{dot_path}\" expected {expected_kind}, got {actual_kind}"
+                ))
+            } else {
+                Err(format!(
+                    "HTTP {actual_status}, JSON field \"{dot_path}\" did not match the expected {expected_kind} value"
+                ))
+            }
+        }
         None => Err(format!(
             "HTTP {actual_status}, JSON field \"{dot_path}\" missing"
         )),
@@ -204,6 +235,8 @@ fn evaluate_single_json_assertion(
 fn evaluate_http_assertions(
     actual_status: u16,
     expected_status: u16,
+    actual_headers: &HeaderMap,
+    expected_headers: &BTreeMap<String, String>,
     body: &str,
     body_contains: &[String],
     body_not_contains: &[String],
@@ -214,6 +247,29 @@ fn evaluate_http_assertions(
             "status",
             format!("HTTP {actual_status} (expected {expected_status})"),
         ));
+    }
+
+    for (name, expected) in expected_headers {
+        let values: Vec<&str> = actual_headers
+            .get_all(name.as_str())
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if values.is_empty() {
+            return Err(ProbeFailure::assertion(
+                format!("responseHeaders.{name}"),
+                format!("HTTP {actual_status}, missing expected response header \"{name}\""),
+            ));
+        }
+        let want = expected.trim();
+        if !values.iter().any(|v| v.trim() == want) {
+            return Err(ProbeFailure::assertion(
+                format!("responseHeaders.{name}"),
+                format!(
+                    "HTTP {actual_status}, response header \"{name}\" did not match the expected value"
+                ),
+            ));
+        }
     }
 
     for (i, needle) in body_contains.iter().enumerate() {
@@ -270,10 +326,888 @@ pub struct ReadyProbeContext<'a> {
 struct PreparedHttpProbe {
     url: String,
     host_header: Option<String>,
-    client: Option<reqwest::Client>,
+    routing_tld: String,
+    timeout: Duration,
 }
 
-/// Builds a container-safe HTTP readiness probe client:
+#[derive(Debug)]
+struct NoCertVerify {
+    schemes: Vec<rustls::SignatureScheme>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoCertVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.schemes.clone()
+    }
+}
+
+static PROBE_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let schemes = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertVerify { schemes }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(cfg)
+});
+
+struct StagedHttpResponse {
+    status: u16,
+    headers: HeaderMap,
+    body: String,
+    timing: HttpProbeTiming,
+}
+
+struct StagedHttpError {
+    is_timeout: bool,
+    message: String,
+    timing: HttpProbeTiming,
+    http_status: Option<u16>,
+}
+
+fn is_loopback_pinned_host(host: &str, routing_tld: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let tld_suffix = format!(".{}", routing_tld.to_ascii_lowercase());
+    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(&tld_suffix)
+}
+
+fn remaining_budget(deadline: tokio::time::Instant) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    (deadline > now).then(|| deadline.saturating_duration_since(now))
+}
+
+fn finalize_timing_error(
+    method: &str,
+    url: &str,
+    phase: &str,
+    is_timeout: bool,
+    detail: String,
+    mut timing: HttpProbeTiming,
+    started: Instant,
+    http_status: Option<u16>,
+) -> StagedHttpError {
+    timing.total_ms = started.elapsed().as_millis() as u64;
+    timing.reached_phase = phase.to_string();
+    let addr_note = timing
+        .connected_address
+        .as_deref()
+        .map(|a| format!(" (connected {a})"))
+        .unwrap_or_default();
+    let message = if is_timeout {
+        format!(
+            "HTTP {method} {url} timed out during {phase} after {}ms{addr_note}",
+            timing.total_ms
+        )
+    } else if phase == "dns" {
+        if let Ok(parsed) = url::Url::parse(url)
+            && let Some(host) = parsed.host_str()
+            && host != "localhost"
+            && host != "127.0.0.1"
+        {
+            format!(
+                "HTTP {method} {url} failed during dns: DNS lookup failed for \"{host}\" — verify \"{host}\" resolves to 127.0.0.1 in /etc/hosts or local DNS ({detail})"
+            )
+        } else {
+            format!("HTTP {method} {url} failed during dns: {detail}")
+        }
+    } else {
+        format!("HTTP {method} {url} failed during {phase}{addr_note}: {detail}")
+    };
+    StagedHttpError {
+        is_timeout,
+        message,
+        timing,
+        http_status,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_staged_http_probe(
+    probe: &PreparedHttpProbe,
+    display_url: &str,
+    initial_method: &str,
+    extra_headers: &BTreeMap<String, String>,
+    initial_body: Option<&str>,
+    body_is_json: bool,
+    read_body: bool,
+) -> Result<StagedHttpResponse, StagedHttpError> {
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + probe.timeout;
+    let mut current_url = probe.url.clone();
+    let mut current_host_header = probe.host_header.clone();
+    let mut current_method = initial_method.to_ascii_uppercase();
+    let mut current_body = initial_body.map(str::to_owned);
+    let mut hops = 0usize;
+
+    loop {
+        let mut timing = HttpProbeTiming {
+            timeout_ms: probe.timeout.as_millis() as u64,
+            total_ms: 0,
+            reached_phase: "dns".into(),
+            dns_ms: None,
+            tcp_connect_ms: None,
+            tls_handshake_ms: None,
+            ttfb_ms: None,
+            body_read_ms: None,
+            resolved_addresses: vec![],
+            connected_address: None,
+            alpn: None,
+        };
+
+        let parsed = url::Url::parse(&current_url).map_err(|e| {
+            finalize_timing_error(
+                &current_method,
+                display_url,
+                "dns",
+                false,
+                format!("invalid URL: {e}"),
+                timing.clone(),
+                started,
+                None,
+            )
+        })?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(finalize_timing_error(
+                &current_method,
+                display_url,
+                "dns",
+                false,
+                format!("unsupported scheme \"{scheme}\""),
+                timing,
+                started,
+                None,
+            ));
+        }
+        let is_https = scheme == "https";
+        let Some(host) = parsed.host_str() else {
+            return Err(finalize_timing_error(
+                &current_method,
+                display_url,
+                "dns",
+                false,
+                "missing host in URL".into(),
+                timing,
+                started,
+                None,
+            ));
+        };
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if is_https { 443 } else { 80 });
+
+        // Stage 1: DNS resolution (with loopback pinning for localhost / *.<routing_tld>)
+        let dns_start = Instant::now();
+        let addrs: Vec<SocketAddr> = if is_loopback_pinned_host(host, &probe.routing_tld) {
+            vec![SocketAddr::from(([127, 0, 0, 1], port))]
+        } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            let Some(rem) = remaining_budget(deadline) else {
+                return Err(finalize_timing_error(
+                    &current_method,
+                    display_url,
+                    "dns",
+                    true,
+                    "timeout".into(),
+                    timing,
+                    started,
+                    None,
+                ));
+            };
+            match tokio::time::timeout(rem, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(iter)) => {
+                    let list: Vec<SocketAddr> = iter.collect();
+                    if list.is_empty() {
+                        return Err(finalize_timing_error(
+                            &current_method,
+                            display_url,
+                            "dns",
+                            false,
+                            format!("no addresses resolved for {host}"),
+                            timing,
+                            started,
+                            None,
+                        ));
+                    }
+                    list
+                }
+                Ok(Err(e)) => {
+                    return Err(finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "dns",
+                        false,
+                        e.to_string(),
+                        timing,
+                        started,
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    return Err(finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "dns",
+                        true,
+                        "DNS lookup timed out".into(),
+                        timing,
+                        started,
+                        None,
+                    ));
+                }
+            }
+        };
+        timing.dns_ms = Some(dns_start.elapsed().as_millis() as u64);
+        timing.resolved_addresses = addrs.iter().take(8).map(ToString::to_string).collect();
+
+        // Stage 2: TCP connect (trying each resolved address on immediate refusal)
+        timing.reached_phase = "tcpConnect".into();
+        let tcp_start = Instant::now();
+        let mut last_tcp_err: Option<String> = None;
+        let mut connected: Option<(TcpStream, SocketAddr)> = None;
+        for (idx, addr) in addrs.iter().enumerate() {
+            let Some(rem) = remaining_budget(deadline) else {
+                return Err(finalize_timing_error(
+                    &current_method,
+                    display_url,
+                    "tcpConnect",
+                    true,
+                    "TCP connect timed out".into(),
+                    timing,
+                    started,
+                    None,
+                ));
+            };
+            // When multiple addresses exist (e.g. ::1 + 127.0.0.1), bound earlier attempts so
+            // a blackholed address doesn't consume the entire budget before fallback.
+            let left = (addrs.len() - idx) as u32;
+            let attempt_budget = if left > 1 { rem / left } else { rem };
+            match tokio::time::timeout(attempt_budget, TcpStream::connect(*addr)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    connected = Some((stream, *addr));
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last_tcp_err = Some(format!("{addr}: {e}"));
+                }
+                Err(_) => {
+                    last_tcp_err = Some(format!("{addr}: timed out"));
+                    if left == 1 {
+                        return Err(finalize_timing_error(
+                            &current_method,
+                            display_url,
+                            "tcpConnect",
+                            true,
+                            "TCP connect timed out".into(),
+                            timing,
+                            started,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        let Some((tcp_stream, peer_addr)) = connected else {
+            return Err(finalize_timing_error(
+                &current_method,
+                display_url,
+                "tcpConnect",
+                false,
+                last_tcp_err.unwrap_or_else(|| "connection failed".into()),
+                timing,
+                started,
+                None,
+            ));
+        };
+        timing.tcp_connect_ms = Some(tcp_start.elapsed().as_millis() as u64);
+        timing.connected_address = Some(peer_addr.to_string());
+
+        // Build HTTP request
+        let method = Method::from_bytes(current_method.as_bytes()).unwrap_or(Method::GET);
+        let path_and_query = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        let default_host_val = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        };
+        let host_value = current_host_header
+            .as_deref()
+            .unwrap_or(&default_host_val);
+
+        let mut req_builder = Request::builder().method(method.clone());
+        let has_custom_host = extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("host"));
+        if !has_custom_host {
+            req_builder = req_builder.header("host", host_value);
+        }
+        req_builder = req_builder.header("user-agent", "runtree");
+        for (hk, hv) in extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(hk.as_bytes()),
+                HeaderValue::from_str(hv),
+            ) {
+                req_builder = req_builder.header(name, val);
+            }
+        }
+        let body_bytes = if let Some(ref b) = current_body {
+            let has_ct = extra_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"));
+            if body_is_json && !has_ct {
+                req_builder = req_builder.header("content-type", "application/json");
+            }
+            Bytes::from(b.clone())
+        } else {
+            Bytes::new()
+        };
+
+        // Stage 3 (TLS if HTTPS) + Stage 4 (TTFB) + Stage 5 (Body read)
+        let (status, resp_headers, resp_body) = if is_https {
+            timing.reached_phase = "tlsHandshake".into();
+            let tls_start = Instant::now();
+            let Some(rem) = remaining_budget(deadline) else {
+                return Err(finalize_timing_error(
+                    &current_method,
+                    display_url,
+                    "tlsHandshake",
+                    true,
+                    "TLS handshake timed out".into(),
+                    timing,
+                    started,
+                    None,
+                ));
+            };
+            let sni_host = current_host_header
+                .as_deref()
+                .and_then(|h| h.split(':').next())
+                .unwrap_or(host);
+            let server_name = rustls::pki_types::ServerName::try_from(sni_host.to_owned())
+                .or_else(|_| {
+                    rustls::pki_types::ServerName::try_from(peer_addr.ip().to_string())
+                })
+                .map_err(|e| {
+                    finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "tlsHandshake",
+                        false,
+                        format!("invalid TLS server name: {e}"),
+                        timing.clone(),
+                        started,
+                        None,
+                    )
+                })?;
+            let connector = TlsConnector::from(PROBE_TLS_CONFIG.clone());
+            let tls_stream = match tokio::time::timeout(rem, connector.connect(server_name, tcp_stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    return Err(finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "tlsHandshake",
+                        false,
+                        e.to_string(),
+                        timing,
+                        started,
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    return Err(finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "tlsHandshake",
+                        true,
+                        "TLS handshake timed out".into(),
+                        timing,
+                        started,
+                        None,
+                    ));
+                }
+            };
+            timing.tls_handshake_ms = Some(tls_start.elapsed().as_millis() as u64);
+            let alpn_is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+            timing.alpn = Some(if alpn_is_h2 { "h2" } else { "http/1.1" }.into());
+
+            if alpn_is_h2 {
+                let full_uri = format!("https://{host_value}{path_and_query}");
+                let req = req_builder
+                    .uri(&full_uri)
+                    .body(Full::new(body_bytes))
+                    .map_err(|e| {
+                        finalize_timing_error(
+                            &current_method,
+                            display_url,
+                            "ttfb",
+                            false,
+                            format!("invalid HTTP/2 request: {e}"),
+                            timing.clone(),
+                            started,
+                            None,
+                        )
+                    })?;
+                send_hyper_h2(
+                    tls_stream,
+                    req,
+                    deadline,
+                    read_body && method != Method::HEAD,
+                    &mut timing,
+                    &current_method,
+                    display_url,
+                    started,
+                )
+                .await?
+            } else {
+                let req = req_builder
+                    .uri(&path_and_query)
+                    .body(Full::new(body_bytes))
+                    .map_err(|e| {
+                        finalize_timing_error(
+                            &current_method,
+                            display_url,
+                            "ttfb",
+                            false,
+                            format!("invalid HTTP request: {e}"),
+                            timing.clone(),
+                            started,
+                            None,
+                        )
+                    })?;
+                send_hyper_h1(
+                    tls_stream,
+                    req,
+                    deadline,
+                    read_body && method != Method::HEAD,
+                    &mut timing,
+                    &current_method,
+                    display_url,
+                    started,
+                )
+                .await?
+            }
+        } else {
+            let req = req_builder
+                .uri(&path_and_query)
+                .body(Full::new(body_bytes))
+                .map_err(|e| {
+                    finalize_timing_error(
+                        &current_method,
+                        display_url,
+                        "ttfb",
+                        false,
+                        format!("invalid HTTP request: {e}"),
+                        timing.clone(),
+                        started,
+                        None,
+                    )
+                })?;
+            send_hyper_h1(
+                tcp_stream,
+                req,
+                deadline,
+                read_body && method != Method::HEAD,
+                &mut timing,
+                &current_method,
+                display_url,
+                started,
+            )
+            .await?
+        };
+
+        // Follow redirects (matching previous reqwest default of up to 10 hops)
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && hops < MAX_HTTP_REDIRECTS
+            && let Some(loc) = resp_headers
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            && let Ok(next_url) = parsed.join(loc)
+        {
+            hops += 1;
+            current_url = next_url.to_string();
+            current_host_header = None;
+            if matches!(status, 301 | 302 | 303) && current_method != "HEAD" {
+                current_method = "GET".into();
+                current_body = None;
+            }
+            continue;
+        }
+
+        timing.total_ms = started.elapsed().as_millis() as u64;
+        timing.reached_phase = "complete".into();
+        return Ok(StagedHttpResponse {
+            status,
+            headers: resp_headers,
+            body: resp_body,
+            timing,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_hyper_h1<S>(
+    stream: S,
+    req: Request<Full<Bytes>>,
+    deadline: tokio::time::Instant,
+    read_body: bool,
+    timing: &mut HttpProbeTiming,
+    method: &str,
+    display_url: &str,
+    started: Instant,
+) -> Result<(u16, HeaderMap, String), StagedHttpError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    timing.reached_phase = "ttfb".into();
+    let ttfb_start = Instant::now();
+    let Some(rem) = remaining_budget(deadline) else {
+        return Err(finalize_timing_error(
+            method,
+            display_url,
+            "ttfb",
+            true,
+            "HTTP request timed out".into(),
+            timing.clone(),
+            started,
+            None,
+        ));
+    };
+    let (mut sender, conn) = match tokio::time::timeout(
+        rem,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                false,
+                e.to_string(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+        Err(_) => {
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                true,
+                "HTTP handshake timed out".into(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+    };
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let Some(rem) = remaining_budget(deadline) else {
+        driver.abort();
+        return Err(finalize_timing_error(
+            method,
+            display_url,
+            "ttfb",
+            true,
+            "HTTP request timed out".into(),
+            timing.clone(),
+            started,
+            None,
+        ));
+    };
+    let resp = match tokio::time::timeout(rem, sender.send_request(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                false,
+                e.to_string(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+        Err(_) => {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                true,
+                "waiting for response headers timed out".into(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+    };
+    timing.ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = if read_body {
+        timing.reached_phase = "bodyRead".into();
+        let body_start = Instant::now();
+        let Some(rem) = remaining_budget(deadline) else {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "bodyRead",
+                true,
+                "reading response body timed out".into(),
+                timing.clone(),
+                started,
+                Some(status),
+            ));
+        };
+        let collected = match tokio::time::timeout(rem, resp.into_body().collect()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                driver.abort();
+                return Err(finalize_timing_error(
+                    method,
+                    display_url,
+                    "bodyRead",
+                    false,
+                    e.to_string(),
+                    timing.clone(),
+                    started,
+                    Some(status),
+                ));
+            }
+            Err(_) => {
+                driver.abort();
+                return Err(finalize_timing_error(
+                    method,
+                    display_url,
+                    "bodyRead",
+                    true,
+                    "reading response body timed out".into(),
+                    timing.clone(),
+                    started,
+                    Some(status),
+                ));
+            }
+        };
+        timing.body_read_ms = Some(body_start.elapsed().as_millis() as u64);
+        String::from_utf8_lossy(&collected.to_bytes()).into_owned()
+    } else {
+        String::new()
+    };
+    driver.abort();
+    Ok((status, headers, body))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_hyper_h2<S>(
+    stream: S,
+    req: Request<Full<Bytes>>,
+    deadline: tokio::time::Instant,
+    read_body: bool,
+    timing: &mut HttpProbeTiming,
+    method: &str,
+    display_url: &str,
+    started: Instant,
+) -> Result<(u16, HeaderMap, String), StagedHttpError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    timing.reached_phase = "ttfb".into();
+    let ttfb_start = Instant::now();
+    let Some(rem) = remaining_budget(deadline) else {
+        return Err(finalize_timing_error(
+            method,
+            display_url,
+            "ttfb",
+            true,
+            "HTTP/2 request timed out".into(),
+            timing.clone(),
+            started,
+            None,
+        ));
+    };
+    let (mut sender, conn) = match tokio::time::timeout(
+        rem,
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                false,
+                e.to_string(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+        Err(_) => {
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                true,
+                "HTTP/2 handshake timed out".into(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+    };
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let Some(rem) = remaining_budget(deadline) else {
+        driver.abort();
+        return Err(finalize_timing_error(
+            method,
+            display_url,
+            "ttfb",
+            true,
+            "HTTP/2 request timed out".into(),
+            timing.clone(),
+            started,
+            None,
+        ));
+    };
+    let resp = match tokio::time::timeout(rem, sender.send_request(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                false,
+                e.to_string(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+        Err(_) => {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "ttfb",
+                true,
+                "waiting for HTTP/2 response headers timed out".into(),
+                timing.clone(),
+                started,
+                None,
+            ));
+        }
+    };
+    timing.ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = if read_body {
+        timing.reached_phase = "bodyRead".into();
+        let body_start = Instant::now();
+        let Some(rem) = remaining_budget(deadline) else {
+            driver.abort();
+            return Err(finalize_timing_error(
+                method,
+                display_url,
+                "bodyRead",
+                true,
+                "reading response body timed out".into(),
+                timing.clone(),
+                started,
+                Some(status),
+            ));
+        };
+        let collected = match tokio::time::timeout(rem, resp.into_body().collect()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                driver.abort();
+                return Err(finalize_timing_error(
+                    method,
+                    display_url,
+                    "bodyRead",
+                    false,
+                    e.to_string(),
+                    timing.clone(),
+                    started,
+                    Some(status),
+                ));
+            }
+            Err(_) => {
+                driver.abort();
+                return Err(finalize_timing_error(
+                    method,
+                    display_url,
+                    "bodyRead",
+                    true,
+                    "reading response body timed out".into(),
+                    timing.clone(),
+                    started,
+                    Some(status),
+                ));
+            }
+        };
+        timing.body_read_ms = Some(body_start.elapsed().as_millis() as u64);
+        String::from_utf8_lossy(&collected.to_bytes()).into_owned()
+    } else {
+        String::new()
+    };
+    driver.abort();
+    Ok((status, headers, body))
+}
+
+/// Builds a container-safe HTTP readiness probe specification:
 /// 1. When `ready.http` points to a cloud preview URL (`public_url`), routes directly through
 ///    the local proxy on `127.0.0.1:<proxy_port>` with the local `Host` header so probes never
 ///    leave the sandbox or fail external auth gates.
@@ -303,27 +1237,11 @@ fn build_container_safe_http_probe(
         }
     }
 
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .timeout(timeout);
-
-    if let Ok(parsed) = url::Url::parse(&target_url) {
-        if let Some(host) = parsed.host_str() {
-            let lower = host.to_ascii_lowercase();
-            let tld_suffix = format!(".{}", routing_tld.to_ascii_lowercase());
-            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(&tld_suffix)
-            {
-                let port = parsed.port_or_known_default().unwrap_or(80);
-                builder = builder.resolve(host, SocketAddr::from(([127, 0, 0, 1], port)));
-            }
-        }
-    }
-
     PreparedHttpProbe {
         url: target_url,
         host_header,
-        client: builder.build().ok(),
+        routing_tld: routing_tld.to_string(),
+        timeout,
     }
 }
 
@@ -349,7 +1267,7 @@ pub fn extract_localhost_ports_from_logs(logs: &str) -> Vec<u16> {
 }
 
 /// Variant of `extract_localhost_ports_from_logs` that also recognizes a service's custom
-/// `route_hostname` (e.g. `local.condens.io`) in addition to loopback addresses.
+/// `route_hostname` (e.g. `local.example.test`) in addition to loopback addresses.
 pub fn extract_bound_ports_from_logs(logs: &str, route_hostname: Option<&str>) -> Vec<u16> {
     let mut prefixes: Vec<String> = vec![
         "http://localhost:".into(),
@@ -387,27 +1305,6 @@ pub fn extract_bound_ports_from_logs(logs: &str, route_hostname: Option<&str>) -
         }
     }
     ports
-}
-
-fn format_http_transport_error(method: &str, url: &str, err: &reqwest::Error) -> String {
-    let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("dns error")
-        || lower.contains("failed to lookup address")
-        || lower.contains("name or service not known")
-        || lower.contains("nodename nor servname")
-    {
-        if let Ok(parsed) = url::Url::parse(url) {
-            if let Some(host) = parsed.host_str() {
-                if host != "localhost" && host != "127.0.0.1" {
-                    return format!(
-                        "HTTP {method} {url} failed: DNS lookup failed for \"{host}\" — verify \"{host}\" resolves to 127.0.0.1 in /etc/hosts or local DNS ({msg})"
-                    );
-                }
-            }
-        }
-    }
-    format!("HTTP {method} {url} failed: {msg}")
 }
 
 /// Waits for a service's `ready` probe(s) (TCP, HTTP, and/or shell `command`) to succeed
@@ -747,34 +1644,28 @@ async fn check_probe_once(
 
     if ready.http.is_some() {
         ran_any = true;
-        let (probe, client) = prepared_http
-            .and_then(|p| p.client.as_ref().map(|c| (p, c)))
-            .ok_or_else(|| "Failed initializing HTTP readiness client".to_string())?;
-        let mut req = client.get(&probe.url);
-        if let Some(ref h) = probe.host_header {
-            req = req.header("host", h);
-        }
-        for (hk, hv) in &ready.headers {
-            req = req.header(hk.as_str(), hv.as_str());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format_http_transport_error("GET", &probe.url, &e))?;
-        let status = resp.status().as_u16();
-        let needs_body = status != ready.status
-            || !ready.body_contains.is_empty()
+        let probe = prepared_http
+            .ok_or_else(|| "Failed initializing HTTP readiness probe".to_string())?;
+        let needs_body = !ready.body_contains.is_empty()
             || !ready.body_not_contains.is_empty()
             || !ready.json.is_empty();
-        let body = if needs_body {
-            resp.text().await.unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let resp = execute_staged_http_probe(
+            probe,
+            ready.http.as_deref().unwrap_or(&probe.url),
+            "GET",
+            &ready.headers,
+            None,
+            false,
+            needs_body,
+        )
+        .await
+        .map_err(|e| e.message)?;
         evaluate_http_assertions(
-            status,
+            resp.status,
             ready.status,
-            &body,
+            &resp.headers,
+            &ready.response_headers,
+            &resp.body,
             &ready.body_contains,
             &ready.body_not_contains,
             &ready.json,
@@ -1196,10 +2087,16 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
     for chk in &resolved.verify {
         let started = std::time::Instant::now();
         let mut http_status = None;
-        let mut failure =
-            run_single_verify_check(chk, resolved, default_hostname, &mut http_status)
-                .await
-                .err();
+        let mut timing = None;
+        let mut failure = run_single_verify_check(
+            chk,
+            resolved,
+            default_hostname,
+            &mut http_status,
+            &mut timing,
+        )
+        .await
+        .err();
         let error = failure.as_mut().map(|e| {
             e.field = format!("{}.{}", chk.config_path, e.field);
             // Redact before truncation, including secrets spanning the snippet boundary.
@@ -1219,6 +2116,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
             ok: failure.is_none(),
             duration_ms: started.elapsed().as_millis() as u64,
             http_status,
+            timing,
             error,
             failure,
         });
@@ -1231,6 +2129,7 @@ async fn run_single_verify_check(
     resolved: &ResolvedDeployment,
     default_hostname: Option<&str>,
     http_status: &mut Option<u16>,
+    timing_out: &mut Option<HttpProbeTiming>,
 ) -> Result<(), ProbeFailure> {
     let timeout = Duration::from_millis(chk.timeout_ms.max(1000));
 
@@ -1244,51 +2143,40 @@ async fn run_single_verify_check(
             &resolved.routing_tld,
             timeout,
         );
-        let method =
-            reqwest::Method::from_bytes(chk.method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        let Some(client) = probe.client else {
-            return Err(ProbeFailure::new(
-                "execution",
-                "http",
-                "Failed initializing HTTP client for verify check",
-            ));
-        };
-        let mut req = client.request(method, &probe.url);
-        if let Some(ref h) = probe.host_header {
-            req = req.header("host", h);
-        }
-        for (hk, hv) in &chk.headers {
-            req = req.header(hk.as_str(), hv.as_str());
-        }
-        if let Some(ref body_str) = chk.body {
-            let has_ct = chk
-                .headers
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("content-type"));
-            if chk.body_is_json && !has_ct {
-                req = req.header("content-type", "application/json");
+        let resp = match execute_staged_http_probe(
+            &probe,
+            raw_url,
+            &chk.method,
+            &chk.headers,
+            chk.body.as_deref(),
+            chk.body_is_json,
+            true,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                *http_status = err.http_status;
+                *timing_out = Some(err.timing);
+                return Err(ProbeFailure::new(
+                    if err.is_timeout {
+                        "timeout"
+                    } else {
+                        "transport"
+                    },
+                    "http",
+                    err.message,
+                ));
             }
-            req = req.body(body_str.clone());
-        }
-        let transport = |e: reqwest::Error| {
-            ProbeFailure::new(
-                if e.is_timeout() {
-                    "timeout"
-                } else {
-                    "transport"
-                },
-                "http",
-                format_http_transport_error(&chk.method, raw_url, &e),
-            )
         };
-        let resp = req.send().await.map_err(transport)?;
-        let st = resp.status().as_u16();
-        *http_status = Some(st);
-        let body = resp.text().await.map_err(transport)?;
+        *http_status = Some(resp.status);
+        *timing_out = Some(resp.timing);
         evaluate_http_assertions(
-            st,
+            resp.status,
             chk.status,
-            &body,
+            &resp.headers,
+            &chk.response_headers,
+            &resp.body,
             &chk.body_contains,
             &chk.body_not_contains,
             &chk.json,
@@ -1327,6 +2215,7 @@ mod tests {
             tcp_expect: None,
             http: None,
             headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
             body_contains: vec![],
             body_not_contains: vec![],
             json: BTreeMap::new(),
@@ -1387,5 +2276,200 @@ mod tests {
             let msg = err.unwrap_err();
             assert!(!msg.contains(secret), "leaked expected value: {msg}");
         }
+        // Type mismatch surfaces JSON types without echoing secret values
+        let type_err =
+            evaluate_single_json_assertion(200, "count", Some(&serde_json::json!("42")), &serde_json::json!(42))
+                .unwrap_err();
+        assert!(type_err.contains("expected number, got string"), "{type_err}");
+    }
+
+    #[tokio::test]
+    async fn staged_http_probe_measures_ttfb_body_read_tls_timeouts_and_response_headers() {
+        use tokio::net::TcpListener;
+
+        // 1. Silent TCP listener -> TLS handshake timeout on https://
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_task = tokio::spawn(async move {
+            let (_sock, _) = tls_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let tls_probe = build_container_safe_http_probe(
+            &format!("https://127.0.0.1:{tls_port}/ping"),
+            None,
+            None,
+            false,
+            None,
+            "localhost",
+            Duration::from_millis(250),
+        );
+        let tls_err = execute_staged_http_probe(
+            &tls_probe,
+            &tls_probe.url,
+            "GET",
+            &BTreeMap::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .err()
+        .expect("expected TLS timeout");
+        assert!(tls_err.is_timeout);
+        assert_eq!(tls_err.timing.reached_phase, "tlsHandshake");
+        assert!(tls_err.timing.tcp_connect_ms.is_some());
+        assert!(tls_err.timing.connected_address.is_some());
+        assert!(tls_err.timing.tls_handshake_ms.is_none());
+        tls_task.abort();
+
+        // 2. Silent TCP listener -> TTFB timeout on http://
+        let ttfb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ttfb_port = ttfb_listener.local_addr().unwrap().port();
+        let ttfb_task = tokio::spawn(async move {
+            let (_sock, _) = ttfb_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let ttfb_probe = build_container_safe_http_probe(
+            &format!("http://127.0.0.1:{ttfb_port}/ping"),
+            None,
+            None,
+            false,
+            None,
+            "localhost",
+            Duration::from_millis(250),
+        );
+        let ttfb_err = execute_staged_http_probe(
+            &ttfb_probe,
+            &ttfb_probe.url,
+            "GET",
+            &BTreeMap::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .err()
+        .expect("expected TTFB timeout");
+        assert!(ttfb_err.is_timeout);
+        assert_eq!(ttfb_err.timing.reached_phase, "ttfb");
+        assert!(ttfb_err.timing.ttfb_ms.is_none());
+        ttfb_task.abort();
+
+        // 3. Headers sent, incomplete body -> bodyRead timeout with captured HTTP 200 status
+        let body_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body_port = body_listener.local_addr().unwrap().port();
+        let body_task = tokio::spawn(async move {
+            let (mut sock, _) = body_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npartial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let body_probe = build_container_safe_http_probe(
+            &format!("http://127.0.0.1:{body_port}/slow-body"),
+            None,
+            None,
+            false,
+            None,
+            "localhost",
+            Duration::from_millis(300),
+        );
+        let body_err = execute_staged_http_probe(
+            &body_probe,
+            &body_probe.url,
+            "GET",
+            &BTreeMap::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .err()
+        .expect("expected bodyRead timeout");
+        assert!(body_err.is_timeout);
+        assert_eq!(body_err.http_status, Some(200));
+        assert_eq!(body_err.timing.reached_phase, "bodyRead");
+        assert!(body_err.timing.ttfb_ms.is_some());
+        body_task.abort();
+
+        // 4. Healthy HTTP server with redirect + responseHeaders assertion
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = ok_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /start ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-App-Tier: staging\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}")
+                        .await;
+                }
+            }
+        });
+        let ok_probe = build_container_safe_http_probe(
+            &format!("http://127.0.0.1:{ok_port}/start"),
+            None,
+            None,
+            false,
+            None,
+            "localhost",
+            Duration::from_secs(2),
+        );
+        let resp = execute_staged_http_probe(
+            &ok_probe,
+            &ok_probe.url,
+            "GET",
+            &BTreeMap::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unexpected probe error: {}", e.message));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.timing.reached_phase, "complete");
+        assert!(resp.timing.dns_ms.is_some());
+        assert!(resp.timing.tcp_connect_ms.is_some());
+        assert!(resp.timing.ttfb_ms.is_some());
+        assert!(resp.timing.body_read_ms.is_some());
+
+        let expected_headers = BTreeMap::from([
+            ("x-app-tier".into(), "staging".into()),
+            ("Content-Type".into(), "application/json".into()),
+        ]);
+        evaluate_http_assertions(
+            resp.status,
+            200,
+            &resp.headers,
+            &expected_headers,
+            &resp.body,
+            &[],
+            &[],
+            &BTreeMap::from([("status".into(), serde_json::json!("ok"))]),
+        )
+        .unwrap();
+
+        let bad_headers = BTreeMap::from([("x-app-tier".into(), "production".into())]);
+        let hdr_err = evaluate_http_assertions(
+            resp.status,
+            200,
+            &resp.headers,
+            &bad_headers,
+            &resp.body,
+            &[],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(hdr_err.field, "responseHeaders.x-app-tier");
+        ok_task.abort();
     }
 }

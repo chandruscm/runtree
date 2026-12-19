@@ -594,6 +594,9 @@ pub struct ReadyCheckConfig {
     /// Optional HTTP request headers sent on `http` readiness probes (supports `{{ ... }}` templates).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional HTTP response headers asserted on `http` readiness probes (case-insensitive header names, supports `{{ ... }}` templates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
     /// Optional substring(s) that MUST appear in the HTTP response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_contains: Option<StringOrVec>,
@@ -660,6 +663,9 @@ pub struct ServiceHealthObject {
     /// Optional HTTP request headers sent on `http` health probes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional HTTP response headers asserted on `http` health probes (case-insensitive header names, supports `{{ ... }}` templates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
     /// Optional substring(s) that MUST appear in the HTTP response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_contains: Option<StringOrVec>,
@@ -731,6 +737,9 @@ pub struct VerifyCheckConfig {
     /// Optional HTTP request headers (supports `{{ ... }}` templates).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional HTTP response headers asserted on `http` verification checks (case-insensitive header names, supports `{{ ... }}` templates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
     /// Optional HTTP request body for POST/PUT/PATCH checks (string with `{{ ... }}` templates, or structured JSON value serialized with `Content-Type: application/json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
@@ -2096,12 +2105,14 @@ fn validate_ready_check(
         ready.http.as_deref(),
         &[
             ("headers", !ready.headers.is_empty()),
+            ("responseHeaders", !ready.response_headers.is_empty()),
             ("json", !ready.json.is_empty()),
             ("bodyContains", ready.body_contains.is_some()),
             ("bodyNotContains", ready.body_not_contains.is_some()),
             ("status", ready.status != default_ready_status()),
         ],
     )?;
+    validate_header_names(&ready.response_headers, &format!("{path}.responseHeaders"))?;
     require_probe(
         path,
         "command",
@@ -2178,12 +2189,14 @@ fn validate_health_check(
                 obj.http.as_deref(),
                 &[
                     ("headers", !obj.headers.is_empty()),
+                    ("responseHeaders", !obj.response_headers.is_empty()),
                     ("json", !obj.json.is_empty()),
                     ("bodyContains", obj.body_contains.is_some()),
                     ("bodyNotContains", obj.body_not_contains.is_some()),
                     ("status", obj.status != default_ready_status()),
                 ],
             )?;
+            validate_header_names(&obj.response_headers, &format!("{path}.responseHeaders"))?;
             require_probe(
                 path,
                 "command",
@@ -2280,6 +2293,7 @@ fn validate_verify_check(
         check.http.as_deref(),
         &[
             ("headers", !check.headers.is_empty()),
+            ("responseHeaders", !check.response_headers.is_empty()),
             ("body", check.body.is_some()),
             ("json", !check.json.is_empty()),
             ("bodyContains", check.body_contains.is_some()),
@@ -2288,6 +2302,7 @@ fn validate_verify_check(
             ("method", !check.method.eq_ignore_ascii_case("GET")),
         ],
     )?;
+    validate_header_names(&check.response_headers, &format!("{path}.responseHeaders"))?;
     require_probe(
         path,
         "command",
@@ -2331,6 +2346,43 @@ fn validate_verify_check(
         }
     }
     duration_at(&check.timeout, &format!("{path}.timeout"))?;
+    Ok(())
+}
+
+fn validate_header_names(headers: &BTreeMap<String, String>, path: &str) -> RuntreeResult<()> {
+    for name in headers.keys() {
+        let valid = !name.is_empty()
+            && name.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                        | b'0'..=b'9'
+                        | b'A'..=b'Z'
+                        | b'a'..=b'z'
+                )
+            });
+        if !valid {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("{path}: invalid HTTP header name \"{name}\""),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", path.to_string().into()));
+        }
+    }
     Ok(())
 }
 
@@ -2526,7 +2578,9 @@ fn template_metadata(definition: &str, field: &str) -> Value {
         ("ReadyCheckConfig" | "ServiceHealthObject" | "VerifyCheckConfig", key) => match key {
             "command" | "tcpSend" | "tcpExpect" | "body" => ("conditional", "launch"),
             "tcp" | "http" => ("yes", "launch"),
-            "headers" | "bodyContains" | "bodyNotContains" => ("values", "launch"),
+            "headers" | "responseHeaders" | "bodyContains" | "bodyNotContains" => {
+                ("values", "launch")
+            }
             "json" => ("recursive", "launch"),
             _ => ("no", "config"),
         },
