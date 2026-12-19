@@ -1730,7 +1730,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 .as_ref()
                                 .map(|value| format!(", every {value}"))
                                 .unwrap_or_default();
-                            println!("{id} {phase}: {task} ({:?}{watch}{interval})", t.scope);
+                            let scope = format!("{:?}", t.scope).to_lowercase();
+                            println!("{id} {phase}: {task} ({scope}{watch}{interval})");
                         }
                     }
                 }
@@ -3781,7 +3782,12 @@ async fn handle_status_cmd(
                         task.error_code.as_deref().unwrap_or_default()
                     );
                     if let Some(err) = &task.failure {
-                        println!("      {}\n{}", err.message, err.diagnostic_output());
+                        let output = err.diagnostic_output();
+                        if output.is_empty() {
+                            println!("      {}", err.message);
+                        } else {
+                            println!("      {}\n{output}", err.message);
+                        }
                     }
                 }
                 if !dep.missing_required_env_files.is_empty() {
