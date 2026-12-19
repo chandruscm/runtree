@@ -574,7 +574,7 @@ impl<'a> TemplateCtx<'a> {
     }
 
     fn error(&self, err: RuntreeError) -> RuntreeError {
-        with_resolution_context(err, self.worktree, self.env_name, self.service_id, self.scope, "resolve")
+        with_resolution_context(self.sensitive.borrow().error(err), self.worktree, self.env_name, self.service_id, self.scope, "resolve")
             .with_detail("field", self.scope.into())
     }
 }
@@ -820,6 +820,14 @@ fn interpolate_json_value(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<serde_json::Value> {
+    render_json(val, ctx, false)
+}
+
+fn render_json(
+    val: &serde_json::Value,
+    ctx: &TemplateCtx<'_>,
+    render_keys: bool,
+) -> RuntreeResult<serde_json::Value> {
     match val {
         serde_json::Value::String(s) => {
             if let Some(structured) = lookup_standalone_export(s, ctx)? {
@@ -830,14 +838,15 @@ fn interpolate_json_value(
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for v in arr {
-                out.push(interpolate_json_value(v, ctx)?);
+                out.push(render_json(v, ctx, render_keys)?);
             }
             Ok(serde_json::Value::Array(out))
         }
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), interpolate_json_value(v, ctx)?);
+                let key = if render_keys { interpolate_string(k, ctx)? } else { k.clone() };
+                out.insert(key, render_json(v, ctx, render_keys)?);
             }
             Ok(serde_json::Value::Object(out))
         }
@@ -885,13 +894,13 @@ fn apply_env_json_and_patch(
 ) -> RuntreeResult<()> {
     let scope_label = base_ctx.scope;
     for (k, raw_val) in env_json {
-        let rendered = interpolate_json_value(raw_val, &base_ctx.with_env(env_map))?;
+        let rendered = render_json(raw_val, &base_ctx.with_env(env_map), true)?;
         let serialized = compact_json(rendered);
         env_map.insert(k.clone(), serialized);
         explicit_keys.insert(k.clone());
     }
     for (k, raw_patch) in env_json_patch {
-        let rendered_patch = interpolate_json_value(raw_patch, &base_ctx.with_env(env_map))?;
+        let rendered_patch = render_json(raw_patch, &base_ctx.with_env(env_map), true)?;
         let mut base_val = match env_map.get(k) {
             Some(existing_str) if !existing_str.trim().is_empty() => {
                 *applied_patches += 1;
@@ -1611,12 +1620,21 @@ pub fn resolve_deployment_with_preview(
     use crate::composition::ValueStep;
     let mut buffers = crate::composition::ExportBuffers::default();
     let mut environments: BTreeMap<String, (_, BTreeSet<String>, _, _)> = BTreeMap::new();
-    let steps = selection
-        .values
-        .iter()
-        .map(|step| (step.service(), Some(step)))
-        .chain(selection.value_order.iter().map(|id| (id, None)));
-    for (svc_id, step) in steps {
+    let graph = &selection.values;
+    let mut pending = graph.order(&selection.selections, &buffers)?.0.into_iter();
+    let mut completed = BTreeSet::new();
+    let mut services = selection.value_order.iter();
+    loop {
+        let path = pending.find(|path| completed.insert(path.clone()));
+        let step = path.as_ref().map(|p| &graph.nodes[p]);
+        let svc_id = match step {
+            Some(ValueStep::Endpoint(_)) => continue, // already validated offline
+            Some(step) => step.service(),
+            None => match services.next() {
+                Some(id) => id,
+                None => break,
+            },
+        };
         let svc_scope = format!(
             "services.{svc_id}.environments.{}",
             selection.selections[svc_id]
@@ -1672,18 +1690,27 @@ pub fn resolve_deployment_with_preview(
             missing_required_vars: missing_vars_sink,
         };
 
-        if let Some(step) = step
-            && let Some(source) = step.export_source(base_svc)
+        if let Some(step @ ValueStep::Export { source, name, .. }) = step
         {
             let env = environments
                 .get(svc_id)
                 .map(|(env, _, _, _)| env)
                 .unwrap_or(&empty_tctx_env);
-            let field = format!("{svc_scope}.{}", step.export_path().unwrap());
-            let value = interpolate_json_value(source, &base_svc_tctx.with_env(env))
+            let field = path.as_deref().unwrap();
+            let ctx = base_svc_tctx.with_env(env);
+            let value = if *name {
+                interpolate_string(source.as_str().unwrap(), &ctx).map(serde_json::Value::String)
+            } else {
+                interpolate_json_value(source, &ctx)
+            }
                 .map_err(|e| e.with_detail("field", field.into()))?;
             let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
-            buffers.publish(step, base_svc, exports, value);
+            buffers.publish(&graph.published, step, field, exports, value);
+            if *name {
+                // A new name can change which leaf a property reads. Never
+                // repeat a completed step (in particular, an envCommand).
+                pending = graph.order(&selection.selections, &buffers)?.0.into_iter();
+            }
             sensitive.borrow_mut().record_exports(exports);
             continue;
         }

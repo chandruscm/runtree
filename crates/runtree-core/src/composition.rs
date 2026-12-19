@@ -1,5 +1,7 @@
 //! Selection is pure: no process inspection, credentials, filesystem reads or port allocation.
 mod endpoint;
+mod fields;
+pub(crate) use fields::{ExportBuffers, PublishedFields, ValueGraph};
 
 use regex::Regex;
 use runtree_protocol::{
@@ -61,13 +63,14 @@ pub struct Composition {
     #[serde(skip)]
     pub value_order: Vec<String>,
     #[serde(skip)]
-    pub(crate) values: Vec<ValueStep>,
+    pub(crate) values: Box<ValueGraph>,
     #[serde(skip)]
     pub(crate) endpoints: BTreeMap<String, String>,
 }
 
 struct ValuePlan {
-    steps: Vec<ValueStep>,
+    steps: ValueGraph,
+    value_order: Vec<String>,
     endpoints: BTreeMap<String, String>,
 }
 
@@ -75,64 +78,15 @@ struct ValuePlan {
 pub(crate) enum ValueStep {
     Environment(String),
     Variable(String, &'static str, String),
-    Export(String, String, String),
-    Patch(String, String, String),
+    Export { id: String, key: String, source: Value, name: bool },
     Endpoint(String),
 }
 
 impl ValueStep {
     pub(crate) fn service(&self) -> &String {
         match self {
-            Self::Environment(id) | Self::Variable(id, ..) | Self::Export(id, ..)
-            | Self::Endpoint(id) | Self::Patch(id, ..) => id,
-        }
-    }
-
-    pub(crate) fn export_source<'a>(&self, env: &'a EnvironmentConfig) -> Option<&'a Value> {
-        match self {
-            Self::Export(_, key, pointer) => env.exports[key].pointer(pointer),
-            Self::Patch(_, key, pointer) => env.exports_patch[key].pointer(pointer),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn export_path(&self) -> Option<String> {
-        match self {
-            Self::Export(_, key, pointer) => Some(format!("exports.{key}{pointer}")),
-            Self::Patch(_, key, pointer) => Some(format!("exportsPatch.{key}{pointer}")),
-            _ => None,
-        }
-    }
-}
-
-/// Keep both documents intact as their leaves become available. Graph edges
-/// ensure readers of a subtree wait for that subtree in *both* documents.
-/// A patch may replace a container, so never write base leaves into the result.
-#[derive(Default)]
-pub(crate) struct ExportBuffers(BTreeMap<(String, String), (Value, Value)>);
-
-impl ExportBuffers {
-    pub(crate) fn publish(
-        &mut self,
-        step: &ValueStep,
-        env: &EnvironmentConfig,
-        exports: &mut BTreeMap<String, Value>,
-        value: Value,
-    ) {
-        let (id, key, pointer) = match step {
-            ValueStep::Export(id, k, p) | ValueStep::Patch(id, k, p) => (id, k, p),
-            _ => unreachable!(),
-        };
-        let result = exports.entry(key.clone()).or_insert_with(|| env.exports[key].clone());
-        if let Some(raw) = env.exports_patch.get(key) {
-            let (base, patch) = self.0.entry((id.clone(), key.clone()))
-                .or_insert_with(|| (env.exports[key].clone(), raw.clone()));
-            let doc = if matches!(step, ValueStep::Patch(..)) { &mut *patch } else { &mut *base };
-            *doc.pointer_mut(pointer).unwrap() = value;
-            result.clone_from(base);
-            crate::resolver::json_merge_patch(result, patch.clone());
-        } else {
-            *result.pointer_mut(pointer).unwrap() = value;
+            Self::Environment(id) | Self::Variable(id, ..) | Self::Export { id, .. }
+            | Self::Endpoint(id) => id,
         }
     }
 }
@@ -317,9 +271,17 @@ fn leaves<'a>(value: &'a Value, pointer: String, out: &mut Vec<(String, &'a Valu
     }
 }
 
-fn overlaps(a: &str, b: &str) -> bool {
-    let covers = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|s| s.starts_with('.'));
-    a == b || covers(a, b) || covers(b, a)
+fn key_references(value: &Value, out: &mut BTreeSet<String>, exports: &mut BTreeSet<String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|v| key_references(v, out, exports)),
+        Value::Object(map) => for (key, child) in map {
+            if runtree_protocol::has_interpolation(key) {
+                references(&Value::String(key.clone()), out, exports);
+            }
+            key_references(child, out, exports);
+        },
+        _ => {}
+    }
 }
 
 /// Visit only template-bearing config values, never application source or the contents of .env files.
@@ -348,10 +310,13 @@ fn reference_field(env: &EnvironmentConfig, prefix: &str, peer: &str) -> Option<
         let mut parts = Vec::new();
         leaves(value, String::new(), &mut parts);
         for (pointer, leaf) in parts {
-            if let Some(raw) = leaf.as_str()
-                && REFERENCE.captures_iter(raw).any(|cap| &cap[1] == peer)
-            {
-                let suffix = pointer.replacen('/', ".", 1);
+            let dynamic = pointer.split('/').position(runtree_protocol::has_interpolation);
+            if leaf.as_str().is_some_and(|s| REFERENCE.captures_iter(s).any(|cap| &cap[1] == peer))
+                || (dynamic.is_some() && REFERENCE.captures_iter(&pointer).any(|cap| &cap[1] == peer)) {
+                let suffix = match dynamic {
+                    Some(index) => format!("{}/<key>", pointer.split('/').take(index).collect::<Vec<_>>().join("/")),
+                    None => pointer,
+                }.replacen('/', ".", 1);
                 return Some(format!("{prefix}.{key}{suffix}"));
             }
         }
@@ -459,7 +424,7 @@ impl Catalog<'_> {
                 derived.insert(id.clone(), format!("services.{id}.environments.{name}.url"));
             }
         }
-        let mut published = BTreeMap::<(&str, &str), Vec<(String, String)>>::new();
+        let mut published = PublishedFields::default();
         for (id, name) in selections {
             let env = self.environment(id, name)?;
             let prefix = format!("services.{id}.environments.{name}");
@@ -482,7 +447,7 @@ impl Catalog<'_> {
                 }
                 for cap in REFERENCE.captures_iter(&text) {
                     if cap.get(2).is_some_and(|m| m.as_str() == "exports") {
-                        references.push((path.clone(), cap[1].to_owned(), cap[3].to_owned()));
+                        references.push((path.clone(), format!("services.{}.exports.{}", &cap[1], &cap[3])));
                     } else if let Some(dep) = derived.get(&cap[1])
                         && !cap[0].trim_end_matches('}').trim_end().ends_with(".environment")
                     {
@@ -535,88 +500,67 @@ impl Catalog<'_> {
             for (key, value, patch) in env.exports.iter().map(|(k, v)| (k, v, false))
                 .chain(env.exports_patch.iter().map(|(k, v)| (k, v, true)))
             {
-                let mut parts = vec![];
-                leaves(value, String::new(), &mut parts);
-                for (pointer, leaf) in parts {
-                    let phase = if patch { "exportsPatch" } else { "exports" };
-                    let path = format!("{prefix}.{phase}.{key}{pointer}");
-                    let suffix = pointer
-                        .replace('/', ".")
-                        .replace("~1", "/")
-                        .replace("~0", "~");
-                    published
-                        .entry((id, key))
-                        .or_default()
-                        .push((suffix, path.clone()));
-                    add(
-                        path,
-                        if patch {
-                            ValueStep::Patch(id.clone(), key.clone(), pointer)
-                        } else {
-                            ValueStep::Export(id.clone(), key.clone(), pointer)
-                        },
-                        leaf.to_string(),
-                        None,
-                        &last,
-                    );
-                }
+                let phase = if patch { "exportsPatch" } else { "exports" };
+                published.add(id, key, value, format!("{prefix}.{phase}.{key}"), |path, source, name| {
+                    let text = source.to_string();
+                    let step = ValueStep::Export { id: id.clone(), key: key.clone(), source, name };
+                    add(path, step, text, None, &last);
+                });
             }
         }
-        for (path, peer, field) in references {
-            let Some(name) = selections.get(&peer) else {
-                continue;
-            };
-            let provider = self.environment(&peer, name)?;
-            let Some(key) = provider
-                .exports
-                .keys()
-                .filter(|k| {
-                    field == **k
-                        || field
-                            .strip_prefix(k.as_str())
-                            .is_some_and(|s| s.starts_with('.'))
-                })
-                .max_by_key(|k| k.len())
-            else {
-                continue;
-            };
-            let tail = &field[key.len()..];
-            for (suffix, dep) in &published[&(peer.as_str(), key.as_str())] {
-                if overlaps(tail, suffix) {
-                    graph.get_mut(&path).unwrap().insert(dep.clone());
-                }
-            }
-        }
-        let order = ordered(&graph, selections, "export", |edges| edges)?;
-        // Only the transitive inputs of a declared URL must be available offline.
-        // A sibling export can still depend on a port, a secret or an env file.
-        let mut early: BTreeSet<_> = derived.into_values().collect();
-        for path in order.iter().rev() {
-            if early.contains(path) {
-                early.extend(graph[path].iter().cloned());
-            }
-        }
+        let steps = ValueGraph { nodes, edges: graph, references, published };
         let mut public = BTreeMap::new();
         let mut buffers = ExportBuffers::default();
-        let mut steps = Vec::new();
-        for path in order {
-            let step = nodes.remove(&path).unwrap();
-            if early.contains(&path) {
-                let id = step.service();
-                let env = self.environment(id, &selections[id])?;
-                if matches!(step, ValueStep::Endpoint(_)) {
-                    let url = endpoint::resolve(env.url.as_ref().unwrap(), &public, &path)?;
-                    endpoints.insert(id.clone(), url);
-                    continue;
+        let mut done = BTreeSet::new();
+        // Resolve public names opportunistically so explain can catch cycles
+        // through a computed member. Only URL inputs *must* resolve offline.
+        let names: BTreeSet<_> = steps.nodes.iter().filter_map(|(path, step)|
+            matches!(step, ValueStep::Export { name: true, .. }).then_some(path.clone())
+        ).collect();
+        'plan: loop {
+            let (order, edges) = steps.order(selections, &buffers)?;
+            let mut early: BTreeSet<_> = derived.values().cloned().collect();
+            let mut candidates = names.clone();
+            for path in order.iter().rev() {
+                if early.contains(path) {
+                    early.extend(edges[path].iter().cloned());
                 }
-                if let Some(source) = step.export_source(env) {
-                    let value = endpoint::render(source, &public, &path)?;
-                    buffers.publish(&step, env, public.entry(id.clone()).or_default(), value);
+                if candidates.contains(path) {
+                    candidates.extend(edges[path].iter().cloned());
                 }
             }
-            steps.push(step);
+            for path in &order {
+                let required = early.contains(path);
+                if done.contains(path) || (!required && (!candidates.contains(path)
+                    || !edges[path].is_subset(&done))) { continue; }
+                let step = &steps.nodes[path];
+                let id = step.service();
+                if matches!(step, ValueStep::Endpoint(_)) {
+                    let env = self.environment(id, &selections[id])?;
+                    let url = endpoint::resolve(env.url.as_ref().unwrap(), &public, path)?;
+                    endpoints.insert(id.clone(), url);
+                    done.insert(path.clone());
+                    continue;
+                }
+                if let ValueStep::Export { source, name, .. } = step {
+                    let value = if *name {
+                        endpoint::render_key(source.as_str().unwrap(), &public, path)
+                    } else {
+                        endpoint::render(source, &public, path)
+                    };
+                    if !required && value.is_err() { continue; }
+                    let value = value?;
+                    done.insert(path.clone());
+                    buffers.publish(&steps.published, step, path, public.entry(id.clone()).or_default(), value);
+                    if *name { continue 'plan; }
+                }
+            }
+            let value_order = order.iter().filter_map(|path| match &steps.nodes[path] {
+                ValueStep::Environment(id) => Some(id.clone()),
+                _ => None,
+            }).collect();
+            return Ok(ValuePlan { steps, value_order, endpoints });
         }
-        Ok(ValuePlan { steps, endpoints })
     }
 
     /// Also available to the editor while the selection is incomplete.
@@ -651,6 +595,9 @@ impl Catalog<'_> {
                 _ => continue,
             }
             references(field, &mut reads, &mut export_refs);
+            if matches!(name.as_str(), "envJson" | "envJsonPatch" | "exports" | "exportsPatch") {
+                key_references(field, &mut reads, &mut export_refs);
+            }
         }
         // Checks and tasks run after resolution, so cannot form a cycle in
         // computed exports.
@@ -675,6 +622,9 @@ impl Catalog<'_> {
             let mut fields = serde_json::to_value(task).unwrap();
             template_fields(&mut fields);
             references(&fields, &mut reads, &mut BTreeSet::new());
+            for name in ["envJson", "envJsonPatch"] {
+                key_references(&fields[name], &mut reads, &mut BTreeSet::new());
+            }
         }
         let compatible_with = env
             .compatible_with
@@ -819,14 +769,7 @@ impl Catalog<'_> {
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
         let startup_order = ordered(&services, selections, "startup", |s| &s.waits_for)?;
-        let ValuePlan { steps: values, endpoints } = self.value_steps(selections)?;
-        let value_order = values
-            .iter()
-            .filter_map(|step| match step {
-                ValueStep::Environment(id) => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
+        let ValuePlan { steps: values, value_order, endpoints } = self.value_steps(selections)?;
         let conflicts = self.compatibility_conflicts(selections);
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts));
@@ -837,7 +780,7 @@ impl Catalog<'_> {
             protected,
             startup_order,
             value_order,
-            values,
+            values: Box::new(values),
             endpoints,
             services,
         })

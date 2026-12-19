@@ -178,8 +178,9 @@ impl SensitiveValues {
                 }
             }
             serde_json::Value::Object(obj) => {
-                for v in obj.values_mut() {
-                    self.hide_json(v);
+                for (key, mut v) in std::mem::take(obj) {
+                    self.hide_json(&mut v);
+                    obj.insert(self.hide(&key), v);
                 }
             }
             _ => {}

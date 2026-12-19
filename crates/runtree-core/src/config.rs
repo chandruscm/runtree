@@ -258,11 +258,13 @@ fn scan_value_for_host_paths(
             }
         }
         Value::Object(map) => {
-            for (k, v) in map {
+            for (index, (k, v)) in map.iter().enumerate() {
                 if matches!(k.as_str(), "description" | "label") {
                     continue;
                 }
-                let next = if dotted_path.is_empty() {
+                let next = if runtree_protocol::has_interpolation(k) {
+                    format!("{dotted_path}/~k{index}")
+                } else if dotted_path.is_empty() {
                     k.clone()
                 } else {
                     format!("{dotted_path}.{k}")
@@ -717,6 +719,14 @@ pub fn parse_env_command_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portability_warnings_omit_computed_key_expressions() {
+        let value = serde_json::json!({"exports": {"urls": {"${PRIVATE_KEY:-canary}": "/Users/developer/work"}}});
+        let warnings = lint_committed_config_portability(&value).join("\n");
+        assert!(warnings.contains("exports.urls/~k0"));
+        assert!(!warnings.contains("canary"));
+    }
 
     #[test]
     fn structured_members_follow_merge_then_declaration_then_overlay_order() {

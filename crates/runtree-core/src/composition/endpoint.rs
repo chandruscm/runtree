@@ -19,7 +19,7 @@ fn invalid_url(path: &str) -> RuntreeError {
     .with_hint("Use a string export with a hostname and no credentials or secret parameters.")
 }
 
-fn interpolate(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<Value> {
+fn interpolate(raw: &str, exports: &Exports, path: &str, key: bool) -> RuntreeResult<Value> {
     let mut result = String::new();
     let mut end = 0;
     for cap in EXPORT_REFERENCE.captures_iter(raw) {
@@ -40,23 +40,31 @@ fn interpolate(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<Value>
                 .with_detail("property", property.into())
                 .with_hint("Check the selected provider's exports and nested keys.")
             })?;
-        if token.as_str() == raw {
+        if !key && token.as_str() == raw {
             return Ok(value.clone());
         }
         result.push_str(&raw[end..token.start()]);
-        result.push_str(value.as_str().ok_or_else(|| invalid_url(path))?);
+        if key {
+            result.push_str(&crate::resolver::export_value_to_string(value));
+        } else {
+            result.push_str(value.as_str().ok_or_else(|| invalid_url(path))?);
+        }
         end = token.end();
     }
     result.push_str(&raw[end..]);
-    if has_interpolation(&result) || result.contains("}}") {
+    if has_interpolation(&result) || (!key && result.contains("}}")) {
         return Err(endpoint_context_error(path));
     }
     Ok(Value::String(result))
 }
 
+pub(super) fn render_key(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<Value> {
+    interpolate(raw, exports, path, true)
+}
+
 pub(super) fn render(value: &Value, exports: &Exports, path: &str) -> RuntreeResult<Value> {
     match value {
-        Value::String(s) => interpolate(s, exports, path),
+        Value::String(s) => interpolate(s, exports, path, false),
         Value::Array(items) => items.iter().map(|v| render(v, exports, path)).collect(),
         Value::Object(map) => map
             .iter()
@@ -67,7 +75,7 @@ pub(super) fn render(value: &Value, exports: &Exports, path: &str) -> RuntreeRes
 }
 
 pub(super) fn resolve(raw: &str, exports: &Exports, path: &str) -> RuntreeResult<String> {
-    let Value::String(url) = interpolate(raw, exports, path)? else {
+    let Value::String(url) = interpolate(raw, exports, path, false)? else {
         return Err(invalid_url(path));
     };
     let mut sensitive = SensitiveValues::default();

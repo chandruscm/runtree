@@ -125,6 +125,189 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn live_computed_keys_are_isolated_across_selections_and_visible_to_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    let file = root.join("runtree.yaml");
+    let yaml = r#"
+version: 1
+project: bindings
+services:
+  region:
+    environments:
+      east: {exports: {key: east}}
+      west: {exports: {key: west}}
+  app:
+    environments:
+      dev:
+        command: sleep 50
+        ports: [stream]
+        beforeStart: [record]
+        exports:
+          addresses: {stale: true}
+        exportsPatch:
+          addresses:
+            "worker-{{ ports.stream }}": "{{ run.id }}"
+            "${RUNTREE_TEST_UNUSED:-stale}": null
+        envJson: {MAP: "{{ services.app.exports.addresses }}"}
+tasks:
+  record:
+    envJson:
+      ROW: {"{{ services.region.exports.key }}": "{{ services.app.exports.addresses }}"}
+    envJsonPatch:
+      ROW: {"{{ services.region.exports.key }}": {seen: true}}
+    command: 'printf "%s" "$ROW" > "{{ run.id }}.json"'
+"#;
+    fs::write(&file, yaml).unwrap();
+    let err = run(&["explain", "app=dev"], 2);
+    assert!(err["error"].to_string().contains("region"));
+    let mut runs = vec![];
+    for region in ["east", "west"] {
+        let pair = format!("region={region}");
+        let preview = run(&["start", "app=dev", &pair, "--dry-run"], 0);
+        let live = run(&["start", &pair, "app=dev", "--compact"], 0);
+        assert_eq!(live["id"], preview["id"]);
+        let id = live["id"].as_str().unwrap();
+        let port = live["services"]["app"]["ports"]["stream"].as_u64().unwrap();
+        let row: Value = serde_json::from_slice(&fs::read(root.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(row, serde_json::json!({(region): {(format!("worker-{port}")): id, "seen": true}}));
+        runs.push(live);
+    }
+    assert_ne!(runs[0]["id"], runs[1]["id"]);
+    assert_ne!(runs[0]["services"]["app"]["ports"], runs[1]["services"]["app"]["ports"]);
+    for live in runs {
+        let id = live["id"].as_str().unwrap();
+        run(&["stop", "--id", id], 0);
+    }
+    let preparation = yaml.split_once("\ntasks:").unwrap().0.replace("beforeStart", "prepare");
+    fs::write(file, format!("{preparation}\ntasks:\n  record:\n    command: true-command\n    envJson:\n      ROW: {{\"{{{{ services.region.exports.key }}}}\": 42}}\n")).unwrap();
+    let err = run(&["explain", "app=dev", "region=east"], 2);
+    assert_eq!(err["error"]["code"], "INVALID_PREPARATION");
+}
+
+#[test]
+fn computed_export_names_resolve_before_their_consumers_and_preserve_sibling_independence() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    let file = root.join("runtree.yaml");
+    let yaml = r#"
+version: 1
+project: names
+services:
+  region:
+    environments:
+      us: {exports: {id: us, number: 2}}
+      eu: {exports: {id: eu, number: 2}}
+  settings:
+    environments:
+      dev:
+        envCommand: 'echo fetch >> count; echo VALUE=us; echo PRIVATE_KEY=canary-key'
+        exports:
+          code: "{{ services.region.exports.id }}"
+          urls:
+            eu: https://eu.test
+            us: https://us.test
+          names:
+            - "slot-{{ services.region.exports.number }}": "{{ services.settings.exports.code }}"
+          extra:
+            "{{ env.VALUE }}": "{{ services.settings.exports.extra.eu }}"
+            eu: 42
+          hidden:
+            "{{ env.PRIVATE_KEY }}": true
+          collision:
+            "{{ services.settings.exports.code }}": {a: 1}
+            us: {b: 2}
+          reverse:
+            us: {b: 2}
+            "{{ services.settings.exports.code }}": {a: 1}
+        exportsPatch:
+          urls:
+            "{{ services.settings.exports.names.0.slot-2 }}": "{{ services.api.origin }}"
+  api:
+    environments:
+      dev: {url: "{{ services.settings.exports.urls.eu }}"}
+  app:
+    environments:
+      dev:
+        command: sleep 50
+        envJson:
+          MAP: "{{ services.settings.exports.urls }}"
+          EXTRA: "{{ services.settings.exports.extra.us }}"
+          A: "{{ services.settings.exports.collision.us }}"
+          B: "{{ services.settings.exports.reverse.us }}"
+          PRIVATE_ALIAS: "{{ services.settings.exports.hidden }}"
+"#;
+    fs::write(&file, yaml).unwrap();
+    run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 0);
+    assert!(!root.join("count").exists());
+    let result = run(&["start", "app=dev", "region=us", "settings=dev", "api=dev", "--dry-run"], 0);
+    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
+    let env = &result["services"]["app"]["env"];
+    assert_eq!(env["MAP"], r#"{"eu":"https://eu.test","us":"https://eu.test"}"#);
+    assert_eq!(env["EXTRA"], "42");
+    assert_eq!(env["A"], r#"{"b":2}"#);
+    assert_eq!(env["B"], r#"{"a":1}"#);
+    assert!(!result.to_string().contains("canary-key"));
+    let err = run(&["explain", "app=dev", "region=eu", "settings=dev", "api=dev"], 2);
+    assert_eq!(err["error"]["code"], "CYCLIC_DEPENDENCY");
+    let replaced = |key| fs::write(&file, yaml.replace("{{ services.settings.exports.names.0.slot-2 }}", key)).unwrap();
+    replaced("worker-{{ env.PRIVATE_KEY }}");
+    run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 0);
+    replaced("${PRIVATE_KEY:-canary}");
+    let err = run(&["explain", "app=dev", "region=us", "settings=dev", "api=dev"], 2);
+    assert_eq!(err["error"]["code"], "TEMPLATE_CONTEXT_UNAVAILABLE");
+    assert!(!err.to_string().contains("canary"));
+    assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "fetch\n");
+}
+
+#[test]
+fn structured_environment_keys_follow_selection_and_patch_order() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    fs::write(root.join(".settings"), "PRIVATE_KEY=canary-key\nDOC={\"${MISSING}\":true,\"drop\":1}\n").unwrap();
+    fs::write(root.join("runtree.yaml"), r#"
+version: 1
+project: names
+services:
+  region:
+    environments:
+      us: {exports: {id: us}}
+  app:
+    environments:
+      dev:
+        command: sleep 50
+        envFiles: [.settings]
+        env: {NAME: us}
+        envJson:
+          LIST:
+            - us: {first: true}
+              "{{ services.region.exports.id }}": {second: 2}
+            - "{{ env.NAME }}": 1
+              us: false
+          HIDDEN: {"alias-{{ env.PRIVATE_KEY }}": true}
+        envJsonPatch:
+          DOC:
+            "${RUNTREE_TEST_MISSING:-drop}": null
+            "api-{{ environment }}-{{ env.NAME }}": [1, true]
+"#).unwrap();
+    let err = run(&["explain", "app=dev"], 2);
+    assert!(err.to_string().contains("envJson.LIST"));
+    let result = run(&["start", "app=dev", "region=us", "--dry-run"], 0);
+    let env = &result["services"]["app"]["env"];
+    assert_eq!(env["LIST"], r#"[{"us":{"second":2}},{"us":false}]"#);
+    assert_eq!(env["DOC"], r#"{"${MISSING}":true,"api-dev-us":[1,true]}"#);
+    assert_eq!(env["HIDDEN"], "***REDACTED***");
+    assert!(!result.to_string().contains("canary-key"));
+}
+
+#[test]
 fn legacy_configuration_reports_migration_without_writing() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
