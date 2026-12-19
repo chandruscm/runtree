@@ -3085,6 +3085,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
                     .await?;
 
+            let total_configured_verify = resolved.verify.len();
+            let is_targeted_check = check.is_some();
             if let Some(id) = check {
                 if !resolved.verify.iter().any(|c| c.id == id) {
                     let ids: Vec<_> = resolved.verify.iter().map(|c| &c.id).collect();
@@ -3120,6 +3122,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
 
             let checks = run_verify_checks(&resolved).await;
+            runtree_daemon::orchestrator::record_verify_results(
+                &resolved,
+                &checks,
+                total_configured_verify,
+                !is_targeted_check,
+            )
+            .await;
             let failed = checks.iter().filter(|c| !c.ok).count();
             let passed = checks.len() - failed;
 
@@ -4027,6 +4036,9 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         if svc.restart_count > 0 {
             s_obj.insert("restartCount".into(), json!(svc.restart_count));
         }
+        if let Some(ref readiness) = svc.startup_readiness {
+            s_obj.insert("startupReadiness".into(), json!(readiness));
+        }
         services_map.insert(svc.id.clone(), serde_json::Value::Object(s_obj));
     }
     let mut compact = json!({
@@ -4039,6 +4051,9 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
     });
+    if let Some(ref lv) = dep.last_verify {
+        compact["lastVerify"] = json!(lv);
+    }
     if !dep.tasks.is_empty() {
         compact["tasks"] = json!(dep.tasks);
     }
@@ -4227,6 +4242,30 @@ async fn handle_status_cmd(
                     dep.running_count,
                     dep.total_count
                 );
+                if let Some(ref lv) = dep.last_verify {
+                    let stale_note = if lv.stale {
+                        format!(
+                            " (stale: {})",
+                            lv.stale_reason.as_deref().unwrap_or("changed")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let failed_note = if lv.failed_checks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [failed: {}]", lv.failed_checks.join(", "))
+                    };
+                    println!(
+                        "    lastVerify: {} ({}/{} passed, observed {}){}{}",
+                        lv.status,
+                        lv.passed,
+                        lv.configured,
+                        lv.observed_at,
+                        failed_note,
+                        stale_note,
+                    );
+                }
                 for (id, task) in &dep.tasks {
                     println!(
                         "    task {id}: {}{} {}",

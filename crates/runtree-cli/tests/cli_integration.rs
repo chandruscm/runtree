@@ -11809,3 +11809,129 @@ services:
     assert_eq!(vis_tracked.len(), 1);
     assert_eq!(vis_tracked[0]["status"], "tracked");
 }
+
+#[test]
+fn status_tracks_ephemeral_last_verify_partial_retries_and_restart_staleness() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let flag_b = repo.join("check_b_ok");
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: verify-track
+services:
+  app:
+    environments:
+      local:
+        command: "python3 -c 'import time; time.sleep(60)'"
+        ready:
+          command: "true"
+        verify:
+          check_a:
+            command: "true"
+          check_b:
+            command: "test -f '{}'"
+"#,
+            flag_b.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Initial start fails check_b and retains the run
+    let start_err = cli_json(&repo, &state, &["start", "app=local", "--compact"], 6);
+    assert_eq!(start_err["error"]["code"], "VERIFY_FAILED");
+    let run_id = start_err["error"]["details"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Passive status immediately reveals startupReadiness and failed lastVerify on retained run
+    let st1 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    let dep1 = &st1["deployments"][0];
+    assert_eq!(dep1["services"]["app"]["startupReadiness"], "passed");
+    assert_eq!(dep1["lastVerify"]["status"], "failed");
+    assert_eq!(dep1["lastVerify"]["passed"], 1);
+    assert_eq!(dep1["lastVerify"]["failed"], 1);
+    assert_eq!(dep1["lastVerify"]["configured"], 2);
+    assert_eq!(
+        dep1["lastVerify"]["failedChecks"],
+        serde_json::json!(["app.check_b"])
+    );
+    assert!(dep1["lastVerify"].get("stale").is_none());
+
+    // 3. Fix check_b and run targeted verify --check app.check_b -> merges to passed (2/2)
+    fs::write(&flag_b, "ok").unwrap();
+    let v_ok = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &run_id, "--check", "app.check_b"],
+        0,
+    );
+    assert_eq!(v_ok["passed"], 1);
+    let st2 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st2["deployments"][0]["lastVerify"]["status"], "passed");
+    assert_eq!(st2["deployments"][0]["lastVerify"]["passed"], 2);
+    assert_eq!(st2["deployments"][0]["lastVerify"]["failed"], 0);
+
+    // 4. Targeted restart skips verify and marks lastVerify stale
+    cli_json(
+        &repo,
+        &state,
+        &["restart", "app", "--id", &run_id, "--compact"],
+        0,
+    );
+    let st3 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st3["deployments"][0]["lastVerify"]["stale"], true);
+    assert_eq!(
+        st3["deployments"][0]["lastVerify"]["staleReason"],
+        "service-restarted"
+    );
+
+    // 4b. A partial targeted verify after restart keeps stale true until all checks are re-run
+    cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &run_id, "--check", "app.check_b"],
+        0,
+    );
+    let st3b = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st3b["deployments"][0]["lastVerify"]["stale"], true);
+
+    // 5. Full verify clears staleness
+    cli_json(&repo, &state, &["verify", "--id", &run_id], 0);
+    let st4 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st4["deployments"][0]["lastVerify"]["status"], "passed");
+    assert!(st4["deployments"][0]["lastVerify"].get("stale").is_none());
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id], 0);
+}

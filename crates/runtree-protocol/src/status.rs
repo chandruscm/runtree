@@ -628,6 +628,30 @@ pub struct ResolvedDeployment {
     pub routing_key: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCheckObservation {
+    pub ok: bool,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastVerifySummary {
+    /// `"passed"` | `"failed"` | `"partial"` | `"skipped"`
+    pub status: String,
+    pub passed: usize,
+    pub failed: usize,
+    pub configured: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<String>,
+    pub observed_at: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRuntimeStatus {
@@ -663,6 +687,8 @@ pub struct ServiceRuntimeStatus {
     pub last_health_error: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restart_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_readiness: Option<String>,
 }
 
 impl ServiceRuntimeStatus {
@@ -698,6 +724,8 @@ pub struct DeploymentStatus {
     pub missing_required_env_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_required_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify: Option<LastVerifySummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

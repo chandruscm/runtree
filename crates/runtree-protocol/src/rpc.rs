@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use crate::config::{EnvCommandFormat, RestartPolicy, RouteMode, ServiceScope, StopSignal};
 use crate::exit_code::RuntreeError;
 use crate::status::{
-    DaemonInfo, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo, ServiceHealthState,
+    DaemonInfo, LastVerifySummary, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo,
+    ServiceHealthState, VerifyCheckObservation,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -59,6 +60,10 @@ impl DeploymentKey {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Minimal daemon metadata, including runs with no local PTY. Never store commands or variables here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,9 +79,68 @@ pub struct RunRecord {
     pub origins: BTreeMap<String, crate::ServiceOrigin>,
     pub dependencies: BTreeMap<String, Vec<String>>,
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub startup_readiness: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verify_observations: BTreeMap<String, VerifyCheckObservation>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub verify_configured_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_stale_reason: Option<String>,
 }
 
 impl RunRecord {
+    pub fn last_verify_summary(&self) -> Option<LastVerifySummary> {
+        let observed_at = self.verify_observed_at.clone()?;
+        let configured = self
+            .verify_configured_count
+            .max(self.verify_observations.len());
+        let stale = self.verify_stale_reason.is_some();
+        let stale_reason = self.verify_stale_reason.clone();
+        if self.verify_observations.is_empty() {
+            if configured == 0 {
+                return None;
+            }
+            return Some(LastVerifySummary {
+                status: "skipped".into(),
+                passed: 0,
+                failed: 0,
+                configured,
+                failed_checks: vec![],
+                observed_at,
+                stale,
+                stale_reason,
+            });
+        }
+        let passed = self.verify_observations.values().filter(|v| v.ok).count();
+        let failed_checks: Vec<String> = self
+            .verify_observations
+            .iter()
+            .filter(|(_, v)| !v.ok)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let failed = failed_checks.len();
+        let status = if failed > 0 {
+            "failed"
+        } else if configured > 0 && passed < configured {
+            "partial"
+        } else {
+            "passed"
+        };
+        Some(LastVerifySummary {
+            status: status.into(),
+            passed,
+            failed,
+            configured,
+            failed_checks,
+            observed_at,
+            stale,
+            stale_reason,
+        })
+    }
+
     pub fn service_key(&self, id: &str) -> DeploymentKey {
         match self.scopes[id] {
             ServiceScope::Repository => DeploymentKey::new(
@@ -131,6 +195,11 @@ impl crate::ResolvedDeployment {
                 .collect(),
             origins: BTreeMap::new(),
             preset: self.preset.clone(),
+            startup_readiness: BTreeMap::new(),
+            verify_observations: BTreeMap::new(),
+            verify_configured_count: self.verify.len(),
+            verify_observed_at: None,
+            verify_stale_reason: None,
         }
     }
 }
@@ -330,6 +399,13 @@ pub enum RpcMethod {
         run: RunRecord,
         subscriptions: Option<Vec<TaskSubscription>>,
     },
+    RecordVerify {
+        key: DeploymentKey,
+        checks: BTreeMap<String, VerifyCheckObservation>,
+        configured_count: usize,
+        replace_all: bool,
+        observed_at: String,
+    },
     ForgetRun(DeploymentKey),
     CheckLaunch(Box<StartServiceRequest>),
     ListPanes,
@@ -524,4 +600,89 @@ pub enum RpcPushEvent {
 pub enum ServerFrame {
     Response(RpcResponse),
     Event(RpcPushEvent),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_run(configured: usize) -> RunRecord {
+        RunRecord {
+            id: "rt-demo-main-local".into(),
+            key: DeploymentKey::new("/repo", "app=local", "/repo", ServiceScope::Run),
+            worktree_slug: "main".into(),
+            selections: BTreeMap::from([("app".into(), "local".into())]),
+            scopes: BTreeMap::from([("app".into(), ServiceScope::Run)]),
+            dependencies: BTreeMap::new(),
+            origins: BTreeMap::new(),
+            preset: None,
+            tasks: BTreeMap::new(),
+            startup_readiness: BTreeMap::new(),
+            verify_observations: BTreeMap::new(),
+            verify_configured_count: configured,
+            verify_observed_at: None,
+            verify_stale_reason: None,
+        }
+    }
+
+    #[test]
+    fn last_verify_summary_tracks_skipped_partial_failed_passed_and_stale() {
+        let none_run = sample_run(0);
+        assert!(none_run.last_verify_summary().is_none());
+
+        let mut run = sample_run(2);
+        assert!(run.last_verify_summary().is_none());
+
+        run.verify_observed_at = Some("2026-12-19T00:00:00Z".into());
+        let skipped = run.last_verify_summary().unwrap();
+        assert_eq!(skipped.status, "skipped");
+        assert_eq!(skipped.configured, 2);
+        assert_eq!(skipped.passed, 0);
+        assert_eq!(skipped.failed, 0);
+        assert!(!skipped.stale);
+
+        run.verify_observations.insert(
+            "app.a".into(),
+            VerifyCheckObservation {
+                ok: true,
+                observed_at: "2026-12-19T00:00:00Z".into(),
+            },
+        );
+        let partial = run.last_verify_summary().unwrap();
+        assert_eq!(partial.status, "partial");
+        assert_eq!(partial.passed, 1);
+        assert_eq!(partial.failed, 0);
+        assert_eq!(partial.configured, 2);
+
+        run.verify_observations.insert(
+            "app.b".into(),
+            VerifyCheckObservation {
+                ok: false,
+                observed_at: "2026-12-19T00:00:01Z".into(),
+            },
+        );
+        let failed = run.last_verify_summary().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.passed, 1);
+        assert_eq!(failed.failed, 1);
+        assert_eq!(failed.failed_checks, vec!["app.b".to_string()]);
+
+        run.verify_observations.insert(
+            "app.b".into(),
+            VerifyCheckObservation {
+                ok: true,
+                observed_at: "2026-12-19T00:00:02Z".into(),
+            },
+        );
+        let passed = run.last_verify_summary().unwrap();
+        assert_eq!(passed.status, "passed");
+        assert_eq!(passed.passed, 2);
+        assert_eq!(passed.failed, 0);
+        assert!(passed.failed_checks.is_empty());
+
+        run.verify_stale_reason = Some("service-restarted".into());
+        let stale = run.last_verify_summary().unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.stale_reason.as_deref(), Some("service-restarted"));
+    }
 }

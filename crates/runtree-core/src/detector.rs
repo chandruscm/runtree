@@ -370,8 +370,10 @@ pub fn build_workspace_snapshot(
                 {
                     dep.preset = run.preset.clone();
                     dep.tasks = run.tasks.clone();
+                    dep.last_verify = run.last_verify_summary();
                     // The run still owns an exited runner until stop removes it.
                     for svc in &mut dep.services {
+                        svc.startup_readiness = run.startup_readiness.get(&svc.id).cloned();
                         if svc.state == ServiceState::Stopped
                             && run.origins[&svc.id] == ServiceOrigin::Runtree
                             && svc.panes.iter().any(|p| p.kind == PaneKind::Runner)
@@ -542,6 +544,7 @@ impl RuntimeSnapshot {
                 last_health_error: runner.and_then(|p| p.last_health_error.clone()),
                 consecutive_failures: runner.map_or(0, |p| p.consecutive_failures),
                 restart_count: runner.map_or(0, |p| p.restart_count),
+                startup_readiness: run.startup_readiness.get(id).cloned(),
                 panes,
             });
         }
@@ -568,6 +571,7 @@ impl RuntimeSnapshot {
             links: vec![],
             missing_required_env_files: vec![],
             missing_required_env_vars: vec![],
+            last_verify: run.last_verify_summary(),
         }
     }
 }
@@ -655,6 +659,7 @@ pub fn evaluate_deployment_status(
         links: resolved.sensitive.links(&resolved.links),
         missing_required_env_files: resolved.missing_required_env_files.clone(),
         missing_required_env_vars: resolved.missing_required_env_vars.clone(),
+        last_verify: None,
     }
 }
 
@@ -746,6 +751,7 @@ fn evaluate_service_status(
                 last_healthy_at: rp_last_healthy_at,
                 last_health_error: rp_last_health_error,
                 restart_count: rp_restart_count,
+                startup_readiness: None,
             };
         }
     }
@@ -783,6 +789,7 @@ fn evaluate_service_status(
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            startup_readiness: None,
         };
     }
 
@@ -830,6 +837,7 @@ fn evaluate_service_status(
         last_healthy_at: None,
         last_health_error: None,
         restart_count: stopped_restarts,
+        startup_readiness: None,
     }
 }
 

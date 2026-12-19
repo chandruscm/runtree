@@ -117,6 +117,7 @@ mod tests {
                     total_count: 1,
                     missing_required_env_files: vec![],
                     missing_required_env_vars: vec![],
+                    last_verify: None,
                     services: vec![ServiceRuntimeStatus {
                         environment: "local".into(),
                         ownership: "managed".into(),
@@ -141,6 +142,7 @@ mod tests {
                         last_healthy_at: None,
                         last_health_error: None,
                         restart_count: 0,
+                        startup_readiness: None,
                     }],
                     links: vec![],
                 }],

@@ -536,6 +536,54 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         last_activity: Mutex::new(Instant::now()),
     });
 
+    // Mark active runs' lastVerify stale whenever an owned runner pane exits or auto-restarts.
+    {
+        let watch_ctx = Arc::clone(&ctx);
+        let mut watch_rx = watch_ctx.events_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match watch_rx.recv().await {
+                    Ok(RpcPushEvent::PaneStatus {
+                        pane_id,
+                        running,
+                        ..
+                    }) => {
+                        let panes = watch_ctx.pty.list_panes();
+                        let Some(pane) = panes
+                            .iter()
+                            .find(|p| p.pane_id == pane_id && p.kind == runtree_protocol::PaneKind::Runner)
+                        else {
+                            continue;
+                        };
+                        let reason = if !running {
+                            Some("service-exited")
+                        } else if pane.restart_count > 0 {
+                            Some("service-restarted")
+                        } else {
+                            None
+                        };
+                        let Some(reason) = reason else {
+                            continue;
+                        };
+                        let pane_key = pane.deployment_key();
+                        let mut runs = watch_ctx.runs.lock().unwrap();
+                        for run in runs.values_mut() {
+                            if run.verify_observed_at.is_some()
+                                && run.scopes.contains_key(&pane.service_id)
+                                && run.service_key(&pane.service_id) == pane_key
+                            {
+                                run.verify_stale_reason = Some(reason.into());
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
     // Listen for SIGINT / SIGTERM to shut down cleanly
     let sig_tx = shutdown_tx.clone();
     tokio::spawn(async move {
@@ -976,6 +1024,32 @@ async fn process_client_line(
                         RpcResultData::Ok
                     })
             }
+        }
+        RpcMethod::RecordVerify {
+            key,
+            checks,
+            configured_count,
+            replace_all,
+            observed_at,
+        } => {
+            let mut runs = ctx.runs.lock().unwrap();
+            if let Some(run) = runs.get_mut(&key) {
+                if replace_all {
+                    run.verify_observations = checks;
+                    run.verify_stale_reason = None;
+                } else {
+                    let all_checked = configured_count > 0 && checks.len() >= configured_count;
+                    for (id, obs) in checks {
+                        run.verify_observations.insert(id, obs);
+                    }
+                    if all_checked {
+                        run.verify_stale_reason = None;
+                    }
+                }
+                run.verify_configured_count = configured_count;
+                run.verify_observed_at = Some(observed_at);
+            }
+            Ok(RpcResultData::Ok)
         }
         RpcMethod::ForgetRun(key) => {
             if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {

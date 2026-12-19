@@ -1315,7 +1315,7 @@ async fn start_prepared(
         })
         .collect();
     let mut batch = LaunchBatch::default();
-    let launch: RuntreeResult<()> = async {
+    let launch: RuntreeResult<DeploymentKey> = async {
         for svc in target_services {
             let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
 
@@ -1523,10 +1523,22 @@ async fn start_prepared(
             if let Some(origin) = action.origin {
                 record.origins.insert(action.service_id.clone(), origin);
             }
+            let readiness = if action.action == "reused" {
+                Some("reused".to_string())
+            } else {
+                action.observation.readiness.map(str::to_string)
+            };
+            if let Some(r) = readiness {
+                record.startup_readiness.insert(action.service_id.clone(), r);
+            }
+        }
+        if !opts.run_verify && !resolved.verify.is_empty() {
+            record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
         }
         if opts.preset.is_some() {
             record.preset = opts.preset.clone();
         }
+        let run_key = record.key.clone();
         let subscriptions = opts
             .run_tasks
             .then(|| crate::triggers::subscriptions(config, &resolved, &record))
@@ -1537,13 +1549,16 @@ async fn start_prepared(
                 subscriptions,
             })
             .await?;
-        Ok(())
+        Ok(run_key)
     }
     .await;
-    if let Err(error) = launch {
-        batch.rollback(&mut client, &resolved).await;
-        return Err(launch_error(&mut client, &resolved, error).await);
-    }
+    let run_key = match launch {
+        Ok(key) => key,
+        Err(error) => {
+            batch.rollback(&mut client, &resolved).await;
+            return Err(launch_error(&mut client, &resolved, error).await);
+        }
+    };
     if has_shared {
         let _ = client.release_op_lock(&shared_lock).await;
     }
@@ -1552,6 +1567,28 @@ async fn start_prepared(
     drop(prepared.locks);
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
         let checks = run_verify_checks(&resolved).await;
+        let observed_at = chrono::Utc::now().to_rfc3339();
+        let check_obs: BTreeMap<String, runtree_protocol::VerifyCheckObservation> = checks
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    runtree_protocol::VerifyCheckObservation {
+                        ok: c.ok,
+                        observed_at: observed_at.clone(),
+                    },
+                )
+            })
+            .collect();
+        let _ = client
+            .call(RpcMethod::RecordVerify {
+                key: run_key,
+                checks: check_obs,
+                configured_count: resolved.verify.len(),
+                replace_all: true,
+                observed_at,
+            })
+            .await;
         // A runner can exit during a check. Refresh the service rows while
         // preserving the check failure and its focused retry if both failed.
         let observed = observe_runners(&mut client, &mut actions).await;
@@ -1855,6 +1892,11 @@ pub async fn restart_service_or_deployment_with_refresh(
                     )
                     .await?;
                 action.action = "restarted".into();
+                if let Some(r) = action.observation.readiness {
+                    record
+                        .startup_readiness
+                        .insert(svc.id.clone(), r.to_string());
+                }
                 results.push(action);
                 record
                     .origins
@@ -1863,6 +1905,9 @@ pub async fn restart_service_or_deployment_with_refresh(
                 record
                     .dependencies
                     .insert(svc.id.clone(), svc.depends_on.clone());
+            }
+            if record.verify_observed_at.is_some() {
+                record.verify_stale_reason = Some("service-restarted".into());
             }
             if wait_ready {
                 observe_runners(&mut client, &mut results).await?;
@@ -1953,6 +1998,45 @@ pub async fn restart_service_or_deployment_with_refresh(
         client,
     )
     .await
+}
+
+pub async fn record_verify_results(
+    resolved: &ResolvedDeployment,
+    checks: &[VerifyCheckResult],
+    configured_count: usize,
+    replace_all: bool,
+) {
+    let Ok(Some(mut client)) = DaemonClient::try_connect().await else {
+        return;
+    };
+    let observed_at = chrono::Utc::now().to_rfc3339();
+    let check_obs: BTreeMap<String, runtree_protocol::VerifyCheckObservation> = checks
+        .iter()
+        .map(|c| {
+            (
+                c.id.clone(),
+                runtree_protocol::VerifyCheckObservation {
+                    ok: c.ok,
+                    observed_at: observed_at.clone(),
+                },
+            )
+        })
+        .collect();
+    let run_key = DeploymentKey::new(
+        &resolved.repo_root,
+        &resolved.env_name,
+        &resolved.worktree.path,
+        ServiceScope::Run,
+    );
+    let _ = client
+        .call(RpcMethod::RecordVerify {
+            key: run_key,
+            checks: check_obs,
+            configured_count,
+            replace_all,
+            observed_at,
+        })
+        .await;
 }
 
 pub fn collect_caller_env(
