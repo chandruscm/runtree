@@ -243,6 +243,11 @@
           "description": "Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.\nSupports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.\nWithout `command` or `url`, this defines a configuration-only environment.",
           "type": "object"
         },
+        "exportsPatch": {
+          "additionalProperties": true,
+          "description": "RFC 7396 merge patches keyed by an existing export name. Resolve templates recursively,\nmerge objects, remove null members and replace arrays/scalars. Consumers read the final native value.",
+          "type": "object"
+        },
         "health": {
           "anyOf": [
             {
@@ -368,7 +373,7 @@
           "type": "string"
         },
         "url": {
-          "description": "Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.",
+          "description": "Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.\nAccepts references to public string exports resolved from configuration before process environments.",
           "type": [
             "string",
             "null"

@@ -30,6 +30,35 @@ pub fn is_valid_env_key(key: &str) -> bool {
     ENV_KEY_RE.is_match(key)
 }
 
+pub fn valid_endpoint(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
+pub fn has_interpolation(raw: &str) -> bool {
+    raw.contains("{{") || raw.contains("${")
+}
+
+/// Endpoint references must be recognizable even without a complete selection.
+pub static EXPORT_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.exports\.([a-zA-Z0-9._-]+)\s*\}\}").unwrap()
+});
+
+pub fn endpoint_context_error(path: &str) -> RuntreeError {
+    RuntreeError::new(
+        "TEMPLATE_CONTEXT_UNAVAILABLE",
+        format!("{path} requires a public configuration export available before environment and route resolution"),
+        ExitCode::InvalidArgs,
+    )
+    .with_detail("field", path.into())
+    .with_detail("phase", "endpoint".into())
+    .with_hint("Use a literal HTTP(S) URL or {{ services.<id>.exports.<name> }} derived from public configuration. See `runtree docs --schema EnvironmentConfig --field url`.")
+}
+
 /// Parses a human age/retention duration string (`"30s"`, `"15m"`, `"24h"`, `"7d"`, `"2w"`) into seconds.
 pub fn parse_age_duration_secs(raw: &str) -> RuntreeResult<u64> {
     let trimmed = raw.trim();
@@ -758,6 +787,7 @@ pub type Selections = BTreeMap<String, String>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentConfig {
     /// Existing HTTP(S) endpoint. Supplies URL properties without launching or detecting a process.
+    /// Accepts references to public string exports resolved from configuration before process environments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
@@ -765,6 +795,10 @@ pub struct EnvironmentConfig {
     /// Without `command` or `url`, this defines a configuration-only environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exports: BTreeMap<String, Value>,
+    /// RFC 7396 merge patches keyed by an existing export name. Resolve templates recursively,
+    /// merge objects, remove null members and replace arrays/scalars. Consumers read the final native value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports_patch: BTreeMap<String, Value>,
     /// Smoke checks included only when this environment is selected. Defaults envFrom to the owning service.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verify: BTreeMap<String, VerifyCheckConfig>,
@@ -1415,6 +1449,19 @@ impl RuntreeConfig {
             }
             for (name, svc) in &definition.environments {
                 let path = format!("services.{svc_id}.environments.{name}");
+                for key in svc.exports_patch.keys() {
+                    if !svc.exports.contains_key(key) {
+                        let field = format!("{path}.exportsPatch.{key}");
+                        return Err(RuntreeError::new(
+                            "EXPORT_PATCH_TARGET_NOT_FOUND",
+                            format!("{field} has no corresponding export"),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", field.into())
+                        .with_detail("available", serde_json::json!(svc.exports.keys().collect::<Vec<_>>()))
+                        .with_hint(format!("Declare {path}.exports.{key} or correct the patch key.")));
+                    }
+                }
                 let managed = !svc.command.trim().is_empty();
                 if !is_valid_identifier(name)
                     || managed && svc.url.is_some()
@@ -1439,17 +1486,16 @@ impl RuntreeConfig {
                         "{path}: process settings require a command"
                     )));
                 }
-                if let Some(url) = &svc.url
-                    && !url::Url::parse(url).is_ok_and(|u| {
-                        matches!(u.scheme(), "http" | "https")
-                            && u.host().is_some()
-                            && u.username().is_empty()
-                            && u.password().is_none()
-                    })
-                {
-                    return Err(invalid(format!(
-                        "{path}.url must be an HTTP(S) endpoint without embedded credentials"
-                    )));
+                if let Some(url) = &svc.url {
+                    if has_interpolation(url) {
+                        if has_interpolation(&EXPORT_REFERENCE.replace_all(url, "")) {
+                            return Err(endpoint_context_error(&format!("{path}.url")));
+                        }
+                    } else if !valid_endpoint(url) {
+                        return Err(invalid(format!(
+                            "{path}.url must be an HTTP(S) endpoint without embedded credentials"
+                        )).with_detail("field", format!("{path}.url").into()));
+                    }
                 }
                 if let Some(rule) = &svc.detect
                     && (rule.port == Some(0)

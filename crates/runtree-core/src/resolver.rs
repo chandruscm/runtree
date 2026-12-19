@@ -575,6 +575,7 @@ impl<'a> TemplateCtx<'a> {
 
     fn error(&self, err: RuntreeError) -> RuntreeError {
         with_resolution_context(err, self.worktree, self.env_name, self.service_id, self.scope, "resolve")
+            .with_detail("field", self.scope.into())
     }
 }
 
@@ -845,7 +846,7 @@ fn interpolate_json_value(
 }
 
 /// Applies RFC 7396 JSON Merge Patch recursively (`null` removes keys; objects merge; scalars/arrays replace).
-fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+pub(crate) fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
     match patch {
         serde_json::Value::Object(patch_map) => {
             if !target.is_object() {
@@ -1389,7 +1390,10 @@ pub fn resolve_deployment_with_preview(
                 ep_ports_str,
                 base_svc.detect.as_ref().and_then(|d| d.port),
             )
-            .with_environment(&selection.selections[svc_id], base_svc.url.as_deref())?,
+            .with_environment(
+                &selection.selections[svc_id],
+                selection.endpoints.get(svc_id).or(base_svc.url.as_ref()).map(String::as_str),
+            )?,
         );
         service_routes.insert(svc_id.clone(), resolved_route);
         service_named_ports.insert(svc_id.clone(), declared_ports);
@@ -1605,15 +1609,12 @@ pub fn resolve_deployment_with_preview(
     }
 
     use crate::composition::ValueStep;
+    let mut buffers = crate::composition::ExportBuffers::default();
     let mut environments: BTreeMap<String, (_, BTreeSet<String>, _, _)> = BTreeMap::new();
     let steps = selection
         .values
         .iter()
-        .map(|step| match step {
-            ValueStep::Environment(id)
-            | ValueStep::Export(id, _, _)
-            | ValueStep::Variable(id, _, _) => (id, Some(step)),
-        })
+        .map(|step| (step.service(), Some(step)))
         .chain(selection.value_order.iter().map(|id| (id, None)));
     for (svc_id, step) in steps {
         let svc_scope = format!(
@@ -1671,26 +1672,27 @@ pub fn resolve_deployment_with_preview(
             missing_required_vars: missing_vars_sink,
         };
 
-        if let Some(ValueStep::Export(_, key, pointer)) = step {
+        if let Some(step) = step
+            && let Some(source) = step.export_source(base_svc)
+        {
             let env = environments
                 .get(svc_id)
                 .map(|(env, _, _, _)| env)
                 .unwrap_or(&empty_tctx_env);
-            let source = &base_svc.exports[key];
-            let value = interpolate_json_value(
-                source.pointer(pointer).unwrap(),
-                &base_svc_tctx.with_env(env),
-            )?;
+            let field = format!("{svc_scope}.{}", step.export_path().unwrap());
+            let value = interpolate_json_value(source, &base_svc_tctx.with_env(env))
+                .map_err(|e| e.with_detail("field", field.into()))?;
             let exports = &mut service_endpoints.get_mut(svc_id).unwrap().exports;
-            let target = exports.entry(key.clone()).or_insert_with(|| source.clone());
-            *target.pointer_mut(pointer).unwrap() = value;
+            buffers.publish(step, base_svc, exports, value);
             sensitive.borrow_mut().record_exports(exports);
             continue;
         }
         if let Some(ValueStep::Variable(_, phase, key)) = step {
             let (env, explicit, _, _) = environments.get_mut(svc_id).unwrap();
+            let scope = format!("{svc_scope}.{phase}.{key}");
             if *phase == "env" {
-                let value = interpolate_string(&base_svc.env[key], &base_svc_tctx.with_env(env))?;
+                let value = interpolate_string(&base_svc.env[key], &base_svc_tctx.with_env(env))
+                    .map_err(|err| err.with_detail("field", scope.into()))?;
                 env.insert(key.clone(), value);
                 explicit.insert(key.clone());
             } else {
@@ -1712,7 +1714,7 @@ pub fn resolve_deployment_with_preview(
                     &mut assumed_json_patch_targets,
                     svc_id,
                     &base_svc_tctx,
-                )?;
+                ).map_err(|err| err.with_detail("field", scope.into()))?;
             }
             sensitive.borrow_mut().record_env(env);
             continue;
@@ -1740,7 +1742,7 @@ pub fn resolve_deployment_with_preview(
                 )
             };
             let mut files = base_svc.env_files.clone();
-            for file in &mut files {
+            for (index, file) in files.iter_mut().enumerate() {
                 let path = match file {
                     EnvFileEntry::Path(p) => p,
                     EnvFileEntry::Detailed(f) => &mut f.path,
@@ -1754,7 +1756,7 @@ pub fn resolve_deployment_with_preview(
                         env_map: &svc_env,
                         ..root_tctx
                     },
-                )?;
+                ).map_err(|err| err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into()))?;
             }
             let (base_file_vars, base_missing) = resolve_env_files(
                 &svc_cwd_path,
@@ -1828,7 +1830,8 @@ pub fn resolve_deployment_with_preview(
         let tctx = base_svc_tctx.with_env(&svc_env);
         let exports = service_endpoints[svc_id].exports.clone();
         let managed = !base_svc.command.trim().is_empty();
-        let command = interpolate_string(&base_svc.command, &tctx)?;
+        let command = interpolate_string(&base_svc.command, &tctx)
+            .map_err(|err| err.with_detail("field", format!("{svc_scope}.command").into()))?;
         if managed && command.trim().is_empty() && !options.allow_missing_required_env {
             return Err(RuntreeError::new(
                 "EMPTY_SERVICE_COMMAND",
@@ -2148,7 +2151,8 @@ pub fn resolve_deployment_with_preview(
 
         let merged_link_defs = &base_svc.links;
         let mut svc_links = Vec::new();
-        if let Some(url) = &base_svc.url
+        let endpoint = base_svc.url.as_ref().and(svc_ep).and_then(|e| e.url.as_ref());
+        if let Some(url) = endpoint
             && !merged_link_defs.contains_key(svc_id)
         {
             let link = ResolvedLink {
@@ -2202,7 +2206,7 @@ pub fn resolve_deployment_with_preview(
         resolved_services.push(ResolvedService {
             id: svc_id.clone(),
             environment: selected_env.clone(),
-            endpoint: base_svc.url.clone(),
+            endpoint: endpoint.cloned(),
             managed,
             exports,
             dir: base_svc.dir.clone(),

@@ -145,6 +145,136 @@ fn legacy_configuration_reports_migration_without_writing() {
 }
 
 #[test]
+fn derived_endpoints_are_validated_offline_and_used_live() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    let file = root.join("runtree.yaml");
+    let config = r#"
+version: 1
+project: derived
+services:
+  inputs:
+    environments:
+      dev:
+        exports:
+          hosts: {api: "https://data.example.org:8443/path"}
+          sibling: "{{ services.api.origin }}"
+          alias: "{{ services.inputs.exports.hosts.api }}"
+  api:
+    environments:
+      net:
+        url: "{{ services.inputs.exports.alias }}"
+  app:
+    environments:
+      dev:
+        command: sleep 30
+        env: {SOCKET: "{{ services.api.wsOrigin }}"}
+        verify:
+          url:
+            command: 'test "$SOCKET" = wss://data.example.org:8443 && test "$RUNTREE_URL_API" = https://data.example.org:8443/path'
+"#;
+    for (value, code) in [
+        ("{{ env.SECRET }}", "TEMPLATE_CONTEXT_UNAVAILABLE"),
+        ("{{ services.api.origin }}", "CYCLIC_DEPENDENCY"),
+        ("{{ services.inputs.exports.missing }}", "SERVICE_PROPERTY_UNAVAILABLE"),
+        ("ftp://data.example.org/path", "INVALID_RESOLVED_URL"),
+        ("https://user:canary@data.example.org", "INVALID_RESOLVED_URL"),
+        ("https://data.example.org/?token=canary", "INVALID_RESOLVED_URL"),
+    ] {
+        fs::write(&file, config.replace("https://data.example.org:8443/path", value)).unwrap();
+        let res = run(&["explain", "api=net", "inputs=dev"], 2);
+        assert_eq!(res["error"]["code"], code, "{res}");
+        assert!(!res.to_string().contains("canary"));
+    }
+    fs::write(&file, config).unwrap();
+    let missing = run(&["explain", "api=net"], 2);
+    assert_eq!(missing["error"]["code"], "INCOMPLETE_SELECTION");
+    assert_eq!(missing["error"]["details"]["field"], "services.api.environments.net.url");
+    let plan = run(&["explain", "api=net", "inputs=dev"], 0);
+    assert_eq!(plan["services"]["api"]["readsFrom"][0], "inputs");
+    assert_eq!(plan["services"]["api"]["waitsFor"], serde_json::json!([]));
+    let dry = run(&["start", "api=net", "inputs=dev", "app=dev", "--dry-run"], 0);
+    assert_eq!(dry["services"]["api"]["url"], "https://data.example.org:8443/path");
+    let live = run(&["start", "inputs=dev", "app=dev", "api=net", "--compact"], 0);
+    assert_eq!(live["id"], dry["id"]);
+    assert_eq!(live["verify"]["passed"], 1);
+    assert_eq!(live["services"]["api"]["url"], dry["services"]["api"]["url"]);
+}
+
+#[test]
+fn export_patches_publish_final_native_values_and_order_only_related_leaves() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let run = |args: &[&str], code| cli_json(root, &state, args, code);
+    let file = root.join("runtree.yaml");
+    let config = r#"
+version: 1
+project: patches
+services:
+  source:
+    environments:
+      dev:
+        exports:
+          defaults: {a: {keep: true, drop: 2}, items: [1,2], url: "https://old.test"}
+          secret: canary-never-print
+  adapter:
+    environments:
+      dev:
+        exports:
+          settings: "{{ services.source.exports.defaults }}"
+          scalar: 42
+        exportsPatch:
+          scalar: false
+          settings:
+            a: {drop: null, count: 3}
+            items: [5]
+            url: https://new.test
+            peer: "{{ services.client.exports.host }}"
+            renamed: "{{ services.source.exports.secret }}"
+  client:
+    environments:
+      dev:
+        url: "{{ services.adapter.exports.settings.url }}"
+        exports: {host: "{{ hostname }}"}
+        env:
+          CHECK: "{{ services.adapter.exports.settings.peer }}"
+          PRIVATE_ALIAS: "{{ services.adapter.exports.settings.renamed }}"
+        envJson:
+          MAP: "{{ services.adapter.exports.settings.a }}"
+          ITEMS: "{{ services.adapter.exports.settings.items }}"
+          ORIGINAL: "{{ services.source.exports.defaults }}"
+          FLAG: "{{ services.adapter.exports.scalar }}"
+"#;
+    let args = ["start", "--dry-run", "client=dev", "adapter=dev", "source=dev"];
+    fs::write(&file, config).unwrap();
+    let result = run(&args, 0);
+    assert!(!result.to_string().contains("canary-never-print"));
+    let svc = &result["services"]["client"];
+    assert_eq!(svc["url"], "https://new.test");
+    let env = &svc["env"];
+    assert_eq!(env["CHECK"], "new.test");
+    assert_eq!(env["FLAG"], "false");
+    assert_eq!(env["ITEMS"], "[5]");
+    assert_eq!(env["MAP"], r#"{"count":3,"keep":true}"#);
+    assert!(env["ORIGINAL"].as_str().unwrap().contains("old.test"));
+    for (from, to, code) in [
+        ("scalar: false", "typo: false", "EXPORT_PATCH_TARGET_NOT_FOUND"),
+        ("settings.peer", "settings.a.drop", "SERVICE_PROPERTY_UNAVAILABLE"),
+        ("settings.url", "settings.peer", "CYCLIC_DEPENDENCY"),
+    ] {
+        fs::write(&file, config.replace(from, to)).unwrap();
+        let res = run(&args, 2);
+        assert_eq!(res["error"]["code"], code, "{res}");
+        assert!(!res.to_string().contains("canary-never-print"));
+    }
+}
+
+#[test]
 fn renamed_exports_remain_private_in_json_commands_and_diagnostics() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

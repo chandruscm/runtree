@@ -395,6 +395,11 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
         );
     } else {
         eprintln!("Error [{}]: {}", err.code, err.message);
+        if let Some(field) = err.details.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str())
+            && !err.message.contains(field)
+        {
+            eprintln!("Field: {field}");
+        }
         if let Some(ref hint) = err.hint {
             eprintln!("Hint: {hint}");
         }
