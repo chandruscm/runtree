@@ -11515,3 +11515,162 @@ services:
     assert!(yaml_text.contains("dir: apps/api"));
     assert!(!yaml_text.contains("super-secret-literal-12345"));
 }
+
+#[test]
+fn dry_run_and_prelaunch_env_explain_show_planned_launch_route_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join(".env"), "PORT=3100\nHOST=0.0.0.0\n").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: route-preview
+services:
+  api:
+    environments:
+      local:
+        command: ./serve-api
+        route: true
+        envFiles: [.env]
+  worker:
+    environments:
+      local:
+        command: ./serve-worker
+        route: { mode: direct, appPort: 4100 }
+        env:
+          PORT: "3200"
+"#,
+    )
+    .unwrap();
+
+    // 1. Default start --dry-run shows effective launch values + structured launchOverrides
+    let dry = cli_json(
+        &repo,
+        &state,
+        &["start", "api=local", "worker=local", "--dry-run"],
+        0,
+    );
+    assert!(dry.get("compact").is_none());
+    assert_eq!(dry["services"]["api"]["env"]["PORT"], "<api-port>");
+    assert_eq!(dry["services"]["api"]["env"]["HOST"], "127.0.0.1");
+    assert_eq!(
+        dry["services"]["api"]["launchOverrides"]["PORT"],
+        serde_json::json!({
+            "configured": "3100",
+            "effective": "<api-port>",
+            "source": "route.portVar",
+            "provisional": true,
+        })
+    );
+    assert_eq!(
+        dry["services"]["api"]["launchOverrides"]["HOST"],
+        serde_json::json!({
+            "configured": "0.0.0.0",
+            "effective": "127.0.0.1",
+            "source": "route.bindHost",
+            "provisional": false,
+        })
+    );
+    // YAML env: PORT=3200 overridden by fixed route.appPort: 4100 also triggers runtimeNotes
+    assert_eq!(dry["services"]["worker"]["env"]["PORT"], "4100");
+    assert_eq!(
+        dry["services"]["worker"]["launchOverrides"]["PORT"],
+        serde_json::json!({
+            "configured": "3200",
+            "effective": "4100",
+            "source": "route.portVar",
+            "provisional": false,
+        })
+    );
+    assert!(
+        !dry["services"]["worker"]["runtimeNotes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. --dry-run --configured opts out and preserves configured inputs
+    let cfg_dry = cli_json(
+        &repo,
+        &state,
+        &[
+            "start",
+            "api=local",
+            "worker=local",
+            "--dry-run",
+            "--configured",
+        ],
+        0,
+    );
+    assert_eq!(cfg_dry["configured"], true);
+    assert_eq!(cfg_dry["services"]["api"]["env"]["PORT"], "3100");
+    assert_eq!(cfg_dry["services"]["api"]["env"]["HOST"], "0.0.0.0");
+    assert_eq!(cfg_dry["services"]["worker"]["env"]["PORT"], "3200");
+
+    // 3. Pre-launch `env --explain PORT` and `HOST` show planned route overrides & bindHost provenance
+    let trace_port = cli_json(
+        &repo,
+        &state,
+        &[
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--explain",
+            "PORT",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(trace_port["value"], "<api-port>");
+    assert_eq!(trace_port["sources"][0]["source"], "planned.api.route.PORT");
+    assert_eq!(
+        trace_port["sources"][0]["previous"],
+        "services.api.environments.local.envFiles[0].PORT"
+    );
+
+    let trace_host = cli_json(
+        &repo,
+        &state,
+        &[
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--explain",
+            "HOST",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(trace_host["value"], "127.0.0.1");
+    assert_eq!(trace_host["sources"][0]["source"], "planned.api.route.HOST");
+    assert_eq!(
+        trace_host["sources"][0]["inputs"],
+        serde_json::json!(["services.api.bindHost"])
+    );
+
+    let trace_cfg = cli_json(
+        &repo,
+        &state,
+        &[
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--explain",
+            "PORT",
+            "--configured",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(trace_cfg["value"], "3100");
+    assert_eq!(
+        trace_cfg["sources"][0]["source"],
+        "services.api.environments.local.envFiles[0].PORT"
+    );
+}

@@ -402,6 +402,16 @@ pub struct ResolvedVerifyCheck {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<String>,
+    pub effective: String,
+    pub source: String,
+    pub provisional: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedDetectRule {
@@ -457,6 +467,8 @@ pub struct ResolvedService {
     pub restart: RestartPolicy,
     #[serde(default)]
     pub max_restarts: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_overrides: BTreeMap<String, LaunchOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

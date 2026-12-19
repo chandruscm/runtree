@@ -106,6 +106,39 @@ pub fn extract_live_allocated_ports(
     (route_ports, named_ports)
 }
 
+/// Compute launch-time route variable overrides as `key -> (value, source_label, trace_property)`.
+/// Shared by daemon spawn (`apply_route_environment`), dry-run previews, and `env --explain`.
+pub fn planned_route_overrides(
+    port_value: &str,
+    mode: RouteMode,
+    hostname: &str,
+    bind_host: Option<&str>,
+    port_var: Option<&str>,
+    host_var: Option<&str>,
+) -> BTreeMap<String, (String, &'static str, &'static str)> {
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        port_var.unwrap_or("PORT").to_string(),
+        (port_value.to_string(), "route.portVar", "port"),
+    );
+    let bind = match mode {
+        RouteMode::Proxy => Some(bind_host.unwrap_or("127.0.0.1")),
+        RouteMode::Direct => bind_host,
+    };
+    if let Some(host) = bind {
+        overrides.insert(
+            host_var.unwrap_or("HOST").to_string(),
+            (host.to_string(), "route.bindHost", "bindHost"),
+        );
+    } else if let Some(key) = host_var {
+        overrides.insert(
+            key.to_string(),
+            (hostname.to_string(), "route.hostVar", "hostname"),
+        );
+    }
+    overrides
+}
+
 /// Apply the final route environment overrides.
 /// A direct hostVar alone exports the hostname without forcing an interface.
 pub fn apply_route_environment(
@@ -117,15 +150,11 @@ pub fn apply_route_environment(
     port_var: Option<&str>,
     host_var: Option<&str>,
 ) {
-    env.insert(port_var.unwrap_or("PORT").to_string(), port.to_string());
-    let bind = match mode {
-        RouteMode::Proxy => Some(bind_host.unwrap_or("127.0.0.1")),
-        RouteMode::Direct => bind_host,
-    };
-    if let Some(host) = bind {
-        env.insert(host_var.unwrap_or("HOST").to_string(), host.to_string());
-    } else if let Some(key) = host_var {
-        env.insert(key.to_string(), hostname.to_string());
+    let port_text = port.to_string();
+    for (key, (value, _, _)) in
+        planned_route_overrides(&port_text, mode, hostname, bind_host, port_var, host_var)
+    {
+        env.insert(key, value);
     }
 }
 
@@ -1992,35 +2021,63 @@ pub fn resolve_inputs(
                 }
                 svc_env.extend(svc_cmd_vars.clone());
             }
-            let mut runtime_notes = Vec::new();
-            if let Some(ref r) = route_spec {
-                if r.app_port.is_none() {
-                    let port_var = r.port_var.as_deref().unwrap_or("PORT");
-                    if let Some(static_port) = svc_env.get(port_var) {
-                        let target = if r.mode == RouteMode::Direct {
-                            "runtree (direct route)"
-                        } else {
-                            "runtree's built-in proxy"
-                        };
-                        runtime_notes.push(format!(
-                            "{port_var}={static_port} from config/.env will be overridden dynamically at runtime by {target}"
-                        ));
-                    }
-                }
-            }
-
             sensitive.borrow_mut().record_env(&svc_env);
             environments.insert(
                 svc_id.clone(),
-                (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes),
+                (svc_env, svc_explicit_keys, svc_missing_files, Vec::new()),
             );
             continue;
         }
-        let (svc_env, svc_explicit_keys, svc_missing_files, runtime_notes) =
+        let (svc_env, svc_explicit_keys, svc_missing_files, mut runtime_notes) =
             environments.remove(svc_id).unwrap();
         let tctx = base_svc_tctx.with_env(&svc_env);
         let exports = service_endpoints[svc_id].exports.clone();
         let managed = !base_svc.command.trim().is_empty();
+        let mut launch_overrides = BTreeMap::new();
+        if managed && let Some(ref r) = route_spec {
+            let (port_value, provisional_port) = match r.allocated_port.or(r.app_port) {
+                Some(p) => (p.to_string(), false),
+                None => (port_preview(svc_id, None), true),
+            };
+            let target = if r.mode == RouteMode::Direct {
+                "runtree (direct route)"
+            } else {
+                "runtree's built-in proxy"
+            };
+            for (key, (effective, source, _)) in planned_route_overrides(
+                &port_value,
+                r.mode,
+                &r.hostname,
+                r.bind_host.as_deref(),
+                r.port_var.as_deref(),
+                r.host_var.as_deref(),
+            ) {
+                let configured = svc_env.get(&key).cloned();
+                let provisional = provisional_port && source == "route.portVar";
+                if let Some(ref static_val) = configured
+                    && static_val != &effective
+                {
+                    if provisional {
+                        runtime_notes.push(format!(
+                            "{key}={static_val} from config/.env will be overridden dynamically at runtime by {target}"
+                        ));
+                    } else {
+                        runtime_notes.push(format!(
+                            "{key}={static_val} from config/.env will be overridden at launch to {effective} by {target}"
+                        ));
+                    }
+                }
+                launch_overrides.insert(
+                    key,
+                    runtree_protocol::LaunchOverride {
+                        configured,
+                        effective,
+                        source: source.into(),
+                        provisional,
+                    },
+                );
+            }
+        }
         let command = interpolate_string(&base_svc.command, &tctx)
             .map_err(|err| err.with_detail("field", format!("{svc_scope}.command").into()))?;
         if managed && command.trim().is_empty() && !options.allow_missing_required_env {
@@ -2429,6 +2486,7 @@ pub fn resolve_inputs(
             stop_timeout_ms,
             restart,
             max_restarts,
+            launch_overrides,
             runtime_notes,
             missing_env_files: svc_missing_files,
         });

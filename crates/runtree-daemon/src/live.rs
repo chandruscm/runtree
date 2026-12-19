@@ -3,7 +3,7 @@ use crate::{client::DaemonClient, orchestrator::resolve_env_commands_for_config}
 use runtree_core::{
     detector::RuntimeSnapshot,
     resolver::{
-        EnvironmentTrace, ResolveOptions, apply_route_environment, extract_live_allocated_ports,
+        EnvironmentTrace, ResolveOptions, extract_live_allocated_ports, planned_route_overrides,
         resolve_inputs,
     },
 };
@@ -19,10 +19,15 @@ pub async fn resolve_service_context(
     refresh: bool,
     configured: bool,
 ) -> RuntreeResult<ResolvedDeployment> {
-    resolve_service_context_with_trace(config, repo_root, wt, selector, refresh, configured, None)
-        .await
+    resolve_service_context_inner(
+        config, repo_root, wt, selector, refresh, configured, false, None,
+    )
+    .await
 }
 
+/// Inspection variant (`runtree env [--explain]`) that also overlays planned route
+/// overrides (including symbolic `<svc-port>` previews) for stopped managed services
+/// when `configured` is false.
 pub async fn resolve_service_context_with_trace(
     config: &RuntreeConfig,
     repo_root: &str,
@@ -30,6 +35,23 @@ pub async fn resolve_service_context_with_trace(
     selector: &str,
     refresh: bool,
     configured: bool,
+    trace: Option<&mut EnvironmentTrace>,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_service_context_inner(
+        config, repo_root, wt, selector, refresh, configured, true, trace,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_service_context_inner(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    wt: &WorktreeInfo,
+    selector: &str,
+    refresh: bool,
+    configured: bool,
+    include_planned_route_overrides: bool,
     mut trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<ResolvedDeployment> {
     let mut client = DaemonClient::try_connect().await?;
@@ -68,9 +90,15 @@ pub async fn resolve_service_context_with_trace(
         None,
         trace.as_deref_mut(),
     )?;
+    let mut external_reused = std::collections::BTreeSet::new();
     if resolved.services.iter().any(|svc| svc.detect.is_some()) {
         let observed =
             RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&resolved);
+        for st in &observed.services {
+            if st.origin == runtree_protocol::ServiceOrigin::External {
+                external_reused.insert(st.id.clone());
+            }
+        }
         RuntimeSnapshot::external_ports(&resolved, &observed, &mut inputs, |_| true)?;
         resolved = resolve_inputs(
             config,
@@ -83,33 +111,47 @@ pub async fn resolve_service_context_with_trace(
         )?;
     }
     if !configured {
-        for svc in resolved
-            .services
-            .iter_mut()
-            .filter(|s| managed.contains(&s.id))
-        {
-            if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id)) {
-                let mut overrides = std::collections::BTreeMap::new();
-                apply_route_environment(
-                    &mut overrides,
-                    port,
+        for svc in resolved.services.iter_mut() {
+            if managed.contains(&svc.id) {
+                if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id))
+                {
+                    let port_text = port.to_string();
+                    for (key, (val, _, prop)) in planned_route_overrides(
+                        &port_text,
+                        route.mode,
+                        &route.hostname,
+                        route.bind_host.as_deref(),
+                        route.port_var.as_deref(),
+                        route.host_var.as_deref(),
+                    ) {
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.route_override(&svc.id, &key, prop);
+                        }
+                        svc.env.insert(key, val);
+                    }
+                }
+            } else if include_planned_route_overrides
+                && svc.managed
+                && !external_reused.contains(&svc.id)
+                && let Some(route) = &svc.route
+            {
+                let port_text = match route.allocated_port.or(route.app_port) {
+                    Some(p) => p.to_string(),
+                    None => format!("<{}-port>", svc.id),
+                };
+                for (key, (val, _, prop)) in planned_route_overrides(
+                    &port_text,
                     route.mode,
                     &route.hostname,
                     route.bind_host.as_deref(),
                     route.port_var.as_deref(),
                     route.host_var.as_deref(),
-                );
-                if let Some(t) = trace.as_deref_mut() {
-                    for key in overrides.keys() {
-                        let property = if key == route.port_var.as_deref().unwrap_or("PORT") {
-                            "port"
-                        } else {
-                            "hostname"
-                        };
-                        t.route_override(&svc.id, key, property);
+                ) {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.planned_route_override(&svc.id, &key, prop);
                     }
+                    svc.env.insert(key, val);
                 }
-                svc.env.extend(overrides);
             }
         }
     }

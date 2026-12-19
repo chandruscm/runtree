@@ -60,6 +60,12 @@ impl EnvironmentTrace {
         self.connect(&path, format!("services.{id}.{property}"));
     }
 
+    pub fn planned_route_override(&mut self, id: &str, key: &str, property: &str) {
+        let path = format!("planned.{id}.route.{key}");
+        self.write(id, key, &path);
+        self.connect(&path, format!("services.{id}.{property}"));
+    }
+
     fn connect(&mut self, node: &str, input: String) {
         self.edges.entry(node.into()).or_default().insert(input);
     }
@@ -126,6 +132,12 @@ impl EnvironmentTrace {
                     "reuseExternal"
                 };
                 self.connect(&reference, format!("{scope}.{field}"));
+            }
+            if env.route.is_some() {
+                self.connect(
+                    &format!("services.{id}.bindHost"),
+                    format!("{scope}.route"),
+                );
             }
             if let Some(ports) = &env.ports {
                 for (port, _) in ports.normalized_entries() {

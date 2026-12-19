@@ -264,6 +264,9 @@ enum Commands {
         /// Preview resolution without starting services or running tasks. May evaluate envCommand. No --yes required.
         #[arg(long)]
         dry_run: bool,
+        /// With `--dry-run`, inspect pre-override configured service inputs instead of effective launch values
+        #[arg(long, requires = "dry_run")]
+        configured: bool,
         /// With `--dry-run`, tolerate missing `required: true` envFiles and unset `${VAR:?}` guards to inspect remote env structure
         #[arg(long)]
         allow_missing_env: bool,
@@ -2061,6 +2064,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             interactive,
             save_preset,
             dry_run,
+            configured,
             allow_missing_env,
             compact,
             no_reuse,
@@ -2382,6 +2386,37 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         for (name, port) in &s.allocated_ports {
                             ports.insert(name.clone(), Some(*port));
                         }
+                        let is_external = reuse.is_some_and(|r| r.origin == ServiceOrigin::External);
+                        let mut preview_env = s.env.clone();
+                        let mut launch_overrides_json = serde_json::Map::new();
+                        if !is_external {
+                            for (k, ov) in &s.launch_overrides {
+                                let eff = resolved
+                                    .sensitive
+                                    .env(&BTreeMap::from([(k.clone(), ov.effective.clone())]), false)
+                                    .remove(k)
+                                    .unwrap_or_default();
+                                let cfg_val = ov.configured.as_ref().map(|v| {
+                                    resolved
+                                        .sensitive
+                                        .env(&BTreeMap::from([(k.clone(), v.clone())]), false)
+                                        .remove(k)
+                                        .unwrap_or_default()
+                                });
+                                let mut entry = json!({
+                                    "effective": eff,
+                                    "source": ov.source,
+                                    "provisional": ov.provisional,
+                                });
+                                if let Some(cv) = cfg_val {
+                                    entry["configured"] = json!(cv);
+                                }
+                                launch_overrides_json.insert(k.clone(), entry);
+                                if !configured {
+                                    preview_env.insert(k.clone(), ov.effective.clone());
+                                }
+                            }
+                        }
                         let mut row = if compact {
                             let mut obj = output::compact_service_fields(
                                 port, &ports, url.as_deref(),
@@ -2394,6 +2429,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             if let Some(wr) = would_reuse {
                                 obj.insert("wouldReuse".into(), wr);
                             }
+                            if !launch_overrides_json.is_empty() && !configured {
+                                let keys: Vec<&String> = launch_overrides_json.keys().collect();
+                                obj.insert("launchOverrides".into(), json!(keys));
+                            }
                             if !s.runtime_notes.is_empty() {
                                 obj.insert("runtimeNotes".into(), json!(s.runtime_notes));
                             }
@@ -2402,7 +2441,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             }
                             serde_json::Value::Object(obj)
                         } else {
-                            json!({
+                            let mut obj = json!({
                                 "environment": s.environment,
                                 "ownership": ownership,
                                 "url": url,
@@ -2421,11 +2460,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "restart": s.restart,
                                 "maxRestarts": s.max_restarts,
                                 "wouldReuse": would_reuse,
-                                "env": resolved.sensitive.env(&s.env, false),
+                                "env": resolved.sensitive.env(&preview_env, false),
                                 "runtimeNotes": s.runtime_notes,
                                 "missingEnvFiles": s.missing_env_files,
                                 "links": resolved.sensitive.links(&s.links),
-                            })
+                            });
+                            if !launch_overrides_json.is_empty() {
+                                obj["launchOverrides"] =
+                                    serde_json::Value::Object(launch_overrides_json);
+                            }
+                            obj
                         };
                         if let Some(value) = row.get_mut("runtimeNotes") {
                             resolved.sensitive.hide_json(value);
@@ -2449,7 +2493,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 if should_emit_json(g_json) {
                     let mut payload = json!({
                         "dryRun": true,
-                        "compact": compact,
                         "id": resolved.deployment_id,
                         "preset": plan.preset,
                         "selections": plan.selections,
@@ -2467,6 +2510,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "userConfigWarnings": loaded.user_config_warnings,
                         "services": redacted_services,
                     });
+                    if configured {
+                        payload["configured"] = json!(true);
+                    }
                     if !plan.contexts.is_empty() {
                         payload["contexts"] = json!(plan.contexts);
                     }
@@ -2507,6 +2553,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     }
                     if compact {
+                        payload["compact"] = json!(true);
                         payload
                             .as_object_mut()
                             .unwrap()
@@ -2672,6 +2719,29 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 );
                             } else {
                                 println!("      wouldReuse: already running in runtree");
+                            }
+                        }
+                        if !configured
+                            && !reusable(&s.id)
+                                .is_some_and(|st| st.origin == ServiceOrigin::External)
+                        {
+                            for (key, ov) in &s.launch_overrides {
+                                let suffix = if ov.provisional {
+                                    format!("{}, provisional", ov.source)
+                                } else {
+                                    ov.source.clone()
+                                };
+                                match &ov.configured {
+                                    Some(prev) => println!(
+                                        "      launch override: {key}={} (configured) → {} ({suffix})",
+                                        resolved.sensitive.scrub(prev),
+                                        resolved.sensitive.scrub(&ov.effective),
+                                    ),
+                                    None => println!(
+                                        "      launch override: {key} → {} ({suffix})",
+                                        resolved.sensitive.scrub(&ov.effective),
+                                    ),
+                                }
                             }
                         }
                         for note in &s.runtime_notes {
