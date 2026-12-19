@@ -369,6 +369,8 @@ impl ResolvedHealthCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedVerifyCheck {
+    #[serde(skip)]
+    pub related_services: std::collections::BTreeSet<String>,
     pub id: String,
     pub config_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -616,6 +618,16 @@ pub struct ServiceRuntimeStatus {
     pub last_health_error: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restart_count: u32,
+}
+
+impl ServiceRuntimeStatus {
+    pub fn runner(&self) -> Option<&PaneInfo> {
+        if self.origin == ServiceOrigin::Runtree {
+            self.panes.iter().find(|p| p.kind == PaneKind::Runner)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

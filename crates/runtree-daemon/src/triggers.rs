@@ -243,6 +243,7 @@ impl Workers {
                 owners: 0,
                 error_code: None,
                 failure_phase: None,
+                failure: None,
             }));
             let spec = Arc::new(spec);
             let handle = tokio::spawn(drive(spec.clone(), events, watcher, state.clone()));
@@ -396,8 +397,9 @@ async fn drive(
                     {
                         let mut s = state.lock().unwrap();
                         s.status = "failed".into();
-                        s.error_code = Some(e.code);
+                        s.error_code = Some(e.code.clone());
                         s.failure_phase = Some("watch".into());
+                        s.failure = Some(Box::new(e));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     events
@@ -413,6 +415,7 @@ async fn drive(
             s.status = status.into();
             s.error_code = None;
             s.failure_phase = None;
+            s.failure = None;
         })
         .await;
         let mut s = state.lock().unwrap();
@@ -421,12 +424,13 @@ async fn drive(
             Ok(result) => s.status = result.status.into(),
             Err(error) => {
                 s.status = "failed".into();
-                s.error_code = Some(error.code);
+                s.error_code = Some(error.code.clone());
                 s.failure_phase = error
                     .details
                     .as_ref()
                     .and_then(|d| d.get("phase")?.as_str())
                     .map(str::to_owned);
+                s.failure = Some(Box::new(error));
             }
         }
     }

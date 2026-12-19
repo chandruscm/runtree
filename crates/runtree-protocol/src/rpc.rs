@@ -308,6 +308,8 @@ pub struct TaskStatus {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Box<crate::RuntreeError>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +347,10 @@ pub enum RpcMethod {
         pane_id: String,
         cols: u16,
         rows: u16,
+    },
+    RecentLogs {
+        pane_id: String,
+        lines: usize,
     },
     ReadLogs {
         pane_id: String,
@@ -419,8 +425,17 @@ pub struct RpcRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogExcerpt {
+    pub recent_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logs_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
 pub enum RpcResultData {
+    RecentLogs(LogExcerpt),
     Pong(DaemonInfo),
     Panes(Vec<PaneInfo>),
     Routes(Vec<RouteInfo>),

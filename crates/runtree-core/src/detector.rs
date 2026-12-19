@@ -355,6 +355,16 @@ pub fn build_workspace_snapshot(
                 {
                     dep.preset = run.preset.clone();
                     dep.tasks = run.tasks.clone();
+                    // The run still owns an exited runner until stop removes it.
+                    for svc in &mut dep.services {
+                        if svc.state == ServiceState::Stopped
+                            && run.origins[&svc.id] == ServiceOrigin::Runtree
+                            && svc.panes.iter().any(|p| p.kind == PaneKind::Runner)
+                        {
+                            svc.origin = ServiceOrigin::Runtree;
+                            svc.ownership = svc.origin.ownership(svc.scope).into();
+                        }
+                    }
                     dep.active |= dep.services.iter().all(|s| {
                         matches!(s.state, ServiceState::Configured | ServiceState::External)
                     });

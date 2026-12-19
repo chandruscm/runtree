@@ -286,10 +286,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         let runner_logs = mgr.read_logs(&started.runner_pane_id, 50, true).unwrap();
-        assert!(runner_logs.contains("RUNNER_BOOT_OK"), "runner logs: {runner_logs}");
+        assert!(
+            runner_logs.contains("RUNNER_BOOT_OK"),
+            "runner logs: {runner_logs}"
+        );
 
         let shell_logs = mgr.read_logs(&shell_pane.pane_id, 50, true).unwrap();
-        assert!(shell_logs.contains("SHELL_ENV=42"), "shell logs: {shell_logs}");
+        assert!(
+            shell_logs.contains("SHELL_ENV=42"),
+            "shell logs: {shell_logs}"
+        );
+        assert!(mgr.recent_logs(&shell_pane.pane_id, 10).is_err());
+        let excerpt = mgr.recent_logs(&started.runner_pane_id, 10).unwrap();
+        assert_eq!(excerpt.recent_logs, ["RUNNER_BOOT_OK"]);
 
         mgr.stop_all_panes().await;
         assert_eq!(mgr.pane_count(), 0);
@@ -893,6 +902,7 @@ mod tests {
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "json-ok".into(),
                     config_path: "verify.json-ok".into(),
+                    related_services: Default::default(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/health")),
                     method: "GET".into(),
@@ -912,6 +922,7 @@ mod tests {
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "db-up".into(),
                     config_path: "verify.db-up".into(),
+                    related_services: Default::default(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/health")),
                     method: "GET".into(),
@@ -934,6 +945,7 @@ mod tests {
                 runtree_protocol::ResolvedVerifyCheck {
                     id: "no-error-page".into(),
                     config_path: "verify.no-error-page".into(),
+                    related_services: Default::default(),
                     description: None,
                     http: Some(format!("http://127.0.0.1:{port}/")),
                     method: "GET".into(),
@@ -1254,6 +1266,7 @@ print(msg)
             runtree_protocol::ResolvedVerifyCheck {
                 id: id.into(),
                 config_path: format!("verify.{id}"),
+                related_services: Default::default(),
                 description: None,
                 http: Some(format!("http://127.0.0.1:{port}/api/workspace")),
                 method: "POST".into(),

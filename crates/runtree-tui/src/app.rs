@@ -82,14 +82,26 @@ enum BgOutcome {
     },
 }
 
+fn diagnostic_text(error: &RuntreeError) -> String {
+    let mut text = error.to_string();
+    if let Some(hint) = &error.hint {
+        text.push_str("\n\n");
+        text.push_str(hint);
+    }
+    let output = error.diagnostic_output();
+    if !output.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&output);
+    }
+    text
+}
+
 fn action_failure(error: RuntreeError) -> BgOutcome {
-    if error.code == "VERIFY_FAILED" || error.code.starts_with("TASK_") {
-        let mut text = error.to_string();
-        if let Some(hint) = error.hint {
-            text.push_str("\n\n");
-            text.push_str(&hint);
-        }
-        BgOutcome::Diagnostic(text)
+    if error.code == "VERIFY_FAILED"
+        || error.code.starts_with("TASK_")
+        || error.code.starts_with("SERVICE_")
+    {
+        BgOutcome::Diagnostic(diagnostic_text(&error))
     } else {
         BgOutcome::ActionError(error.message)
     }
@@ -872,7 +884,7 @@ pub async fn run_tui(
                             .position(|s| Some(&s.id) == old_service.as_ref())).unwrap_or(0);
                         if (same.is_none() || group.is_some_and(|g| g.config_path.is_none())
                             || dep.map(|d| &d.env_name) != old_env.as_ref())
-                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help | ActiveModal::Diagnostic(_))
+                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help | ActiveModal::Diagnostic(..))
                         {
                             modal = ActiveModal::None;
                         }
@@ -917,7 +929,7 @@ pub async fn run_tui(
                     BgOutcome::Diagnostic(text) => {
                         busy_label = None;
                         status_message = text.lines().next().unwrap_or_default().into();
-                        modal = ActiveModal::Diagnostic(text);
+                        modal = ActiveModal::Diagnostic(text, 0);
                         spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
                         dirty = true;
                         render_deadline = None;
@@ -1437,10 +1449,14 @@ fn launch_start(
                 let _ = tx.send(BgOutcome::Started {
                     path: wt_c.path,
                     message: format!(
-                        "Started {} · {} — {} services ready{}",
+                        "Started {} · {} — {} selected · {} readiness checks passed{}",
                         res.worktree_slug,
                         res.deployment_id,
                         res.services.len(),
+                        res.services
+                            .iter()
+                            .filter(|s| s.observation.readiness == Some("passed"))
+                            .count(),
                         res.tasks_ran
                             .iter()
                             .map(|t| format!(" · {} {}", t.task_id, t.status))
@@ -1708,6 +1724,56 @@ async fn handle_key_event(
         KeyCode::Char('?') => {
             *modal = ActiveModal::Help;
         }
+        KeyCode::Char('d') if busy_label.is_none() => {
+            if let Some(dep) = filtered
+                .get(*selected_wt_pos)
+                .and_then(|&idx| snapshot.worktrees.get(idx))
+                .and_then(|wg| wg.deployments.get(*selected_dep_idx))
+            {
+                let mut text = dep.deployment_id.clone();
+                let mut runner = None;
+                if let Some(svc) = dep.services.get(*selected_svc_idx) {
+                    text.push_str(&format!(
+                        "\n{}={} · {}",
+                        svc.id,
+                        svc.environment,
+                        svc.state.as_str()
+                    ));
+                    if let Some(pane) = svc.runner() {
+                        runner = Some(pane.pane_id.clone());
+                        if !pane.running
+                            && let Some(code) = pane.exit_code
+                        {
+                            text.push_str(&format!(" · exit {code}"));
+                        }
+                    }
+                    if let Some(health) = svc.health {
+                        text.push_str(&format!("\nHealth: {health:?}"));
+                    }
+                    if let Some(reason) = &svc.last_health_error {
+                        text.push_str(&format!("\n{reason}"));
+                    }
+                }
+                for task in dep.tasks.values() {
+                    if let Some(error) = &task.failure {
+                        text.push_str("\n\n");
+                        text.push_str(&diagnostic_text(error));
+                    }
+                }
+                *busy_label = Some("Reading diagnostics".into());
+                let tx = bg_tx.clone();
+                tokio::spawn(async move {
+                    if let Some(id) = runner
+                        && let Ok(Some(mut client)) = DaemonClient::try_connect().await
+                        && let Some(logs) = client.recent_logs(&id, 25).await
+                    {
+                        text.push_str("\n\n--- Recent Logs ---\n");
+                        text.push_str(&logs.recent_logs.join("\n"));
+                    }
+                    let _ = tx.send(BgOutcome::Diagnostic(text));
+                });
+            }
+        }
         KeyCode::Char(c) => {
             let action = match c {
                 's' => ToolbarAction::Start,
@@ -1784,7 +1850,24 @@ fn handle_modal_key(
 
     match modal.clone() {
         ActiveModal::None => {}
-        ActiveModal::Help | ActiveModal::Diagnostic(_) => {
+        ActiveModal::Diagnostic(text, offset)
+            if matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            ) =>
+        {
+            let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+            let limit = crate::ui::diagnostic_limit(&text, width, height);
+            let page = height.saturating_sub(7).max(1);
+            let next = match key.code {
+                KeyCode::Up => offset.saturating_sub(1),
+                KeyCode::PageUp => offset.saturating_sub(page),
+                KeyCode::PageDown => offset.saturating_add(page),
+                _ => offset.saturating_add(1),
+            };
+            *modal = ActiveModal::Diagnostic(text, next.min(limit));
+        }
+        ActiveModal::Help | ActiveModal::Diagnostic(..) => {
             if matches!(
                 key.code,
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter

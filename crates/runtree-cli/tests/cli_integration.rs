@@ -896,7 +896,15 @@ defaultPreset: dev
         &["start", "--foreground"],
     ] {
         if args[0] == "logs" {
-            cli_json(root, &state, &["start"], 0);
+            let launch = cli_json(root, &state, &["start"], 0);
+            let status = cli_json(root, &state, &["status", "--compact", "--logs", "25"], 0);
+            for response in [launch, status] {
+                let text = response.to_string();
+                assert!(
+                    !text.contains("canary-") && !text.contains("stream-value"),
+                    "{text}"
+                );
+            }
         }
         let output = Command::new(runtree_bin())
             .current_dir(root)
@@ -1101,7 +1109,7 @@ tasks:
     watch: {paths: [input], debounce: 80ms}
     check: cmp -s input/nested/item output || exit 1
     command: |
-      test ! -f blocked || exit 3
+      test ! -f blocked || { echo "blocked TOKEN=hidden-test-value"; exit 3; }
       mkdir exclusive || { touch overlap; exit 1; }
       trap 'rmdir exclusive' EXIT
       sleep 0.1
@@ -1137,6 +1145,9 @@ tasks:
     fs::write(&source, "blocked").unwrap();
     wait(&|| status()["sync"]["status"] == "failed");
     assert_eq!(status()["sync"]["failurePhase"], "execution");
+    let failure = &status()["sync"]["failure"];
+    assert_eq!(failure["details"]["processExitCode"], 3);
+    assert_eq!(failure["details"]["output"], "blocked TOKEN=***REDACTED***");
     fs::remove_file(repo.join("blocked")).unwrap();
     fs::write(repo.join("next"), "changed").unwrap();
     fs::rename(repo.join("next"), repo.join("manifest")).unwrap();
@@ -1145,6 +1156,7 @@ tasks:
     }
     wait(&|| read("output") == "14" && read("ticks").lines().count() > 2);
     wait(&|| status()["alert"]["status"] == "pending");
+    assert!(status()["sync"].get("failure").is_none());
     assert_eq!(read("baseline"), "initial");
     assert_eq!(read("log").lines().count(), 2);
     run(&["stop", "--id", a["id"].as_str().unwrap()]);
@@ -2778,18 +2790,18 @@ defaultPreset: local
     )
     .unwrap();
     let run = |args: &[&str], code| cli_json(repo.path(), &state, args, code);
-    assert_eq!(
-        run(&["start", "external=local"], 6)["error"]["code"],
-        "SERVICE_READY_TIMEOUT"
-    );
-    assert_eq!(
-        run(&["start", "external=local", "--no-wait"], 0)["services"]["external"]["action"],
-        "reused"
-    );
+    let timeout = run(&["start", "external=local"], 6);
+    assert_eq!(timeout["error"]["code"], "SERVICE_READY_TIMEOUT");
+    assert!(timeout["error"]["details"].get("recentLogs").is_none());
+    let external = run(&["start", "external=local", "--no-wait"], 0);
+    assert_eq!(external["services"]["external"]["action"], "reused");
+    assert!(external["services"]["external"].get("recentLogs").is_none());
     let first = run(&["start", "managed=local", "--no-wait"], 0);
     let failed = run(&["start", "managed=local"], 6);
     assert_eq!(failed["error"]["code"], "SERVICE_READY_TIMEOUT");
     assert_eq!(failed["error"]["details"]["portsMentionedInLogs"][0], 9123);
+    assert_eq!(failed["error"]["details"]["runnerAvailable"], true);
+    assert_eq!(failed["error"]["details"]["phase"], "readiness");
     assert!(failed["error"]["details"]["listeningPorts"].is_null());
     fs::write(repo.path().join("allowed"), "").unwrap();
     let again = run(&["start", "managed=local"], 0);
@@ -3100,6 +3112,136 @@ defaultPreset: local
 }
 
 #[test]
+fn status_keeps_exited_runners_and_targets_only_the_requested_run() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: late
+services:
+  app:
+    environments:
+      one:
+        command: "echo first; touch up; until test -f quit; do sleep 0.02; done; echo final; exit 31"
+        ready: {command: test -f up}
+      two:
+        command: "echo unrelated; sleep 40"
+        ready: {command: "false", timeout: 1s}
+  config:
+    environments:
+      local: {exports: {value: example}}
+"#).unwrap();
+    let run = |args: &[&str]| cli_json(repo, &state, args, 0);
+    let a = run(&["start", "app=one", "config=local"]);
+    assert_eq!(a["services"]["app"]["readiness"], "passed");
+    assert!(a["services"]["config"].get("recentLogs").is_none());
+    let b = run(&["start", "app=two", "--no-wait", "--compact"]);
+    assert_eq!(b["services"]["app"]["readiness"], "skipped");
+    let id = a["id"].as_str().unwrap();
+    fs::write(repo.join("quit"), "").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = run(&["status", "--id", id, "--compact"]);
+        let svc = &status["deployments"][0]["services"]["app"];
+        assert!(svc.get("recentLogs").is_none());
+        if svc["state"] == "stopped" {
+            assert_eq!(svc["processExitCode"], 31);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status}");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let status = run(&["status", "--id", id, "--logs", "1", "--compact"]);
+    assert!(!status.to_string().contains("unrelated"));
+    let svc = &status["deployments"][0]["services"]["app"];
+    assert_eq!(svc["recentLogs"], serde_json::json!(["final"]));
+    assert_eq!(svc["logsTruncated"], true);
+    let full = run(&["status", "--id", id, "--logs", "25"]);
+    let app = &full["worktrees"][0]["deployments"][0]["services"]["app"];
+    assert_eq!(app["recentLogs"], serde_json::json!(["first", "final"]));
+}
+
+#[test]
+fn verification_reports_runner_exit_without_discarding_the_failed_check() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: observing
+services:
+  app:
+    environments:
+      local:
+        command: "touch up; until test -f quit; do sleep 0.02; done; echo stopped; exit 33"
+        ready: {command: test -f up}
+        verify:
+          inspect: {command: "touch quit; sleep 0.5; exit 9"}
+  other:
+    environments:
+      local: {command: "echo unrelated; sleep 40"}
+"#,
+    )
+    .unwrap();
+    let result = cli_json(repo, &state, &["start", "app=local", "other=local"], 6);
+    let err = &result["error"];
+    assert_eq!(err["code"], "VERIFY_FAILED");
+    assert!(
+        err["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--check app.inspect")
+    );
+    let details = &err["details"];
+    assert_eq!(details["checks"][0]["failure"]["processExitCode"], 9);
+    assert_eq!(details["runRecorded"], true);
+    let rows = details["services"].as_array().unwrap();
+    let app = rows.iter().find(|row| row["serviceId"] == "app").unwrap();
+    assert_eq!(app["state"], "stopped");
+    assert_eq!(app["processExitCode"], 33);
+    assert_eq!(details["serviceLogs"]["app"]["recentLogs"][0], "stopped");
+    assert!(details["serviceLogs"].get("other").is_none());
+}
+
+#[test]
+fn observed_runner_exit_without_readiness_rolls_back_before_recording() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(repo.join("runtree.yaml"), r#"
+version: 1
+project: observed
+services:
+  worker:
+    environments:
+      local:
+        command: "echo worker-stopped; touch exited; exit 42"
+        afterReady: [finish]
+tasks:
+  finish:
+    command: "until test -f exited; do sleep 0.01; done; sleep 0.5"
+    timeout: 5s
+"#).unwrap();
+    let failure = cli_json(repo, &state, &["start", "worker=local", "--compact"], 7);
+    assert_eq!(failure["error"]["code"], "SERVICE_EXITED");
+    let details = &failure["error"]["details"];
+    assert_eq!(details["phase"], "startup");
+    assert_eq!(details["environment"], "local");
+    assert_eq!(details["processExitCode"], 42);
+    assert_eq!(details["runnerAvailable"], false);
+    assert!(details["recentLogs"].to_string().contains("worker-stopped"));
+    assert!(!failure["error"]["hint"].as_str().unwrap().contains("runtree logs"));
+    let status = cli_json(repo, &state, &["status", "--compact"], 0);
+    assert_eq!(status["deployments"], serde_json::json!([]));
+}
+
+#[test]
 fn compact_lifecycle_summarizes_success_and_retains_failure_diagnostics() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
@@ -3121,7 +3263,10 @@ services:
       local:
         prepare: [seed]
         verify: {"check": {"command": "test ! -f broken"}}
-        command: "sleep 60"
+        command: |
+          for i in 1 2 3 4 5 6 7 8 9 10 11; do echo line-$i; done
+          printf '\033[31mERROR\033[0m TOKEN=hidden-test-value\n' >&2
+          sleep 60
         route: true
         beforeStart: [sync]
       other:
@@ -3156,6 +3301,13 @@ defaultPreset: local
     assert_eq!(start["preset"], "local");
     assert_eq!(start["tasks"]["seed"]["status"], "completed");
     assert_eq!(start["services"]["app"]["action"], "started");
+    assert_eq!(start["services"]["app"]["state"], "running");
+    assert_eq!(start["services"]["app"]["readiness"], "not-configured");
+    let app = &start["services"]["app"];
+    assert_eq!(app["logsTruncated"], true);
+    assert_eq!(app["recentLogs"].as_array().unwrap().len(), 10);
+    assert_eq!(app["recentLogs"][0], "line-3");
+    assert_eq!(app["recentLogs"][9], "ERROR TOKEN=***REDACTED***");
     assert_eq!(start["verify"]["status"], "passed");
     assert_eq!(start["verify"]["passed"], 1);
     assert_eq!(start["tasks"]["sync"]["exitCode"], 0);
@@ -3163,6 +3315,7 @@ defaultPreset: local
     assert!(!start.to_string().contains("verbose-task-output"));
     let again = run(&["start", "--compact", "--no-verify"], 0);
     assert_eq!(again["services"]["app"]["action"], "reused");
+    assert!(again["services"]["app"].get("recentLogs").is_none());
     assert_eq!(again["verify"]["status"], "skipped");
     assert_eq!(again["tasks"]["seed"]["status"], "skipped");
     let status = run(&["status", "-w", "current", "--compact"], 0);
@@ -3174,8 +3327,10 @@ defaultPreset: local
     }
     let hot = run(&["restart", "app", "--compact"], 0);
     assert_eq!(hot["services"]["app"]["action"], "restarted");
+    assert!(hot["services"]["app"]["recentLogs"].is_array());
     assert_eq!(hot["verify"]["status"], "skipped");
     let full = run(&["restart"], 0);
+    assert_eq!(full["services"]["app"]["recentLogs"], app["recentLogs"]);
     let sync = full["tasksRan"]
         .as_array()
         .unwrap()
@@ -3184,6 +3339,7 @@ defaultPreset: local
         .unwrap();
     assert!(sync["output"].as_str().unwrap().len() > 10_000);
     assert_eq!(full["verifyResults"][0]["id"], "app.check");
+    assert_eq!(full["verify"]["status"], "passed");
     let compact = run(&["restart", "--compact"], 0);
     assert_eq!(compact["verify"]["status"], "passed");
     assert_eq!(compact["tasks"]["sync"]["exitCode"], 0);
@@ -3191,11 +3347,19 @@ defaultPreset: local
     fs::write(linked.join("broken"), "").unwrap();
     let verify = run(&["start", "--compact"], 6);
     assert_eq!(verify["error"]["details"]["checks"][0]["id"], "app.check");
+    let retry = run(&["verify", "--check", "app.check"], 6);
+    for result in [&verify, &retry] {
+        assert_eq!(
+            result["error"]["details"]["serviceLogs"]["app"]["recentLogs"][0],
+            "line-1"
+        );
+    }
     fs::write(linked.join("fail"), "").unwrap();
     let failed = run(&["restart", "--compact"], 7);
     assert_eq!(failed["error"]["code"], "TASK_FAILED");
     assert_eq!(failed["error"]["details"]["processExitCode"], 23);
     assert_eq!(failed["error"]["details"]["output"], "broken-task");
+    assert_eq!(failed["error"]["details"]["trigger"], "beforeStart");
     let other = run(&["start", "-p", "other", "--compact", "--no-tasks"], 0);
     assert_eq!(other["verify"]["status"], "not-configured");
 }

@@ -1,7 +1,79 @@
 use runtree_protocol::RuntreeError;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Attribute checks by their declarations and template references only.
+/// A project check with no service references has no associated runner.
+pub async fn verification_logs(
+    plan: &runtree_protocol::ResolvedDeployment,
+    checks: &[crate::probes::VerifyCheckResult],
+) -> BTreeMap<String, runtree_protocol::LogExcerpt> {
+    let mut logs = BTreeMap::new();
+    let related: BTreeSet<_> = plan
+        .verify
+        .iter()
+        .filter(|c| checks.iter().any(|r| r.id == c.id && !r.ok))
+        .flat_map(|c| &c.related_services)
+        .collect();
+    if related.is_empty() {
+        return logs;
+    }
+    let Ok(Some(mut client)) = crate::client::DaemonClient::try_connect().await else {
+        return logs;
+    };
+    let Ok(info) = client.ping().await else {
+        return logs;
+    };
+    let key = plan.run_record().key;
+    let Some(run) = info.runs.iter().find(|r| r.key == key) else {
+        return logs;
+    };
+    let Ok(panes) = client.list_panes().await else {
+        return logs;
+    };
+    for id in related {
+        if run.origins.get(id) == Some(&runtree_protocol::ServiceOrigin::Runtree)
+            && let Some(pane) = panes.iter().find(|p| {
+                p.kind == runtree_protocol::PaneKind::Runner
+                    && p.service_id == *id
+                    && p.deployment_key() == run.service_key(id)
+            })
+            && let Some(excerpt) = client.recent_logs(&pane.pane_id, FAILURE_LINES).await
+        {
+            logs.insert(id.clone(), excerpt);
+        }
+    }
+    logs
+}
 
 const BYTE_LIMIT: usize = 8192;
 pub const FAILURE_LINES: usize = 25;
+
+/// Use complete logical lines, not terminal rows: a credential may cross a
+/// screen wrap or arrive in several PTY writes.
+pub(crate) fn runner_excerpt(
+    bytes: &[u8],
+    wrapped: bool,
+    running: bool,
+    sensitive: &runtree_protocol::SensitiveValues,
+    lines: usize,
+) -> runtree_protocol::LogExcerpt {
+    let text = String::from_utf8_lossy(bytes);
+    let mut clean = runtree_protocol::strip_ansi_escapes(&text);
+    clean.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    let redacted = sensitive.scrub(&clean);
+    let mut complete = redacted.as_str();
+    if wrapped {
+        complete = complete.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    if running && !complete.ends_with('\n') {
+        complete = complete.rsplit_once('\n').map_or("", |(rest, _)| rest);
+    }
+    let (excerpt, truncated) = tail(complete, lines.max(1));
+    runtree_protocol::LogExcerpt {
+        recent_logs: excerpt.lines().map(str::to_owned).collect(),
+        logs_truncated: wrapped || truncated,
+    }
+}
 
 /// Bound the excerpt *after* stripping terminal formatting and redacting
 /// credentials. Cutting the text first can expose a fragment of a secret.
@@ -31,6 +103,19 @@ pub(crate) fn task_output(err: RuntreeError, text: &str) -> RuntreeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_omit_partial_lines_and_scrub_before_cutting() {
+        let bytes = b"fragment\r\nold\r\nTOKEN=\x1b[31mexample\x1b[0m\r\npending";
+        let excerpt = runner_excerpt(bytes, true, true, &Default::default(), 1);
+        assert_eq!(excerpt.recent_logs, ["TOKEN=***REDACTED***"]);
+        assert!(excerpt.logs_truncated);
+        let exited = runner_excerpt(bytes, true, false, &Default::default(), 25);
+        assert_eq!(
+            exited.recent_logs,
+            ["old", "TOKEN=***REDACTED***", "pending"]
+        );
+    }
 
     #[test]
     fn excerpt_limits_lines_and_bytes_at_character_boundaries() {

@@ -1023,6 +1023,10 @@ async fn process_client_line(
             .pty
             .resize_pane(&pane_id, cols, rows)
             .map(|()| RpcResultData::Ok),
+        RpcMethod::RecentLogs { pane_id, lines } => ctx
+            .pty
+            .recent_logs(&pane_id, lines)
+            .map(RpcResultData::RecentLogs),
         RpcMethod::ReadLogs {
             pane_id,
             lines,

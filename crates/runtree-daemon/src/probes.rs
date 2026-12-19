@@ -17,6 +17,7 @@ use runtree_protocol::{
 };
 
 use crate::client::DaemonClient;
+use crate::diagnostics::FAILURE_LINES;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -464,13 +465,9 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let (recent, mut hint) = if let Some(id) = ctx.runner_pane_id {
-                let logs = query.read_logs(id, 25, true).await
-                    .map(|s| scrub_text(&s)).unwrap_or_default();
-                (logs, format!("Last readiness probe failed: {last_failure}. Inspect logs with `runtree logs {} --plain`.", ctx.service_id))
-            } else {
-                (String::new(), format!("External service failed readiness: {last_failure}. Check the external process and detect rule."))
-            };
+            let mut hint = format!(
+                "Last readiness probe failed: {last_failure}. Review the probe settings and available startup output."
+            );
             let mut err = RuntreeError::new(
                 "SERVICE_READY_TIMEOUT",
                 format!(
@@ -480,13 +477,20 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                 ExitCode::ReadyTimeout,
             )
             .with_detail("service", serde_json::json!(ctx.service_id))
-            .with_detail("recentLogs", serde_json::json!(recent))
+            .with_detail("phase", "readiness".into())
             .with_detail("lastFailure", serde_json::json!(last_failure));
 
-            // Logs can describe clients, dependencies or examples, not just this server.
-            let mentioned = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
-            if !mentioned.is_empty() {
-                err = err.with_detail("portsMentionedInLogs", serde_json::json!(mentioned));
+            if let Some(id) = ctx.runner_pane_id
+                && let Some(logs) = query.recent_logs(id, FAILURE_LINES).await
+            {
+                let recent = logs.recent_logs.join("\n");
+                let mentioned = extract_bound_ports_from_logs(&recent, ctx.route_hostname);
+                if !mentioned.is_empty() {
+                    err = err.with_detail("portsMentionedInLogs", serde_json::json!(mentioned));
+                }
+                err = err
+                    .with_detail("recentLogs", recent.into())
+                    .with_detail("logsTruncated", logs.logs_truncated.into());
             }
             if let Some(expected_port) = ctx.allocated_port {
                 let listening_ports = known_pid
@@ -550,40 +554,39 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
     }
 }
 
-async fn build_early_exit_error(
+pub(crate) async fn build_early_exit_error(
     service_id: &str,
     runner_pane_id: &str,
     exit_code: Option<i32>,
     client: &mut DaemonClient,
 ) -> RuntreeError {
-    // Brief pause so the PTY reader thread flushes the final crash traceback
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let recent = client
-        .read_logs(runner_pane_id, 25, true)
-        .await
-        .map(|s| scrub_text(&s))
-        .unwrap_or_default();
+    // The daemon drains the PTY reader before publishing an exit.
+    let recent = client.recent_logs(runner_pane_id, FAILURE_LINES).await;
     let code_label = exit_code
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".into());
     let hint = if matches!(exit_code, Some(126 | 127)) {
-        format!(
-            "Check executable permissions and PATH. Run `runtree doctor --services --select service=environment --json` with the same selections, or inspect `runtree logs {service_id}`."
-        )
+        "Check executable permissions and PATH. Run `runtree doctor --services --select service=environment --json` with the same selections."
     } else {
-        format!(
-            "Review recentLogs below or run `runtree logs {service_id}` to diagnose the startup crash."
-        )
+        "Review the startup output and service command, correct the cause and retry."
     };
     RuntreeError::new(
         "SERVICE_EXITED",
-        format!("Service \"{service_id}\" exited early with status {code_label} before becoming ready"),
+        format!("Service \"{service_id}\" exited during startup with status {code_label}"),
         ExitCode::ServiceExited,
     )
     .with_hint(hint)
     .with_detail("service", serde_json::json!(service_id))
+    .with_detail("phase", "startup".into())
     .with_detail("processExitCode", serde_json::json!(exit_code))
-    .with_detail("recentLogs", serde_json::json!(recent))
+    .with_detail(
+        "recentLogs",
+        serde_json::json!(recent.as_ref().map(|l| l.recent_logs.join("\n"))),
+    )
+    .with_detail(
+        "logsTruncated",
+        recent.is_some_and(|l| l.logs_truncated).into(),
+    )
 }
 
 /// Connects to `addr` over TCP and optionally sends a payload (`tcpSend`) and/or

@@ -1226,10 +1226,9 @@ impl PtyManager {
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
-                let exit_code = match status {
-                    Ok(st) => Some(st.exit_code() as i32),
-                    Err(_) => Some(1),
-                };
+                let exit_code = status.ok().map(|st| st.exit_code() as i32);
+                let code_label =
+                    || exit_code.map_or_else(|| "unknown".into(), |code| code.to_string());
 
                 let intentional = stop_requested.load(Ordering::SeqCst);
                 let health_triggered = health_restart_requested.swap(false, Ordering::SeqCst);
@@ -1252,7 +1251,7 @@ impl PtyManager {
                     };
                     let notice = format!(
                         "\r\n\x1b[31m[runtree] {reason} (code {}); skipping auto-restart to fail fast.\x1b[0m\r\n",
-                        exit_code.unwrap_or(1)
+                        code_label()
                     );
                     if let Ok(mut g) = waiter_pane.lock() {
                         let seq = g.push_output(notice.as_bytes());
@@ -1279,7 +1278,7 @@ impl PtyManager {
                         if !health_triggered {
                             let notice = format!(
                                 "\r\n\x1b[33m[runtree] process exited (code {}); restarting in {}ms (attempt {}/{})...\x1b[0m\r\n",
-                                exit_code.unwrap_or(1),
+                                code_label(),
                                 backoff_ms,
                                 attempts,
                                 max_restarts
@@ -1526,7 +1525,40 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn read_logs(&self, pane_id: &str, lines: usize, strip_ansi: bool) -> RuntreeResult<String> {
+    pub fn recent_logs(
+        &self,
+        pane_id: &str,
+        lines: usize,
+    ) -> RuntreeResult<runtree_protocol::LogExcerpt> {
+        let pane = self
+            .panes
+            .lock()
+            .expect("panes map lock")
+            .get(pane_id)
+            .cloned();
+        let missing =
+            || RuntreeError::new("PANE_NOT_FOUND", "Runner unavailable", ExitCode::NotFound);
+        let pane = pane.ok_or_else(missing)?;
+        let guard = pane.lock().expect("pane lock");
+        if guard.info.kind != PaneKind::Runner {
+            return Err(missing());
+        }
+        let bytes = guard.replay_bytes();
+        let wrapped = bytes.len() == guard.max_replay_bytes;
+        let sensitive = guard.sensitive.clone();
+        let running = guard.info.running;
+        drop(guard);
+        Ok(crate::diagnostics::runner_excerpt(
+            &bytes, wrapped, running, &sensitive, lines,
+        ))
+    }
+
+    pub fn read_logs(
+        &self,
+        pane_id: &str,
+        lines: usize,
+        strip_ansi: bool,
+    ) -> RuntreeResult<String> {
         let pane_arc = {
             let map = self.panes.lock().expect("panes map lock");
             map.get(pane_id).cloned()

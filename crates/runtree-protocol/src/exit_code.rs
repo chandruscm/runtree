@@ -39,11 +39,37 @@ pub struct RuntreeError {
 }
 
 impl RuntreeError {
-    pub fn new(
-        code: impl Into<String>,
-        message: impl Into<String>,
-        exit_code: ExitCode,
-    ) -> Self {
+    /// Render the same bounded diagnostic context in the CLI and TUI.
+    pub fn diagnostic_output(&self) -> String {
+        let Some(details) = &self.details else {
+            return String::new();
+        };
+        let mut sections = Vec::new();
+        for (field, label) in [("recentLogs", "Recent Logs"), ("output", "Task Output")] {
+            if let Some(Value::String(text)) = details.get(field)
+                && !text.trim().is_empty()
+            {
+                sections.push(format!("--- {label} ---\n{text}"));
+            }
+        }
+        if let Some(Value::Object(services)) = details.get("serviceLogs") {
+            for (id, excerpt) in services {
+                if let Some(lines) = excerpt["recentLogs"].as_array() {
+                    let text = lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        sections.push(format!("--- {id} ---\n{text}"));
+                    }
+                }
+            }
+        }
+        sections.join("\n")
+    }
+
+    pub fn new(code: impl Into<String>, message: impl Into<String>, exit_code: ExitCode) -> Self {
         Self {
             code: code.into(),
             message: message.into(),

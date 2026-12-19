@@ -327,6 +327,9 @@ enum Commands {
         /// Show only active worktrees/deployments with running or external services
         #[arg(long)]
         active: bool,
+        /// Include up to N recent redacted lines per managed runner (8 KiB maximum)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        logs: Option<u32>,
     },
 
     /// Run configured post-start `verify:` smoke checks against the active deployment
@@ -1603,6 +1606,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     false,
                     false,
                     false,
+                    None,
                     true,
                 )
                 .await;
@@ -2709,6 +2713,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             if let Some(first) = checks.iter().find(|c| !c.ok) {
                 let retry = first.retry_hint(&resolved.deployment_id);
+                let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
                 if should_emit_json(g_json) {
                     return Err(RuntreeError::new(
                         "VERIFY_FAILED",
@@ -2724,6 +2729,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .with_detail("env", json!(env))
                     .with_detail("passed", json!(passed))
                     .with_detail("failed", json!(failed))
+                    .with_detail("phase", "verification".into())
+                    .with_detail("serviceLogs", json!(logs))
                     .with_detail("checks", json!(checks))
                     .with_hint(retry));
                 }
@@ -2743,6 +2750,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             c.error.as_deref().unwrap_or("failed")
                         );
                     }
+                }
+                for (id, excerpt) in logs {
+                    println!("--- {id} ---\n{}", excerpt.recent_logs.join("\n"));
                 }
                 println!("{retry}");
                 return Ok(ExitCode::ReadyTimeout);
@@ -2940,6 +2950,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             routes,
             compact,
             active,
+            logs,
         }) => {
             handle_status_cmd(
                 &ctx,
@@ -2949,6 +2960,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 routes,
                 compact,
                 active,
+                logs,
                 g_json,
             )
             .await
@@ -3600,6 +3612,26 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
     compact
 }
 
+type RunnerLogs = BTreeMap<String, runtree_protocol::LogExcerpt>;
+
+fn add_runner_details(value: &mut serde_json::Value, dep: &DeploymentStatus, logs: &RunnerLogs) {
+    for svc in &dep.services {
+        let Some(pane) = svc.runner() else { continue };
+        let row = &mut value["services"][&svc.id];
+        if !pane.running
+            && let Some(code) = pane.exit_code
+        {
+            row["processExitCode"] = json!(code);
+        }
+        if let Some(excerpt) = logs.get(&pane.pane_id) {
+            row["recentLogs"] = json!(excerpt.recent_logs);
+            if excerpt.logs_truncated {
+                row["logsTruncated"] = true.into();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_status_cmd(
     ctx: &RepoContext,
@@ -3609,6 +3641,7 @@ async fn handle_status_cmd(
     show_routes: bool,
     compact: bool,
     active_only: bool,
+    log_lines: Option<u32>,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
     let (info, panes, routes) = match DaemonClient::try_connect().await? {
@@ -3635,6 +3668,25 @@ async fn handle_status_cmd(
         },
     )?.status;
 
+    let mut logs = RunnerLogs::new();
+    if let Some(lines) = log_lines
+        && let Ok(Some(mut client)) = DaemonClient::try_connect().await
+    {
+        for svc in snap
+            .worktrees
+            .iter()
+            .flat_map(|w| &w.deployments)
+            .flat_map(|d| &d.services)
+        {
+            if let Some(pane) = svc.runner()
+                && !logs.contains_key(&pane.pane_id)
+                && let Some(excerpt) = client.recent_logs(&pane.pane_id, lines as usize).await
+            {
+                logs.insert(pane.pane_id.clone(), excerpt);
+            }
+        }
+    }
+
     let repo_routes: Vec<_> = routes
         .into_iter()
         .filter(|r| r.repo_root == ctx.repo_root)
@@ -3650,6 +3702,7 @@ async fn handle_status_cmd(
                 }
                 for dep in &group.deployments {
                     let mut value = build_compact_deployment_json(dep);
+                    add_runner_details(&mut value, dep, &logs);
                     value["project"] = json!(group.project.as_ref().unwrap_or(&snap.project));
                     flat_deps.push(value);
                 }
@@ -3681,9 +3734,20 @@ async fn handle_status_cmd(
             print_json_ok(payload, &[]);
         } else {
             let mut val = serde_json::to_value(&snap).unwrap();
-            for group in val["worktrees"].as_array_mut().unwrap() {
-                for dep in group["deployments"].as_array_mut().unwrap() {
+            for (group, wg) in val["worktrees"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&snap.worktrees)
+            {
+                for (dep, status) in group["deployments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .zip(&wg.deployments)
+                {
                     *dep = output::deployment_json(dep.take());
+                    add_runner_details(dep, status, &logs);
                 }
             }
             if let serde_json::Value::Object(ref mut map) = val {
@@ -3725,6 +3789,9 @@ async fn handle_status_cmd(
                             .unwrap_or_default(),
                         task.error_code.as_deref().unwrap_or_default()
                     );
+                    if let Some(err) = &task.failure {
+                        println!("      {}\n{}", err.message, err.diagnostic_output());
+                    }
                 }
                 if !dep.missing_required_env_files.is_empty() {
                     println!(
@@ -3785,6 +3852,18 @@ async fn handle_status_cmd(
                         extra,
                         health_note
                     );
+                    if let Some(pane) = svc.runner() {
+                        if !pane.running
+                            && let Some(code) = pane.exit_code
+                        {
+                            println!("    exit: {code}");
+                        }
+                        if let Some(excerpt) = logs.get(&pane.pane_id) {
+                            for line in &excerpt.recent_logs {
+                                println!("    {line}");
+                            }
+                        }
+                    }
                 }
             }
         }

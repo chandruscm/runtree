@@ -35,7 +35,7 @@ pub enum FocusArea {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
-    Diagnostic(String),
+    Diagnostic(String, u16),
     Compose(crate::composer::Composer),
     ConfirmEnv {
         plan: runtree_core::composition::Composition,
@@ -765,21 +765,31 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     Rect::new(x, y, popup_w, popup_h)
 }
 
+fn diagnostic(text: &str, area: Rect) -> (Rect, Paragraph<'_>, u16) {
+    let popup = centered_rect(85, area.height.saturating_sub(4), area);
+    let message = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" Diagnostics · ↑/↓ scroll · Esc to close "),
+    );
+    let limit = message
+        .line_count(popup.width)
+        .saturating_sub(popup.height as usize);
+    (popup, message, limit.min(u16::MAX as usize) as u16)
+}
+
+pub(crate) fn diagnostic_limit(text: &str, width: u16, height: u16) -> u16 {
+    diagnostic(text, Rect::new(0, 0, width, height)).2
+}
+
 fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
-        ActiveModal::Diagnostic(text) => {
-            let popup = centered_rect(85, 15, area);
+        ActiveModal::Diagnostic(text, offset) => {
+            let (popup, message, limit) = diagnostic(text, area);
             frame.render_widget(Clear, popup);
-            let message = Paragraph::new(text.as_str())
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Red))
-                        .title(" Diagnostics · Esc to close "),
-                );
-            frame.render_widget(message, popup);
+            frame.render_widget(message.scroll((limit.min(*offset), 0)), popup);
         }
         ActiveModal::Compose(editor) => editor.draw(
             frame,
@@ -939,6 +949,7 @@ Navigation Mode (NAV):
   ←/→           Switch service tab (or between split panes)
   Tab           Cycle focus: Worktrees → Services → Active Pane
   e             Cycle deployments in the selected worktree
+  d             Inspect selected service logs, exit status and failed tasks
   Enter / i     Enter Terminal Input Mode on focused PTY pane (or click pane)
   s / x / r     Start / Stop / Restart deployment or service
   t             Run one-shot task (`tasks:` in runtree.yaml)

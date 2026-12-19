@@ -319,8 +319,21 @@ pub fn lifecycle_json(
     let plan = runtree_core::composition::catalog(config)
         .resolve(&result.env_name)
         .expect("successful start has a validated composition");
+    let verify = if !result.verify_results.is_empty() {
+        json!({ "status": "passed", "passed": result.verify_results.len(), "failed": 0 })
+    } else if !config.verify.is_empty()
+        || plan
+            .selections
+            .keys()
+            .any(|id| !plan.environment(&config.services, id).verify.is_empty())
+    {
+        json!({ "status": "skipped" })
+    } else {
+        json!({ "status": "not-configured" })
+    };
     if !compact {
         let mut payload = json!(result);
+        payload["verify"] = verify;
         payload["selections"] = json!(plan.selections);
         for (row, svc) in payload["services"]
             .as_array_mut()
@@ -347,6 +360,9 @@ pub fn lifecycle_json(
             svc.pid,
         );
         entry.insert("action".into(), json!(svc.action));
+        if let Value::Object(observation) = json!(svc.observation) {
+            entry.extend(observation);
+        }
         entry.insert("scope".into(), json!(svc.scope));
         entry.insert(
             "environment".into(),
@@ -365,18 +381,6 @@ pub fn lifecycle_json(
             json!({ "status": task.status, "exitCode": task.exit_code, "durationMs": task.duration_ms }),
         );
     }
-    let verify = if !result.verify_results.is_empty() {
-        json!({ "status": "passed", "passed": result.verify_results.len(), "failed": 0 })
-    } else if !config.verify.is_empty()
-        || plan
-            .selections
-            .keys()
-            .any(|id| !plan.environment(&config.services, id).verify.is_empty())
-    {
-        json!({ "status": "skipped" })
-    } else {
-        json!({ "status": "not-configured" })
-    };
     let mut payload = json!({
         "compact": true,
         "id": result.deployment_id,
@@ -420,17 +424,9 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
         if let Some(ref hint) = err.hint {
             eprintln!("Hint: {hint}");
         }
-        if let Some(ref details) = err.details {
-            if let Some(Value::String(logs)) = details.get("recentLogs") {
-                if !logs.trim().is_empty() {
-                    eprintln!("\n--- Recent Logs ---\n{logs}\n-------------------");
-                }
-            }
-            if let Some(Value::String(out)) = details.get("output") {
-                if !out.trim().is_empty() {
-                    eprintln!("\n--- Task Output ---\n{out}\n-------------------");
-                }
-            }
+        let context = err.diagnostic_output();
+        if !context.is_empty() {
+            eprintln!("\n{context}");
         }
     }
     if err.exit_code == 0 {

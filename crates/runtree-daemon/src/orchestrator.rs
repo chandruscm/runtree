@@ -43,6 +43,41 @@ pub struct ServiceActionResult {
     pub allocated_ports: BTreeMap<String, u16>,
     pub pid: Option<u32>,
     pub runner_pane_id: Option<String>,
+    #[serde(flatten)]
+    pub observation: ServiceObservation,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceObservation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ServiceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<runtree_protocol::ServiceHealthState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_exit_code: Option<i32>,
+    #[serde(flatten)]
+    pub logs: Option<runtree_protocol::LogExcerpt>,
+}
+
+impl ServiceObservation {
+    fn new(svc: &ResolvedService, wait: bool, state: ServiceState) -> Self {
+        Self {
+            logs: None,
+            health: None,
+            process_exit_code: None,
+            state: Some(state),
+            readiness: Some(if svc.ready.is_none() {
+                "not-configured"
+            } else if wait {
+                "passed"
+            } else {
+                "skipped"
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -481,7 +516,13 @@ pub async fn prepare_with_progress(
         let result = evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |status| {
             progress(id, status)
         })
-        .await?;
+        .await
+        .map_err(|error| {
+            error
+                .with_detail("trigger", "prepare".into())
+                .with_detail("id", run_id.clone().into())
+                .with_detail("worktree", wt.slug.clone().into())
+        })?;
         progress(id, result.status);
         prepared.results.push(result);
     }
@@ -906,6 +947,90 @@ struct LaunchBatch<'a> {
     launched: Vec<&'a ResolvedService>,
 }
 
+/// One snapshot for the whole selection: a runner can exit while another
+/// service starts. A missing observation is never evidence of a crash.
+async fn observe_runners(
+    client: &mut DaemonClient,
+    actions: &mut [ServiceActionResult],
+) -> RuntreeResult<()> {
+    if !actions.iter().any(|a| a.runner_pane_id.is_some()) {
+        return Ok(());
+    }
+    let panes = client.list_panes().await?;
+    let mut exited = None;
+    for action in actions {
+        let Some(id) = &action.runner_pane_id else { continue };
+        let Some(runner) = panes.iter().find(|p| p.pane_id == *id && p.kind == PaneKind::Runner) else {
+            action.observation.state = None;
+            action.pid = None;
+            continue;
+        };
+        if !runner.running {
+            action.pid = None;
+            action.observation.state = Some(ServiceState::Stopped);
+            action.observation.process_exit_code = runner.exit_code;
+            exited.get_or_insert(runner);
+            continue;
+        }
+        action.pid = runner.pid;
+        action.observation.health = runner.health;
+        action.observation.state = Some(
+            if runner.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
+                ServiceState::Unhealthy
+            } else {
+                ServiceState::Running
+            },
+        );
+    }
+    if let Some(runner) = exited {
+        return Err(crate::probes::build_early_exit_error(
+            &runner.service_id,
+            &runner.pane_id,
+            runner.exit_code,
+            client,
+        )
+        .await);
+    }
+    Ok(())
+}
+
+async fn startup_logs(client: &mut DaemonClient, actions: &mut [ServiceActionResult]) {
+    for action in actions {
+        if matches!(action.action.as_str(), "started" | "restarted")
+            && let Some(id) = &action.runner_pane_id
+        {
+            action.observation.logs = client.recent_logs(id, 10).await;
+        }
+    }
+}
+
+async fn launch_error(
+    client: &mut DaemonClient,
+    plan: &ResolvedDeployment,
+    mut error: RuntreeError,
+) -> RuntreeError {
+    if let Some(id) = error.details.as_ref().and_then(|d| d.get("service")).and_then(|v| v.as_str())
+        && let Some(svc) = plan.services.iter().find(|s| s.id == id)
+    {
+        if let Ok(panes) = client.list_panes().await {
+            let available = panes.iter().any(|p| p.kind == PaneKind::Runner
+                && p.service_id == svc.id && p.deployment_key() == plan.service_key(svc));
+            error = error.with_detail("runnerAvailable", available.into());
+        }
+        error = error.with_detail("environment", svc.environment.clone().into());
+        if !error
+            .details
+            .as_ref()
+            .is_some_and(|d| d.contains_key("cwd"))
+        {
+            error = error.with_detail("cwd", svc.cwd.clone().into());
+        }
+    }
+    plan.sensitive.error(error
+        .with_detail("id", plan.deployment_id.clone().into())
+        .with_detail("worktree", plan.worktree.slug.clone().into()))
+}
+
 impl<'a> LaunchBatch<'a> {
     fn claim(&mut self, plan: &ResolvedDeployment, svc: &'a ResolvedService) -> RuntreeResult<()> {
         if svc.scope != ServiceScope::Run
@@ -958,7 +1083,10 @@ impl<'a> LaunchBatch<'a> {
         replacing_owned: bool,
     ) -> RuntreeResult<ServiceActionResult> {
         let request = build_start_service_request(resolved, svc, passthrough);
-        let started = client.start_service(request).await?;
+        let started = client.start_service(request).await.map_err(|err| {
+            err.with_detail("service", svc.id.clone().into())
+                .with_detail("phase", "launch".into())
+        })?;
         if !replacing_owned {
             self.launched.push(svc);
         }
@@ -1015,6 +1143,7 @@ impl<'a> LaunchBatch<'a> {
             allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
+            observation: ServiceObservation::new(svc, wait_ready, ServiceState::Running),
         })
     }
 }
@@ -1194,6 +1323,7 @@ async fn start_prepared(
                     allocated_ports: BTreeMap::new(),
                     pid: None,
                     runner_pane_id: None,
+                    observation: ServiceObservation::new(svc, opts.wait_ready, ServiceState::Configured),
                     note: None,
                 });
                 continue;
@@ -1258,6 +1388,7 @@ async fn start_prepared(
                                     .map(|l| l.url.clone())
                             });
                         actions.push(ServiceActionResult {
+                            observation: ServiceObservation::new(svc, opts.wait_ready, ex.state),
                             service_id: svc.id.clone(),
                             action: "reused".into(),
                             scope: svc.scope,
@@ -1277,7 +1408,7 @@ async fn start_prepared(
                             runner_pane_id: ex
                                 .panes
                                 .iter()
-                                .find(|p| p.kind == PaneKind::Runner)
+                                .find(|p| ex.origin == ServiceOrigin::Runtree && p.kind == PaneKind::Runner)
                                 .map(|p| p.pane_id.clone()),
                         });
                         continue;
@@ -1300,7 +1431,11 @@ async fn start_prepared(
                         .await?;
                         let res =
                             evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
-                                .await?;
+                                .await
+                                .map_err(|e| {
+                                    e.with_detail("service", svc.id.clone().into())
+                                        .with_detail("trigger", "beforeStart".into())
+                                })?;
                         tasks_ran.push(res);
                     }
                 }
@@ -1335,13 +1470,20 @@ async fn start_prepared(
                         .await?;
                         tasks_ran.push(
                             evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |_| {})
-                                .await?,
+                                .await
+                                .map_err(|e| {
+                                    e.with_detail("service", svc.id.clone().into())
+                                        .with_detail("trigger", "afterReady".into())
+                                })?,
                         );
                     }
                 }
             }
         }
 
+        if opts.wait_ready {
+            observe_runners(&mut client, &mut actions).await?;
+        }
         let mut record = resolved.run_record();
         for action in &actions {
             if let Some(origin) = action.origin {
@@ -1366,7 +1508,7 @@ async fn start_prepared(
     .await;
     if let Err(error) = launch {
         batch.rollback(&mut client, &resolved).await;
-        return Err(resolved.sensitive.error(error));
+        return Err(launch_error(&mut client, &resolved, error).await);
     }
     if has_shared {
         let _ = client.release_op_lock(&shared_lock).await;
@@ -1376,12 +1518,16 @@ async fn start_prepared(
     drop(prepared.locks);
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
         let checks = run_verify_checks(&resolved).await;
+        // A runner can exit during a check. Refresh the service rows while
+        // preserving the check failure and its focused retry if both failed.
+        let observed = observe_runners(&mut client, &mut actions).await;
         let failed_count = checks.iter().filter(|c| !c.ok).count();
         if let Some(first) = checks.iter().find(|c| !c.ok) {
             let first_err = first
                 .error
                 .as_deref()
                 .unwrap_or("verification check failed");
+            let logs = crate::diagnostics::verification_logs(&resolved, &checks).await;
             return Err(RuntreeError::new(
                 "VERIFY_FAILED",
                 format!(
@@ -1391,18 +1537,29 @@ async fn start_prepared(
                 ExitCode::ReadyTimeout,
             )
             .with_detail("id", serde_json::json!(resolved.deployment_id))
+            .with_detail("phase", "verification".into())
+            .with_detail("runRecorded", true.into())
+            .with_detail("serviceLogs", serde_json::json!(logs))
             .with_detail("checks", serde_json::json!(checks))
             .with_detail("services", serde_json::json!(actions))
             .with_hint(format!(
-                "Services remain running. {}",
+                "The run was retained. {}",
                 first.retry_hint(&resolved.deployment_id)
             )));
+        }
+        // Verification runs after RecordRun. Keep the recorded selection
+        // available for inspection, including any subsequently exited panes.
+        if let Err(error) = observed {
+            return Err(launch_error(&mut client, &resolved, error)
+                .await
+                .with_detail("runRecorded", true.into()));
         }
         checks
     } else {
         vec![]
     };
 
+    startup_logs(&mut client, &mut actions).await;
     Ok(StartDeploymentResult {
         deployment_id: resolved.deployment_id,
         worktree_slug: worktree.slug.clone(),
@@ -1653,6 +1810,9 @@ pub async fn restart_service_or_deployment_with_refresh(
                     .dependencies
                     .insert(svc.id.clone(), svc.depends_on.clone());
             }
+            if wait_ready {
+                observe_runners(&mut client, &mut results).await?;
+            }
             let subscriptions = Some(crate::triggers::subscriptions(config, &resolved, &record)?);
             client
                 .call(RpcMethod::RecordRun {
@@ -1665,10 +1825,11 @@ pub async fn restart_service_or_deployment_with_refresh(
         .await;
         if let Err(error) = launch {
             batch.rollback(&mut client, &resolved).await;
-            return Err(resolved.sensitive.error(error));
+            return Err(launch_error(&mut client, &resolved, error).await);
         }
         let _ = client.release_op_lock(&dep_lock).await;
 
+        startup_logs(&mut client, &mut results).await;
         return Ok(StartDeploymentResult {
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),

@@ -2452,6 +2452,7 @@ pub fn resolve_inputs(
 
     // Merge root `verify:` and environment-specific `verify:` smoke checks
     let mut merged_verify: BTreeMap<String, (String, VerifyCheckConfig)> = BTreeMap::new();
+    let mut check_owners = BTreeMap::new();
     for (id, chk) in &config.verify {
         // A project check must never pull in additional services. Keep typos
         // visible: only a known, unselected provider can make a check inapplicable.
@@ -2481,6 +2482,7 @@ pub fn resolve_inputs(
             let mut check = chk.clone();
             check.env_from.get_or_insert_with(|| svc.id.clone());
             let key = format!("{}.{id}", svc.id);
+            check_owners.insert(key.clone(), svc.id.clone());
             let path = format!(
                 "services.{}.environments.{}.verify.{id}",
                 svc.id, svc.environment
@@ -2498,6 +2500,8 @@ pub fn resolve_inputs(
     }
     let mut resolved_verify = Vec::with_capacity(merged_verify.len());
     for (check_id, (config_path, chk)) in merged_verify {
+        let mut related_services = crate::composition::check_services(&chk);
+        related_services.extend(check_owners.remove(&check_id));
         let mut chk_env = env_resolved.clone();
         let mut src_ep: Option<&ServiceEndpointRef> = None;
         if let Some(ref env_from) = chk.env_from {
@@ -2589,6 +2593,7 @@ pub fn resolve_inputs(
             None => None,
         };
         resolved_verify.push(ResolvedVerifyCheck {
+            related_services,
             id: check_id,
             config_path,
             description: chk.description.clone(),

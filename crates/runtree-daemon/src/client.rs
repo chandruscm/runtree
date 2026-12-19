@@ -350,6 +350,23 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub async fn recent_logs(
+        &mut self,
+        pane_id: &str,
+        lines: usize,
+    ) -> Option<runtree_protocol::LogExcerpt> {
+        match self
+            .call(RpcMethod::RecentLogs {
+                pane_id: pane_id.into(),
+                lines,
+            })
+            .await
+        {
+            Ok(RpcResultData::RecentLogs(excerpt)) => Some(excerpt),
+            _ => None,
+        }
+    }
+
     pub async fn read_logs(
         &mut self,
         pane_id: &str,
