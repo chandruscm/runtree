@@ -181,7 +181,7 @@ const USER_CONFIG_FILENAMES: &[&str] = &[
 ];
 
 /// Returns the path to the optional global user preferences file (`~/.runtree/config.yaml`,
-/// `.yml`, `.jsonc`, or `.json` — respecting `RUNTREE_HOME` / `--state-dir`).
+/// or `.yml`, respecting `RUNTREE_HOME` / `--state-dir`). Legacy files trigger a migration diagnostic.
 pub fn find_user_config_file() -> Option<PathBuf> {
     let home = runtree_home_dir().ok()?;
     for name in USER_CONFIG_FILENAMES {
@@ -211,7 +211,7 @@ pub fn project_user_config_path_hint(repo_root: &Path) -> Option<PathBuf> {
 }
 
 /// Finds an existing out-of-tree per-repository personal override file
-/// (`~/.runtree/projects/<hash>/config.{yaml,yml,jsonc,json}`), avoiding any `.gitignore` edits.
+/// (`~/.runtree/projects/<hash>/config.{yaml,yml}`), avoiding any `.gitignore` edits.
 pub fn find_project_user_config_file(repo_root: &Path) -> Option<PathBuf> {
     let dir = project_config_dir_for_repo(repo_root).ok()?;
     for name in USER_CONFIG_FILENAMES {

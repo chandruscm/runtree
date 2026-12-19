@@ -22,75 +22,15 @@ pub fn starter_config(project: &str) -> RuntreeConfig {
     serde_json::from_value(starter_document(project)).expect("valid starter configuration")
 }
 
-/// Supported configuration serialization formats for `runtree init`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigFormat {
-    Yaml,
-    Jsonc,
-    Json,
-}
-
-impl ConfigFormat {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "yaml" | "yml" => Ok(Self::Yaml),
-            "jsonc" => Ok(Self::Jsonc),
-            "json" => Ok(Self::Json),
-            other => Err(format!(
-                "Unsupported format \"{other}\". Expected yaml, jsonc, or json."
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Yaml => "yaml",
-            Self::Jsonc => "jsonc",
-            Self::Json => "json",
-        }
-    }
-
-    pub fn filename(self) -> &'static str {
-        match self {
-            Self::Yaml => "runtree.yaml",
-            Self::Jsonc => "runtree.jsonc",
-            Self::Json => "runtree.json",
-        }
-    }
-}
-
 /// Renders a cleanly commented `runtree.yaml` with a YAML Language Server `$schema` header.
-fn render_starter_yaml(config: &serde_json::Value) -> String {
-    let body = serde_yaml_ng::to_string(config).unwrap_or_default();
+pub fn render_starter_yaml(project: &str) -> String {
+    let body = serde_yaml_ng::to_string(&starter_document(project)).unwrap_or_default();
     format!(
         "# yaml-language-server: $schema={HOSTED_SCHEMA_URL}\n\
          # Replace the example command, then run `runtree start app=local` or `runtree start -i`.\n\
          # Personal overrides live out-of-tree in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` (no `.gitignore` edits required).\n\
          {body}"
     )
-}
-
-/// Serializes a starter `RuntreeConfig` into `runtree.yaml`, `runtree.jsonc`, or `runtree.json`.
-pub fn serialize_starter_config(project: &str, format: ConfigFormat) -> (&'static str, String) {
-    let config = &starter_document(project);
-    match format {
-        ConfigFormat::Yaml => (format.filename(), render_starter_yaml(config)),
-        ConfigFormat::Jsonc => {
-            let body = serde_json::to_string_pretty(config).unwrap_or_default();
-            (
-                format.filename(),
-                format!(
-                    "// runtree configuration — replace the example command before running runtree start app=local\n\
-                     // Schema: {HOSTED_SCHEMA_URL}\n\
-                     {body}\n"
-                ),
-            )
-        }
-        ConfigFormat::Json => {
-            let body = serde_json::to_string_pretty(config).unwrap_or_default();
-            (format.filename(), format!("{body}\n"))
-        }
-    }
 }
 
 /// Idempotently appends missing local-override ignore patterns to `<repo_root>/.gitignore`.

@@ -125,6 +125,26 @@ fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn legacy_configuration_reports_migration_without_writing() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    fs::write(root.join("runtree.jsonc"), "// old\n{}").unwrap();
+    for args in [&["init", "--yes"][..], &["explain", "app=local"]] {
+        let err = cli_json(root, &state, args, 2);
+        assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
+        assert!(err["error"]["hint"].as_str().unwrap().contains("runtree.yaml"));
+    }
+    assert!(!root.join("runtree.yaml").exists());
+    fs::write(root.join("runtree.yml"), "version: 1\nproject: demo\nservices: {app: {environments: {local: {command: run}}}}\n").unwrap();
+    cli_json(root, &state, &["explain", "app=local"], 0);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("config.json"), r#"{"runtime":{"allowExternalReuse":false}}"#).unwrap();
+    let err = cli_json(root, &state, &["explain", "app=local"], 2);
+    assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
+}
+
+#[test]
 fn renamed_exports_remain_private_in_json_commands_and_diagnostics() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -2617,7 +2637,7 @@ defaultPreset: local
     let task_json: Value = serde_json::from_slice(&task_out.stdout).unwrap();
     assert!(task_json["output"].as_str().unwrap().contains("MIGRATE_OK"));
 
-    // 7. init --format jsonc --agents --dry-run -> exit 0 & plans jsonc + SKILL.md + AGENTS.md
+    // 7. init --agents --dry-run plans YAML + SKILL.md + AGENTS.md
     let fresh = tmp.path().join("fresh-init");
     fs::create_dir_all(&fresh).unwrap();
     run_git(&fresh, &["init", "-b", "main"]);
@@ -2631,7 +2651,7 @@ defaultPreset: local
     fs::write(fresh.join("pnpm-lock.yaml"), "").unwrap();
 
     let init_dry = Command::new(runtree_bin())
-        .args(["init", "--format", "jsonc", "--agents", "--dry-run", "--yes", "--json"])
+        .args(["init", "--agents", "--dry-run", "--yes", "--json"])
         .current_dir(&fresh)
         .output()
         .unwrap();
@@ -2642,10 +2662,11 @@ defaultPreset: local
     assert_eq!(preview["services"], serde_json::json!(["app"]));
     assert!(preview.get("discovery").is_none());
     assert!(!init_dry_txt.contains("never-emit-this"));
-    assert!(init_dry_txt.contains("runtree.jsonc"));
+    assert!(init_dry_txt.contains("runtree.yaml"));
+    assert!(!init_dry_txt.contains("--format"));
     assert!(init_dry_txt.contains(".agents/skills/runtree/SKILL.md"));
     assert!(init_dry_txt.contains("AGENTS.md"));
-    assert!(!fresh.join("runtree.jsonc").exists());
+    assert!(!fresh.join("runtree.yaml").exists());
 
     // 8a. Default `init --yes --json` creates ONLY `runtree.yaml` (strict single-file default: no .gitignore, no agent docs)
     let init_default = Command::new(runtree_bin())
@@ -8626,6 +8647,40 @@ fn init_dry_run_infers_repo_name_from_main_worktree_layout_and_includes_starter_
 
     let out = cli_json(&main_repo, &state, &["init", "--dry-run"], 0);
     assert_eq!(out["project"], "my-sample-app");
+    assert_eq!(out["projectSource"], "parentDirectory");
+    assert!(out["existingConfig"].is_null());
+    run_git(
+        &main_repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/team/from-origin.git",
+        ],
+    );
+    let remote = cli_json(&main_repo, &state, &["init", "--dry-run"], 0);
+    assert_eq!(remote["projectSource"], "gitOrigin");
+    assert_eq!(remote["project"], "from-origin");
+    assert!(!remote.to_string().contains("example.test"));
+    let path = main_repo.join("runtree.yaml");
+    fs::write(
+        &path,
+        "version: 1\nproject: existing\nservices: {app: {environments: {local: {command: run}}}}\n",
+    )
+    .unwrap();
+    let existing = cli_json(
+        &main_repo,
+        &state,
+        &["init", "--dry-run", "--agents-only"],
+        0,
+    );
+    assert_eq!(
+        existing["existingConfig"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(existing["projectSource"], "configuration");
+    assert_eq!(existing["project"], "existing");
+    assert!(!main_repo.join(".agents").exists());
     assert_eq!(out["editableTemplate"], true);
     assert!(
         out["note"]

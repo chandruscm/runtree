@@ -1205,7 +1205,7 @@ impl Default for WorktreeHooksConfig {
     }
 }
 
-/// Root configuration for `runtree` (`runtree.yaml`, `runtree.jsonc`, or `runtree.json`).
+/// Root configuration for `runtree` (`runtree.yaml` or `runtree.yml`).
 ///
 /// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
@@ -2297,9 +2297,12 @@ fn validate_route_config(
     Ok(())
 }
 
-/// Generates the JSON Schema document for `runtree.yaml` / `runtree.json`,
+/// Generates the JSON Schema document for `runtree.yaml`,
 /// used by IDE YAML language servers and `runtree schema`.
 pub fn build_runtree_json_schema() -> Value {
     let schema = schema_for!(RuntreeConfig);
-    serde_json::to_value(schema).expect("schema serialization should succeed")
+    let mut document = serde_json::to_value(schema).expect("schema serialization should succeed");
+    // Schema output is canonical, independent of application data ordering.
+    document.sort_all_objects();
+    document
 }

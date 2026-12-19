@@ -96,7 +96,7 @@ fn find_local_override(search_dir: &Path) -> Option<PathBuf> {
 fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
     use serde_yaml_ng::Value as Yaml;
 
-    // apply_merge consumes the source mapping as-is. Expand children first so
+    // Expand children first so
     // an anchor that itself uses a merge is complete before another map uses it.
     fn expand(node: &mut Yaml) -> Result<(), serde_yaml_ng::Error> {
         match node {
@@ -104,8 +104,31 @@ fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
                 for value in map.values_mut() {
                     expand(value)?;
                 }
-                if map.contains_key("<<") {
-                    node.apply_merge()?;
+                if let Some(merge) = map.shift_remove("<<") {
+                    // Materialize defaults before explicit entries. Within a
+                    // merge list earlier mappings have higher precedence.
+                    // apply_merge alone swap-removes << and appends defaults.
+                    let mut merged = serde_yaml_ng::Mapping::new();
+                    let mut include = |key, value| {
+                        merged.shift_remove(&key);
+                        merged.insert(key, value);
+                    };
+                    let sources = match merge {
+                        Yaml::Sequence(items) => items,
+                        other => vec![other],
+                    };
+                    for source in sources.into_iter().rev() {
+                        let Yaml::Mapping(defaults) = source else {
+                            return Err(serde::de::Error::custom("YAML merge expects a mapping or a sequence of mappings"));
+                        };
+                        for (key, value) in defaults {
+                            include(key, value);
+                        }
+                    }
+                    for (key, value) in std::mem::take(map) {
+                        include(key, value);
+                    }
+                    *map = merged;
                 }
             }
             Yaml::Sequence(items) => {
@@ -123,7 +146,21 @@ fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
     serde_yaml_ng::from_value(document)
 }
 
+// Discovery also recognizes former filenames so a checkout or personal
+// restriction cannot silently fall through to a different configuration.
+pub fn require_yaml(path: &Path) -> RuntreeResult<()> {
+    if path.extension().and_then(|s| s.to_str()).is_some_and(|s|
+        s.eq_ignore_ascii_case("yaml") || s.eq_ignore_ascii_case("yml")) {
+        return Ok(());
+    }
+    Err(RuntreeError::new("UNSUPPORTED_CONFIG_FORMAT",
+        format!("Expected YAML configuration at {}", path.display()), ExitCode::InvalidArgs)
+        .with_detail("path", path.to_string_lossy().into_owned().into())
+        .with_hint(format!("Convert the file to YAML and save it as {}.", path.with_extension("yaml").display())))
+}
+
 fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
+    require_yaml(path)?;
     let content = fs::read_to_string(path).map_err(|e| {
         RuntreeError::new(
             "CONFIG_READ_ERROR",
@@ -132,35 +169,11 @@ fn parse_config_value(path: &Path) -> RuntreeResult<Value> {
         )
     })?;
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    match ext.as_str() {
-        "json" => serde_json::from_str::<Value>(&content).map_err(|e| {
-            RuntreeError::new(
-                "CONFIG_PARSE_ERROR",
-                format!("Failed to parse JSON {}: {e}", path.display()),
-                ExitCode::InvalidArgs,
-            )
-        }),
-        "jsonc" => json5::from_str::<Value>(&content).map_err(|e| {
-            RuntreeError::new(
-                "CONFIG_PARSE_ERROR",
-                format!("Failed to parse JSONC {}: {e}", path.display()),
-                ExitCode::InvalidArgs,
-            )
-        }),
-        _ => parse_yaml(&content).map_err(|e| {
-            RuntreeError::new(
-                "CONFIG_PARSE_ERROR",
-                format!("Failed to parse YAML {}: {e}", path.display()),
-                ExitCode::InvalidArgs,
-            )
-        }),
-    }
+    parse_yaml(&content).map_err(|e| RuntreeError::new(
+        "CONFIG_PARSE_ERROR",
+        format!("Failed to parse YAML {}: {e}", path.display()),
+        ExitCode::InvalidArgs,
+    ))
 }
 
 fn deep_merge(base: &mut Value, overlay: Value) {
@@ -170,8 +183,9 @@ fn deep_merge(base: &mut Value, overlay: Value) {
                 if k == "__proto__" || k == "constructor" || k == "prototype" {
                     continue;
                 }
-                if let Some(existing) = base_map.get_mut(&k) {
-                    deep_merge(existing, v);
+                if let Some(mut existing) = base_map.shift_remove(&k) {
+                    deep_merge(&mut existing, v);
+                    base_map.insert(k, existing);
                 } else {
                     base_map.insert(k, v);
                 }
@@ -361,7 +375,7 @@ fn config_layer(
     Ok(raw)
 }
 
-/// Loads `runtree.yaml` / `.jsonc` / `.json` from `worktree_dir` (falling back to `repo_root`),
+/// Loads YAML from `worktree_dir` (falling back to `repo_root`),
 /// lints committed config portability, merges optional global `~/.runtree/config.*` (restricted
 /// to `routing`/`proxy`/`open`) and optional repo-local `runtree.local.*`, and validates the result.
 pub fn load_config(
@@ -386,7 +400,7 @@ pub fn load_config(
         return Err(RuntreeError::new(
             "CONFIG_NOT_FOUND",
             format!(
-                "No runtree.yaml (or runtree.jsonc/runtree.json) found in {} or {}",
+                "No runtree.yaml or runtree.yml found in {} or {}",
                 worktree_dir.display(),
                 repo_root.display()
             ),
@@ -703,6 +717,24 @@ pub fn parse_env_command_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_members_follow_merge_then_declaration_then_overlay_order() {
+        let mut doc = parse_yaml(r#"
+first: &a {z: 0, x: 1}
+second: &b {y: 2, x: 3}
+map:
+  <<: [*a, *b]
+  q: 4
+  c: 5
+  b: 6
+"#).unwrap();
+        let keys = |v: &Value| v["map"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(doc["map"]["x"], 1);
+        assert_eq!(keys(&doc), ["y", "z", "x", "q", "c", "b"]);
+        deep_merge(&mut doc, parse_yaml("map: {x: 4, a: 2}").unwrap());
+        assert_eq!(keys(&doc), ["y", "z", "q", "c", "b", "x", "a"]);
+    }
 
     #[test]
     fn yaml_merges_are_shallow_and_complete_before_preset_validation() {

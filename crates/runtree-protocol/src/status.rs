@@ -62,6 +62,9 @@ pub struct WorktreeInfo {
 pub struct RepoContext {
     pub repo_root: String,
     pub repo_name: String,
+    /// Local discovery metadata for starter previews.
+    #[serde(skip)]
+    pub repo_name_source: &'static str,
     pub current_worktree_path: String,
     pub worktrees: Vec<WorktreeInfo>,
     pub current_worktree: WorktreeInfo,

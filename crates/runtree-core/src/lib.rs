@@ -354,10 +354,14 @@ defaultPreset: local
         paths::with_test_home(&inside, || {
             let load = || config::load_config(repo.path(), repo.path(), None);
             assert!(load().unwrap().config.open.unwrap().trusted_schemes.is_empty());
-            for ext in ["yaml", "json", "jsonc"] {
+            for ext in ["yaml", "yml", "json", "jsonc"] {
                 let local = repo.path().join(format!("runtree.local.{ext}"));
                 fs::write(&local, r#"{"open":[["editor"],{},{}]}"#).unwrap();
-                assert_eq!(load().unwrap_err().code, "CONFIG_INVALID");
+                assert_eq!(load().unwrap_err().code, if ext.starts_with('y') {
+                    "CONFIG_INVALID"
+                } else {
+                    "UNSUPPORTED_CONFIG_FORMAT"
+                });
                 fs::remove_file(local).unwrap();
             }
         });
@@ -385,23 +389,13 @@ defaultPreset: local
         assert_eq!(cfg.services.len(), 1);
         assert!(cfg.presets.is_empty() && cfg.default_preset.is_none());
 
-        // Verify multi-format serialization, idempotent .gitignore, and AGENTS.md sync
-        let (f_yaml, c_yaml) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Yaml);
-        assert_eq!(f_yaml, "runtree.yaml");
+        let c_yaml = scaffolder::render_starter_yaml(&cfg.project);
         assert!(c_yaml.contains("yaml-language-server"));
 
-        let (f_jsonc, c_jsonc) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Jsonc);
-        assert_eq!(f_jsonc, "runtree.jsonc");
-        assert!(c_jsonc.starts_with("// runtree configuration"));
-
-        let (f_json, c_json) = scaffolder::serialize_starter_config(&cfg.project, scaffolder::ConfigFormat::Json);
-        assert_eq!(f_json, "runtree.json");
-        assert!(serde_json::from_str::<serde_json::Value>(&c_json).is_ok());
-
-        let (upd1, added1) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.json"]);
+        let (upd1, added1) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.yml"]);
         assert!(upd1);
         assert_eq!(added1.len(), 2);
-        let (upd2, added2) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.json"]);
+        let (upd2, added2) = scaffolder::ensure_gitignore_entries(dir.path(), &["runtree.local.yaml", "runtree.local.yml"]);
         assert!(!upd2);
         assert!(added2.is_empty());
 
@@ -2806,6 +2800,7 @@ defaultPreset: local
         let ctx = runtree_protocol::RepoContext {
             repo_root: repo_root.clone(),
             repo_name: "liveports".into(),
+            repo_name_source: "directory",
             current_worktree_path: repo_root.clone(),
             current_worktree: wt_a.clone(),
             worktrees: vec![wt_a, wt_b],
@@ -3043,6 +3038,7 @@ defaultPreset: local
         let ctx = runtree_protocol::RepoContext {
             repo_root: main_dir.to_string_lossy().to_string(),
             repo_name: "cowtest".into(),
+            repo_name_source: "directory",
             current_worktree_path: wt_s.path.clone(),
             current_worktree: wt_s.clone(),
             worktrees: vec![wt_m, wt_s.clone(), wt_d.clone()],
@@ -3968,21 +3964,21 @@ services:
         // Non-generic folder stays unchanged
         assert_eq!(
             worktrees::infer_repo_name(std::path::Path::new("/Users/dev/code/HeyLio"), None),
-            "HeyLio"
+            ("HeyLio".into(), "directory")
         );
         // Generic `main` / `.bare` falls back to parent directory
         assert_eq!(
             worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/main"), None),
-            "condens"
+            ("condens".into(), "parentDirectory")
         );
         assert_eq!(
             worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens/.bare"), None),
-            "condens"
+            ("condens".into(), "parentDirectory")
         );
         // `.git` suffix stripped
         assert_eq!(
             worktrees::infer_repo_name(std::path::Path::new("/Users/dev/condens.git"), None),
-            "condens"
+            ("condens".into(), "directory")
         );
 
         // Real git repo named `main` with an `origin` remote prefers origin repo name

@@ -440,14 +440,21 @@ struct ServiceEndpointRef {
     ports: BTreeMap<String, String>,
 }
 
-fn export_value_to_string(value: &serde_json::Value) -> String {
+// Declaration order controls interpolation. Keep the existing deterministic
+// encoding once the application value has been constructed.
+fn compact_json(mut value: serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
+pub(crate) fn export_value_to_string(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => String::new(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            serde_json::to_string(value).unwrap_or_default()
+            compact_json(value.clone())
         }
     }
 }
@@ -847,7 +854,7 @@ fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
             let target_map = target.as_object_mut().expect("object target");
             for (k, v) in patch_map {
                 if v.is_null() {
-                    target_map.remove(&k);
+                    target_map.shift_remove(&k);
                 } else if let Some(existing) = target_map.get_mut(&k) {
                     json_merge_patch(existing, v);
                 } else {
@@ -878,7 +885,7 @@ fn apply_env_json_and_patch(
     let scope_label = base_ctx.scope;
     for (k, raw_val) in env_json {
         let rendered = interpolate_json_value(raw_val, &base_ctx.with_env(env_map))?;
-        let serialized = serde_json::to_string(&rendered).unwrap_or_default();
+        let serialized = compact_json(rendered);
         env_map.insert(k.clone(), serialized);
         explicit_keys.insert(k.clone());
     }
@@ -910,7 +917,7 @@ fn apply_env_json_and_patch(
             }
         };
         json_merge_patch(&mut base_val, rendered_patch);
-        let serialized = serde_json::to_string(&base_val).unwrap_or_default();
+        let serialized = compact_json(base_val);
         env_map.insert(k.clone(), serialized);
         explicit_keys.insert(k.clone());
     }

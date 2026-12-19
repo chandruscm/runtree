@@ -320,7 +320,7 @@ pub(crate) fn parse_git_remote_repo_name(raw_url: &str) -> Option<String> {
 /// Preserves non-generic checkout folder names verbatim; falls back to `remote.origin.url`
 /// and then the parent directory when the main checkout folder is a generic Git name such as
 /// `main`, `master`, `trunk`, `bare`, or `.bare`.
-pub(crate) fn infer_repo_name(repo_root: &Path, git_cwd: Option<&Path>) -> String {
+pub(crate) fn infer_repo_name(repo_root: &Path, git_cwd: Option<&Path>) -> (String, &'static str) {
     let folder_name = repo_root
         .file_name()
         .and_then(|n| n.to_str())
@@ -329,16 +329,16 @@ pub(crate) fn infer_repo_name(repo_root: &Path, git_cwd: Option<&Path>) -> Strin
         && !stem.is_empty()
         && !is_generic_repo_dir_name(stem)
     {
-        return stem.to_string();
+        return (stem.to_string(), "directory");
     }
     if !is_generic_repo_dir_name(folder_name) {
-        return folder_name.to_string();
+        return (folder_name.to_string(), "directory");
     }
     if let Some(cwd) = git_cwd
         && let Ok(remote_url) = run_git(cwd, &["config", "--get", "remote.origin.url"])
         && let Some(from_remote) = parse_git_remote_repo_name(&remote_url)
     {
-        return from_remote;
+        return (from_remote, "gitOrigin");
     }
     if let Some(parent_name) = repo_root
         .parent()
@@ -347,9 +347,9 @@ pub(crate) fn infer_repo_name(repo_root: &Path, git_cwd: Option<&Path>) -> Strin
         && !is_generic_repo_dir_name(parent_name)
         && !is_container_dir_name(parent_name)
     {
-        return parent_name.to_string();
+        return (parent_name.to_string(), "parentDirectory");
     }
-    folder_name.to_string()
+    (folder_name.to_string(), "directory")
 }
 
 fn canonical_string(p: &Path) -> String {
@@ -387,7 +387,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> RuntreeResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Walks upward from `start` looking for a directory containing a `runtree.{yaml,yml,jsonc,json}` file.
+/// Walks upward from `start` looking for a Runtree configuration.
 fn find_config_root_upward(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {
@@ -460,7 +460,8 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             gitdir_norm.rsplit_once("/.git/worktrees/")
                         {
                             let main_repo_root = canonical_string(Path::new(main_raw));
-                            let repo_name = infer_repo_name(Path::new(&main_repo_root), None);
+                            let (repo_name, repo_name_source) =
+                                infer_repo_name(Path::new(&main_repo_root), None);
                             let (head, branch, is_detached) =
                                 read_head_file_best_effort(&resolved_gitdir);
                             let leaf = leaf_raw.trim_matches('/');
@@ -484,6 +485,7 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             return Some(RepoContext {
                                 repo_root: main_repo_root,
                                 repo_name,
+                                repo_name_source,
                                 current_worktree_path: wt_path,
                                 worktrees: vec![wt.clone()],
                                 current_worktree: wt,
@@ -507,10 +509,12 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             is_prunable: false,
                             origin: AgentOrigin::Main,
                         };
-                        let repo_name = infer_repo_name(Path::new(&wt_path), None);
+                        let (repo_name, repo_name_source) =
+                            infer_repo_name(Path::new(&wt_path), None);
                         return Some(RepoContext {
                             repo_root: wt_path.clone(),
                             repo_name,
+                            repo_name_source,
                             current_worktree_path: wt_path,
                             worktrees: vec![wt.clone()],
                             current_worktree: wt,
@@ -533,10 +537,11 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                     is_prunable: false,
                     origin: AgentOrigin::Main,
                 };
-                let repo_name = infer_repo_name(Path::new(&wt_path), None);
+                let (repo_name, repo_name_source) = infer_repo_name(Path::new(&wt_path), None);
                 return Some(RepoContext {
                     repo_root: wt_path.clone(),
                     repo_name,
+                    repo_name_source,
                     current_worktree_path: wt_path,
                     worktrees: vec![wt.clone()],
                     current_worktree: wt,
@@ -588,6 +593,7 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
         return Ok(RepoContext {
             repo_root: repo_root.clone(),
             repo_name,
+            repo_name_source: "directory",
             current_worktree_path: repo_root,
             worktrees: vec![wt.clone()],
             current_worktree: wt,
@@ -714,7 +720,8 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
     })?;
 
     let repo_root = main_wt.path.clone();
-    let repo_name = infer_repo_name(Path::new(&repo_root), Some(Path::new(&current_wt_path)));
+    let (repo_name, repo_name_source) =
+        infer_repo_name(Path::new(&repo_root), Some(Path::new(&current_wt_path)));
 
     let current_worktree = raw_entries
         .iter()
@@ -725,6 +732,7 @@ pub fn discover_repo_context(cwd: &Path) -> RuntreeResult<RepoContext> {
     Ok(RepoContext {
         repo_root,
         repo_name,
+        repo_name_source,
         current_worktree_path: current_wt_path,
         worktrees: raw_entries,
         current_worktree,
