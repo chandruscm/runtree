@@ -1,13 +1,23 @@
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use runtree_core::worktrees::WorktreeHydrateResult;
 use runtree_daemon::orchestrator::{StartDeploymentResult, StopDeploymentResult};
-use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError};
+use runtree_protocol::{
+    EnvironmentConfig, ExitCode, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError,
+    ServiceRouteConfig,
+};
+
+static FORCE_TEXT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_force_text(enabled: bool) {
+    FORCE_TEXT.store(enabled, Ordering::Relaxed);
+}
 
 pub fn should_emit_json(json_flag: bool) -> bool {
-    json_flag || !std::io::stdout().is_terminal()
+    json_flag || (!FORCE_TEXT.load(Ordering::Relaxed) && !std::io::stdout().is_terminal())
 }
 
 pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) {
@@ -143,7 +153,77 @@ pub fn print_contexts(plan: &runtree_core::composition::Composition) {
     }
 }
 
-pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composition::Composition) {
+fn describe_endpoint(
+    config: &RuntreeConfig,
+    plan: &runtree_core::composition::Composition,
+    service: &str,
+    env: &EnvironmentConfig,
+) -> String {
+    if let Some(url) = plan.resolved_endpoint(service).or(env.url.as_deref()) {
+        return url.to_string();
+    }
+    if let Some(route) = &env.route {
+        match route {
+            ServiceRouteConfig::Enabled(false) => {}
+            ServiceRouteConfig::Enabled(true) => {
+                if config.routing.mode == RouteMode::Direct || config.routing.enabled {
+                    let mode = match config.routing.mode {
+                        RouteMode::Proxy => "proxy",
+                        RouteMode::Direct => "direct",
+                    };
+                    let scheme = if config.routing.https { " https" } else { "" };
+                    return format!("{mode}{scheme} :auto");
+                }
+            }
+            ServiceRouteConfig::Detailed(obj) => {
+                let effective_mode = obj.mode.unwrap_or(config.routing.mode);
+                if effective_mode == RouteMode::Direct || config.routing.enabled {
+                    let mode = match effective_mode {
+                        RouteMode::Proxy => "proxy",
+                        RouteMode::Direct => "direct",
+                    };
+                    let https = match obj.protocol {
+                        Some(RouteProtocol::Https) => true,
+                        Some(RouteProtocol::Http) => false,
+                        None => config.routing.https,
+                    };
+                    let scheme = if https { " https" } else { "" };
+                    let port = obj
+                        .app_port
+                        .map(|p| format!(":{p}"))
+                        .unwrap_or_else(|| ":auto".into());
+                    return format!("{mode}{scheme} {port}");
+                }
+            }
+        }
+    }
+    if let Some(ports) = &env.ports {
+        let entries: Vec<String> = ports
+            .normalized_entries()
+            .into_iter()
+            .map(|(name, port)| match port {
+                None => format!("{name}:auto"),
+                Some(p) => format!("{name}:{p}"),
+            })
+            .collect();
+        if !entries.is_empty() {
+            return format!("ports {}", entries.join(", "));
+        }
+    }
+    if env.command.trim().is_empty() && !env.exports.is_empty() {
+        let keys: Vec<&str> = env.exports.keys().map(String::as_str).collect();
+        return format!("exports {}", keys.join(", "));
+    }
+    "—".into()
+}
+
+pub fn print_explanation(
+    worktree: &str,
+    id: &str,
+    config: &RuntreeConfig,
+    plan: &runtree_core::composition::Composition,
+    verbose: bool,
+) {
     fn names(ids: &BTreeSet<String>) -> String {
         if ids.is_empty() {
             "—".into()
@@ -159,11 +239,15 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
         plan.preset.as_deref().unwrap_or("Custom")
     );
     print_contexts(plan);
+    if !plan.contexts.is_empty() {
+        println!();
+    }
     let mut rows = vec![
         [
             "Service",
             "Environment",
             "Provider",
+            "Endpoint",
             "Waits for",
             "Reads from",
         ]
@@ -171,6 +255,7 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
     ];
     for service in &plan.startup_order {
         let s = &plan.services[service];
+        let env = plan.environment(&config.services, service);
         rows.push([
             service.clone(),
             plan.selections[service].clone(),
@@ -178,35 +263,84 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
                 "shared" | "managed" => format!("{} · {:?}", s.ownership, s.scope).to_lowercase(),
                 other => other.into(),
             },
+            describe_endpoint(config, plan, service, env),
             names(&s.waits_for),
             names(&s.reads_from),
         ]);
     }
-    let widths = std::array::from_fn::<_, 5, _>(|i| {
+    let widths = std::array::from_fn::<_, 6, _>(|i| {
         rows.iter().map(|row| row[i].chars().count()).max().unwrap()
     });
     for row in rows {
-        for (field, width) in row.iter().zip(widths).take(4) {
+        for (field, width) in row.iter().zip(widths).take(5) {
             print!("{field:<width$}  ");
         }
-        println!("{}", row[4]);
+        println!("{}", row[5]);
     }
     println!("\nStartup order: {}", plan.startup_order.join(" → "));
     if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
         println!("Value order:   {}", plan.value_order.join(" → "));
     }
-    for (service, s) in &plan.services {
-        if s.reuse_external_declared {
-            println!("{service}: external reuse declared; checked at launch");
+    // Generic export/patch flow (who publishes exports and which peers consume them).
+    let mut export_consumers: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for (consumer, s) in &plan.services {
+        for (provider, prop) in s.export_reads().keys() {
+            let root_key = prop.split('.').next().unwrap_or(prop.as_str());
+            export_consumers
+                .entry((provider.as_str(), root_key))
+                .or_default()
+                .insert(consumer.as_str());
         }
-        for (peer, fields) in &s.requirements {
-            for (relation, paths) in [
-                ("waits for", &fields.waits_for),
-                ("reads from", &fields.reads_from),
-                ("tasks require", &fields.task_requires),
-            ] {
-                if !paths.is_empty() {
-                    println!("{service} {relation} {peer}: {}", names(paths));
+    }
+    let mut flow_lines = Vec::new();
+    for service in &plan.startup_order {
+        let s = &plan.services[service];
+        let env = plan.environment(&config.services, service);
+        let read_contexts: BTreeSet<&str> = s
+            .context_reads
+            .keys()
+            .filter_map(|r| r.split('.').nth(1))
+            .collect();
+        if !read_contexts.is_empty() {
+            let list: Vec<&str> = read_contexts.into_iter().collect();
+            flow_lines.push(format!("{service} reads context: {}", list.join(", ")));
+        }
+        if !env.exports.is_empty() {
+            for key in env.exports.keys() {
+                let patched = if env.exports_patch.contains_key(key) {
+                    " (patched)"
+                } else {
+                    ""
+                };
+                if let Some(consumers) = export_consumers.get(&(service.as_str(), key.as_str())) {
+                    let list: Vec<&str> = consumers.iter().copied().collect();
+                    flow_lines.push(format!(
+                        "{service} exports {key}{patched} → read by {}",
+                        list.join(", ")
+                    ));
+                }
+            }
+        }
+        if s.reuse_external_declared {
+            flow_lines.push(format!(
+                "{service}: external reuse declared; checked at launch"
+            ));
+        }
+    }
+    for line in flow_lines {
+        println!("{line}");
+    }
+    if verbose {
+        for (service, s) in &plan.services {
+            for (peer, fields) in &s.requirements {
+                for (relation, paths) in [
+                    ("waits for", &fields.waits_for),
+                    ("reads from", &fields.reads_from),
+                    ("tasks require", &fields.task_requires),
+                ] {
+                    if !paths.is_empty() {
+                        println!("{service} {relation} {peer}: {}", names(paths));
+                    }
                 }
             }
         }
@@ -238,7 +372,27 @@ pub fn print_explanation(worktree: &str, id: &str, plan: &runtree_core::composit
         }
     }
     if !plan.protected.is_empty() {
-        println!("Confirmation required: {}", plan.protected.join(", "));
+        let cat = runtree_core::composition::catalog(config);
+        let labels: Vec<String> = plan
+            .protected
+            .iter()
+            .map(|pair| {
+                if let Some((svc, _)) = pair.split_once('=') {
+                    let env = plan.environment(&config.services, svc);
+                    let sources = cat.protection_sources(env);
+                    let extra: Vec<&str> = sources
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| *s != "environment")
+                        .collect();
+                    if !extra.is_empty() {
+                        return format!("{pair} ({})", extra.join(", "));
+                    }
+                }
+                pair.clone()
+            })
+            .collect();
+        println!("Confirmation required: {}", labels.join(", "));
     }
 }
 

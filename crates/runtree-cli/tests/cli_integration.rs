@@ -11217,3 +11217,158 @@ fn init_dry_run_infers_repo_name_from_main_worktree_layout_and_includes_starter_
             .contains("runtree prompt setup")
     );
 }
+
+#[test]
+fn text_flag_and_compact_explain_work_in_pipes() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: explain-demo
+routing: { mode: direct, host: 127.0.0.1 }
+contexts:
+  tier:
+    staging: { values: { urls: { primary: "https://api-staging.example.test" } } }
+    production: { confirm: true, values: { urls: { primary: "https://api-prod.example.test" } } }
+services:
+  db:
+    environments:
+      staging:
+        scope: repository
+        command: ./db-tunnel
+        ports: { sql: 5431 }
+        bind: { tier: staging }
+        exports: { zone: primary }
+      production:
+        scope: repository
+        command: ./db-tunnel-prod
+        ports: { sql: 5432 }
+        bind: { tier: production }
+        exports: { zone: primary }
+  api:
+    environments:
+      local:
+        command: ./serve-api --port {{ port }}
+        route: true
+        dependsOn: [db]
+        bind: { tier: null }
+        exports:
+          urls: "{{ contexts.tier.values.urls }}"
+        exportsPatch:
+          urls:
+            "{{ services.db.exports.zone }}": "{{ origin }}"
+  web:
+    environments:
+      local:
+        command: ./serve-web --port {{ port }}
+        route: true
+        env:
+          TIER: "{{ contexts.tier.name }}"
+          API_URLS: "{{ services.api.exports.urls }}"
+"#,
+    )
+    .unwrap();
+
+    // 1. --text overrides non-TTY auto-JSON and prints concise grouped overview
+    let text_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--text",
+            "explain",
+            "web=local",
+            "api=local",
+            "db=production",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        !stdout.trim_start().starts_with('{'),
+        "expected text output, got JSON: {stdout}"
+    );
+    assert!(stdout.contains("Context tier: production (from db=production)"));
+    assert!(stdout.contains("ports sql:5432"));
+    assert!(stdout.contains("direct :auto"));
+    assert!(stdout.contains("web reads context: tier"));
+    assert!(stdout.contains("api exports urls (patched) → read by web"));
+    assert!(stdout.contains("Confirmation required: db=production (context:tier=production)"));
+    // Non-verbose text omits exhaustive YAML field paths
+    assert!(!stdout.contains("services.web.environments.local.env.API_URLS"));
+
+    // 2. --text --verbose includes per-field requirement paths
+    let verbose_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--text",
+            "explain",
+            "--verbose",
+            "web=local",
+            "api=local",
+            "db=staging",
+        ])
+        .output()
+        .unwrap();
+    assert!(verbose_out.status.success());
+    let verbose_stdout = String::from_utf8_lossy(&verbose_out.stdout);
+    assert!(verbose_stdout.contains("services.web.environments.local.env.API_URLS"));
+
+    // 3. --compact emits single-line minified JSON without verbose requirement sites
+    let compact_raw = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "--compact",
+            "--json",
+            "web=local",
+            "api=local",
+            "db=production",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_raw.status.success());
+    let compact_text = String::from_utf8_lossy(&compact_raw.stdout);
+    assert_eq!(compact_text.lines().count(), 1);
+    let compact_json: Value = serde_json::from_str(compact_text.trim()).unwrap();
+    assert_eq!(compact_json["ok"], true);
+    assert_eq!(compact_json["compact"], true);
+    assert_eq!(compact_json["confirmRequired"], true);
+    assert_eq!(compact_json["protected"], serde_json::json!(["db=production"]));
+    assert_eq!(
+        compact_json["services"]["db"]["binds"]["tier"],
+        "production"
+    );
+    assert_eq!(compact_json["services"]["db"]["protected"], true);
+    assert_eq!(
+        compact_json["services"]["web"]["readsContexts"],
+        serde_json::json!(["tier"])
+    );
+    assert!(compact_json["services"]["web"].get("requirements").is_none());
+    assert!(compact_json["services"]["db"].get("waitsFor").is_none());
+
+    // 4. --text conflicts with --json
+    let conflict = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--text", "--json", "explain", "web=local"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+}

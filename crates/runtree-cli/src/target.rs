@@ -79,7 +79,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             ));
         }
         if !args.select.is_empty()
-            || matches!(&cli.command, Some(Commands::Start { services, .. } | Commands::Explain { services }) if !services.is_empty())
+            || matches!(&cli.command, Some(Commands::Start { services, .. } | Commands::Explain { services, .. }) if !services.is_empty())
         {
             return Err(RuntreeError::new(
                 "SELECTION_CONFLICT",

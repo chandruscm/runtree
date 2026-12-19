@@ -128,6 +128,7 @@ Global Options:
       --id <ID>          Target an existing run from status
       --select <SVC=ENV> Supply explicit choices (repeatable, including for doctor --services)
       --json             Emit machine-readable JSON output
+      --text             Emit concise human-readable text output even when piped
   -q, --quiet            Suppress non-essential human output
       --config <PATH>    Explicit YAML configuration path (.yaml or .yml)
       --state-dir <DIR>  Override state/socket directory (equivalent to RUNTREE_HOME)
@@ -164,8 +165,12 @@ struct Cli {
     selectors: Selectors,
 
     /// Emit machine-readable JSON output
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "text")]
     json: bool,
+
+    /// Emit concise human-readable text output even when stdout is not a TTY
+    #[arg(long, global = true, conflicts_with = "json")]
+    text: bool,
 
     /// Suppress non-essential human output
     #[arg(short = 'q', long, global = true)]
@@ -228,6 +233,12 @@ enum Commands {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
         services: Vec<String>,
+        /// Emit concise single-line JSON omitting empty fields and per-field reference paths
+        #[arg(long)]
+        compact: bool,
+        /// Include exhaustive per-field YAML requirement paths in text output
+        #[arg(long)]
+        verbose: bool,
     },
     /// Start the default preset, a named preset, or a complete explicit selection
     #[command(alias = "up")]
@@ -666,6 +677,7 @@ fn main() -> StdExitCode {
         }
     }
     let json_flag = cli.json;
+    output::set_force_text(cli.text);
 
     let rt = tokio::runtime::Runtime::new().expect("failed to initialize tokio runtime");
     let code = rt.block_on(async move {
@@ -1670,7 +1682,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
     match cli.command {
         None => {
-            if !io::stdout().is_terminal() || g_json {
+            if !io::stdout().is_terminal() || g_json || cli.text {
                 return handle_status_cmd(
                     &ctx,
                     g_cfg,
@@ -1680,7 +1692,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     false,
                     false,
                     None,
-                    true,
+                    g_json,
                 )
                 .await;
             }
@@ -1762,7 +1774,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         Some(Commands::Doctor { services, compact }) => {
             handle_doctor_cmd(&ctx, g_cfg, &wt, g_env, services, compact, g_json).await
         }
-        Some(Commands::Explain { services }) => {
+        Some(Commands::Explain {
+            services,
+            compact,
+            verbose,
+        }) => {
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
             let request =
@@ -1770,31 +1786,115 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let plan = catalog.compose(&request)?;
             let id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &plan.key());
             if should_emit_json(g_json) {
-                let mut payload = json!({
-                    "id": id, "worktree": wt.slug, "preset": plan.preset,
-                    "selections": plan.selections, "services": plan.services,
-                    "startupOrder": plan.startup_order, "valueOrder": plan.value_order,
-                    "prepare": task_preview(&loaded.config,&plan.preparation(&loaded.config)),
-                    "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
-                    "userConfigWarnings": loaded.user_config_warnings,
-                });
-                if !plan.contexts.is_empty() {
-                    payload["contexts"] = json!(plan.contexts);
-                }
-                for (id, name) in &plan.selections {
-                    let env = plan.environment(&loaded.config.services, id);
-                    payload["services"][id]["environment"] = json!(name);
-                    for (phase, tasks) in task_phases(env) {
-                        if !tasks.is_empty() {
-                            let ids = tasks.iter().map(String::as_str).collect::<Vec<_>>();
-                            payload["services"][id][phase] =
-                                json!(task_preview(&loaded.config, &ids));
+                if compact {
+                    let mut services_map = serde_json::Map::new();
+                    for svc_id in &plan.startup_order {
+                        let s = &plan.services[svc_id];
+                        let env = plan.environment(&loaded.config.services, svc_id);
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("environment".into(), json!(plan.selections[svc_id]));
+                        entry.insert("ownership".into(), json!(s.ownership));
+                        entry.insert("scope".into(), json!(s.scope));
+                        if let Some(url) = plan.resolved_endpoint(svc_id).or(env.url.as_deref()) {
+                            entry.insert("url".into(), json!(url));
+                        }
+                        if s.reuse_external_declared {
+                            entry.insert("reuseExternalDeclared".into(), json!(true));
+                        }
+                        if !s.waits_for.is_empty() {
+                            entry.insert("waitsFor".into(), json!(s.waits_for));
+                        }
+                        if !s.reads_from.is_empty() {
+                            entry.insert("readsFrom".into(), json!(s.reads_from));
+                        }
+                        if !s.export_inputs.is_empty() {
+                            entry.insert("exportInputs".into(), json!(s.export_inputs));
+                        }
+                        let reads_contexts: BTreeSet<&str> = s
+                            .context_reads
+                            .keys()
+                            .filter_map(|r| r.split('.').nth(1))
+                            .collect();
+                        if !reads_contexts.is_empty() {
+                            entry.insert("readsContexts".into(), json!(reads_contexts));
+                        }
+                        if !s.task_requires.is_empty() {
+                            entry.insert("taskRequires".into(), json!(s.task_requires));
+                        }
+                        let binds: BTreeMap<&str, &str> = env
+                            .bind
+                            .iter()
+                            .filter_map(|(k, v)| Some((k.as_str(), v.as_deref()?)))
+                            .collect();
+                        if !binds.is_empty() {
+                            entry.insert("binds".into(), json!(binds));
+                        }
+                        for (phase, tasks) in task_phases(env) {
+                            if !tasks.is_empty() {
+                                entry.insert(phase.into(), json!(tasks));
+                            }
+                        }
+                        if catalog.protected(env) {
+                            entry.insert("protected".into(), json!(true));
+                        }
+                        services_map.insert(svc_id.clone(), serde_json::Value::Object(entry));
+                    }
+                    let mut payload = json!({
+                        "compact": true,
+                        "id": id,
+                        "worktree": wt.slug,
+                        "selections": plan.selections,
+                        "services": services_map,
+                        "startupOrder": plan.startup_order,
+                        "confirmRequired": !plan.protected.is_empty(),
+                    });
+                    if let Some(preset) = &plan.preset {
+                        payload["preset"] = json!(preset);
+                    }
+                    if !plan.contexts.is_empty() {
+                        payload["contexts"] = json!(plan.contexts);
+                    }
+                    if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
+                        payload["valueOrder"] = json!(plan.value_order);
+                    }
+                    let prep = plan.preparation(&loaded.config);
+                    if !prep.is_empty() {
+                        payload["prepare"] = json!(prep);
+                    }
+                    if !plan.protected.is_empty() {
+                        payload["protected"] = json!(plan.protected);
+                    }
+                    if !loaded.user_config_warnings.is_empty() {
+                        payload["userConfigWarnings"] = json!(loaded.user_config_warnings);
+                    }
+                    print_json_ok(payload, &[]);
+                } else {
+                    let mut payload = json!({
+                        "id": id, "worktree": wt.slug, "preset": plan.preset,
+                        "selections": plan.selections, "services": plan.services,
+                        "startupOrder": plan.startup_order, "valueOrder": plan.value_order,
+                        "prepare": task_preview(&loaded.config,&plan.preparation(&loaded.config)),
+                        "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
+                        "userConfigWarnings": loaded.user_config_warnings,
+                    });
+                    if !plan.contexts.is_empty() {
+                        payload["contexts"] = json!(plan.contexts);
+                    }
+                    for (id, name) in &plan.selections {
+                        let env = plan.environment(&loaded.config.services, id);
+                        payload["services"][id]["environment"] = json!(name);
+                        for (phase, tasks) in task_phases(env) {
+                            if !tasks.is_empty() {
+                                let ids = tasks.iter().map(String::as_str).collect::<Vec<_>>();
+                                payload["services"][id][phase] =
+                                    json!(task_preview(&loaded.config, &ids));
+                            }
                         }
                     }
+                    print_json_ok(payload, &[]);
                 }
-                print_json_ok(payload, &[]);
             } else if !g_quiet {
-                output::print_explanation(&wt.slug, &id, &plan);
+                output::print_explanation(&wt.slug, &id, &loaded.config, &plan, verbose);
                 for id in &plan.startup_order {
                     let env = plan.environment(&loaded.config.services, id);
                     for (phase, tasks) in task_phases(env) {

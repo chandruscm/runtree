@@ -272,6 +272,10 @@ pub fn lookup_export_path<'a>(
 }
 
 impl ServicePlan {
+    pub fn export_reads(&self) -> &BTreeMap<(String, String), String> {
+        &self.export_reads
+    }
+
     fn required(&self) -> impl Iterator<Item = &String> {
         self.requirements.keys()
     }
@@ -434,6 +438,10 @@ impl Composition {
         id: &str,
     ) -> &'a EnvironmentConfig {
         &services[id].environments[&self.selections[id]]
+    }
+
+    pub fn resolved_endpoint(&self, id: &str) -> Option<&str> {
+        self.endpoints.get(id).map(String::as_str)
     }
 }
 
