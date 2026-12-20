@@ -189,7 +189,9 @@ fn describe_endpoint(
     env: &EnvironmentConfig,
 ) -> String {
     if let Some(url) = plan.resolved_endpoint(service).or(env.url.as_deref()) {
-        return url.to_string();
+        let mut sensitive = runtree_protocol::SensitiveValues::default();
+        sensitive.record_url(url);
+        return sensitive.scrub(url);
     }
     if let Some(route) = &env.route {
         match route {
@@ -679,18 +681,33 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
         outln!("\n{env_hdr} ({})", svc.status);
 
         if let Some(cmd) = &svc.command {
-            outln!("  command: `{}` → `{}`", cmd.left, cmd.right);
+            let note = if cmd.left == cmd.right {
+                " (redacted values differ)"
+            } else {
+                ""
+            };
+            outln!("  command: `{}` → `{}`{note}", cmd.left, cmd.right);
         }
         if let Some(url) = &svc.url {
+            let note = if url.left == url.right {
+                " (redacted values differ)"
+            } else {
+                ""
+            };
             outln!(
-                "  url:     {} → {}",
+                "  url:     {} → {}{note}",
                 url.left.as_deref().unwrap_or("—"),
                 url.right.as_deref().unwrap_or("—")
             );
         }
         if let Some(origin) = &svc.origin_url {
+            let note = if origin.left == origin.right {
+                " (redacted values differ)"
+            } else {
+                ""
+            };
             outln!(
-                "  origin:  {} → {}",
+                "  origin:  {} → {}{note}",
                 origin.left.as_deref().unwrap_or("—"),
                 origin.right.as_deref().unwrap_or("—")
             );

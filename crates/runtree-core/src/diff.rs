@@ -185,15 +185,6 @@ pub struct DiffSide<'a> {
     pub trace: &'a EnvironmentTrace,
 }
 
-fn scrub_both(text: &str, a: &SensitiveValues, b: &SensitiveValues) -> String {
-    b.scrub(&a.scrub(text))
-}
-
-fn hide_json_both(val: &mut Value, a: &SensitiveValues, b: &SensitiveValues) {
-    a.hide_json(val);
-    b.hide_json(val);
-}
-
 fn service_kind(s: &ResolvedService) -> &'static str {
     if s.endpoint.is_some() {
         "remote"
@@ -204,17 +195,23 @@ fn service_kind(s: &ResolvedService) -> &'static str {
     }
 }
 
-fn service_url(s: &ResolvedService, a: &SensitiveValues, b: &SensitiveValues) -> Option<String> {
+fn service_raw_url(s: &ResolvedService) -> Option<String> {
     s.endpoint
         .as_deref()
         .or_else(|| s.route.as_ref().map(|r| r.url.as_str()))
-        .map(|u| scrub_both(u, a, b))
+        .map(str::to_owned)
 }
 
-fn service_origin(s: &ResolvedService, a: &SensitiveValues, b: &SensitiveValues) -> Option<String> {
-    s.origin_url()
-        .map(|u| scrub_both(&u, a, b))
-        .or_else(|| service_url(s, a, b))
+fn service_url(s: &ResolvedService, sensitive: &SensitiveValues) -> Option<String> {
+    service_raw_url(s).map(|u| sensitive.scrub(&u))
+}
+
+fn service_raw_origin(s: &ResolvedService) -> Option<String> {
+    s.origin_url().or_else(|| service_raw_url(s))
+}
+
+fn service_origin(s: &ResolvedService, sensitive: &SensitiveValues) -> Option<String> {
+    service_raw_origin(s).map(|u| sensitive.scrub(&u))
 }
 
 fn effective_ports(s: &ResolvedService) -> BTreeMap<String, Option<u16>> {
@@ -237,35 +234,26 @@ fn raw_effective_env(s: &ResolvedService, configured: bool) -> BTreeMap<String, 
 
 fn redact_env(
     raw: &BTreeMap<String, String>,
-    own: &SensitiveValues,
-    other: &SensitiveValues,
+    sensitive: &SensitiveValues,
 ) -> BTreeMap<String, String> {
-    own.env(raw, false)
-        .into_iter()
-        .map(|(k, v)| (k, other.scrub(&v)))
-        .collect()
+    sensitive.env(raw, false)
 }
 
 fn effective_env(
     s: &ResolvedService,
     configured: bool,
-    own: &SensitiveValues,
-    other: &SensitiveValues,
+    sensitive: &SensitiveValues,
 ) -> BTreeMap<String, String> {
     let raw = raw_effective_env(s, configured);
-    redact_env(&raw, own, other)
+    redact_env(&raw, sensitive)
 }
 
-fn redacted_exports(
-    s: &ResolvedService,
-    a: &SensitiveValues,
-    b: &SensitiveValues,
-) -> BTreeMap<String, Value> {
+fn redacted_exports(s: &ResolvedService, sensitive: &SensitiveValues) -> BTreeMap<String, Value> {
     s.exports
         .iter()
         .map(|(k, v)| {
             let mut val = v.clone();
-            hide_json_both(&mut val, a, b);
+            sensitive.hide_json(&mut val);
             (k.clone(), val)
         })
         .collect()
@@ -327,8 +315,7 @@ pub fn compare_resolutions(
         .with_hint("Choose a service selected in the left or right composition."));
     }
 
-    let ls = &left.resolved.sensitive;
-    let rs = &right.resolved.sensitive;
+    let combined = left.resolved.sensitive.merge(&right.resolved.sensitive);
 
     // Contexts diff
     let all_contexts: BTreeSet<&str> = left
@@ -383,34 +370,31 @@ pub fn compare_resolutions(
             .trace
             .loaded_files(svc_id)
             .iter()
-            .map(|p| scrub_both(p, ls, rs))
+            .map(|p| combined.scrub(p))
             .collect();
         let env_files_right: Vec<String> = right
             .trace
             .loaded_files(svc_id)
             .iter()
-            .map(|p| scrub_both(p, rs, ls))
+            .map(|p| combined.scrub(p))
             .collect();
 
         let entry = match (l_svc, r_svc) {
             (None, Some(r)) => {
-                let r_env = effective_env(r, configured, rs, ls);
+                let r_env = effective_env(r, configured, &combined);
                 let mut env_diff = EnvDiff::default();
                 for (k, v) in r_env {
                     if right.trace.is_injected(svc_id, &k) {
                         continue;
                     }
-                    let src = right
-                        .trace
-                        .compact_source(svc_id, &k, rs)
-                        .map(|s| ls.scrub(&s));
+                    let src = right.trace.compact_source(svc_id, &k, &combined);
                     env_diff.added.push(DiffEnvEntry {
                         key: k,
                         value: v,
                         source: src,
                     });
                 }
-                let r_exp = redacted_exports(r, rs, ls);
+                let r_exp = redacted_exports(r, &combined);
                 ServiceInputDiff {
                     status: "added",
                     left_environment: None,
@@ -418,7 +402,7 @@ pub fn compare_resolutions(
                     left_kind: None,
                     right_kind: Some(service_kind(r)),
                     command: None,
-                    url: service_url(r, rs, ls).map(|u| FieldChange {
+                    url: service_url(r, &combined).map(|u| FieldChange {
                         left: None,
                         right: Some(u),
                     }),
@@ -437,23 +421,20 @@ pub fn compare_resolutions(
                 }
             }
             (Some(l), None) => {
-                let l_env = effective_env(l, configured, ls, rs);
+                let l_env = effective_env(l, configured, &combined);
                 let mut env_diff = EnvDiff::default();
                 for (k, v) in l_env {
                     if left.trace.is_injected(svc_id, &k) {
                         continue;
                     }
-                    let src = left
-                        .trace
-                        .compact_source(svc_id, &k, ls)
-                        .map(|s| rs.scrub(&s));
+                    let src = left.trace.compact_source(svc_id, &k, &combined);
                     env_diff.removed.push(DiffEnvEntry {
                         key: k,
                         value: v,
                         source: src,
                     });
                 }
-                let l_exp = redacted_exports(l, ls, rs);
+                let l_exp = redacted_exports(l, &combined);
                 ServiceInputDiff {
                     status: "removed",
                     left_environment: Some(l.environment.clone()),
@@ -461,7 +442,7 @@ pub fn compare_resolutions(
                     left_kind: Some(service_kind(l)),
                     right_kind: None,
                     command: None,
-                    url: service_url(l, ls, rs).map(|u| FieldChange {
+                    url: service_url(l, &combined).map(|u| FieldChange {
                         left: Some(u),
                         right: None,
                     }),
@@ -480,22 +461,26 @@ pub fn compare_resolutions(
                 }
             }
             (Some(l), Some(r)) => {
-                let l_cmd = scrub_both(&l.command, ls, rs);
-                let r_cmd = scrub_both(&r.command, rs, ls);
-                let command = (l_cmd != r_cmd).then_some(FieldChange {
+                let l_cmd = combined.scrub(&l.command);
+                let r_cmd = combined.scrub(&r.command);
+                let command = (l.command != r.command || l_cmd != r_cmd).then_some(FieldChange {
                     left: l_cmd,
                     right: r_cmd,
                 });
-                let l_url = service_url(l, ls, rs);
-                let r_url = service_url(r, rs, ls);
-                let url = (l_url != r_url).then(|| FieldChange {
+                let l_raw_url = service_raw_url(l);
+                let r_raw_url = service_raw_url(r);
+                let l_url = service_url(l, &combined);
+                let r_url = service_url(r, &combined);
+                let url = (l_raw_url != r_raw_url || l_url != r_url).then(|| FieldChange {
                     left: l_url.clone(),
                     right: r_url.clone(),
                 });
-                let l_origin = service_origin(l, ls, rs);
-                let r_origin = service_origin(r, rs, ls);
-                let origin_url = (l_origin != r_origin
-                    && (l_origin != l_url || r_origin != r_url))
+                let l_raw_origin = service_raw_origin(l);
+                let r_raw_origin = service_raw_origin(r);
+                let l_origin = service_origin(l, &combined);
+                let r_origin = service_origin(r, &combined);
+                let origin_url = ((l_raw_origin != r_raw_origin || l_origin != r_origin)
+                    && (l_raw_origin != l_raw_url || r_raw_origin != r_raw_url))
                     .then_some(FieldChange {
                         left: l_origin,
                         right: r_origin,
@@ -508,8 +493,8 @@ pub fn compare_resolutions(
                 });
 
                 // Exports diff (compare raw values before redaction so differing secrets are detected)
-                let l_exp = redacted_exports(l, ls, rs);
-                let r_exp = redacted_exports(r, rs, ls);
+                let l_exp = redacted_exports(l, &combined);
+                let r_exp = redacted_exports(r, &combined);
                 let exp_keys: BTreeSet<&String> = l_exp.keys().chain(r_exp.keys()).collect();
                 let mut exports = ExportsDiff::default();
                 for k in exp_keys {
@@ -541,21 +526,15 @@ pub fn compare_resolutions(
                 // Env diff (compare raw values in memory before redaction; never store/emit raw secrets)
                 let l_raw_env = raw_effective_env(l, configured);
                 let r_raw_env = raw_effective_env(r, configured);
-                let l_env = redact_env(&l_raw_env, ls, rs);
-                let r_env = redact_env(&r_raw_env, rs, ls);
+                let l_env = redact_env(&l_raw_env, &combined);
+                let r_env = redact_env(&r_raw_env, &combined);
                 let env_keys: BTreeSet<&String> = l_env.keys().chain(r_env.keys()).collect();
                 let mut env_diff = EnvDiff::default();
                 for k in env_keys {
                     let l_inj = left.trace.is_injected(svc_id, k);
                     let r_inj = right.trace.is_injected(svc_id, k);
-                    let l_src = left
-                        .trace
-                        .compact_source(svc_id, k, ls)
-                        .map(|s| rs.scrub(&s));
-                    let r_src = right
-                        .trace
-                        .compact_source(svc_id, k, rs)
-                        .map(|s| ls.scrub(&s));
+                    let l_src = left.trace.compact_source(svc_id, k, &combined);
+                    let r_src = right.trace.compact_source(svc_id, k, &combined);
                     match (l_env.get(k), r_env.get(k)) {
                         (None, Some(rv)) => {
                             if r_inj {
@@ -933,5 +912,87 @@ services:
             assert!(!json.contains(canary), "leaked canary {canary} in {json}");
         }
         assert!(json.contains("\"redactedDifference\":true"), "{json}");
+    }
+
+    #[test]
+    fn diff_scrubs_symmetrically_redacts_export_credentials_and_compares_raw_commands() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(".env.left"),
+            "API_SECRET=abc\nMSG=hello-abcdef\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env.right"),
+            "API_SECRET=abcdef\nMSG=hello-abcdef\n",
+        )
+        .unwrap();
+        let config: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: sym-diff
+routing: { mode: direct, host: 127.0.0.1 }
+services:
+  api:
+    environments:
+      left:
+        command: "./serve --token {{ env.API_SECRET }}"
+        envFiles: [.env.left]
+        exports:
+          dsn: "postgres://u:inline-pass-left@db.local/app"
+      right:
+        command: "./serve --token {{ env.API_SECRET }}"
+        envFiles: [.env.right]
+        exports:
+          dsn: "postgres://u:inline-pass-right@db.local/app"
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "deadbeef".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let cat = catalog(&config);
+        let lp = cat.compose(&Request::explicit(["api=left"]).unwrap()).unwrap();
+        let rp = cat.compose(&Request::explicit(["api=right"]).unwrap()).unwrap();
+        let mut lt = EnvironmentTrace::default();
+        let lr = resolve_inputs(&config, &wt, &lp.key(), &wt.path, &ResolveOptions::default(), None, Some(&mut lt)).unwrap();
+        let mut rt = EnvironmentTrace::default();
+        let rr = resolve_inputs(&config, &wt, &rp.key(), &wt.path, &ResolveOptions::default(), None, Some(&mut rt)).unwrap();
+
+        let diff = compare_resolutions(
+            &DiffSide { plan: &lp, resolved: &lr, trace: &lt },
+            &DiffSide { plan: &rp, resolved: &rr, trace: &rt },
+            &config,
+            Some("api"),
+            false,
+            true,
+        )
+        .unwrap();
+        let api = &diff.services["api"];
+        // Command raw tokens differ -> flagged as changed even though scrubbed strings match.
+        let cmd = api.command.as_ref().expect("differing command secret must be flagged");
+        assert_eq!(cmd.left, cmd.right);
+        assert!(cmd.left.contains("***REDACTED***"));
+        // MSG is identical on both sides -> must NOT appear in changed due to asymmetric scrubbing.
+        assert!(
+            !api.env.changed.iter().any(|c| c.key == "MSG"),
+            "identical MSG must stay unchanged: {:?}",
+            api.env.changed
+        );
+        // Inline credentials in exports must be scrubbed and flagged as changed.
+        assert!(api.exports.changed.contains_key("dsn"));
+        let json = serde_json::to_string(&diff).unwrap();
+        for canary in ["abcdef", "inline-pass-left", "inline-pass-right"] {
+            assert!(!json.contains(canary), "leaked `{canary}` in {json}");
+        }
     }
 }

@@ -614,4 +614,65 @@ mod tests {
         assert_eq!(redacted["RENAMED_ARRAY"], REDACTED);
         assert_eq!(redacted["RENAMED_OUTER"], REDACTED);
     }
+
+    #[test]
+    fn redacts_acronyms_dotted_keys_url_passwords_and_ignores_whitespace_secrets() {
+        for key in [
+            "APISecret",
+            "APIKey",
+            "DBPassword",
+            "JWTSecret",
+            "TLSPrivateKey",
+            "db.password",
+            "auth.token",
+        ] {
+            assert!(is_secret_key(key), "expected `{key}` to be secret");
+        }
+        assert!(!is_secret_key("auth.url"));
+        assert!(!is_secret_key("JWTTokenTTL"));
+
+        let mut sensitive = SensitiveValues::default();
+        // Whitespace-only secrets must never poison redaction of spaces/+ across text.
+        sensitive.record("APP_SECRET", "   ");
+        assert_eq!(sensitive.hide("hello world + more"), "hello world + more");
+
+        let mut exports = BTreeMap::new();
+        exports.insert("db.password".into(), serde_json::json!("dotted-canary-11"));
+        exports.insert(
+            "dsn".into(),
+            serde_json::json!("postgres://admin:dsn-pass-22@db.local:5432/app"),
+        );
+        sensitive.record_exports(&exports);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CFG".into(),
+            r#"{"auth":{"tokens":["nested-arr-33"]}}"#.into(),
+        );
+        sensitive.record_env(&env);
+
+        assert_eq!(sensitive.hide("dotted-canary-11"), REDACTED);
+        assert_eq!(sensitive.hide("dsn-pass-22"), REDACTED);
+        assert_eq!(sensitive.hide("nested-arr-33"), REDACTED);
+
+        // `error()` and `hide_json()` scrub inline credentials & bearer tokens too.
+        let err = sensitive.error(
+            RuntreeError::new(
+                "PROBE_FAILED",
+                "GET https://u:inline-pw@h.test failed: Bearer sk-1234567890abcdef123456",
+                ExitCode::GeneralError,
+            )
+            .with_detail(
+                "url",
+                serde_json::json!("https://u:inline-pw@h.test"),
+            ),
+        );
+        assert!(!err.message.contains("inline-pw"));
+        assert!(!err.message.contains("sk-1234567890abcdef123456"));
+        assert!(
+            !serde_json::to_string(&err.details)
+                .unwrap()
+                .contains("inline-pw")
+        );
+    }
 }

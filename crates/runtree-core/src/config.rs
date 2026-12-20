@@ -139,7 +139,7 @@ impl LoadedConfig {
                 serde_json::to_value(env_cfg).unwrap_or(Value::Null)
             }
         };
-        scrub_effective_config_json(&mut raw, false);
+        scrub_effective_config_json(&mut raw, ScrubMode::Normal);
         Ok(raw)
     }
 
@@ -153,34 +153,79 @@ impl LoadedConfig {
     }
 }
 
-fn scrub_effective_config_json(val: &mut Value, in_secret_map: bool) {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ScrubMode {
+    Normal,
+    SecretMap,
+    ForceSecret,
+}
+
+fn is_pure_secret_reference(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(inner) = crate::template::exact_standalone_expr(trimmed) {
+        return !inner.contains('"') && !inner.contains('\'');
+    }
+    if let Some(rest) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    false
+}
+
+fn scrub_effective_config_json(val: &mut Value, mode: ScrubMode) {
     match val {
         Value::String(s) => {
+            if mode == ScrubMode::ForceSecret {
+                if !s.trim().is_empty() && !is_pure_secret_reference(s) {
+                    *s = runtree_protocol::REDACTED.to_string();
+                    return;
+                }
+            }
             let mut sensitive = runtree_protocol::SensitiveValues::default();
             sensitive.record_url(s);
             *s = sensitive.scrub(s);
         }
         Value::Array(items) => {
             for item in items {
-                scrub_effective_config_json(item, false);
+                scrub_effective_config_json(item, mode);
             }
         }
         Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if in_secret_map && runtree_protocol::is_secret_key(k) {
-                    if let Value::String(s) = v
-                        && !s.is_empty()
-                        && !runtree_protocol::has_interpolation(s)
-                    {
-                        *s = runtree_protocol::REDACTED.to_string();
-                        continue;
+            for (k, mut v) in std::mem::take(map) {
+                let child_mode = match mode {
+                    ScrubMode::ForceSecret => ScrubMode::ForceSecret,
+                    ScrubMode::SecretMap => {
+                        if runtree_protocol::is_secret_key(&k) {
+                            ScrubMode::ForceSecret
+                        } else {
+                            ScrubMode::SecretMap
+                        }
                     }
-                }
-                let child_secret_map = matches!(
-                    k.as_str(),
-                    "env" | "envJson" | "envJsonPatch" | "headers" | "responseHeaders"
-                );
-                scrub_effective_config_json(v, child_secret_map);
+                    ScrubMode::Normal => {
+                        if matches!(
+                            k.as_str(),
+                            "env"
+                                | "envJson"
+                                | "envJsonPatch"
+                                | "exports"
+                                | "exportsPatch"
+                                | "headers"
+                                | "responseHeaders"
+                                | "query"
+                                | "body"
+                                | "json"
+                        ) {
+                            ScrubMode::SecretMap
+                        } else {
+                            ScrubMode::Normal
+                        }
+                    }
+                };
+                scrub_effective_config_json(&mut v, child_mode);
+                let clean_key = runtree_protocol::scrub_text(&k);
+                map.insert(clean_key, v);
             }
         }
         _ => {}
@@ -1172,5 +1217,70 @@ presets:
         assert_eq!(err.code, "INCOMPATIBLE_PRESET");
         assert_eq!(err.details.as_ref().unwrap()["preset"], "bad");
         assert!(err.hint.unwrap_or_default().contains("db=staging"));
+    }
+
+    #[test]
+    fn effective_config_view_redacts_nested_env_json_exports_and_fallback_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: scrub-view
+services:
+  auth:
+    environments:
+      local:
+        command: ./auth
+        exports:
+          apiToken: literal-export-secret
+          publicHost: auth.example.test
+  api:
+    environments:
+      local:
+        command: ./api
+        env:
+          PURE_SECRET: "{{ services.auth.exports.apiToken }}"
+          FALLBACK_SECRET: "${API_SECRET:-hardcoded-fallback-1}"
+          COALESCE_TOKEN: "{{ services.auth?.exports.apiToken ?? 'hardcoded-fallback-2' }}"
+        envJson:
+          APP_CFG:
+            nested:
+              apiPassword: nested-json-secret-3
+            items:
+              - dbPassword: array-json-secret-4
+          AUTH_SECRET:
+            value: forced-child-secret-5
+        links:
+          admin:
+            url: https://admin.example.test
+            query:
+              api_key: literal-query-secret-6
+"#,
+        )
+        .unwrap();
+        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let view = loaded.effective_config_view(None, None).unwrap();
+        let dumped = serde_json::to_string(&view).unwrap();
+        for canary in [
+            "literal-export-secret",
+            "hardcoded-fallback-1",
+            "hardcoded-fallback-2",
+            "nested-json-secret-3",
+            "array-json-secret-4",
+            "forced-child-secret-5",
+            "literal-query-secret-6",
+        ] {
+            assert!(!dumped.contains(canary), "leaked `{canary}` in {dumped}");
+        }
+        // Pure template reference & non-secret export stay readable.
+        assert_eq!(
+            view["services"]["api"]["environments"]["local"]["env"]["PURE_SECRET"],
+            "{{ services.auth.exports.apiToken }}"
+        );
+        assert_eq!(
+            view["services"]["auth"]["environments"]["local"]["exports"]["publicHost"],
+            "auth.example.test"
+        );
     }
 }

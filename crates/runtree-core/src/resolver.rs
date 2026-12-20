@@ -3285,6 +3285,7 @@ fn resolve_task_context(
         )
     })?;
     env_map.extend(task_file_vars);
+    sensitive.borrow_mut().record_env(&env_map);
     let mut task_explicit = BTreeSet::new();
     let mut task_warnings = Vec::new();
     let mut task_applied_patches = 0usize;
@@ -3296,6 +3297,7 @@ fn resolve_task_context(
         {
             env_map.insert(k.clone(), value);
             task_explicit.insert(k.clone());
+            sensitive.borrow_mut().record_env(&env_map);
         }
     }
     apply_env_json_and_patch(
@@ -3310,10 +3312,12 @@ fn resolve_task_context(
         &base_task_tctx,
         None,
     )?;
+    sensitive.borrow_mut().record_env(&env_map);
 
     for (k, v) in env_overrides {
         env_map.insert(k.clone(), v.clone());
     }
+    sensitive.borrow_mut().record_env(&env_map);
 
     let tctx = base_task_tctx.with_env(&env_map);
     let (command, resolved_file) = if let Some(ref rel_file) = task_cfg.file {

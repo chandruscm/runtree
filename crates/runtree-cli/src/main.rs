@@ -1884,7 +1884,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         entry.insert("ownership".into(), json!(s.ownership));
                         entry.insert("scope".into(), json!(s.scope));
                         if let Some(url) = plan.resolved_endpoint(svc_id).or(env.url.as_deref()) {
-                            entry.insert("url".into(), json!(url));
+                            let mut sensitive = runtree_protocol::SensitiveValues::default();
+                            sensitive.record_url(url);
+                            entry.insert("url".into(), json!(sensitive.scrub(url)));
                         }
                         if s.reuse_external_declared {
                             entry.insert("reuseExternalDeclared".into(), json!(true));
@@ -2909,8 +2911,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             "port": resolved.routing_port, "tld": resolved.routing_tld,
                         });
                         payload["verify"] = json!(resolved.verify.iter().map(|v| json!({
-                            "id": v.id, "description": v.description, "http": v.http,
-                            "method": v.method, "body": v.body, "status": v.status,
+                            "id": v.id, "description": v.description,
+                            "http": v.http.as_deref().map(|u| {
+                                let mut s = resolved.sensitive.clone();
+                                s.record_url(u);
+                                s.scrub(u)
+                            }),
+                            "method": v.method, "body": v.body.as_deref().map(scrub_text), "status": v.status,
                             "bodyContains": v.body_contains, "bodyNotContains": v.body_not_contains,
                             "json": v.json, "command": v.command.as_deref().map(scrub_text),
                             "shell": v.shell, "timeoutMs": v.timeout_ms,
@@ -4142,7 +4149,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 &link.url,
                 link.app.as_deref(),
                 loaded.config.open.as_ref(),
-            )?;
+            )
+            .map_err(|e| resolved.sensitive.error(e))?;
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
                 OpenOutcome::HeadlessFallback => (true, None, false, false),
@@ -4152,7 +4160,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 }
                 OpenOutcome::AppFallback { reason, .. } => {
                     let c = copy_to_clipboard(&link.url).is_ok();
-                    (false, Some(reason.clone()), false, c)
+                    (false, Some(resolved.sensitive.scrub(reason)), false, c)
                 }
             };
             let link = &resolved.sensitive.links(std::slice::from_ref(link))[0];
@@ -4188,10 +4196,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         requested_app,
                         reason,
                     } => {
+                        let clean_reason = resolved.sensitive.scrub(&reason);
                         let clip = if copied { " (copied to clipboard)" } else { "" };
                         let app_prefix = match requested_app {
-                            Some(a) => format!("App \"{a}\" unavailable ({reason})"),
-                            None => reason,
+                            Some(a) => format!("App \"{a}\" unavailable ({clean_reason})"),
+                            None => clean_reason,
                         };
                         println!(
                             "{app_prefix} — {} URI{clip}: {}",

@@ -16,8 +16,14 @@ impl std::fmt::Debug for SensitiveValues {
 }
 
 impl SensitiveValues {
+    pub fn merge(&self, other: &Self) -> Self {
+        let mut combined = self.0.clone();
+        combined.extend(other.0.iter().cloned());
+        Self(combined)
+    }
+
     fn record_raw(&mut self, value: &str) {
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return;
         }
         self.0.insert(value.into());
@@ -30,7 +36,7 @@ impl SensitiveValues {
     }
 
     pub fn record(&mut self, key: &str, value: &str) {
-        if !is_secret_key(key) || value.is_empty() {
+        if !is_secret_key(key) || value.trim().is_empty() {
             return;
         }
         self.record_raw(value);
@@ -40,6 +46,17 @@ impl SensitiveValues {
         let Ok(url) = url::Url::parse(raw) else {
             return;
         };
+        if let Some(pw) = url.password()
+            && !pw.trim().is_empty()
+        {
+            self.record_raw(pw);
+            let decoded: String = url::form_urlencoded::parse(pw.as_bytes())
+                .map(|(k, v)| if v.is_empty() { k.into_owned() } else { format!("{k}={v}") })
+                .collect();
+            if !decoded.trim().is_empty() {
+                self.record_raw(&decoded);
+            }
+        }
         for pair in url.query().unwrap_or_default().split('&') {
             if let Some((key, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
                 self.record(&key, &value);
@@ -53,6 +70,9 @@ impl SensitiveValues {
     pub fn record_env(&mut self, map: &BTreeMap<String, String>) {
         for (key, value) in map {
             self.record(key, value);
+            if value.contains("://") {
+                self.record_url(value);
+            }
             if value.starts_with(['{', '['])
                 && let Ok(json) = serde_json::from_str(value)
             {
@@ -72,6 +92,9 @@ impl SensitiveValues {
             serde_json::Value::String(s) => {
                 if force_secret {
                     self.record_raw(s);
+                }
+                if s.contains("://") {
+                    self.record_url(s);
                 }
                 if s.starts_with(['{', '['])
                     && let Ok(json) = serde_json::from_str(s)
@@ -94,22 +117,7 @@ impl SensitiveValues {
     }
 
     fn record_json(&mut self, value: &serde_json::Value) {
-        match value {
-            serde_json::Value::Object(obj) => {
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        self.record(k, s);
-                    }
-                    self.record_json(v);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for v in items {
-                    self.record_json(v);
-                }
-            }
-            _ => {}
-        }
+        self.record_export_value(value, false);
     }
 
     pub fn relevant_to(&self, text: &str) -> Self {
@@ -171,7 +179,7 @@ impl SensitiveValues {
 
     pub fn hide_json(&self, value: &mut serde_json::Value) {
         match value {
-            serde_json::Value::String(s) => *s = self.hide(s),
+            serde_json::Value::String(s) => *s = self.scrub(s),
             serde_json::Value::Array(items) => {
                 for v in items {
                     self.hide_json(v);
@@ -180,7 +188,7 @@ impl SensitiveValues {
             serde_json::Value::Object(obj) => {
                 for (key, mut v) in std::mem::take(obj) {
                     self.hide_json(&mut v);
-                    obj.insert(self.hide(&key), v);
+                    obj.insert(self.scrub(&key), v);
                 }
             }
             _ => {}
@@ -188,8 +196,8 @@ impl SensitiveValues {
     }
 
     pub fn error(&self, mut err: crate::RuntreeError) -> crate::RuntreeError {
-        err.message = self.hide(&err.message);
-        err.hint = err.hint.map(|s| self.hide(&s));
+        err.message = self.scrub(&err.message);
+        err.hint = err.hint.map(|s| self.scrub(&s));
         if let Some(details) = &mut err.details {
             for v in details.values_mut() {
                 self.hide_json(v);
@@ -201,20 +209,20 @@ impl SensitiveValues {
 
 static SECRET_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|_|-)(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|jwt|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|webhook)(?:$|_|-)",
+        r"(?i)(?:^|[_\-.])(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|jwt|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|webhook)(?:$|[_\-.])",
     )
     .expect("valid secret key regex")
 });
 
 static WEBHOOK_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|_|-)(?:webhook)(?:$|_|-)").expect("valid webhook key regex")
+    Regex::new(r"(?i)(?:^|[_\-.])(?:webhook)(?:$|[_\-.])").expect("valid webhook key regex")
 });
 
 /// Non-secret metadata suffixes (lifetimes, algorithms, flags, endpoints, file paths)
 /// that should not trigger whole-value redaction — values still pass through `scrub_text`.
 static NON_SECRET_METADATA_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:_EXPIRES_IN|_EXPIRY|_EXPIRATION|_TTL|_LIFETIME|_TIMEOUT|_ALGORITHM|_ALG|_ISSUER|_AUDIENCE|_HEADER|_PREFIX|_TYPE|_ENABLED|_MODE|_NAME|_PATH|_FILE|_DIR|_URL|_HOST|_PORT|_DOMAIN|_ORIGIN|_REDIRECT_URI|_CALLBACK_URL)$",
+        r"(?i)[_\-.](?:EXPIRES_IN|EXPIRY|EXPIRATION|TTL|LIFETIME|TIMEOUT|ALGORITHM|ALG|ISSUER|AUDIENCE|HEADER|PREFIX|TYPE|ENABLED|MODE|NAME|PATH|FILE|DIR|URL|HOST|PORT|DOMAIN|ORIGIN|REDIRECT_URI|CALLBACK_URL)$",
     )
     .expect("valid metadata suffix regex")
 });
@@ -272,24 +280,38 @@ static INLINE_KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn normalize_camel_boundaries(key: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = key.as_bytes();
-    let has_camel = bytes
-        .windows(2)
-        .any(|w| (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase());
-    if !has_camel {
+    let chars: Vec<char> = key.chars().collect();
+    let mut needs_split = false;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()))
+        {
+            needs_split = true;
+            break;
+        }
+    }
+    if !needs_split {
         return std::borrow::Cow::Borrowed(key);
     }
     let mut out = String::with_capacity(key.len() + 4);
-    let mut prev: Option<char> = None;
-    for ch in key.chars() {
-        if let Some(p) = prev
-            && (p.is_ascii_lowercase() || p.is_ascii_digit())
-            && ch.is_ascii_uppercase()
-        {
-            out.push('_');
+    for (i, &curr) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            if ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && curr.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()))
+            {
+                out.push('_');
+            }
         }
-        out.push(ch);
-        prev = Some(ch);
+        out.push(curr);
     }
     std::borrow::Cow::Owned(out)
 }

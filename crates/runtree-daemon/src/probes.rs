@@ -22,6 +22,7 @@ use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
     ExitCode, HttpProbeTiming, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck,
     ResolvedVerifyCheck, RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues, scrub_text,
+    strip_ansi_escapes,
 };
 
 use crate::client::DaemonClient;
@@ -1659,7 +1660,7 @@ async fn check_probe_once(
             needs_body,
         )
         .await
-        .map_err(|e| e.message)?;
+        .map_err(|e| sensitive.scrub(&e.message))?;
         evaluate_http_assertions(
             resp.status,
             ready.status,
@@ -1931,18 +1932,21 @@ async fn run_probe_command(
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let code = out.status.code();
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
+            let err_part = String::from_utf8_lossy(&out.stderr);
+            let out_part = String::from_utf8_lossy(&out.stdout);
+            let combined = match (err_part.trim().is_empty(), out_part.trim().is_empty()) {
+                (false, false) => format!("{}\n{}", err_part.trim(), out_part.trim()),
+                (false, true) => err_part.trim().to_string(),
+                (true, false) => out_part.trim().to_string(),
+                (true, true) => String::new(),
+            };
             let mut message = match code {
                 Some(n) => format!("command exited with code {n}"),
                 None => "command terminated by signal".into(),
             };
-            if !combined.trim().is_empty() {
+            if !combined.is_empty() {
                 message.push_str(": ");
-                message.push_str(&scrub_text(combined.trim()));
+                message.push_str(&scrub_text(&strip_ansi_escapes(&combined)));
             }
             let mut failure = ProbeFailure::new("command", "command", message);
             failure.process_exit_code = code;
@@ -1991,10 +1995,12 @@ pub async fn eval_env_command_direct(
         }
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
-            let stderr_clean: String = scrub_text(String::from_utf8_lossy(&out.stderr).trim())
-                .chars()
-                .take(240)
-                .collect();
+            let stderr_clean: String = scrub_text(&strip_ansi_escapes(
+                String::from_utf8_lossy(&out.stderr).trim(),
+            ))
+            .chars()
+            .take(240)
+            .collect();
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_FAILED",
                 if stderr_clean.is_empty() {
@@ -2052,12 +2058,18 @@ pub async fn run_prerequisite_command(
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
-            let snippet: String = scrub_text(combined.trim()).chars().take(200).collect();
+            let err_part = String::from_utf8_lossy(&out.stderr);
+            let out_part = String::from_utf8_lossy(&out.stdout);
+            let combined = match (err_part.trim().is_empty(), out_part.trim().is_empty()) {
+                (false, false) => format!("{}\n{}", err_part.trim(), out_part.trim()),
+                (false, true) => err_part.trim().to_string(),
+                (true, false) => out_part.trim().to_string(),
+                (true, true) => String::new(),
+            };
+            let snippet: String = scrub_text(&strip_ansi_escapes(&combined))
+                .chars()
+                .take(200)
+                .collect();
             if snippet.is_empty() {
                 Err(format!("command exited with code {code}"))
             } else {

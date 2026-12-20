@@ -363,6 +363,8 @@ pub struct EnsureProxyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TaskSubscription {
     pub task: crate::ResolvedTask,
+    #[serde(default)]
+    pub sensitive: crate::SensitiveValues,
     pub consumers: Vec<String>,
     pub paths: Vec<String>,
     pub debounce_ms: u64,
