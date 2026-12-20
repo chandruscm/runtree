@@ -9,7 +9,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
@@ -20,7 +20,7 @@ use runtree_protocol::{
     RuntreeError, RuntreeResult,
 };
 
-use crate::port_allocator::allocate_free_port;
+use crate::port_allocator::{PortLease, reserve_free_ports};
 use crate::tls::build_tls_server_config;
 
 const HOPS_HEADER: &str = "x-runtree-hops";
@@ -131,12 +131,18 @@ pub fn check_route_admission(
     Ok(())
 }
 
+struct Reservation {
+    _lease: PortLease,
+    // Once registered, the pane's lifetime replaces the pre-launch timeout.
+    pending_since: Option<Instant>,
+}
+
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
 /// running inside `runtree-daemon`.
 pub struct ProxyManager {
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
     direct_ports: Arc<RwLock<HashMap<String, Vec<u16>>>>,
-    reserved_ports: Arc<RwLock<HashMap<u16, Instant>>>,
+    reservations: Mutex<HashMap<u16, Reservation>>,
     listener: MutexState,
 }
 
@@ -147,7 +153,7 @@ impl ProxyManager {
         Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
             direct_ports: Arc::new(RwLock::new(HashMap::new())),
-            reserved_ports: Arc::new(RwLock::new(HashMap::new())),
+            reservations: Mutex::default(),
             listener: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -163,8 +169,7 @@ impl ProxyManager {
         list
     }
 
-    pub fn reserved_ports(&self) -> HashSet<u16> {
-        let now = Instant::now();
+    fn active_ports(&self) -> HashSet<u16> {
         let mut ports: HashSet<u16> = {
             let guard = self.routes.read().expect("routes lock");
             guard
@@ -176,36 +181,47 @@ impl ProxyManager {
             let dp = self.direct_ports.read().expect("direct_ports lock");
             ports.extend(dp.values().flat_map(|v| v.iter().copied()));
         }
-        let mut res = self.reserved_ports.write().expect("reserved_ports lock");
-        res.retain(|_, ts| now.duration_since(*ts) < PORT_RESERVATION_TTL);
-        ports.extend(res.keys().copied());
         ports
+    }
+
+    // Keep leases through registration: the PTY can exist before its child
+    // listens. A port may also have several proxy paths sharing the same owner.
+    pub(crate) fn reconcile_port_leases(&self) -> HashSet<u16> {
+        let mut reservations = self.reservations.lock().expect("reservations lock");
+        let mut ports = self.active_ports();
+        reservations.retain(|port, reservation| {
+            if ports.contains(port) {
+                reservation.pending_since = None;
+                return true;
+            }
+            reservation
+                .pending_since
+                .is_some_and(|ts| ts.elapsed() < PORT_RESERVATION_TTL)
+        });
+        ports.extend(reservations.keys().copied());
+        ports
+    }
+
+    pub fn reserved_ports(&self) -> HashSet<u16> {
+        self.reconcile_port_leases()
     }
 
     /// Reserves `count` distinct free loopback ports ahead of service launch so cross-service
     /// templates (`{{ services.<id>.internalUrl }}`, `{{ services.<id>.port }}`) resolve upfront.
     pub fn reserve_ports(&self, count: usize) -> RuntreeResult<Vec<u16>> {
-        let now = Instant::now();
-        let mut in_use: HashSet<u16> = {
-            let guard = self.routes.read().expect("routes lock");
-            guard
-                .values()
-                .flat_map(|v| v.iter().map(|r| r.target_port))
-                .collect()
-        };
-        {
-            let dp = self.direct_ports.read().expect("direct_ports lock");
-            in_use.extend(dp.values().flat_map(|v| v.iter().copied()));
-        }
-        let mut res = self.reserved_ports.write().expect("reserved_ports lock");
-        res.retain(|_, ts| now.duration_since(*ts) < PORT_RESERVATION_TTL);
-        in_use.extend(res.keys().copied());
-
+        let in_use = self.reserved_ports();
+        let leases = reserve_free_ports(&in_use, count)?;
         let mut allocated = Vec::with_capacity(count);
-        for _ in 0..count {
-            let port = allocate_free_port(&in_use)?;
-            in_use.insert(port);
-            res.insert(port, now);
+        let now = Instant::now();
+        let mut reservations = self.reservations.lock().expect("reservations lock");
+        for (port, lease) in leases {
+            reservations.insert(
+                port,
+                Reservation {
+                    _lease: lease,
+                    pending_since: Some(now),
+                },
+            );
             allocated.push(port);
         }
         Ok(allocated)
@@ -218,13 +234,10 @@ impl ProxyManager {
             return;
         }
         {
-            let mut res = self.reserved_ports.write().expect("reserved_ports lock");
-            for p in &ports {
-                res.remove(p);
-            }
+            let mut dp = self.direct_ports.write().expect("direct_ports lock");
+            dp.insert(pane_id.to_string(), ports);
         }
-        let mut dp = self.direct_ports.write().expect("direct_ports lock");
-        dp.insert(pane_id.to_string(), ports);
+        self.reconcile_port_leases();
     }
 
     pub fn allocate_port(&self) -> RuntreeResult<u16> {
@@ -234,17 +247,13 @@ impl ProxyManager {
 
     pub fn register_route(&self, route: RouteInfo) {
         let key = route.hostname.to_ascii_lowercase();
-        let target_port = route.target_port;
         {
             let mut guard = self.routes.write().expect("routes lock");
             let bucket = guard.entry(key).or_default();
             bucket.retain(|existing| existing.path_prefix != route.path_prefix);
             bucket.push(route);
         }
-        {
-            let mut res = self.reserved_ports.write().expect("reserved_ports lock");
-            res.remove(&target_port);
-        }
+        self.reconcile_port_leases();
     }
 
     pub fn remove_route_by_pane(&self, pane_id: &str) {
@@ -259,6 +268,7 @@ impl ProxyManager {
             let mut dp = self.direct_ports.write().expect("direct_ports lock");
             dp.remove(pane_id);
         }
+        self.reconcile_port_leases();
     }
 
     pub fn remove_route_by_service(
@@ -278,6 +288,8 @@ impl ProxyManager {
             });
         }
         guard.retain(|_, bucket| !bucket.is_empty());
+        drop(guard);
+        self.reconcile_port_leases();
     }
 
     pub async fn settings(&self) -> Option<EnsureProxyRequest> {
@@ -1096,5 +1108,44 @@ async fn handle_proxy_request(
                 route.service_id
             )))
             .unwrap()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unclaimed_leases_expire_and_removing_a_pane_releases_its_ports() {
+        let proxy = ProxyManager::new();
+        let ports = proxy.reserve_ports(3).unwrap();
+        proxy.register_direct_ports("direct", vec![ports[0]]);
+        proxy.register_route(RouteInfo {
+            hostname: "app.localhost".into(),
+            path_prefix: None,
+            url: "http://app.localhost".into(),
+            target_port: ports[1],
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "app".into(),
+            pane_id: Some("routed".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: false,
+            cookie_domain: None,
+        });
+        {
+            let mut reservations = proxy.reservations.lock().unwrap();
+            assert!(reservations[&ports[0]].pending_since.is_none());
+            assert!(reservations[&ports[1]].pending_since.is_none());
+            let abandoned = reservations.get_mut(&ports[2]).unwrap();
+            *abandoned.pending_since.as_mut().unwrap() -= PORT_RESERVATION_TTL;
+        }
+        assert_eq!(proxy.reserved_ports(), HashSet::from([ports[0], ports[1]]));
+        proxy.remove_route_by_pane("direct");
+        assert_eq!(proxy.reserved_ports(), HashSet::from([ports[1]]));
+        proxy.remove_route_by_pane("routed");
+        assert!(proxy.reservations.lock().unwrap().is_empty());
     }
 }

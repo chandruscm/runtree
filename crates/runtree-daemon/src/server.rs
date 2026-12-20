@@ -615,6 +615,8 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                 }
             }
             _ = watchdog_tick.tick() => {
+                // Release abandoned pre-launch leases even if no more clients allocate ports.
+                ctx.proxy.reconcile_port_leases();
                 // 1. Socket-inode liveness watchdog: if our socket file was unlinked or replaced
                 // (e.g. TempDir removed or state dir wiped), exit immediately instead of running forever.
                 if let Some(expected_id) = bound_sock_id {
