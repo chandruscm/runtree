@@ -381,10 +381,7 @@ pub fn print_explanation(
                     }
                 })
                 .collect();
-            flow_lines.push(format!(
-                "{service} optionally reads: {}",
-                items.join(", ")
-            ));
+            flow_lines.push(format!("{service} optionally reads: {}", items.join(", ")));
         }
         if !read_contexts.is_empty() {
             let list: Vec<&str> = read_contexts.into_iter().collect();
@@ -491,8 +488,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
     let process_split = if report.coverage.process_free_compositions > 0 {
         format!(
             "; {} launch processes, {} config/remote-only",
-            report.coverage.process_running_compositions,
-            report.coverage.process_free_compositions
+            report.coverage.process_running_compositions, report.coverage.process_free_compositions
         )
     } else {
         String::new()
@@ -611,7 +607,10 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             );
         }
         if !report.sharing.worktree_scoped.is_empty() {
-            outln!("  worktree:   {}", report.sharing.worktree_scoped.join(", "));
+            outln!(
+                "  worktree:   {}",
+                report.sharing.worktree_scoped.join(", ")
+            );
         }
         if !report.sharing.external_reuse_declared.is_empty() {
             outln!(
@@ -649,10 +648,10 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
 }
 
 pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_all: bool) {
-    let left_label = runtree_core::composition::selection_key(&diff.left.selections)
-        .replace(',', " ");
-    let right_label = runtree_core::composition::selection_key(&diff.right.selections)
-        .replace(',', " ");
+    let left_label =
+        runtree_core::composition::selection_key(&diff.left.selections).replace(',', " ");
+    let right_label =
+        runtree_core::composition::selection_key(&diff.right.selections).replace(',', " ");
     let left_prot = if diff.left.protected.is_empty() {
         ""
     } else {
@@ -677,8 +676,16 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
         for ctx in &diff.contexts {
             let l = ctx.left.as_deref().unwrap_or("—");
             let r = ctx.right.as_deref().unwrap_or("—");
-            let lp = if ctx.left_protected { " [protected]" } else { "" };
-            let rp = if ctx.right_protected { " [protected]" } else { "" };
+            let lp = if ctx.left_protected {
+                " [protected]"
+            } else {
+                ""
+            };
+            let rp = if ctx.right_protected {
+                " [protected]"
+            } else {
+                ""
+            };
             if ctx.status == "unchanged" {
                 outln!("  {}: {l}{lp} (unchanged)", ctx.context);
             } else {
@@ -807,7 +814,9 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
                 };
                 outln!(
                     "    ~ {}: {}{ls} → {}{rs}{redacted_note}",
-                    ch.key, ch.left_value, ch.right_value
+                    ch.key,
+                    ch.left_value,
+                    ch.right_value
                 );
             }
             for a in &svc.env.added {

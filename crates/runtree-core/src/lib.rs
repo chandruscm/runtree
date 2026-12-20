@@ -4604,7 +4604,10 @@ services:
         let telemetry_without: serde_json::Value =
             serde_json::from_str(api_without.env.get("TELEMETRY").unwrap()).unwrap();
         assert_eq!(telemetry_without["endpoint"], serde_json::Value::Null);
-        assert_eq!(gw_without.endpoint.as_deref(), Some("https://hosted.example.test"));
+        assert_eq!(
+            gw_without.endpoint.as_deref(),
+            Some("https://hosted.example.test")
+        );
 
         assert_eq!(
             trace_without
@@ -4668,7 +4671,10 @@ services:
         let telemetry_with: serde_json::Value =
             serde_json::from_str(api_with.env.get("TELEMETRY").unwrap()).unwrap();
         assert_eq!(telemetry_with["endpoint"], "http://localhost:4103");
-        assert_eq!(gw_with.endpoint.as_deref(), Some("https://proxy.local.example.test"));
+        assert_eq!(
+            gw_with.endpoint.as_deref(),
+            Some("https://proxy.local.example.test")
+        );
         assert_eq!(
             trace_with
                 .compact_source("api", "APP_URL", &with.sensitive)
@@ -4801,7 +4807,10 @@ services:
         )
         .unwrap();
         let svc = &resolved.services[0];
-        assert_eq!(svc.env.get("JSON_CFG").map(String::as_str), Some(r#"{"mode":"local"}"#));
+        assert_eq!(
+            svc.env.get("JSON_CFG").map(String::as_str),
+            Some(r#"{"mode":"local"}"#)
+        );
         assert_eq!(
             svc.env.get("EXPANDED_WEB").map(String::as_str),
             Some("https://default.example.test")
@@ -4916,7 +4925,10 @@ services:
             .unwrap();
             assert_eq!(live.copied, vec![".env".to_string()]);
             assert!(live.initialized_from_example.is_empty());
-            assert_eq!(fs::read_to_string(wt_dir.join(".env")).unwrap(), "REAL=from-main\n");
+            assert_eq!(
+                fs::read_to_string(wt_dir.join(".env")).unwrap(),
+                "REAL=from-main\n"
+            );
 
             // Symlink escaping main repo root must fail confinement in dry-run and live.
             let mut escape_cfg = cfg.clone();

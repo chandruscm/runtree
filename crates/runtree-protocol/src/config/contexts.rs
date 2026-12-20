@@ -202,7 +202,11 @@ mod tests {
         assert!(!cfg.contexts["tier"]["dev"].confirm);
         assert!(cfg.contexts["tier"]["prod"].confirm);
         let serialized = serde_json::to_value(&cfg).unwrap();
-        assert!(serialized["contexts"]["tier"]["dev"].get("confirm").is_none());
+        assert!(
+            serialized["contexts"]["tier"]["dev"]
+                .get("confirm")
+                .is_none()
+        );
         assert_eq!(serialized["contexts"]["tier"]["prod"]["confirm"], true);
     }
 }

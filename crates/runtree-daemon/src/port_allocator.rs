@@ -20,12 +20,7 @@ fn next_scan_start() -> u16 {
             .unwrap_or(0);
         let mixed = std::process::id().wrapping_mul(2_654_435_761) ^ nanos;
         let seed = (mixed % (PORT_RANGE_LEN as u32)) as u16;
-        let _ = PORT_CURSOR.compare_exchange(
-            u16::MAX,
-            seed,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        let _ = PORT_CURSOR.compare_exchange(u16::MAX, seed, Ordering::Relaxed, Ordering::Relaxed);
     }
     let offset = PORT_CURSOR.fetch_add(1, Ordering::Relaxed) % PORT_RANGE_LEN;
     PORT_RANGE_START + offset

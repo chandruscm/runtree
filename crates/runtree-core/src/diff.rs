@@ -581,14 +581,12 @@ pub fn compare_resolutions(
                                     (Some(a), None) | (None, Some(a)) => a,
                                     (None, None) => "other".into(),
                                 };
-                                env_diff
-                                    .unchanged_by_source
-                                    .entry(group)
-                                    .or_default()
-                                    .push(UnchangedEnvEntry {
+                                env_diff.unchanged_by_source.entry(group).or_default().push(
+                                    UnchangedEnvEntry {
                                         key: k.clone(),
                                         value: include_unchanged_values.then(|| lv.clone()),
-                                    });
+                                    },
+                                );
                             }
                         }
                         (None, None) => {}
@@ -961,16 +959,46 @@ services:
             origin: AgentOrigin::Main,
         };
         let cat = catalog(&config);
-        let lp = cat.compose(&Request::explicit(["api=left"]).unwrap()).unwrap();
-        let rp = cat.compose(&Request::explicit(["api=right"]).unwrap()).unwrap();
+        let lp = cat
+            .compose(&Request::explicit(["api=left"]).unwrap())
+            .unwrap();
+        let rp = cat
+            .compose(&Request::explicit(["api=right"]).unwrap())
+            .unwrap();
         let mut lt = EnvironmentTrace::default();
-        let lr = resolve_inputs(&config, &wt, &lp.key(), &wt.path, &ResolveOptions::default(), None, Some(&mut lt)).unwrap();
+        let lr = resolve_inputs(
+            &config,
+            &wt,
+            &lp.key(),
+            &wt.path,
+            &ResolveOptions::default(),
+            None,
+            Some(&mut lt),
+        )
+        .unwrap();
         let mut rt = EnvironmentTrace::default();
-        let rr = resolve_inputs(&config, &wt, &rp.key(), &wt.path, &ResolveOptions::default(), None, Some(&mut rt)).unwrap();
+        let rr = resolve_inputs(
+            &config,
+            &wt,
+            &rp.key(),
+            &wt.path,
+            &ResolveOptions::default(),
+            None,
+            Some(&mut rt),
+        )
+        .unwrap();
 
         let diff = compare_resolutions(
-            &DiffSide { plan: &lp, resolved: &lr, trace: &lt },
-            &DiffSide { plan: &rp, resolved: &rr, trace: &rt },
+            &DiffSide {
+                plan: &lp,
+                resolved: &lr,
+                trace: &lt,
+            },
+            &DiffSide {
+                plan: &rp,
+                resolved: &rr,
+                trace: &rt,
+            },
             &config,
             Some("api"),
             false,
@@ -979,7 +1007,10 @@ services:
         .unwrap();
         let api = &diff.services["api"];
         // Command raw tokens differ -> flagged as changed even though scrubbed strings match.
-        let cmd = api.command.as_ref().expect("differing command secret must be flagged");
+        let cmd = api
+            .command
+            .as_ref()
+            .expect("differing command secret must be flagged");
         assert_eq!(cmd.left, cmd.right);
         assert!(cmd.left.contains("***REDACTED***"));
         // MSG is identical on both sides -> must NOT appear in changed due to asymmetric scrubbing.

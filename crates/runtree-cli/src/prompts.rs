@@ -1,7 +1,7 @@
 use crossterm::cursor::{Hide, MoveToColumn, MoveUp, Show};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
 use crossterm::execute;
-use crossterm::style::{Color, Print, ResetColor, SetAttribute, SetForegroundColor, Attribute};
+use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use std::io::{self, Write};
 
@@ -206,7 +206,11 @@ pub fn confirm(message: &str, default_yes: bool) -> io::Result<Option<bool>> {
                 return Ok(None);
             }
             match key.code {
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h') | KeyCode::Char('l') => {
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
                     yes = !yes;
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {

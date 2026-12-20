@@ -663,10 +663,7 @@ mod tests {
                 "GET https://u:inline-pw@h.test failed: Bearer sk-1234567890abcdef123456",
                 ExitCode::GeneralError,
             )
-            .with_detail(
-                "url",
-                serde_json::json!("https://u:inline-pw@h.test"),
-            ),
+            .with_detail("url", serde_json::json!("https://u:inline-pw@h.test")),
         );
         assert!(!err.message.contains("inline-pw"));
         assert!(!err.message.contains("sk-1234567890abcdef123456"));
@@ -701,7 +698,9 @@ mod tests {
         assert_eq!(err.code, "TEMPLATE_CONTEXT_UNAVAILABLE");
 
         // Bare/trailing optional ref and `?? null` in `url` return TEMPLATE_INVALID.
-        let err = base("{{ services.api?.exports.url }}").validate().unwrap_err();
+        let err = base("{{ services.api?.exports.url }}")
+            .validate()
+            .unwrap_err();
         assert_eq!(err.code, "TEMPLATE_INVALID");
         let err = base("{{ services.api?.exports.url ?? null }}")
             .validate()
@@ -722,7 +721,11 @@ mod tests {
         }))
         .unwrap();
         let err = v2.validate().unwrap_err();
-        assert!(err.message.contains("Unsupported config version 2"), "{}", err.message);
+        assert!(
+            err.message.contains("Unsupported config version 2"),
+            "{}",
+            err.message
+        );
 
         // Self-dependsOn, templated project, command+blank file, ready.envFrom without command,
         // invalid request header names, and leading-space absolute task.watch are all rejected.
@@ -767,6 +770,9 @@ mod tests {
 
         // Schema metadata marks `contexts` as `templates: "no"`.
         let schema = build_runtree_json_schema();
-        assert_eq!(schema["properties"]["contexts"]["x-runtree"]["templates"], "no");
+        assert_eq!(
+            schema["properties"]["contexts"]["x-runtree"]["templates"],
+            "no"
+        );
     }
 }

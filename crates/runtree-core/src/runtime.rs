@@ -48,10 +48,14 @@ where
     let default_bind = "127.0.0.1".to_string();
 
     // Precedence for bind IP: RUNTREE_BIND > routing.bind > default_bind
-    let env_bind = non_empty_env(&get_env, "RUNTREE_BIND")
-        .filter(|b| b.parse::<std::net::IpAddr>().is_ok());
+    let env_bind =
+        non_empty_env(&get_env, "RUNTREE_BIND").filter(|b| b.parse::<std::net::IpAddr>().is_ok());
     let effective_bind = env_bind
-        .or_else(|| cfg_bind.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            cfg_bind
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| default_bind.clone());
 
     let has_linux_gui = non_empty_env(&get_env, "DISPLAY").is_some()

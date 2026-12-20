@@ -753,9 +753,7 @@ async fn execute_staged_http_probe(
             Some(p) => format!("{host}:{p}"),
             None => host.to_string(),
         };
-        let host_value = current_host_header
-            .as_deref()
-            .unwrap_or(&default_host_val);
+        let host_value = current_host_header.as_deref().unwrap_or(&default_host_val);
         let has_ct = active_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("content-type"));
@@ -784,7 +782,8 @@ async fn execute_staged_http_probe(
             if current_body.is_some() && body_is_json && !has_ct {
                 b = b.header("content-type", "application/json");
             }
-            b.body(Full::new(body_bytes.clone())).map_err(|e| e.to_string())
+            b.body(Full::new(body_bytes.clone()))
+                .map_err(|e| e.to_string())
         };
 
         // Stage 3 (TLS if HTTPS) + Stage 4 (TTFB) + Stage 5 (Body read)
@@ -808,9 +807,7 @@ async fn execute_staged_http_probe(
                 .and_then(|h| h.split(':').next())
                 .unwrap_or(host);
             let server_name = rustls::pki_types::ServerName::try_from(sni_host.to_owned())
-                .or_else(|_| {
-                    rustls::pki_types::ServerName::try_from(peer_addr.ip().to_string())
-                })
+                .or_else(|_| rustls::pki_types::ServerName::try_from(peer_addr.ip().to_string()))
                 .map_err(|e| {
                     finalize_timing_error(
                         &current_method,
@@ -952,7 +949,8 @@ async fn execute_staged_http_probe(
             }
             hops += 1;
             current_url = next_url.to_string();
-            let rewrite_to_get = (status == 303 && !matches!(current_method.as_str(), "GET" | "HEAD"))
+            let rewrite_to_get = (status == 303
+                && !matches!(current_method.as_str(), "GET" | "HEAD"))
                 || (matches!(status, 301 | 302) && current_method == "POST");
             if rewrite_to_get {
                 current_method = "GET".into();
@@ -1173,7 +1171,16 @@ where
         }
     };
     timing.ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
-    read_hyper_response(resp, deadline, read_body, timing, method, display_url, started).await
+    read_hyper_response(
+        resp,
+        deadline,
+        read_body,
+        timing,
+        method,
+        display_url,
+        started,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1279,7 +1286,16 @@ where
         }
     };
     timing.ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
-    read_hyper_response(resp, deadline, read_body, timing, method, display_url, started).await
+    read_hyper_response(
+        resp,
+        deadline,
+        read_body,
+        timing,
+        method,
+        display_url,
+        started,
+    )
+    .await
 }
 
 /// Builds a container-safe HTTP readiness probe specification:
@@ -1719,8 +1735,8 @@ async fn check_probe_once(
 
     if ready.http.is_some() {
         ran_any = true;
-        let probe = prepared_http
-            .ok_or_else(|| "Failed initializing HTTP readiness probe".to_string())?;
+        let probe =
+            prepared_http.ok_or_else(|| "Failed initializing HTTP readiness probe".to_string())?;
         let needs_body = !ready.body_contains.is_empty()
             || !ready.body_not_contains.is_empty()
             || !ready.json.is_empty();
@@ -2380,10 +2396,17 @@ mod tests {
             assert!(!msg.contains(secret), "leaked expected value: {msg}");
         }
         // Type mismatch surfaces JSON types without echoing secret values
-        let type_err =
-            evaluate_single_json_assertion(200, "count", Some(&serde_json::json!("42")), &serde_json::json!(42))
-                .unwrap_err();
-        assert!(type_err.contains("expected number, got string"), "{type_err}");
+        let type_err = evaluate_single_json_assertion(
+            200,
+            "count",
+            Some(&serde_json::json!("42")),
+            &serde_json::json!(42),
+        )
+        .unwrap_err();
+        assert!(
+            type_err.contains("expected number, got string"),
+            "{type_err}"
+        );
     }
 
     #[tokio::test]
@@ -2508,7 +2531,9 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 if req.starts_with("GET /start ") {
                     let _ = sock
-                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n",
+                        )
                         .await;
                 } else {
                     let _ = sock
@@ -2624,7 +2649,11 @@ mod tests {
         .err()
         .expect("expected body limit failure");
         assert_eq!(big_err.timing.reached_phase, "bodyRead");
-        assert!(big_err.message.contains("probe limit"), "{}", big_err.message);
+        assert!(
+            big_err.message.contains("probe limit"),
+            "{}",
+            big_err.message
+        );
         big_task.abort();
 
         // 2. Cross-origin redirect strips Authorization, Cookie, and Host.
@@ -2699,7 +2728,9 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 if req.starts_with("GET /first ") {
                     let _ = sock
-                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\n\r\n",
+                        )
                         .await;
                 } else {
                     if let Some(sender) = tx.take() {
@@ -2748,7 +2779,9 @@ mod tests {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
                 let _ = sock
-                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+                    )
                     .await;
             }
         });

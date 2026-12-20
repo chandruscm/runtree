@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use http::header::{CONNECTION, HeaderName, HeaderValue, HOST, UPGRADE};
+use http::header::{CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
 use http::{Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -15,8 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
-use runtree_protocol::{DeploymentKey, EnsureProxyRequest, ExitCode, PaneInfo, ResolvedDeployment,
-    RouteInfo, RuntreeError, RuntreeResult};
+use runtree_protocol::{
+    DeploymentKey, EnsureProxyRequest, ExitCode, PaneInfo, ResolvedDeployment, RouteInfo,
+    RuntreeError, RuntreeResult,
+};
 
 use crate::port_allocator::allocate_free_port;
 use crate::tls::build_tls_server_config;
@@ -55,21 +57,37 @@ pub fn listener_settings(dep: &ResolvedDeployment) -> EnsureProxyRequest {
 }
 
 fn normalized_listener(req: &EnsureProxyRequest) -> (String, String) {
-    let bind = req.bind.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
-    let tld = req.tld.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("localhost");
+    let bind = req
+        .bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    let tld = req
+        .tld
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost");
     (bind.into(), tld.to_ascii_lowercase())
 }
 
 /// Returns true for an exact match, false for a replaceable idle listener.
 pub fn check_listener(
-    active: &EnsureProxyRequest, req: &EnsureProxyRequest, has_routes: bool,
+    active: &EnsureProxyRequest,
+    req: &EnsureProxyRequest,
+    has_routes: bool,
 ) -> RuntreeResult<bool> {
-    if active.port == req.port && active.https == req.https
+    if active.port == req.port
+        && active.https == req.https
         && normalized_listener(active) == normalized_listener(req)
-        && (!req.https || (active.cert_path == req.cert_path && active.key_path == req.key_path)) {
+        && (!req.https || (active.cert_path == req.cert_path && active.key_path == req.key_path))
+    {
         return Ok(true);
     }
-    if !has_routes { return Ok(false); }
+    if !has_routes {
+        return Ok(false);
+    }
     Err(RuntreeError::new("PROXY_CONFIG_CONFLICT",
         "The running proxy serves active routes with different listener settings", ExitCode::Conflict)
         .with_detail("activePort", serde_json::json!(active.port))
@@ -78,19 +96,36 @@ pub fn check_listener(
 }
 
 pub fn check_route_admission(
-    routes: &[RouteInfo], panes: &[PaneInfo], deployment: &DeploymentKey,
-    service: &str, hostname: &str, paths: &[String],
+    routes: &[RouteInfo],
+    panes: &[PaneInfo],
+    deployment: &DeploymentKey,
+    service: &str,
+    hostname: &str,
+    paths: &[String],
 ) -> RuntreeResult<()> {
-    for r in routes.iter().filter(|r| r.hostname.eq_ignore_ascii_case(hostname)) {
+    for r in routes
+        .iter()
+        .filter(|r| r.hostname.eq_ignore_ascii_case(hostname))
+    {
         let same_owner = r.pane_id.as_ref().is_some_and(|id| {
-            panes.iter().any(|p| &p.pane_id == id && &p.deployment_key() == deployment)
+            panes
+                .iter()
+                .any(|p| &p.pane_id == id && &p.deployment_key() == deployment)
         });
-        let overlapping = r.path_prefix.as_ref().map_or(paths.is_empty(), |path| paths.contains(path));
+        let overlapping = r
+            .path_prefix
+            .as_ref()
+            .map_or(paths.is_empty(), |path| paths.contains(path));
         if !same_owner || (r.service_id != service && overlapping) {
-            return Err(RuntreeError::new("ROUTE_IN_USE",
-                format!("Route on {hostname} is already owned by another deployment or service"), ExitCode::Conflict)
-                .with_detail("hostname", serde_json::json!(hostname))
-                .with_hint("Inspect `runtree daemon routes` and choose a distinct route name or path."));
+            return Err(RuntreeError::new(
+                "ROUTE_IN_USE",
+                format!("Route on {hostname} is already owned by another deployment or service"),
+                ExitCode::Conflict,
+            )
+            .with_detail("hostname", serde_json::json!(hostname))
+            .with_hint(
+                "Inspect `runtree daemon routes` and choose a distinct route name or path.",
+            ));
         }
     }
     Ok(())
@@ -226,7 +261,13 @@ impl ProxyManager {
         }
     }
 
-    pub fn remove_route_by_service(&self, repo_root: &str, worktree_slug: &str, env_name: &str, service_id: &str) {
+    pub fn remove_route_by_service(
+        &self,
+        repo_root: &str,
+        worktree_slug: &str,
+        env_name: &str,
+        service_id: &str,
+    ) {
         let mut guard = self.routes.write().expect("routes lock");
         for bucket in guard.values_mut() {
             bucket.retain(|r| {
@@ -240,11 +281,18 @@ impl ProxyManager {
     }
 
     pub async fn settings(&self) -> Option<EnsureProxyRequest> {
-        self.listener.lock().await.as_ref().map(|a| a.settings.clone())
+        self.listener
+            .lock()
+            .await
+            .as_ref()
+            .map(|a| a.settings.clone())
     }
 
     /// Ensures the built-in reverse proxy is listening on the requested bind IP/port/TLS mode.
-    pub async fn ensure_listening(&self, req: &EnsureProxyRequest) -> RuntreeResult<(bool, bool, u16)> {
+    pub async fn ensure_listening(
+        &self,
+        req: &EnsureProxyRequest,
+    ) -> RuntreeResult<(bool, bool, u16)> {
         let (bind_host, tld) = normalized_listener(req);
 
         let mut guard = self.listener.lock().await;
@@ -330,7 +378,10 @@ impl ProxyManager {
 
         *guard = Some(ActiveListener {
             settings: EnsureProxyRequest {
-                bind: Some(bind_host), port: bound_port, tld: Some(tld), ..req.clone()
+                bind: Some(bind_host),
+                port: bound_port,
+                tld: Some(tld),
+                ..req.clone()
             },
             shutdown_tx: Some(shutdown_tx),
         });
@@ -495,7 +546,10 @@ fn is_upgrade_request(req: &Request<Incoming>) -> bool {
 /// - Leaves cookies targeting unrelated external domains untouched.
 /// - Appends `; Domain=<shared_domain>` to host-only cookies.
 pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> String {
-    let target = shared_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let target = shared_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     if target.is_empty() {
         return raw.to_string();
     }
@@ -603,7 +657,10 @@ fn match_bucket<'a>(
             Some(prefix) => {
                 if path_matches_prefix(normalized_path, prefix) {
                     let len = prefix.len();
-                    if best_prefix.map(|(best_len, _)| len > best_len).unwrap_or(true) {
+                    if best_prefix
+                        .map(|(best_len, _)| len > best_len)
+                        .unwrap_or(true)
+                    {
                         best_prefix = Some((len, r));
                     }
                 }
@@ -681,9 +738,11 @@ fn match_route(
     if let Some(first) = fallback_routes.first() {
         // Admission binds each hostname to one DeploymentKey. Shared paths
         // can have different launching worktrees within that same deployment.
-        if fallback_routes.iter().any(|r| r.repo_root != first.repo_root
-            || r.env_name != first.env_name
-            || !r.hostname.eq_ignore_ascii_case(&first.hostname)) {
+        if fallback_routes.iter().any(|r| {
+            r.repo_root != first.repo_root
+                || r.env_name != first.env_name
+                || !r.hostname.eq_ignore_ascii_case(&first.hostname)
+        }) {
             return RouteLookup::AmbiguousFallback;
         }
         return match match_bucket(fallback_routes.into_iter(), req_path) {
@@ -757,7 +816,9 @@ async fn handle_proxy_request(
             return Ok(Response::builder()
                 .status(StatusCode::MISDIRECTED_REQUEST)
                 .header("content-type", "text/plain; charset=utf-8")
-                .body(full_body("Multiple default routes are active. Use an explicit routed hostname.\n"))
+                .body(full_body(
+                    "Multiple default routes are active. Use an explicit routed hostname.\n",
+                ))
                 .unwrap());
         }
         RouteLookup::RejectedDnsRebinding => {
@@ -819,11 +880,9 @@ async fn handle_proxy_request(
             // `HOST=127.0.0.1` and bound only `::1:<port>`.
             if e.kind() == std::io::ErrorKind::ConnectionRefused {
                 let v6_upstream = format!("[::1]:{}", route.target_port);
-                if let Ok(Ok(s)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    TcpStream::connect(&v6_upstream),
-                )
-                .await
+                if let Ok(Ok(s)) =
+                    tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&v6_upstream))
+                        .await
                 {
                     let _ = s.set_nodelay(true);
                     s
@@ -876,7 +935,13 @@ async fn handle_proxy_request(
         .and_then(|h| h.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| if is_https { "https".to_string() } else { "http".to_string() });
+        .unwrap_or_else(|| {
+            if is_https {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            }
+        });
     let forwarded_for = match req
         .headers()
         .get("x-forwarded-for")
@@ -896,7 +961,9 @@ async fn handle_proxy_request(
         Err(e) => {
             return Ok(Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(full_body(format!("502 Bad Gateway — upstream handshake failed: {e}\n")))
+                .body(full_body(format!(
+                    "502 Bad Gateway — upstream handshake failed: {e}\n"
+                )))
                 .unwrap());
         }
     };
@@ -918,7 +985,9 @@ async fn handle_proxy_request(
             .unwrap());
     };
 
-    let mut out_builder = Request::builder().method(req.method().clone()).uri(upstream_uri);
+    let mut out_builder = Request::builder()
+        .method(req.method().clone())
+        .uri(upstream_uri);
     for (k, v) in req.headers() {
         let lower = k.as_str().to_ascii_lowercase();
         if !upgrade && is_hop_by_hop(&lower) {
@@ -960,7 +1029,9 @@ async fn handle_proxy_request(
             Err(e) => {
                 return Ok(Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(full_body(format!("502 Bad Gateway — upgrade failed: {e}\n")))
+                    .body(full_body(format!(
+                        "502 Bad Gateway — upgrade failed: {e}\n"
+                    )))
                     .unwrap());
             }
         };

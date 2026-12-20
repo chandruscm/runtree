@@ -51,7 +51,13 @@ impl SensitiveValues {
         {
             self.record_raw(pw);
             let decoded: String = url::form_urlencoded::parse(pw.as_bytes())
-                .map(|(k, v)| if v.is_empty() { k.into_owned() } else { format!("{k}={v}") })
+                .map(|(k, v)| {
+                    if v.is_empty() {
+                        k.into_owned()
+                    } else {
+                        format!("{k}={v}")
+                    }
+                })
                 .collect();
             if !decoded.trim().is_empty() {
                 self.record_raw(&decoded);

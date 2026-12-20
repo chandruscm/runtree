@@ -399,8 +399,7 @@ impl Diagnostics<'_> {
                 .iter()
                 .flat_map(|(s, _)| types(s))
                 .collect::<Vec<_>>();
-            let type_hint = if self.last_key() == Some("shell")
-                && schema.get("x-runtree").is_some()
+            let type_hint = if self.last_key() == Some("shell") && schema.get("x-runtree").is_some()
             {
                 "Supply the interpreter and arguments as one string, e.g. `shell: /bin/sh -c`."
             } else if self.last_key() == Some("skipIfReused") && actual == "boolean" {
@@ -711,12 +710,7 @@ mod tests {
         assert_eq!(err.code, "TEMPLATE_NOT_SUPPORTED");
         let issues = err.details.as_ref().unwrap()["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 4, "{issues:?}");
-        assert!(
-            issues[0]["hint"]
-                .as_str()
-                .unwrap()
-                .contains("prepare")
-        );
+        assert!(issues[0]["hint"].as_str().unwrap().contains("prepare"));
     }
 
     #[test]

@@ -91,10 +91,7 @@ impl EnvironmentTrace {
     }
 
     pub fn loaded_files(&self, id: &str) -> &[String] {
-        self.loaded_files
-            .get(id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.loaded_files.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn is_injected(&self, id: &str, key: &str) -> bool {
@@ -128,11 +125,7 @@ impl EnvironmentTrace {
             let refs: Vec<&str> = inputs
                 .iter()
                 .map(String::as_str)
-                .filter(|s| {
-                    !s.starts_with("file: ")
-                        && !s.contains("/~k")
-                        && !s.contains("/~name")
-                })
+                .filter(|s| !s.starts_with("file: ") && !s.contains("/~k") && !s.contains("/~name"))
                 .collect();
             if !refs.is_empty() {
                 let shown = if refs.len() > 2 {
@@ -273,10 +266,7 @@ impl EnvironmentTrace {
                 self.connect(&reference, format!("{scope}.{field}"));
             }
             if route_enabled {
-                self.connect(
-                    &format!("services.{id}.bindHost"),
-                    format!("{scope}.route"),
-                );
+                self.connect(&format!("services.{id}.bindHost"), format!("{scope}.route"));
             }
             if let Some(ports) = &env.ports {
                 for (port, _) in ports.normalized_entries() {

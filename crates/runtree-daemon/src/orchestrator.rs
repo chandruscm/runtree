@@ -1542,7 +1542,9 @@ async fn start_prepared(
                 action.observation.readiness.map(str::to_string)
             };
             if let Some(r) = readiness {
-                record.startup_readiness.insert(action.service_id.clone(), r);
+                record
+                    .startup_readiness
+                    .insert(action.service_id.clone(), r);
             }
         }
         if !opts.run_verify && !resolved.verify.is_empty() {
@@ -1783,14 +1785,8 @@ pub async fn restart_service_or_deployment_with_refresh(
             .any(|s| s.scope != ServiceScope::Run)
         {
             let key = deployment_key(&initial, ServiceScope::Repository).operation_lock();
-            acquire_op_lock_with_notice(
-                &mut client,
-                &key,
-                "restart",
-                START_LOCK_WAIT_MS,
-                false,
-            )
-            .await?;
+            acquire_op_lock_with_notice(&mut client, &key, "restart", START_LOCK_WAIT_MS, false)
+                .await?;
             Some(key)
         } else {
             None

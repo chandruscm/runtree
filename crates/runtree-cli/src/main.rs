@@ -32,8 +32,7 @@ use runtree_core::prompt::{
 };
 use runtree_core::resolver::{
     EnvFilePreview, ResolveOptions, contains_unallocated_port, extract_live_allocated_ports,
-    get_default_env_name, resolve_deployment, resolve_exec_target,
-    resolve_task_with_overrides,
+    get_default_env_name, resolve_deployment, resolve_exec_target, resolve_task_with_overrides,
 };
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
 use runtree_core::scaffolder::{ensure_gitignore_entries, render_starter_yaml, starter_config};
@@ -1962,8 +1961,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     if !prep.is_empty() {
                         payload["prepare"] = json!(prep);
                     }
-                    let prereq_count =
-                        runtree_core::composition::applicable_prerequisite_count(&loaded.config, &plan);
+                    let prereq_count = runtree_core::composition::applicable_prerequisite_count(
+                        &loaded.config,
+                        &plan,
+                    );
                     if prereq_count > 0 {
                         payload["prerequisitesCount"] = json!(prereq_count);
                     }
@@ -1980,8 +1981,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     print_json_ok(payload, &[]);
                 } else {
-                    let prereq_count =
-                        runtree_core::composition::applicable_prerequisite_count(&loaded.config, &plan);
+                    let prereq_count = runtree_core::composition::applicable_prerequisite_count(
+                        &loaded.config,
+                        &plan,
+                    );
                     let verify_count =
                         runtree_core::composition::applicable_verify_count(&loaded.config, &plan);
                     let mut payload = json!({
@@ -2158,48 +2161,49 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         None
                     };
 
-                    let resolve_side = |plan: &runtree_core::composition::Composition,
-                                        env_cmd_values: BTreeMap<String, BTreeMap<String, String>>,
-                                        missing_env_cmds: Vec<String>|
-                     -> RuntreeResult<(
-                        ResolvedDeployment,
-                        runtree_core::resolver::EnvironmentTrace,
-                    )> {
-                        let key = plan.key();
-                        let mut preview = EnvFilePreview {
-                            setup: wt_setup_preview.as_ref(),
-                            ..Default::default()
-                        };
-                        let inputs = ResolveOptions {
-                            allow_missing_required_env: allow_missing_env,
-                            env_command_values: env_cmd_values,
-                            missing_env_commands: missing_env_cmds,
-                            ..Default::default()
-                        };
-                        let mut trace = runtree_core::resolver::EnvironmentTrace::default();
-                        let resolved = runtree_core::resolver::resolve_inputs(
-                            &loaded.config,
-                            &wt,
-                            &key,
-                            &ctx.repo_root,
-                            &inputs,
-                            Some(&mut preview),
-                            Some(&mut trace),
-                        )?;
-                        if !configured {
-                            for s in &resolved.services {
-                                for (k, ov) in &s.launch_overrides {
-                                    let prop = match ov.source.as_str() {
-                                        "route.bindHost" => "bindHost",
-                                        "route.hostVar" => "hostname",
-                                        _ => "port",
-                                    };
-                                    trace.planned_route_override(&s.id, k, prop);
+                    let resolve_side =
+                        |plan: &runtree_core::composition::Composition,
+                         env_cmd_values: BTreeMap<String, BTreeMap<String, String>>,
+                         missing_env_cmds: Vec<String>|
+                         -> RuntreeResult<(
+                            ResolvedDeployment,
+                            runtree_core::resolver::EnvironmentTrace,
+                        )> {
+                            let key = plan.key();
+                            let mut preview = EnvFilePreview {
+                                setup: wt_setup_preview.as_ref(),
+                                ..Default::default()
+                            };
+                            let inputs = ResolveOptions {
+                                allow_missing_required_env: allow_missing_env,
+                                env_command_values: env_cmd_values,
+                                missing_env_commands: missing_env_cmds,
+                                ..Default::default()
+                            };
+                            let mut trace = runtree_core::resolver::EnvironmentTrace::default();
+                            let resolved = runtree_core::resolver::resolve_inputs(
+                                &loaded.config,
+                                &wt,
+                                &key,
+                                &ctx.repo_root,
+                                &inputs,
+                                Some(&mut preview),
+                                Some(&mut trace),
+                            )?;
+                            if !configured {
+                                for s in &resolved.services {
+                                    for (k, ov) in &s.launch_overrides {
+                                        let prop = match ov.source.as_str() {
+                                            "route.bindHost" => "bindHost",
+                                            "route.hostVar" => "hostname",
+                                            _ => "port",
+                                        };
+                                        trace.planned_route_override(&s.id, k, prop);
+                                    }
                                 }
                             }
-                        }
-                        Ok((resolved, trace))
-                    };
+                            Ok((resolved, trace))
+                        };
 
                     let (l_cmd_vals, l_cmd_missing) = eval_env_commands_cli(
                         &loaded.config,
@@ -2219,7 +2223,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         allow_missing_env,
                     )
                     .await?;
-                    let (l_resolved, l_trace) = resolve_side(&left_plan, l_cmd_vals, l_cmd_missing)?;
+                    let (l_resolved, l_trace) =
+                        resolve_side(&left_plan, l_cmd_vals, l_cmd_missing)?;
                     let (r_resolved, r_trace) =
                         resolve_side(&right_plan, r_cmd_vals, r_cmd_missing)?;
 
@@ -2252,8 +2257,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                 }
                 None | Some(InspectAction::Design { .. }) => {
-                    let compact = compact
-                        || matches!(action, Some(InspectAction::Design { compact: true }));
+                    let compact =
+                        compact || matches!(action, Some(InspectAction::Design { compact: true }));
                     let report = runtree_core::inspect::inspect_design(&loaded.config);
                     if should_emit_json(g_json) {
                         if compact {
@@ -2957,7 +2962,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             || !setup.would_clone.is_empty()
                             || !setup.would_symlink.is_empty())
                     {
-                        output::writeln_stdout("  Pending worktree hydration (applied before launch):");
+                        output::writeln_stdout(
+                            "  Pending worktree hydration (applied before launch):",
+                        );
                         if !setup.would_copy.is_empty() {
                             output::writeln_stdout(&format!(
                                 "    copy:    {}",
@@ -3157,11 +3164,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     st.pid
                                 ));
                             } else {
-                                output::writeln_stdout("      wouldReuse: already running in runtree");
+                                output::writeln_stdout(
+                                    "      wouldReuse: already running in runtree",
+                                );
                             }
                         }
-                        let is_external = reusable(&s.id)
-                            .is_some_and(|st| st.origin == ServiceOrigin::External);
+                        let is_external =
+                            reusable(&s.id).is_some_and(|st| st.origin == ServiceOrigin::External);
                         if !configured && !is_external {
                             for (key, ov) in &s.launch_overrides {
                                 let suffix = if ov.provisional {
@@ -3195,7 +3204,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     for (k, v) in map {
                                         let rendered = match v {
                                             serde_json::Value::String(s) => s.clone(),
-                                            other => serde_json::to_string(other).unwrap_or_default(),
+                                            other => {
+                                                serde_json::to_string(other).unwrap_or_default()
+                                            }
                                         };
                                         output::writeln_stdout(&format!("        {k}={rendered}"));
                                     }
@@ -3221,10 +3232,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 let mut injected_count = 0usize;
                                 let mut visible_lines = Vec::new();
                                 for (k, v) in &redacted {
-                                    if dry_trace
-                                        .as_ref()
-                                        .is_some_and(|t| t.is_injected(&s.id, k))
-                                    {
+                                    if dry_trace.as_ref().is_some_and(|t| t.is_injected(&s.id, k)) {
                                         injected_count += 1;
                                         continue;
                                     }
@@ -3413,7 +3421,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .unwrap_or_default();
                     outln!(
                         "  ● {:<14} [{}]{}{}",
-                        s.service_id, s.action, endpoint_str, note_str
+                        s.service_id,
+                        s.action,
+                        endpoint_str,
+                        note_str
                     );
                 }
                 for v in &res.verify_results {
@@ -3486,7 +3497,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 if res.services.is_empty() {
                     outln!(
                         "No running services or panes to stop for {} ({}).",
-                        res.worktree_slug, res.env_name
+                        res.worktree_slug,
+                        res.env_name
                     );
                 } else {
                     let any_stopped = res.services.iter().any(|s| s.action == "stopped");
@@ -3495,7 +3507,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     } else {
                         outln!(
                             "Cleaned {} ({}) ({} exited pane(s)):",
-                            res.worktree_slug, res.env_name, res.cleaned_panes
+                            res.worktree_slug,
+                            res.env_name,
+                            res.cleaned_panes
                         );
                     }
                     for s in &res.services {
@@ -3640,7 +3654,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 } else if !g_quiet {
                     outln!(
                         "No `verify:` smoke checks configured for {} ({}).",
-                        wt.slug, env
+                        wt.slug,
+                        env
                     );
                 }
                 return Ok(ExitCode::Ok);
@@ -3660,7 +3675,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if let Some(first) = checks.iter().find(|c| !c.ok) {
                 let retry = first.retry_hint(&resolved.deployment_id);
                 let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
-                let reported_checks = runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
+                let reported_checks =
+                    runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
                 if should_emit_json(g_json) {
                     return Err(RuntreeError::new(
                         "VERIFY_FAILED",
@@ -3933,7 +3949,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else if !g_quiet {
                 outln!(
                     "✓ Task `{}` {} in {}ms",
-                    res.task_id, res.status, res.duration_ms
+                    res.task_id,
+                    res.status,
+                    res.duration_ms
                 );
                 if !res.output.is_empty() {
                     outln!("{}", res.output);
@@ -4417,7 +4435,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 } else {
                     outln!(
                         "{}={} · current configuration (launch values may differ)",
-                        svc.id, svc.environment
+                        svc.id,
+                        svc.environment
                     );
                     outln!("{key}={result}");
                     for node in sources {
@@ -4495,7 +4514,10 @@ async fn handle_daemon_cmd(
             } else if let Some(d) = info {
                 outln!(
                     "runtree daemon running (PID {}, v{}, {} pane(s), {} route(s))",
-                    d.pid, d.version, d.pane_count, d.route_count
+                    d.pid,
+                    d.version,
+                    d.pane_count,
+                    d.route_count
                 );
                 outln!("  socket: {}", d.socket_path);
                 if d.proxy_listening {
@@ -4543,7 +4565,11 @@ async fn handle_daemon_cmd(
                 for r in &routes {
                     outln!(
                         "  {:<42} -> 127.0.0.1:{:<5}  ({}/{} · {})",
-                        r.url, r.target_port, r.worktree_slug, r.service_id, r.env_name
+                        r.url,
+                        r.target_port,
+                        r.worktree_slug,
+                        r.service_id,
+                        r.env_name
                     );
                 }
             }
@@ -4588,7 +4614,9 @@ async fn handle_daemon_cmd(
                 } else {
                     outln!(
                         "Local CA: {} (exists={}, trusted={})",
-                        status.ca_cert_path, status.ca_exists, status.trusted
+                        status.ca_cert_path,
+                        status.ca_exists,
+                        status.trusted
                     );
                 }
                 Ok(ExitCode::Ok)
@@ -4824,7 +4852,8 @@ async fn handle_status_cmd(
             } else if wg.deployments.is_empty() && !active_only && env_filter.is_none() {
                 outln!(
                     "\n{} · idle — choose services with `runtree start -i -w {}`",
-                    wg.worktree.slug, wg.worktree.slug
+                    wg.worktree.slug,
+                    wg.worktree.slug
                 );
             }
             for dep in &wg.deployments {
@@ -4962,7 +4991,11 @@ async fn handle_status_cmd(
                 for r in &repo_routes {
                     outln!(
                         "  {:<42} -> 127.0.0.1:{:<5}  ({}/{} · {})",
-                        r.url, r.target_port, r.worktree_slug, r.service_id, r.env_name
+                        r.url,
+                        r.target_port,
+                        r.worktree_slug,
+                        r.service_id,
+                        r.env_name
                     );
                 }
             }
@@ -5688,7 +5721,8 @@ async fn handle_init_cmd(
             outln!("Project: {} ({project_source})", starter_cfg.project);
             outln!(
                 "Repository: {}\nCheckout: {}",
-                ctx.repo_root, ctx.current_worktree_path
+                ctx.repo_root,
+                ctx.current_worktree_path
             );
             if let Some(path) = existing_any_cfg {
                 outln!("Existing configuration: {}", path.display());
@@ -5781,7 +5815,9 @@ async fn handle_init_cmd(
                     "updated" => {
                         outln!(
                             "  ~ {} (updated, +{} / -{} lines)",
-                            ch.path, ch.added_lines, ch.removed_lines
+                            ch.path,
+                            ch.added_lines,
+                            ch.removed_lines
                         );
                         for line in &ch.preview {
                             outln!("      {line}");
@@ -5805,7 +5841,9 @@ async fn handle_init_cmd(
                 if ch.status == "updated" && !ch.preview.is_empty() {
                     outln!(
                         "  ~ {} (+{} / -{} lines):",
-                        ch.path, ch.added_lines, ch.removed_lines
+                        ch.path,
+                        ch.added_lines,
+                        ch.removed_lines
                     );
                     for line in &ch.preview {
                         outln!("      {line}");
@@ -7423,7 +7461,8 @@ async fn handle_wt_cmd(
                     "dry-run" => {
                         outln!(
                             "Dry run — worktree `{}` (hydrated={}):",
-                            res.worktree_slug, res.hydrated
+                            res.worktree_slug,
+                            res.hydrated
                         );
                         if !res.would_init_from_example.is_empty() {
                             outln!(
@@ -7452,7 +7491,12 @@ async fn handle_wt_cmd(
                         }
                         if !res.git_visibility.is_empty() {
                             for issue in &res.git_visibility {
-                                outln!("  git visibility ({}): {} [{}]", issue.operation, issue.path, issue.status);
+                                outln!(
+                                    "  git visibility ({}): {} [{}]",
+                                    issue.operation,
+                                    issue.path,
+                                    issue.status
+                                );
                             }
                         }
                         if !res.skipped_existing.is_empty() {
@@ -7468,7 +7512,8 @@ async fn handle_wt_cmd(
                     _ => {
                         outln!(
                             "✓ Hydrated worktree `{}` ({}ms):",
-                            res.worktree_slug, res.duration_ms
+                            res.worktree_slug,
+                            res.duration_ms
                         );
                         if !res.initialized_from_example.is_empty() {
                             outln!(
@@ -7537,7 +7582,8 @@ async fn handle_wt_cmd(
             } else if !quiet {
                 outln!(
                     "✓ Created worktree `{}` at {}",
-                    created.worktree.slug, created.worktree.path
+                    created.worktree.slug,
+                    created.worktree.path
                 );
             }
             Ok(ExitCode::Ok)
@@ -8520,10 +8566,17 @@ fn build_dry_run_validation(
     let override_keys: Vec<String> = resolved
         .services
         .iter()
-        .flat_map(|s| s.launch_overrides.keys().map(move |k| format!("{}.{k}", s.id)))
+        .flat_map(|s| {
+            s.launch_overrides
+                .keys()
+                .map(move |k| format!("{}.{k}", s.id))
+        })
         .collect();
     if !override_keys.is_empty() {
-        inputs_configured.push(format!("planned launch overrides ({})", override_keys.join(", ")));
+        inputs_configured.push(format!(
+            "planned launch overrides ({})",
+            override_keys.join(", ")
+        ));
     }
     if !resolved.missing_env_files.is_empty() {
         inputs_configured.push(format!(
@@ -8535,7 +8588,12 @@ fn build_dry_run_validation(
     if !preview.pending.is_empty() {
         inputs_deferred.push(format!(
             "pending setup envFiles ({})",
-            preview.pending.iter().cloned().collect::<Vec<_>>().join(", ")
+            preview
+                .pending
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if preview.preparation_pending {

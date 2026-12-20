@@ -166,10 +166,7 @@ fn is_pure_secret_reference(raw: &str) -> bool {
         return !inner.contains('"') && !inner.contains('\'');
     }
     if let Some(rest) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        return !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     }
     false
 }
@@ -1279,7 +1276,8 @@ services:
     }
 
     #[test]
-    fn empty_local_override_loads_without_personal_privileges_and_annotates_presets_and_dotted_ids() {
+    fn empty_local_override_loads_without_personal_privileges_and_annotates_presets_and_dotted_ids()
+    {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let main_file = dir.path().join("runtree.yaml");

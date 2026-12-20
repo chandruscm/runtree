@@ -48,24 +48,52 @@ pub fn ensure_local_ca() -> RuntreeResult<LocalCa> {
 
     if cert_p.is_file() && key_p.is_file() {
         let cert_pem = fs::read_to_string(&cert_p).map_err(|e| {
-            RuntreeError::new("TLS_CA_ERROR", format!("Failed reading {}: {e}", cert_p.display()), ExitCode::GeneralError)
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed reading {}: {e}", cert_p.display()),
+                ExitCode::GeneralError,
+            )
         })?;
         let key_pem = fs::read_to_string(&key_p).map_err(|e| {
-            RuntreeError::new("TLS_CA_ERROR", format!("Failed reading {}: {e}", key_p.display()), ExitCode::GeneralError)
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed reading {}: {e}", key_p.display()),
+                ExitCode::GeneralError,
+            )
         })?;
         let key_pair = KeyPair::from_pem(&key_pem).map_err(|e| {
-            RuntreeError::new("TLS_CA_ERROR", format!("Invalid CA private key: {e}"), ExitCode::GeneralError)
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Invalid CA private key: {e}"),
+                ExitCode::GeneralError,
+            )
         })?;
         let params = local_ca_params();
         let cert = params.self_signed(&key_pair).map_err(|e| {
-            RuntreeError::new("TLS_CA_ERROR", format!("Failed reconstructing CA cert: {e}"), ExitCode::GeneralError)
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed reconstructing CA cert: {e}"),
+                ExitCode::GeneralError,
+            )
         })?;
         let mut reader = BufReader::new(cert_pem.as_bytes());
         let cert_der = rustls_pemfile::certs(&mut reader)
             .next()
             .transpose()
-            .map_err(|e| RuntreeError::new("TLS_CA_ERROR", format!("Failed parsing CA PEM: {e}"), ExitCode::GeneralError))?
-            .ok_or_else(|| RuntreeError::new("TLS_CA_ERROR", "No certificate found in ca.pem", ExitCode::GeneralError))?;
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    format!("Failed parsing CA PEM: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?
+            .ok_or_else(|| {
+                RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    "No certificate found in ca.pem",
+                    ExitCode::GeneralError,
+                )
+            })?;
         return Ok(LocalCa {
             cert,
             key_pair,
@@ -77,14 +105,26 @@ pub fn ensure_local_ca() -> RuntreeResult<LocalCa> {
     let params = local_ca_params();
 
     let key_pair = KeyPair::generate().map_err(|e| {
-        RuntreeError::new("TLS_CA_ERROR", format!("Failed generating CA keypair: {e}"), ExitCode::GeneralError)
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed generating CA keypair: {e}"),
+            ExitCode::GeneralError,
+        )
     })?;
     let cert = params.self_signed(&key_pair).map_err(|e| {
-        RuntreeError::new("TLS_CA_ERROR", format!("Failed self-signing CA cert: {e}"), ExitCode::GeneralError)
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed self-signing CA cert: {e}"),
+            ExitCode::GeneralError,
+        )
     })?;
 
     fs::write(&cert_p, cert.pem()).map_err(|e| {
-        RuntreeError::new("TLS_CA_ERROR", format!("Failed writing CA cert: {e}"), ExitCode::GeneralError)
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed writing CA cert: {e}"),
+            ExitCode::GeneralError,
+        )
     })?;
     {
         let mut key_file = OpenOptions::new()
@@ -210,10 +250,9 @@ impl DynamicSniResolver {
     }
 
     fn sign_for_host(&self, host: &str) -> Result<Arc<CertifiedKey>, String> {
-        let mut params = CertificateParams::new(vec![host.to_string()]).map_err(|e| e.to_string())?;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, host);
+        let mut params =
+            CertificateParams::new(vec![host.to_string()]).map_err(|e| e.to_string())?;
+        params.distinguished_name.push(DnType::CommonName, host);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             params.subject_alt_names = vec![SanType::IpAddress(ip)];
@@ -268,23 +307,47 @@ pub fn build_tls_server_config(
         let certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(&cert_bytes[..]))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| RuntreeError::new("TLS_CERT_ERROR", format!("Invalid cert PEM: {e}"), ExitCode::GeneralError))?;
+                .map_err(|e| {
+                    RuntreeError::new(
+                        "TLS_CERT_ERROR",
+                        format!("Invalid cert PEM: {e}"),
+                        ExitCode::GeneralError,
+                    )
+                })?;
         let key = rustls_pemfile::private_key(&mut BufReader::new(&key_bytes[..]))
-            .map_err(|e| RuntreeError::new("TLS_CERT_ERROR", format!("Invalid key PEM: {e}"), ExitCode::GeneralError))?
-            .ok_or_else(|| RuntreeError::new("TLS_CERT_ERROR", "No private key found in key PEM", ExitCode::GeneralError))?;
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CERT_ERROR",
+                    format!("Invalid key PEM: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?
+            .ok_or_else(|| {
+                RuntreeError::new(
+                    "TLS_CERT_ERROR",
+                    "No private key found in key PEM",
+                    ExitCode::GeneralError,
+                )
+            })?;
 
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError))?
+            .map_err(|e| {
+                RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError)
+            })?
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .map_err(|e| RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError))?
+            .map_err(|e| {
+                RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError)
+            })?
     } else {
         let ca = ensure_local_ca()?;
         let resolver = Arc::new(DynamicSniResolver::new(ca));
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError))?
+            .map_err(|e| {
+                RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError)
+            })?
             .with_no_client_auth()
             .with_cert_resolver(resolver)
     };
@@ -377,9 +440,13 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
     {
         let escaped = cert_str.replace('\'', "'\\''");
         let shell_script = if Path::new("/usr/local/share/ca-certificates").is_dir() {
-            format!("cp '{escaped}' /usr/local/share/ca-certificates/runtree-local-ca.crt && update-ca-certificates")
+            format!(
+                "cp '{escaped}' /usr/local/share/ca-certificates/runtree-local-ca.crt && update-ca-certificates"
+            )
         } else if Path::new("/etc/pki/ca-trust/source/anchors").is_dir() {
-            format!("cp '{escaped}' /etc/pki/ca-trust/source/anchors/runtree-local-ca.crt && update-ca-trust extract")
+            format!(
+                "cp '{escaped}' /etc/pki/ca-trust/source/anchors/runtree-local-ca.crt && update-ca-trust extract"
+            )
         } else {
             format!("trust anchor '{escaped}'")
         };

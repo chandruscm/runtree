@@ -526,9 +526,13 @@ mod tests {
 
     #[tokio::test]
     async fn watched_task_subscription_preserves_sensitive_redaction_across_rpc_roundtrip() {
-        let mut spec = sample_spec("/usr/bin", Some(("PLAIN_ALIAS", "renamed-secret-canary-99")));
+        let mut spec = sample_spec(
+            "/usr/bin",
+            Some(("PLAIN_ALIAS", "renamed-secret-canary-99")),
+        );
         spec.task.command = "echo $PLAIN_ALIAS >&2; exit 1".into();
-        spec.sensitive.record("REAL_SECRET", "renamed-secret-canary-99");
+        spec.sensitive
+            .record("REAL_SECRET", "renamed-secret-canary-99");
         // Simulate IPC round-trip (ResolvedTask.sensitive is #[serde(skip)]).
         let wire = serde_json::to_string(&spec).unwrap();
         let mut restored: TaskSubscription = serde_json::from_str(&wire).unwrap();

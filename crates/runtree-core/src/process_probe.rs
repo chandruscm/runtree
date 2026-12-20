@@ -98,10 +98,16 @@ impl SystemProcessSnapshot {
             );
         }
 
-        let (listeners, probe_restricted, probe_warning) = match list_listening_sockets(&processes) {
+        let (listeners, probe_restricted, probe_warning) = match list_listening_sockets(&processes)
+        {
             Ok(sockets) => (sockets, false, None),
-            Err(error) => (Vec::new(), error.kind() == std::io::ErrorKind::PermissionDenied,
-                Some(format!("TCP listener inspection unavailable: {error}. Process ownership may be unverified."))),
+            Err(error) => (
+                Vec::new(),
+                error.kind() == std::io::ErrorKind::PermissionDenied,
+                Some(format!(
+                    "TCP listener inspection unavailable: {error}. Process ownership may be unverified."
+                )),
+            ),
         };
         Self {
             processes,
@@ -217,7 +223,9 @@ pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_listening_sockets(_: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
+fn list_listening_sockets(
+    _: &BTreeMap<u32, OsProcessInfo>,
+) -> std::io::Result<Vec<ListeningSocket>> {
     use std::collections::HashMap;
     use std::fs;
 
@@ -294,14 +302,19 @@ fn list_listening_sockets(_: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<V
 }
 
 #[cfg(target_os = "macos")]
-fn list_listening_sockets(processes: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
+fn list_listening_sockets(
+    processes: &BTreeMap<u32, OsProcessInfo>,
+) -> std::io::Result<Vec<ListeningSocket>> {
     use nix::libc;
     unsafe extern "C" {
         fn runtree_tcp_listener_port(pid: i32, fd: i32) -> i32;
     }
 
     // Reuse a single descriptor buffer. A full buffer may indicate truncation.
-    let empty = libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 };
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
     let mut fds = vec![empty; 128];
     let mut results = Vec::new();
     for (&pid, process) in processes {
@@ -309,8 +322,13 @@ fn list_listening_sockets(processes: &BTreeMap<u32, OsProcessInfo>) -> std::io::
             // SAFETY: proc_pidinfo gets a writable, aligned slice and its exact
             // byte capacity, bounded below i32::MAX. No pointer is retained.
             let bytes = unsafe {
-                libc::proc_pidinfo(pid as i32, libc::PROC_PIDLISTFDS, 0,
-                    fds.as_mut_ptr().cast(), size_of_val(fds.as_slice()) as i32)
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    size_of_val(fds.as_slice()) as i32,
+                )
             };
             if bytes <= 0 {
                 // Other users' processes and concurrently exited PIDs are normal.
@@ -335,7 +353,12 @@ fn list_listening_sockets(processes: &BTreeMap<u32, OsProcessInfo>) -> std::io::
                 results.push(ListeningSocket {
                     pid,
                     port: port as u16,
-                    process_name: process.command.split_whitespace().next().unwrap_or_default().into(),
+                    process_name: process
+                        .command
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .into(),
                 });
             }
         }
@@ -344,7 +367,9 @@ fn list_listening_sockets(processes: &BTreeMap<u32, OsProcessInfo>) -> std::io::
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn list_listening_sockets(_: &BTreeMap<u32, OsProcessInfo>) -> std::io::Result<Vec<ListeningSocket>> {
+fn list_listening_sockets(
+    _: &BTreeMap<u32, OsProcessInfo>,
+) -> std::io::Result<Vec<ListeningSocket>> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 

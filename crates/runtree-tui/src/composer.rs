@@ -242,12 +242,7 @@ impl Composer {
                     continue;
                 }
                 let can_bind = svc_cfg.environments.iter().any(|(env_name, env_cfg)| {
-                    if env_cfg
-                        .bind
-                        .get(ctx_id)
-                        .and_then(Option::as_ref)
-                        .is_none()
-                    {
+                    if env_cfg.bind.get(ctx_id).and_then(Option::as_ref).is_none() {
                         return false;
                     }
                     let mut trial = active_choices.clone();
@@ -310,9 +305,7 @@ impl Composer {
                     state: ContextBarState::Conflict,
                 });
             } else if let Some(binding) = bindings.get(ctx_id) {
-                let is_protected = records
-                    .get(&binding.name)
-                    .is_some_and(|rec| rec.confirm);
+                let is_protected = records.get(&binding.name).is_some_and(|rec| rec.confirm);
                 let suffix = if is_protected { " [protected]" } else { "" };
                 self.context_bar.push(ContextBarEntry {
                     label: format!(
@@ -537,7 +530,9 @@ impl Composer {
             match key.code {
                 KeyCode::Esc => self.save_name = None,
                 KeyCode::Char(c)
-                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     name.push(c);
                 }
@@ -792,9 +787,8 @@ impl Composer {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let context_para = (!self.context_bar.is_empty()).then(|| {
-            Paragraph::new(self.build_context_bar_line()).wrap(Wrap { trim: true })
-        });
+        let context_para = (!self.context_bar.is_empty())
+            .then(|| Paragraph::new(self.build_context_bar_line()).wrap(Wrap { trim: true }));
         let context_height = match &context_para {
             Some(p) if inner.height >= 10 => p.line_count(inner.width).clamp(1, 2) as u16,
             _ => 0,
@@ -1310,11 +1304,7 @@ mod tests {
                 environments: [("staging".into(), staging), ("production".into(), prod)].into(),
             },
         );
-        let editor = Composer::new(
-            &cfg,
-            "main",
-            Request::explicit(["api=production"]).unwrap(),
-        );
+        let editor = Composer::new(&cfg, "main", Request::explicit(["api=production"]).unwrap());
         // Row 1 is api (alphabetically before app)
         assert!(editor.rows[1].contains("protected"));
         assert!(editor.relationships[1].contains("production (protected)"));
@@ -1361,11 +1351,15 @@ mod tests {
         let mut api_staging = base.clone();
         api_staging.command.clear();
         api_staging.url = Some("https://staging.example.test".into());
-        api_staging.bind.insert("tier".into(), Some("staging".into()));
+        api_staging
+            .bind
+            .insert("tier".into(), Some("staging".into()));
         let mut api_prod = base.clone();
         api_prod.command.clear();
         api_prod.url = Some("https://prod.example.test".into());
-        api_prod.bind.insert("tier".into(), Some("production".into()));
+        api_prod
+            .bind
+            .insert("tier".into(), Some("production".into()));
         let mut api_local = base.clone();
         api_local.bind.insert("tier".into(), None);
         cfg.services.insert(
@@ -1382,10 +1376,14 @@ mod tests {
 
         let mut db_staging = base.clone();
         db_staging.command = "tunnel".into();
-        db_staging.bind.insert("tier".into(), Some("staging".into()));
+        db_staging
+            .bind
+            .insert("tier".into(), Some("staging".into()));
         let mut db_prod = base.clone();
         db_prod.command = "tunnel-prod".into();
-        db_prod.bind.insert("tier".into(), Some("production".into()));
+        db_prod
+            .bind
+            .insert("tier".into(), Some("production".into()));
         cfg.services.insert(
             "db".into(),
             runtree_protocol::ServiceConfig {
@@ -1448,7 +1446,10 @@ mod tests {
             .find(|c| c.environment == "staging")
             .unwrap();
         assert!(!staging_chip.compatible);
-        assert_eq!(staging_chip.conflict_peers, vec!["db=production".to_string()]);
+        assert_eq!(
+            staging_chip.conflict_peers,
+            vec!["db=production".to_string()]
+        );
         let prod_chip = editor.row_options[1]
             .iter()
             .find(|c| c.environment == "production")
@@ -1523,11 +1524,15 @@ mod tests {
         let mut fn_staging = base.clone();
         fn_staging.command.clear();
         fn_staging.url = Some("https://f-staging.example.test".into());
-        fn_staging.bind.insert("tier".into(), Some("staging".into()));
+        fn_staging
+            .bind
+            .insert("tier".into(), Some("staging".into()));
         let mut fn_testing = base.clone();
         fn_testing.command.clear();
         fn_testing.url = Some("https://f-testing.example.test".into());
-        fn_testing.bind.insert("tier".into(), Some("testing".into()));
+        fn_testing
+            .bind
+            .insert("tier".into(), Some("testing".into()));
         cfg.services.insert(
             "functions".into(),
             runtree_protocol::ServiceConfig {
@@ -1540,10 +1545,14 @@ mod tests {
         );
         let mut db_staging = base.clone();
         db_staging.command = "tunnel-s".into();
-        db_staging.bind.insert("tier".into(), Some("staging".into()));
+        db_staging
+            .bind
+            .insert("tier".into(), Some("staging".into()));
         let mut db_testing = base;
         db_testing.command = "tunnel-t".into();
-        db_testing.bind.insert("tier".into(), Some("testing".into()));
+        db_testing
+            .bind
+            .insert("tier".into(), Some("testing".into()));
         cfg.services.insert(
             "db".into(),
             runtree_protocol::ServiceConfig {
@@ -1589,7 +1598,9 @@ mod tests {
         assert!(rendered.contains("Options:"));
         assert!(rendered.contains("[staging]"));
         assert!(rendered.contains("testing (functions=staging)"));
-        assert!(rendered.contains("runtree start -w main backend=local db=staging functions=staging"));
+        assert!(
+            rendered.contains("runtree start -w main backend=local db=staging functions=staging")
+        );
     }
 
     #[test]
@@ -1598,7 +1609,9 @@ mod tests {
         let base_env = cfg.services["app"].environments["local"].clone();
         cfg.services.clear();
         let mut dev_rec = runtree_protocol::ContextRecord::default();
-        dev_rec.values.insert("url".into(), "https://dev.example.test".into());
+        dev_rec
+            .values
+            .insert("url".into(), "https://dev.example.test".into());
         cfg.contexts
             .insert("tier".into(), [("dev".into(), dev_rec)].into());
         let mut web_local = base_env.clone();
@@ -1693,7 +1706,10 @@ mod tests {
 
         // Removing `web=local` activates the gated fallback context `tier`, marking it Missing!
         let editor_missing = Composer::new(&cfg, "main", Request::explicit(["api=local"]).unwrap());
-        assert_eq!(editor_missing.context_bar[0].state, ContextBarState::Missing);
+        assert_eq!(
+            editor_missing.context_bar[0].state,
+            ContextBarState::Missing
+        );
         assert!(editor_missing.rows[2].contains("Can bind tier"));
     }
 }

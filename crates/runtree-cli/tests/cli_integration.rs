@@ -11350,7 +11350,10 @@ services:
     assert_eq!(compact_json["ok"], true);
     assert_eq!(compact_json["compact"], true);
     assert_eq!(compact_json["confirmRequired"], true);
-    assert_eq!(compact_json["protected"], serde_json::json!(["db=production"]));
+    assert_eq!(
+        compact_json["protected"],
+        serde_json::json!(["db=production"])
+    );
     assert_eq!(
         compact_json["services"]["db"]["binds"]["tier"],
         "production"
@@ -11360,7 +11363,11 @@ services:
         compact_json["services"]["web"]["readsContexts"],
         serde_json::json!(["tier"])
     );
-    assert!(compact_json["services"]["web"].get("requirements").is_none());
+    assert!(
+        compact_json["services"]["web"]
+            .get("requirements")
+            .is_none()
+    );
     assert!(compact_json["services"]["db"].get("waitsFor").is_none());
 
     // 4. --text conflicts with --json
@@ -11703,7 +11710,10 @@ services:
 "#,
     )
     .unwrap();
-    run_git(&main_repo, &["add", ".gitignore", "tracked.txt", "runtree.yaml"]);
+    run_git(
+        &main_repo,
+        &["add", ".gitignore", "tracked.txt", "runtree.yaml"],
+    );
     run_git(&main_repo, &["commit", "-q", "-m", "init"]);
     // Create ignored cert file only in main checkout
     fs::write(main_repo.join("certs/dev.pem"), "CERT").unwrap();
@@ -11726,7 +11736,12 @@ services:
     assert_eq!(vis[0]["path"], "certs");
     assert_eq!(vis[0]["operation"], "symlink");
     assert_eq!(vis[0]["status"], "untracked");
-    assert!(vis[0]["message"].as_str().unwrap().contains("individual ignored files"));
+    assert!(
+        vis[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("individual ignored files")
+    );
 
     // 2. Compact output returns single-line minified JSON including gitVisibility
     let compact_raw = Command::new(runtree_bin())
@@ -12050,8 +12065,10 @@ services:
     }
 
     // Start without verify so we can exercise both passing and failing verify --compact
-    let (start_raw, started) =
-        run_compact_raw(&["start", "app=local", "--no-verify", "--compact", "--json"], 0);
+    let (start_raw, started) = run_compact_raw(
+        &["start", "app=local", "--no-verify", "--compact", "--json"],
+        0,
+    );
     assert_eq!(started["compact"], true);
     assert_eq!(start_raw.trim().lines().count(), 1);
     let run_id = started["id"].as_str().unwrap().to_string();
@@ -12091,14 +12108,15 @@ services:
     assert!(ok_check.get("timing").is_none());
     assert!(bad_check["timing"]["totalMs"].is_u64());
 
-    let (rs_raw, rs) =
-        run_compact_raw(&["restart", "app", "--id", &run_id, "--compact", "--json"], 0);
+    let (rs_raw, rs) = run_compact_raw(
+        &["restart", "app", "--id", &run_id, "--compact", "--json"],
+        0,
+    );
     assert_eq!(rs["compact"], true);
     assert_eq!(rs_raw.trim().lines().count(), 1);
 
     // Stop --compact omits raw nulls and exposes selections/environment/ownership
-    let (stop_raw, stopped) =
-        run_compact_raw(&["stop", "--id", &run_id, "--compact", "--json"], 0);
+    let (stop_raw, stopped) = run_compact_raw(&["stop", "--id", &run_id, "--compact", "--json"], 0);
     assert_eq!(stopped["compact"], true);
     assert_eq!(stop_raw.trim().lines().count(), 1);
     assert_eq!(stopped["selections"]["app"], "local");
@@ -12112,9 +12130,11 @@ services:
     assert!(svc.get("runnerPaneId").is_none());
 
     // Start again and test stop --all --compact
-    run_compact_raw(&["start", "app=local", "--no-verify", "--compact", "--json"], 0);
-    let (stop_all_raw, stopped_all) =
-        run_compact_raw(&["stop", "--all", "--compact", "--json"], 0);
+    run_compact_raw(
+        &["start", "app=local", "--no-verify", "--compact", "--json"],
+        0,
+    );
+    let (stop_all_raw, stopped_all) = run_compact_raw(&["stop", "--all", "--compact", "--json"], 0);
     assert_eq!(stopped_all["compact"], true);
     assert_eq!(stop_all_raw.trim().lines().count(), 1);
     let first_stopped = &stopped_all["stopped"][0];
@@ -12208,7 +12228,11 @@ services:
     let err = cli_json(&repo, &state, &["explain", "db=e1"], 2);
     assert_eq!(err["error"]["code"], "CONFIG_INVALID");
     let issues = err["error"]["details"]["issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 1, "expected 8 anchored copies grouped into 1 issue: {err}");
+    assert_eq!(
+        issues.len(),
+        1,
+        "expected 8 anchored copies grouped into 1 issue: {err}"
+    );
     let affected = issues[0]["affectedPaths"].as_array().unwrap();
     assert_eq!(affected.len(), 8, "{issues:?}");
     assert!(
@@ -12394,12 +12418,24 @@ services:
     let exp_text = Command::new(runtree_bin())
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
-        .args(["--state-dir", state.to_str().unwrap(), "explain", "app=local", "--text"])
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "app=local",
+            "--text",
+        ])
         .output()
         .unwrap();
     let exp_stdout = String::from_utf8_lossy(&exp_text.stdout);
-    assert!(exp_stdout.contains("Checks (prerequisites): 1 configured"), "{exp_stdout}");
-    assert!(exp_stdout.contains("Checks (verify): 3 configured"), "{exp_stdout}");
+    assert!(
+        exp_stdout.contains("Checks (prerequisites): 1 configured"),
+        "{exp_stdout}"
+    );
+    assert!(
+        exp_stdout.contains("Checks (verify): 3 configured"),
+        "{exp_stdout}"
+    );
 
     // 2. Full start --dry-run aligns top-level originUrl with compact dry-run & exposes validation.inputs
     let dry_full = cli_json(&repo, &state, &["start", "app=local", "--dry-run"], 0);
@@ -12495,10 +12531,16 @@ services:
         &["explain", "cutter=knife", "editor=local", "currency=eur"],
         0,
     );
-    assert_eq!(full["launchWaves"], serde_json::json!([["cutter", "editor"]]));
+    assert_eq!(
+        full["launchWaves"],
+        serde_json::json!([["cutter", "editor"]])
+    );
     assert_eq!(full["prerequisitesCount"], 1);
     assert_eq!(full["verifyCount"], 1);
-    assert_eq!(full["services"]["cutter"]["requires"], serde_json::json!(["editor"]));
+    assert_eq!(
+        full["services"]["cutter"]["requires"],
+        serde_json::json!(["editor"])
+    );
 
     // Compact explain JSON agrees with full explain JSON.
     let compact = cli_json(
@@ -12516,7 +12558,10 @@ services:
     assert_eq!(compact["launchWaves"], full["launchWaves"]);
     assert_eq!(compact["prerequisitesCount"], 1);
     assert_eq!(compact["verifyCount"], 1);
-    assert_eq!(compact["services"]["cutter"]["requires"], serde_json::json!(["editor"]));
+    assert_eq!(
+        compact["services"]["cutter"]["requires"],
+        serde_json::json!(["editor"])
+    );
 
     // Text explain renders parallel Launch waves and Non-process separately.
     let text = Command::new(runtree_bin())
@@ -12618,7 +12663,11 @@ services:
         ])
         .output()
         .unwrap();
-    assert!(txt.status.success(), "{}", String::from_utf8_lossy(&txt.stderr));
+    assert!(
+        txt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&txt.stderr)
+    );
     let stdout = String::from_utf8_lossy(&txt.stdout);
     assert!(
         stdout.contains("Pending worktree hydration (applied before launch):"),
@@ -12627,11 +12676,20 @@ services:
     assert!(stdout.contains("copy:    .env.staging"), "{stdout}");
     assert!(stdout.contains("symlink: certs/local.pem"), "{stdout}");
     assert!(stdout.contains("exports:"), "{stdout}");
-    assert!(stdout.contains("PROFILE=eu-default  [envFile: .env.staging (pending setup)]"), "{stdout}");
-    assert!(stdout.contains("REGION=us  [env ← services.db.exports.region]"), "{stdout}");
+    assert!(
+        stdout.contains("PROFILE=eu-default  [envFile: .env.staging (pending setup)]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("REGION=us  [env ← services.db.exports.region]"),
+        "{stdout}"
+    );
     assert!(stdout.contains("API_TOKEN=***REDACTED***"), "{stdout}");
     assert!(!stdout.contains("super-secret-canary"), "{stdout}");
-    assert!(stdout.contains("Boundary: shows inputs supplied by Runtree"), "{stdout}");
+    assert!(
+        stdout.contains("Boundary: shows inputs supplied by Runtree"),
+        "{stdout}"
+    );
 
     // 2. Compact dry-run --text omits full env listing.
     let compact_txt = Command::new(runtree_bin())
@@ -12654,7 +12712,12 @@ services:
     assert!(!compact_out.contains("env (effective):"), "{compact_out}");
 
     // 3. Full dry-run --json includes exports, envSources, loadedEnvFiles, and consistent validation.inputs.
-    let dry_full = cli_json(&wt_repo, &state, &["start", "api=local", "db=us", "--dry-run"], 0);
+    let dry_full = cli_json(
+        &wt_repo,
+        &state,
+        &["start", "api=local", "db=us", "--dry-run"],
+        0,
+    );
     assert_eq!(
         dry_full["services"]["api"]["envSources"]["PROFILE"],
         "envFile: .env.staging (pending setup)"
@@ -12738,14 +12801,14 @@ services:
     .unwrap();
 
     // Missing --vs fails with INVALID_SELECTION and helpful hint.
-    let err = cli_json(&repo, &state, &["inspect", "diff", "api=local", "db=staging-eu"], 2);
-    assert_eq!(err["error"]["code"], "INVALID_SELECTION");
-    assert!(
-        err["error"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("--vs")
+    let err = cli_json(
+        &repo,
+        &state,
+        &["inspect", "diff", "api=local", "db=staging-eu"],
+        2,
     );
+    assert_eq!(err["error"]["code"], "INVALID_SELECTION");
+    assert!(err["error"]["hint"].as_str().unwrap().contains("--vs"));
 
     // Text diff highlights changed inputs AND unchanged .env.staging keys without leaking secrets.
     let txt = Command::new(runtree_bin())
@@ -12765,13 +12828,20 @@ services:
         ])
         .output()
         .unwrap();
-    assert!(txt.status.success(), "{}", String::from_utf8_lossy(&txt.stderr));
+    assert!(
+        txt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&txt.stderr)
+    );
     let stdout = String::from_utf8_lossy(&txt.stdout);
     assert!(stdout.contains("~ DB_PORT: 5432"), "{stdout}");
     assert!(stdout.contains("→ 5433"), "{stdout}");
     assert!(stdout.contains("~ REGION: eu"), "{stdout}");
     assert!(stdout.contains("→ us"), "{stdout}");
-    assert!(stdout.contains("[envFile: backend/.env.staging]:"), "{stdout}");
+    assert!(
+        stdout.contains("[envFile: backend/.env.staging]:"),
+        "{stdout}"
+    );
     assert!(stdout.contains("PROFILE"), "{stdout}");
     assert!(stdout.contains("TLS_VERIFY"), "{stdout}");
     assert!(stdout.contains("Boundary:"), "{stdout}");
@@ -12869,7 +12939,11 @@ services:
     drop(reader);
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -12962,12 +13036,7 @@ services:
         "{exp_with_txt}"
     );
 
-    let exp_compact = cli_json(
-        &repo,
-        &state,
-        &["explain", "api=local", "--compact"],
-        0,
-    );
+    let exp_compact = cli_json(&repo, &state, &["explain", "api=local", "--compact"], 0);
     assert_eq!(
         exp_compact["services"]["api"]["optionalReads"],
         serde_json::json!(["collector", "web"])
@@ -12990,16 +13059,28 @@ services:
     assert!(dry_without.status.success());
     let dry_without_txt = String::from_utf8_lossy(&dry_without.stdout);
     assert!(
-        dry_without_txt.contains("APP_URL=https://default.example.test:8080  [envFile: .env (kept; web not selected)]"),
+        dry_without_txt.contains(
+            "APP_URL=https://default.example.test:8080  [envFile: .env (kept; web not selected)]"
+        ),
         "{dry_without_txt}"
     );
-    assert!(!dry_without_txt.contains("OTEL_ENDPOINT="), "{dry_without_txt}");
+    assert!(
+        !dry_without_txt.contains("OTEL_ENDPOINT="),
+        "{dry_without_txt}"
+    );
 
     // 3. env --explain surfaces optionalNote when kept and coalesce when selected.
     let explain_kept = cli_json(
         &repo,
         &state,
-        &["env", "api", "--select", "api=local", "--explain", "APP_URL"],
+        &[
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--explain",
+            "APP_URL",
+        ],
         0,
     );
     assert_eq!(
@@ -13049,7 +13130,10 @@ services:
     let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
     assert!(diff_txt.contains("~ APP_URL:"), "{diff_txt}");
     assert!(diff_txt.contains("kept; web not selected"), "{diff_txt}");
-    assert!(diff_txt.contains("env ← services.web?.origin"), "{diff_txt}");
+    assert!(
+        diff_txt.contains("env ← services.web?.origin"),
+        "{diff_txt}"
+    );
     assert!(diff_txt.contains("~ PUBLIC_URL:"), "{diff_txt}");
     assert!(
         diff_txt.contains("env ← services.web?.exports.publicUrl"),
@@ -13128,7 +13212,10 @@ services:
         &["inspect", "diff", "api=left", "--vs", "api=right"],
         0,
     );
-    assert_eq!(json["services"]["api"]["env"]["changed"][0]["key"], "DIFF_SECRET");
+    assert_eq!(
+        json["services"]["api"]["env"]["changed"][0]["key"],
+        "DIFF_SECRET"
+    );
     assert_eq!(
         json["services"]["api"]["env"]["changed"][0]["redactedDifference"],
         serde_json::json!(true)

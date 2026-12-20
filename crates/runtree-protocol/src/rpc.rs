@@ -159,8 +159,7 @@ impl RunRecord {
     }
 
     pub fn service_key(&self, id: &str) -> DeploymentKey {
-        self.try_service_key(id)
-            .unwrap_or_else(|| self.key.clone())
+        self.try_service_key(id).unwrap_or_else(|| self.key.clone())
     }
 }
 

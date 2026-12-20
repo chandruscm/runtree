@@ -1002,11 +1002,7 @@ async fn process_client_line(
             mut run,
             subscriptions,
         } => {
-            if !run
-                .scopes
-                .keys()
-                .all(|k| run.selections.contains_key(k))
-            {
+            if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
                 Err(RuntreeError::new(
                     "INVALID_RUN_RECORD",
                     "Run record scopes reference services absent from selections",

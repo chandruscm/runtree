@@ -65,12 +65,11 @@ pub fn validate_link_url(url: &str) -> RuntreeResult<()> {
     validate_with_preferences(url, None)
 }
 
-fn validate_with_preferences(url: &str, prefs: Option<&OpenPreferencesConfig>) -> RuntreeResult<()> {
-    if url.is_empty()
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+fn validate_with_preferences(
+    url: &str,
+    prefs: Option<&OpenPreferencesConfig>,
+) -> RuntreeResult<()> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(RuntreeError::new(
             "UNSAFE_LINK_URI",
             "Link URL cannot be empty or contain whitespace or control characters",
@@ -86,7 +85,11 @@ fn validate_with_preferences(url: &str, prefs: Option<&OpenPreferencesConfig>) -
     };
     let lower = scheme.to_ascii_lowercase();
     let trusted = runtree_protocol::is_trustable_uri_scheme(scheme)
-        && prefs.is_some_and(|p| p.trusted_schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)));
+        && prefs.is_some_and(|p| {
+            p.trusted_schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(scheme))
+        });
     if rest.is_empty() || !(matches!(lower.as_str(), "http" | "https") || trusted) {
         return Err(RuntreeError::new(
             "UNSAFE_LINK_URI",

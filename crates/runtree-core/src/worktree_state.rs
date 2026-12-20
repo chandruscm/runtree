@@ -64,7 +64,10 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
         .map_err(|e| {
             RuntreeError::new(
                 "WORKTREE_LOCK_ERROR",
-                format!("Failed opening worktree lockfile {}: {e}", lock_path.display()),
+                format!(
+                    "Failed opening worktree lockfile {}: {e}",
+                    lock_path.display()
+                ),
                 ExitCode::GeneralError,
             )
         })?;
@@ -72,7 +75,10 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
     let flock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| {
         RuntreeError::new(
             "WORKTREE_LOCK_ERROR",
-            format!("Failed locking worktree lockfile {}: {e}", lock_path.display()),
+            format!(
+                "Failed locking worktree lockfile {}: {e}",
+                lock_path.display()
+            ),
             ExitCode::GeneralError,
         )
     })?;

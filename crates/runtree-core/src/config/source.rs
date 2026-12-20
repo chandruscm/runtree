@@ -45,10 +45,7 @@ impl Source {
     }
 }
 
-fn find_mapping_key<'a>(
-    map: &'a serde_yaml_ng::Mapping,
-    name: &str,
-) -> Option<(usize, &'a Value)> {
+fn find_mapping_key<'a>(map: &'a serde_yaml_ng::Mapping, name: &str) -> Option<(usize, &'a Value)> {
     map.iter()
         .enumerate()
         .find(|(_, (k, _))| k.as_str() == Some(name))

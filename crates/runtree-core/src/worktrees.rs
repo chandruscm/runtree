@@ -921,7 +921,12 @@ fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> s
         ensure_canonical_within(dst_root, dst, &label)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_recursive(src_root, dst_root, &entry.path(), &dst.join(entry.file_name()))?;
+            copy_recursive(
+                src_root,
+                dst_root,
+                &entry.path(),
+                &dst.join(entry.file_name()),
+            )?;
         }
     } else {
         ensure_canonical_within(src_root, src, &label)?;
@@ -1174,10 +1179,16 @@ pub struct WorktreeHydrateResult {
 }
 
 fn normalize_git_rel(raw: &str) -> String {
-    raw.trim().trim_start_matches("./").trim_end_matches('/').to_string()
+    raw.trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
 }
 
-fn git_ignored_set(wt_dir: &Path, queries: &[String]) -> Option<std::collections::BTreeSet<String>> {
+fn git_ignored_set(
+    wt_dir: &Path,
+    queries: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
     if queries.is_empty() {
         return Some(std::collections::BTreeSet::new());
     }
@@ -1303,8 +1314,8 @@ fn inspect_planned_git_visibility(
             continue;
         }
         let dir_prefix = format!("{rel}/");
-        let is_tracked = tracked.contains(rel)
-            || tracked.iter().any(|t| t.starts_with(&dir_prefix));
+        let is_tracked =
+            tracked.contains(rel) || tracked.iter().any(|t| t.starts_with(&dir_prefix));
         if is_tracked {
             issues.push(GitVisibilityIssue {
                 path: entry.path.clone(),

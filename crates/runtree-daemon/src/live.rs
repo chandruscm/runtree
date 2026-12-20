@@ -122,7 +122,8 @@ async fn resolve_service_context_inner(
     if !configured {
         for svc in resolved.services.iter_mut() {
             if managed.contains(&svc.id) {
-                if let (Some(route), Some(&port)) = (&svc.route, inputs.allocated_ports.get(&svc.id))
+                if let (Some(route), Some(&port)) =
+                    (&svc.route, inputs.allocated_ports.get(&svc.id))
                 {
                     let port_text = port.to_string();
                     for (key, (val, _, prop)) in planned_route_overrides(

@@ -462,8 +462,9 @@ pub async fn run_tui(
         && let Some(loaded) = configs.get(&group.worktree.path)
         && (initial_composer_request.is_some() || loaded.config.default_preset.is_none())
     {
-        let req = initial_composer_request
-            .unwrap_or_else(|| runtree_core::composition::catalog(&loaded.config).default_request());
+        let req = initial_composer_request.unwrap_or_else(|| {
+            runtree_core::composition::catalog(&loaded.config).default_request()
+        });
         ActiveModal::Compose(crate::composer::Composer::new(
             &loaded.config,
             &group.worktree.slug,
@@ -2242,7 +2243,9 @@ fn handle_modal_key(
                 *modal = ActiveModal::NewWorktree { input };
             }
             KeyCode::Char(c)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 input.push(c);
                 *modal = ActiveModal::NewWorktree { input };
@@ -2316,7 +2319,9 @@ fn handle_modal_key(
                 *modal = ActiveModal::Filter { input };
             }
             KeyCode::Char(c)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 input.push(c);
                 *filter_text = input.clone();

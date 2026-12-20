@@ -3,7 +3,7 @@
 //! running commands, probing processes, or introducing application-specific heuristics.
 use crate::composition::{Catalog, Composition, Request, ServicePlan, catalog, selection_key};
 use runtree_protocol::{
-    EnvironmentConfig, RuntreeConfig, Selections, ServiceScope, ServiceRouteConfig,
+    EnvironmentConfig, RuntreeConfig, Selections, ServiceRouteConfig, ServiceScope,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -398,9 +398,7 @@ fn search_seeded(
         total_steps: &mut usize,
         found_for_seed: &mut bool,
     ) {
-        if *found_for_seed
-            || *seed_steps >= PER_SEED_STEP_LIMIT
-            || *total_steps >= MAX_SEARCH_STEPS
+        if *found_for_seed || *seed_steps >= PER_SEED_STEP_LIMIT || *total_steps >= MAX_SEARCH_STEPS
         {
             return;
         }
@@ -498,12 +496,7 @@ fn search_seeded(
                     continue;
                 }
                 for (env_name, env_cfg) in &svc_cfg.environments {
-                    if env_cfg
-                        .bind
-                        .get(&ctx_id)
-                        .and_then(Option::as_ref)
-                        .is_none()
-                    {
+                    if env_cfg.bind.get(&ctx_id).and_then(Option::as_ref).is_none() {
                         continue;
                     }
                     current.insert(svc_id.clone(), env_name.clone());
@@ -573,11 +566,7 @@ fn search_seeded(
 fn select_representatives(valid: &[Composition]) -> Vec<RepresentativeComposition> {
     let mut uncovered: BTreeSet<(String, String)> = valid
         .iter()
-        .flat_map(|c| {
-            c.selections
-                .iter()
-                .map(|(s, e)| (s.clone(), e.clone()))
-        })
+        .flat_map(|c| c.selections.iter().map(|(s, e)| (s.clone(), e.clone())))
         .collect();
     let mut chosen = Vec::new();
     let mut used_indices = BTreeSet::new();
@@ -613,7 +602,10 @@ fn select_representatives(valid: &[Composition]) -> Vec<RepresentativeCompositio
         }
         chosen.push(RepresentativeComposition {
             selections: comp.selections.clone(),
-            command: format!("runtree start {}", selection_key(&comp.selections).replace(',', " ")),
+            command: format!(
+                "runtree start {}",
+                selection_key(&comp.selections).replace(',', " ")
+            ),
             protected: comp.protected.clone(),
             contexts: comp
                 .contexts
@@ -706,10 +698,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             let mut unprotected_binders = Vec::new();
             for (svc_id, svc_cfg) in &config.services {
                 for (env_name, env_cfg) in &svc_cfg.environments {
-                    if env_cfg
-                        .bind
-                        .get(ctx_id)
-                        .and_then(Option::as_deref)
+                    if env_cfg.bind.get(ctx_id).and_then(Option::as_deref)
                         == Some(rec_name.as_str())
                     {
                         let pair = format!("{svc_id}={env_name}");
@@ -722,8 +711,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     }
                 }
             }
-            let mixed_protection =
-                !protected_binders.is_empty() && !unprotected_binders.is_empty();
+            let mixed_protection = !protected_binders.is_empty() && !unprotected_binders.is_empty();
             if bound_by.is_empty() {
                 unbound_records.push(rec_name.clone());
                 observations.push(DesignObservation {
@@ -904,10 +892,8 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     .push((svc_id.clone(), env_name.clone()));
             }
 
-            let standalone_req = Request::Explicit(Selections::from([(
-                svc_id.clone(),
-                env_name.clone(),
-            )]));
+            let standalone_req =
+                Request::Explicit(Selections::from([(svc_id.clone(), env_name.clone())]));
             let standalone_res = cat.compose(&standalone_req);
             let standalone_capable = standalone_res.is_ok();
             if let Ok(ref comp) = standalone_res
@@ -939,9 +925,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 observations.push(DesignObservation {
                     kind: "unreachableEnvironment",
                     subject: pair.clone(),
-                    message: format!(
-                        "`{pair}` is not part of any valid composition ({reason})."
-                    ),
+                    message: format!("`{pair}` is not part of any valid composition ({reason})."),
                 });
                 Some(reason)
             };
@@ -1116,7 +1100,9 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     pairs.join(", ")
                 ),
             });
-            sharing.fixed_port_collisions.push(PortCollision { port, pairs });
+            sharing
+                .fixed_port_collisions
+                .push(PortCollision { port, pairs });
         }
     }
 
@@ -1369,7 +1355,10 @@ services:
             for e in 0..4 {
                 envs.insert(format!("e{e}"), serde_json::json!({ "command": "./aux" }));
             }
-            services.insert(format!("aux{s}"), serde_json::json!({ "environments": envs }));
+            services.insert(
+                format!("aux{s}"),
+                serde_json::json!({ "environments": envs }),
+            );
         }
         let config: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,
@@ -1451,16 +1440,23 @@ services:
         verify_only.validate().unwrap();
         let report = inspect_design(&verify_only);
         let serialized = serde_json::to_value(&report).unwrap();
-        assert_eq!(serialized["coverage"]["exhaustive"], serde_json::json!(true));
+        assert_eq!(
+            serialized["coverage"]["exhaustive"],
+            serde_json::json!(true)
+        );
         assert_eq!(
             serialized["coverage"]["bounded"],
             serde_json::json!(false),
             "bounded: false must be emitted explicitly"
         );
         assert!(
-            report.observations.iter().any(|o| o.kind == "verifyOnlyCoupling"
-                && o.subject == "cutter=knife"
-                && o.message.contains("services.cutter.environments.knife.verify.sheet.command")),
+            report
+                .observations
+                .iter()
+                .any(|o| o.kind == "verifyOnlyCoupling"
+                    && o.subject == "cutter=knife"
+                    && o.message
+                        .contains("services.cutter.environments.knife.verify.sheet.command")),
             "expected verifyOnlyCoupling observation, got: {:?}",
             report.observations
         );
@@ -1581,11 +1577,8 @@ services:
         assert!(api.always_requires.is_empty());
         assert!(api.standalone_capable);
         assert!(
-            !report
-                .observations
-                .iter()
-                .any(|o| o.subject == "api=local"
-                    && matches!(o.kind, "mandatoryCoupling" | "verifyOnlyCoupling")),
+            !report.observations.iter().any(|o| o.subject == "api=local"
+                && matches!(o.kind, "mandatoryCoupling" | "verifyOnlyCoupling")),
             "optional reads must not trigger mandatory coupling: {:?}",
             report.observations
         );

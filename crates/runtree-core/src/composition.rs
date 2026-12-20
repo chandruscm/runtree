@@ -373,7 +373,10 @@ impl ServicePlan {
 
     /// Returns context reads that are active for `selections` (unconditional reads plus
     /// fallback reads whose preceding optional peers are all absent).
-    pub fn active_context_reads(&self, selections: &Selections) -> BTreeMap<String, BTreeSet<String>> {
+    pub fn active_context_reads(
+        &self,
+        selections: &Selections,
+    ) -> BTreeMap<String, BTreeSet<String>> {
         let mut reads = self.context_reads.clone();
         for gated in &self.gated_context_reads {
             if gated.guarded_by.iter().all(|p| !selections.contains_key(p)) {
@@ -388,7 +391,10 @@ impl ServicePlan {
 
     /// Returns peer requirements that are active for `selections` (unconditional requirements
     /// plus fallback service reads whose preceding optional peers are all absent).
-    pub fn active_requirements(&self, selections: &Selections) -> BTreeMap<String, RequirementFields> {
+    pub fn active_requirements(
+        &self,
+        selections: &Selections,
+    ) -> BTreeMap<String, RequirementFields> {
         let mut reqs = self.requirements.clone();
         for gated in &self.gated_service_reads {
             if gated.guarded_by.iter().all(|p| !selections.contains_key(p)) {
@@ -409,7 +415,10 @@ impl ServicePlan {
             .map(|g| (g.reference.clone(), g.field.clone()))
             .collect();
         for (reference, field) in active_contexts {
-            self.context_reads.entry(reference).or_default().insert(field);
+            self.context_reads
+                .entry(reference)
+                .or_default()
+                .insert(field);
         }
         let active_services: Vec<GatedServiceRead> = self
             .gated_service_reads
@@ -459,9 +468,8 @@ impl ServicePlan {
                 }
             };
             if expr.has_null_fallback() && (!is_standalone || !allow_null) {
-                self.template_errors.push(TemplatePlanError::DisallowedNull {
-                    field: path.into(),
-                });
+                self.template_errors
+                    .push(TemplatePlanError::DisallowedNull { field: path.into() });
             }
             let mut preceding_optional = BTreeSet::<String>::new();
             for term in expr.terms() {
@@ -1070,7 +1078,10 @@ impl Catalog<'_> {
                 if !self.services.contains_key(&gated.service) {
                     return Err(invalid(
                         "SERVICE_NOT_FOUND",
-                        format!("{} references unknown service `{}`", gated.field, gated.service),
+                        format!(
+                            "{} references unknown service `{}`",
+                            gated.field, gated.service
+                        ),
                     )
                     .with_detail("field", gated.field.clone().into())
                     .with_detail("service", gated.service.clone().into())
@@ -1222,9 +1233,7 @@ impl Catalog<'_> {
                                             break;
                                         }
                                     }
-                                    crate::template::CoalesceTerm::EnvVar(var)
-                                        if path != base =>
-                                    {
+                                    crate::template::CoalesceTerm::EnvVar(var) if path != base => {
                                         deps.insert(
                                             vars.get(var.as_str()).unwrap_or(&base).clone(),
                                         );
@@ -2474,15 +2483,15 @@ services:
                 vec!["worker".to_string()],
             ]
         );
-        assert_eq!(
-            mixed.format_launch_waves(),
-            "[cutter, db, editor] → worker"
-        );
+        assert_eq!(mixed.format_launch_waves(), "[cutter, db, editor] → worker");
 
         // Process-free selection has zero launch waves.
         let no_proc = cat.resolve("currency=eur,gateway=hosted").unwrap();
         assert!(no_proc.launch_waves().is_empty());
-        assert_eq!(no_proc.format_launch_waves(), "(none — no managed processes)");
+        assert_eq!(
+            no_proc.format_launch_waves(),
+            "(none — no managed processes)"
+        );
     }
 
     #[test]

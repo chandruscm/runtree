@@ -188,7 +188,9 @@ mod tests {
             pane_buffers: &bufs,
         };
 
-        terminal.draw(|f| ui::draw_workspace(f, &view, &mut hits)).unwrap();
+        terminal
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
         assert!(!hits.toolbar_buttons.is_empty());
         assert_eq!(hits.panes.len(), 2);
         assert_eq!(hits.worktree_rows.len(), 1);
@@ -219,7 +221,9 @@ mod tests {
 
         let tiny_backend = TestBackend::new(18, 6);
         let mut tiny_term = Terminal::new(tiny_backend).unwrap();
-        tiny_term.draw(|f| ui::draw_workspace(f, &view, &mut hits)).unwrap();
+        tiny_term
+            .draw(|f| ui::draw_workspace(f, &view, &mut hits))
+            .unwrap();
 
         let mut workspace = snapshot.clone();
         let mut unconfigured = workspace.worktrees[0].clone();

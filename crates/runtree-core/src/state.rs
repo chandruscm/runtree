@@ -73,9 +73,14 @@ pub fn load_shared_state() -> RuntreeResult<SharedRefState> {
             ExitCode::GeneralError,
         )
     })?;
-    serde_json::from_str(&content).map_err(|e| RuntreeError::new(
-        "STATE_READ_ERROR", format!("Invalid state file {}: {e}", path.display()), ExitCode::GeneralError,
-    ).with_hint("Repair or restore the state file before changing shared services."))
+    serde_json::from_str(&content).map_err(|e| {
+        RuntreeError::new(
+            "STATE_READ_ERROR",
+            format!("Invalid state file {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+        .with_hint("Repair or restore the state file before changing shared services.")
+    })
 }
 
 pub fn save_shared_state(state: &SharedRefState) -> RuntreeResult<()> {
@@ -121,7 +126,10 @@ pub fn register_shared_owner(
     let _lock = acquire_state_lock()?;
     let mut state = load_shared_state()?;
     let key = shared_service_key(repo_root, env_name, service_id);
-    state.shared_owner_paths.entry(key.clone()).or_default()
+    state
+        .shared_owner_paths
+        .entry(key.clone())
+        .or_default()
         .insert(owner.into(), worktree_path.into());
     let owners = state.shared_owners.entry(key).or_default();
     let added = !owners.iter().any(|o| o == owner);
@@ -145,7 +153,9 @@ pub fn release_shared_owner(
     let key = shared_service_key(repo_root, env_name, service_id);
     if let Some(paths) = state.shared_owner_paths.get_mut(&key) {
         paths.remove(owner);
-        if paths.is_empty() { state.shared_owner_paths.remove(&key); }
+        if paths.is_empty() {
+            state.shared_owner_paths.remove(&key);
+        }
     }
     let remaining = if let Some(owners) = state.shared_owners.get_mut(&key) {
         owners.retain(|o| o != owner);
@@ -259,7 +269,8 @@ pub fn release_all_shared_owners_for_worktree(
         let Some(rest) = key.strip_prefix(&prefix) else {
             continue;
         };
-        let Some((env_name, service_id)) = rest.split_once("::").filter(|(_, s)| !s.contains("::")) else {
+        let Some((env_name, service_id)) = rest.split_once("::").filter(|(_, s)| !s.contains("::"))
+        else {
             continue;
         };
         let Some(paths) = state.shared_owner_paths.get_mut(key) else {

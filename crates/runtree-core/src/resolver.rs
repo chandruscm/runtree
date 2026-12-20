@@ -812,9 +812,7 @@ fn eval_other_term(
             .unwrap_or("")
             .to_string(),
         "hostname" => ctx.service_hostname.unwrap_or("").to_string(),
-        "port"
-            if ctx.service_port.is_none() && ctx.service_ports.is_some_and(|p| p.len() > 1) =>
-        {
+        "port" if ctx.service_port.is_none() && ctx.service_ports.is_some_and(|p| p.len() > 1) => {
             return Err(service_property_unavailable(ctx, other));
         }
         "port" => ctx.service_port.unwrap_or("").to_string(),
@@ -2142,9 +2140,10 @@ pub fn resolve_inputs(
                     EnvFileEntry::Path(p) => p,
                     EnvFileEntry::Detailed(f) => &mut f.path,
                 };
-                *path = interpolate_string(path, &base_svc_tctx.with_env(&svc_env)).map_err(
-                    |err| err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into()),
-                )?;
+                *path =
+                    interpolate_string(path, &base_svc_tctx.with_env(&svc_env)).map_err(|err| {
+                        err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
+                    })?;
             }
             let (base_file_vars, base_missing) = resolve_env_files(
                 &svc_cwd_path,

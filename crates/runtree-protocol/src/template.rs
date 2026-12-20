@@ -47,7 +47,10 @@ pub fn scan_templates(input: &str) -> Vec<TemplateSpan<'_>> {
                         j += 2;
                         continue;
                     }
-                    if b == b'}' && j + 1 < len && bytes[j + 1] == b'}' && first_quoted_close.is_none()
+                    if b == b'}'
+                        && j + 1 < len
+                        && bytes[j + 1] == b'}'
+                        && first_quoted_close.is_none()
                     {
                         first_quoted_close = Some(j);
                     }
@@ -470,11 +473,7 @@ fn parse_term(raw: &str) -> Result<CoalesceTerm, TemplateSyntaxError> {
         return Ok(CoalesceTerm::ContextRef(ctx_ref));
     }
     if let Some(var) = t.strip_prefix("env.") {
-        if !var.is_empty()
-            && var
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Ok(CoalesceTerm::EnvVar(var.into()));
         }
         return Err(TemplateSyntaxError::InvalidSyntax(format!(
@@ -569,9 +568,10 @@ mod tests {
 
     #[test]
     fn parses_optional_coalesce_chains_literals_and_null() {
-        let expr =
-            parse_expr(r#"services.web?.origin ?? contexts.tier.values.appUrl ?? "https://a.test""#)
-                .unwrap();
+        let expr = parse_expr(
+            r#"services.web?.origin ?? contexts.tier.values.appUrl ?? "https://a.test""#,
+        )
+        .unwrap();
         assert_eq!(
             expr,
             TemplateExpr::Coalesce(vec![
