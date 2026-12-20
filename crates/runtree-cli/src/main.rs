@@ -3622,7 +3622,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
                     .await?;
 
-            let total_configured_verify = resolved.verify.len();
+            let all_verify_ids: Vec<String> =
+                resolved.verify.iter().map(|v| v.id.clone()).collect();
+            let total_configured_verify = all_verify_ids.len();
             let is_targeted_check = check.is_some();
             if let Some(id) = check {
                 if !resolved.verify.iter().any(|c| c.id == id) {
@@ -3667,6 +3669,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 &checks,
                 total_configured_verify,
                 !is_targeted_check,
+                all_verify_ids,
             )
             .await;
             let failed = checks.iter().filter(|c| !c.ok).count();

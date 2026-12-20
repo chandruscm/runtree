@@ -46,8 +46,11 @@ impl SensitiveValues {
         let Ok(url) = url::Url::parse(raw) else {
             return;
         };
+        let scrubbed = scrub_text(raw);
         if let Some(pw) = url.password()
             && !pw.trim().is_empty()
+            && pw.len() >= 4
+            && !scrubbed.contains(pw)
         {
             self.record_raw(pw);
             let decoded: String = url::form_urlencoded::parse(pw.as_bytes())
@@ -59,7 +62,7 @@ impl SensitiveValues {
                     }
                 })
                 .collect();
-            if !decoded.trim().is_empty() {
+            if !decoded.trim().is_empty() && decoded.len() >= 4 && !scrubbed.contains(&decoded) {
                 self.record_raw(&decoded);
             }
         }

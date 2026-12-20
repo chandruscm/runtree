@@ -650,11 +650,28 @@ mod tests {
             "CFG".into(),
             r#"{"auth":{"tokens":["nested-arr-33"]}}"#.into(),
         );
+        env.insert(
+            "DATABASE_URL".into(),
+            "postgresql://pg:pg@127.0.0.1:5432/isoapp".into(),
+        );
+        env.insert(
+            "SHARED_DB_URL".into(),
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into(),
+        );
         sensitive.record_env(&env);
 
         assert_eq!(sensitive.hide("dotted-canary-11"), REDACTED);
         assert_eq!(sensitive.hide("dsn-pass-22"), REDACTED);
         assert_eq!(sensitive.hide("nested-arr-33"), REDACTED);
+        let redacted_env = sensitive.env(&env, false);
+        assert_eq!(
+            redacted_env["DATABASE_URL"],
+            format!("postgresql://pg:{REDACTED}@127.0.0.1:5432/isoapp")
+        );
+        assert_eq!(
+            redacted_env["SHARED_DB_URL"],
+            format!("postgresql://postgres:{REDACTED}@127.0.0.1:5432/postgres")
+        );
 
         // `error()` and `hide_json()` scrub inline credentials & bearer tokens too.
         let err = sensitive.error(

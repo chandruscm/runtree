@@ -2090,6 +2090,7 @@ pub async fn record_verify_results(
     checks: &[VerifyCheckResult],
     configured_count: usize,
     replace_all: bool,
+    valid_ids: Vec<String>,
 ) {
     let Ok(Some(mut client)) = DaemonClient::try_connect().await else {
         return;
@@ -2120,7 +2121,7 @@ pub async fn record_verify_results(
             configured_count,
             replace_all,
             observed_at,
-            valid_ids: Some(resolved.verify.iter().map(|v| v.id.clone()).collect()),
+            valid_ids: Some(valid_ids),
         })
         .await;
 }
