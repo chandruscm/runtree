@@ -728,125 +728,307 @@ fn expand_shell_vars(
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct CoalesceResolution {
+    pub label: String,
+    pub chosen_term: crate::template::CoalesceTerm,
+}
+
+enum TermEval {
+    Present(serde_json::Value),
+    Absent,
+    Null,
+}
+
+enum ExprEval {
+    Value {
+        value: serde_json::Value,
+        coalesce: Option<CoalesceResolution>,
+    },
+    Null {
+        skipped_peers: Vec<String>,
+    },
+}
+
+enum EnvEval {
+    Value {
+        value: String,
+        coalesce: Option<CoalesceResolution>,
+    },
+    KeepExisting {
+        skipped_peers: Vec<String>,
+    },
+}
+
+fn service_property_unavailable(ctx: &TemplateCtx<'_>, property: &str) -> RuntreeError {
+    ctx.error(
+        RuntreeError::new(
+            "SERVICE_PROPERTY_UNAVAILABLE",
+            format!("Selected configuration does not provide `{property}`"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("property", property.into())
+        .with_hint(
+            "Check the selected environment's url, route, ports and exports. For multiple TCP ports use {{ ports.<name> }} or {{ services.<id>.ports.<name> }}.",
+        ),
+    )
+}
+
+fn eval_other_term(
+    other: &str,
+    raw_token: &str,
+    ctx: &TemplateCtx<'_>,
+) -> RuntreeResult<serde_json::Value> {
+    let val = match other {
+        "project" => ctx.project.to_string(),
+        "worktree.slug" => ctx.worktree.slug.clone(),
+        "worktree.dbSlug" => ctx.worktree_db_slug.to_string(),
+        "worktree.slot" => ctx.worktree_slot.to_string(),
+        "worktree.branch" => ctx
+            .worktree
+            .branch
+            .clone()
+            .unwrap_or_else(|| ctx.worktree.slug.clone()),
+        "worktree.path" => ctx.worktree.path.clone(),
+        "run.id" => ctx.run_id.to_owned(),
+        "environment" => ctx
+            .service_id
+            .and_then(|id| ctx.service_endpoints.get(id))
+            .map(|ep| ep.environment.clone())
+            .unwrap_or_default(),
+        "origin" => ctx
+            .service_origin
+            .or(ctx.service_url)
+            .unwrap_or("")
+            .to_string(),
+        "wsOrigin" => ctx.service_ws_origin.unwrap_or("").to_string(),
+        "url" => ctx.service_url.unwrap_or("").to_string(),
+        "localUrl" => ctx
+            .service_local_url
+            .or(ctx.service_url)
+            .unwrap_or("")
+            .to_string(),
+        "publicUrl" => ctx
+            .service_public_url
+            .or(ctx.service_url)
+            .unwrap_or("")
+            .to_string(),
+        "hostname" => ctx.service_hostname.unwrap_or("").to_string(),
+        "port"
+            if ctx.service_port.is_none() && ctx.service_ports.is_some_and(|p| p.len() > 1) =>
+        {
+            return Err(service_property_unavailable(ctx, other));
+        }
+        "port" => ctx.service_port.unwrap_or("").to_string(),
+        "internalUrl" => ctx.service_internal_url.unwrap_or("").to_string(),
+        _ => {
+            if let Some(rest_slot) = other.strip_prefix("worktree.slot") {
+                let trimmed = rest_slot.trim();
+                if let Some(div_str) = trimmed.strip_prefix('%')
+                    && let (Ok(slot_num), Ok(divisor)) = (
+                        ctx.worktree_slot.parse::<u64>(),
+                        div_str.trim().parse::<u64>(),
+                    )
+                    && divisor > 0
+                {
+                    return Ok(serde_json::Value::String((slot_num % divisor).to_string()));
+                }
+            }
+            if let Some(port_name) = other.strip_prefix("ports.") {
+                if let Some(ports_map) = ctx.service_ports
+                    && let Some(val) = ports_map.get(port_name)
+                {
+                    return Ok(serde_json::Value::String(val.clone()));
+                }
+                return Ok(serde_json::Value::String(raw_token.to_string()));
+            }
+            raw_token.to_string()
+        }
+    };
+    Ok(serde_json::Value::String(val))
+}
+
+fn eval_term(
+    term: &crate::template::CoalesceTerm,
+    ctx: &TemplateCtx<'_>,
+    is_last: bool,
+    raw_token: &str,
+) -> RuntreeResult<TermEval> {
+    use crate::template::CoalesceTerm;
+    match term {
+        CoalesceTerm::Literal(s) => Ok(TermEval::Present(serde_json::Value::String(s.clone()))),
+        CoalesceTerm::Null => Ok(TermEval::Null),
+        CoalesceTerm::ServiceRef(r) => {
+            let Some(ep) = ctx.service_endpoints.get(&r.service) else {
+                if r.optional {
+                    return Ok(TermEval::Absent);
+                }
+                return Err(service_property_unavailable(ctx, &r.canonical_path()));
+            };
+            if let Some(export_path) = r.export_key() {
+                if let Some(val) = ep.export_value(export_path) {
+                    return Ok(TermEval::Present(val.clone()));
+                }
+                return Err(service_property_unavailable(ctx, &r.canonical_path()));
+            }
+            if let Some(val) = ep.property(&r.property) {
+                return Ok(TermEval::Present(serde_json::Value::String(
+                    val.into_owned(),
+                )));
+            }
+            Err(service_property_unavailable(ctx, &r.canonical_path()))
+        }
+        CoalesceTerm::ContextRef(reference) => ctx
+            .contexts
+            .lookup(reference)
+            .map(TermEval::Present)
+            .ok_or_else(|| ctx.missing_context(reference)),
+        CoalesceTerm::EnvVar(var_name) => {
+            let found = ctx
+                .env_map
+                .get(var_name)
+                .cloned()
+                .or_else(|| std::env::var(var_name).ok());
+            if let Some(v) = found {
+                ctx.sensitive.borrow_mut().record(var_name, &v);
+                if !v.is_empty() || is_last {
+                    return Ok(TermEval::Present(serde_json::Value::String(v)));
+                }
+                return Ok(TermEval::Absent);
+            }
+            if is_last {
+                Ok(TermEval::Present(serde_json::Value::String(String::new())))
+            } else {
+                Ok(TermEval::Absent)
+            }
+        }
+        CoalesceTerm::Other(other) => {
+            Ok(TermEval::Present(eval_other_term(other, raw_token, ctx)?))
+        }
+    }
+}
+
+fn eval_template_expr(
+    inner: &str,
+    raw_token: &str,
+    ctx: &TemplateCtx<'_>,
+    field: &str,
+) -> RuntreeResult<ExprEval> {
+    use crate::template::{CoalesceTerm, TemplateExpr, parse_expr};
+    let expr = parse_expr(inner).map_err(|err| ctx.error(err.into_runtree_error(field)))?;
+    match expr {
+        TemplateExpr::Single(term) => match eval_term(&term, ctx, true, raw_token)? {
+            TermEval::Present(value) => Ok(ExprEval::Value {
+                value,
+                coalesce: None,
+            }),
+            TermEval::Null => Ok(ExprEval::Null {
+                skipped_peers: Vec::new(),
+            }),
+            TermEval::Absent => unreachable!("single optional ref rejected by parse_expr"),
+        },
+        TemplateExpr::Coalesce(terms) => {
+            let mut skipped_peers: Vec<String> = Vec::new();
+            for (idx, term) in terms.iter().enumerate() {
+                let is_last = idx + 1 == terms.len();
+                match eval_term(term, ctx, is_last, raw_token)? {
+                    TermEval::Absent => {
+                        if let CoalesceTerm::ServiceRef(r) = term
+                            && !skipped_peers.iter().any(|p| p == &r.service)
+                        {
+                            skipped_peers.push(r.service.clone());
+                        }
+                    }
+                    TermEval::Null => {
+                        return Ok(ExprEval::Null { skipped_peers });
+                    }
+                    TermEval::Present(value) => {
+                        let label = if skipped_peers.is_empty() {
+                            term.display_label()
+                        } else {
+                            format!(
+                                "fallback: {} ({} not selected)",
+                                term.display_label(),
+                                skipped_peers.join(", ")
+                            )
+                        };
+                        return Ok(ExprEval::Value {
+                            value,
+                            coalesce: Some(CoalesceResolution {
+                                label,
+                                chosen_term: term.clone(),
+                            }),
+                        });
+                    }
+                }
+            }
+            Ok(ExprEval::Null { skipped_peers })
+        }
+    }
+}
+
+fn interpolate_env_value(
+    input: &str,
+    ctx: &TemplateCtx<'_>,
+    field: &str,
+) -> RuntreeResult<EnvEval> {
+    if let Some(inner) = crate::template::exact_standalone_expr(input)
+        && let Ok(expr) = crate::template::parse_expr(inner)
+        && matches!(
+            expr,
+            crate::template::TemplateExpr::Coalesce(_)
+                | crate::template::TemplateExpr::Single(crate::template::CoalesceTerm::Null)
+        )
+    {
+        return match eval_template_expr(inner, input, ctx, field)? {
+            ExprEval::Null { skipped_peers } => Ok(EnvEval::KeepExisting { skipped_peers }),
+            ExprEval::Value { value, coalesce } => Ok(EnvEval::Value {
+                value: export_value_to_string(&value),
+                coalesce,
+            }),
+        };
+    }
+    Ok(EnvEval::Value {
+        value: interpolate_string(input, ctx)?,
+        coalesce: None,
+    })
+}
+
 fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<String> {
     // Support Docker-Compose-style `$${VAR}` -> literal `${VAR}` escaping across all passes.
     let mut current = input.replace("$${", ESCAPED_DOLLAR_BRACE);
     for _ in 0..3 {
-        let mut missing = None;
+        let mut eval_err: Option<RuntreeError> = None;
         let next = TEMPLATE_RE
             .replace_all(&current, |caps: &regex::Captures| {
-                let expr = caps[1].trim();
-                match expr {
-                    "project" => ctx.project.to_string(),
-                    "worktree.slug" => ctx.worktree.slug.clone(),
-                    "worktree.dbSlug" => ctx.worktree_db_slug.to_string(),
-                    "worktree.slot" => ctx.worktree_slot.to_string(),
-                    "worktree.branch" => ctx
-                        .worktree
-                        .branch
-                        .clone()
-                        .unwrap_or_else(|| ctx.worktree.slug.clone()),
-                    "worktree.path" => ctx.worktree.path.clone(),
-                    "run.id" => ctx.run_id.to_owned(),
-                    "environment" => ctx
-                        .service_id
-                        .and_then(|id| ctx.service_endpoints.get(id))
-                        .map(|ep| ep.environment.clone())
-                        .unwrap_or_default(),
-                    "origin" => ctx
-                        .service_origin
-                        .or(ctx.service_url)
-                        .unwrap_or("")
-                        .to_string(),
-                    "wsOrigin" => ctx.service_ws_origin.unwrap_or("").to_string(),
-                    "url" => ctx.service_url.unwrap_or("").to_string(),
-                    "localUrl" => ctx
-                        .service_local_url
-                        .or(ctx.service_url)
-                        .unwrap_or("")
-                        .to_string(),
-                    "publicUrl" => ctx
-                        .service_public_url
-                        .or(ctx.service_url)
-                        .unwrap_or("")
-                        .to_string(),
-                    "hostname" => ctx.service_hostname.unwrap_or("").to_string(),
-                    "port"
-                        if ctx.service_port.is_none()
-                            && ctx.service_ports.is_some_and(|p| p.len() > 1) =>
-                    {
-                        missing = Some(expr.to_string());
+                if eval_err.is_some() {
+                    return String::new();
+                }
+                let inner = caps[1].trim();
+                match eval_template_expr(inner, &caps[0], ctx, ctx.scope) {
+                    Ok(ExprEval::Value { value, .. }) => export_value_to_string(&value),
+                    Ok(ExprEval::Null { .. }) => {
+                        eval_err = Some(ctx.error(
+                            RuntreeError::new(
+                                "TEMPLATE_INVALID",
+                                "`?? null` cannot be embedded inside a string value",
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_hint(
+                                "Provide a string fallback (for example `?? \"\"` or `?? \"https://fallback.example.test\"`) when embedding inside text or commands.",
+                            ),
+                        ));
                         String::new()
                     }
-                    "port" => ctx.service_port.unwrap_or("").to_string(),
-                    "internalUrl" => ctx.service_internal_url.unwrap_or("").to_string(),
-                    other => {
-                        if let Some(rest_slot) = other.strip_prefix("worktree.slot") {
-                            let trimmed = rest_slot.trim();
-                            if let Some(div_str) = trimmed.strip_prefix('%') {
-                                if let (Ok(slot_num), Ok(divisor)) = (
-                                    ctx.worktree_slot.parse::<u64>(),
-                                    div_str.trim().parse::<u64>(),
-                                ) {
-                                    if divisor > 0 {
-                                        return (slot_num % divisor).to_string();
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(port_name) = other.strip_prefix("ports.") {
-                            if let Some(ports_map) = ctx.service_ports {
-                                if let Some(val) = ports_map.get(port_name) {
-                                    return val.clone();
-                                }
-                            }
-                            return caps[0].to_string();
-                        }
-                        if other.starts_with("contexts.") {
-                            if let Some(value) = ctx.contexts.lookup(other) {
-                                return export_value_to_string(&value);
-                            }
-                            missing = Some(other.to_string());
-                        } else if let Some(rest) = other.strip_prefix("services.") {
-                            for (i, _) in rest.rmatch_indices('.') {
-                                if let Some(ep) = ctx.service_endpoints.get(&rest[..i])
-                                    && let Some(val) = ep.property(&rest[i + 1..])
-                                {
-                                    return val.into_owned();
-                                }
-                            }
-                            missing = Some(other.to_string());
-                        } else if let Some(var_name) = other.strip_prefix("env.") {
-                            if let Some(v) = ctx.env_map.get(var_name) {
-                                ctx.sensitive.borrow_mut().record(var_name, v);
-                                return v.clone();
-                            }
-                            if let Ok(v) = std::env::var(var_name) {
-                                ctx.sensitive.borrow_mut().record(var_name, &v);
-                                return v;
-                            }
-                            return String::new();
-                        }
-                        caps[0].to_string()
+                    Err(err) => {
+                        eval_err = Some(err);
+                        String::new()
                     }
                 }
             })
             .into_owned();
-        if let Some(property) = missing {
-            if property.starts_with("contexts.") {
-                return Err(ctx.missing_context(&property));
-            }
-            return Err(ctx.error(
-                RuntreeError::new(
-                    "SERVICE_PROPERTY_UNAVAILABLE",
-                    format!("Selected configuration does not provide `{property}`"),
-                    ExitCode::InvalidArgs,
-                )
-                .with_detail("property", property.into())
-                .with_hint(
-                    "Check the selected environment's url, route, ports and exports. For multiple TCP ports use {{ ports.<name> }} or {{ services.<id>.ports.<name> }}.",
-                ),
-            ));
+        if let Some(err) = eval_err {
+            return Err(err);
         }
         let expanded =
             expand_shell_vars(&next, ctx.sensitive, ctx.env_map, ctx.missing_required_vars)
@@ -863,46 +1045,37 @@ fn lookup_standalone_value(
     input: &str,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<Option<serde_json::Value>> {
-    if !(input.starts_with("{{") && input.ends_with("}}")) {
-        return Ok(None);
-    }
-    let inner = &input[2..input.len() - 2];
-    if inner.contains("{{") || inner.contains("}}") {
-        return Ok(None);
-    }
-    let expr = inner.trim();
-    if expr.starts_with("contexts.") {
-        return ctx
-            .contexts
-            .lookup(expr)
-            .map(Some)
-            .ok_or_else(|| ctx.missing_context(expr));
-    }
-    let Some(rest) = expr.strip_prefix("services.") else {
+    let Some(inner) = crate::template::exact_standalone_expr(input) else {
         return Ok(None);
     };
-    for (i, _) in rest.rmatch_indices('.') {
-        if let Some(ep) = ctx.service_endpoints.get(&rest[..i]) {
-            if let Some(export_path) = rest[i + 1..].strip_prefix("exports.") {
+    let expr = crate::template::parse_expr(inner)
+        .map_err(|err| ctx.error(err.into_runtree_error(ctx.scope)))?;
+    match expr {
+        crate::template::TemplateExpr::Coalesce(_)
+        | crate::template::TemplateExpr::Single(crate::template::CoalesceTerm::Null) => {
+            match eval_template_expr(inner, input, ctx, ctx.scope)? {
+                ExprEval::Value { value, .. } => Ok(Some(value)),
+                ExprEval::Null { .. } => Ok(Some(serde_json::Value::Null)),
+            }
+        }
+        crate::template::TemplateExpr::Single(crate::template::CoalesceTerm::ContextRef(r)) => ctx
+            .contexts
+            .lookup(&r)
+            .map(Some)
+            .ok_or_else(|| ctx.missing_context(&r)),
+        crate::template::TemplateExpr::Single(crate::template::CoalesceTerm::ServiceRef(r)) => {
+            if let Some(export_path) = r.export_key()
+                && let Some(ep) = ctx.service_endpoints.get(&r.service)
+            {
                 if let Some(val) = ep.export_value(export_path) {
                     return Ok(Some(val.clone()));
                 }
-                return Err(ctx.error(
-                    RuntreeError::new(
-                        "SERVICE_PROPERTY_UNAVAILABLE",
-                        format!("Selected configuration does not provide `{expr}`"),
-                        ExitCode::InvalidArgs,
-                    )
-                    .with_detail("property", expr.into())
-                    .with_hint(
-                        "Check the selected environment's url, route, ports and exports. For multiple TCP ports use {{ ports.<name> }} or {{ services.<id>.ports.<name> }}.",
-                    ),
-                ));
+                return Err(service_property_unavailable(ctx, &r.canonical_path()));
             }
-            return Ok(None);
+            Ok(None)
         }
+        _ => Ok(None),
     }
-    Ok(None)
 }
 
 fn interpolate_json_value(
@@ -1871,7 +2044,9 @@ pub fn resolve_inputs(
             missing_required_vars: missing_vars_sink,
         };
 
-        if let (Some(t), Some(step)) = (trace.as_deref_mut(), step) {
+        if let (Some(t), Some(step)) = (trace.as_deref_mut(), step)
+            && !matches!(step, ValueStep::Variable(_, "env", _))
+        {
             t.step(path.as_deref().unwrap(), step, base_svc);
         }
         if let Some(step @ ValueStep::Export { source, name, .. }) = step {
@@ -1897,14 +2072,35 @@ pub fn resolve_inputs(
             sensitive.borrow_mut().record_exports(exports);
             continue;
         }
-        if let Some(ValueStep::Variable(_, phase, key)) = step {
+        if let Some(step_val @ ValueStep::Variable(_, phase, key)) = step {
             let (env, explicit, _, _) = environments.get_mut(svc_id).unwrap();
             let scope = format!("{svc_scope}.{phase}.{key}");
+            let step_path = path.as_deref().unwrap();
             if *phase == "env" {
-                let value = interpolate_string(&base_svc.env[key], &base_svc_tctx.with_env(env))
-                    .map_err(|err| err.with_detail("field", scope.into()))?;
-                env.insert(key.clone(), value);
-                explicit.insert(key.clone());
+                match interpolate_env_value(
+                    &base_svc.env[key],
+                    &base_svc_tctx.with_env(env),
+                    &scope,
+                )
+                .map_err(|err| err.with_detail("field", scope.into()))?
+                {
+                    EnvEval::KeepExisting { skipped_peers } => {
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.optional_kept(svc_id, key, &skipped_peers);
+                        }
+                    }
+                    EnvEval::Value { value, coalesce } => {
+                        if let Some(t) = trace.as_deref_mut() {
+                            if let Some(res) = coalesce {
+                                t.env_coalesce(step_path, svc_id, key, &res);
+                            } else {
+                                t.step(step_path, step_val, base_svc);
+                            }
+                        }
+                        env.insert(key.clone(), value);
+                        explicit.insert(key.clone());
+                    }
+                }
             } else {
                 let empty = BTreeMap::new();
                 let json = *phase == "envJson";
@@ -3094,9 +3290,13 @@ fn resolve_task_context(
     let mut task_applied_patches = 0usize;
     let mut task_assumed_patches = Vec::new();
     for (k, v) in &task_cfg.env {
-        let rendered = interpolate_string(v, &base_task_tctx.with_env(&env_map))?;
-        env_map.insert(k.clone(), rendered);
-        task_explicit.insert(k.clone());
+        let field = format!("tasks.{task_id}.env.{k}");
+        if let EnvEval::Value { value, .. } =
+            interpolate_env_value(v, &base_task_tctx.with_env(&env_map), &field)?
+        {
+            env_map.insert(k.clone(), value);
+            task_explicit.insert(k.clone());
+        }
     }
     apply_env_json_and_patch(
         &task_cfg.env_json,

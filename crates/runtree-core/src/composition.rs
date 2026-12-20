@@ -111,6 +111,36 @@ impl ValueStep {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TemplatePlanError {
+    Syntax {
+        field: String,
+        err: crate::template::TemplateSyntaxError,
+    },
+    DisallowedNull {
+        field: String,
+    },
+}
+
+impl TemplatePlanError {
+    fn to_runtree_error(&self) -> RuntreeError {
+        match self {
+            Self::Syntax { field, err } => err.clone().into_runtree_error(field),
+            Self::DisallowedNull { field } => RuntreeError::new(
+                "TEMPLATE_INVALID",
+                format!(
+                    "{field}: `?? null` is only valid as a standalone value in `env`, `envJson`, `exports` or patches"
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", field.clone().into())
+            .with_hint(
+                "Provide a string fallback (for example `?? \"\"` or `?? \"https://fallback.example.test\"`) when embedding inside text or commands.",
+            ),
+        }
+    }
+}
+
 /// Static relationships only. A declared managed process may be reused at
 /// launch; determining that requires runtime inspection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -123,6 +153,22 @@ pub struct ServicePlan {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub requires: BTreeSet<String>,
     pub reads_from: BTreeSet<String>,
+    /// Peer services referenced optionally (`{{ services.<id>?.<prop> ?? ... }}`).
+    /// Never requires selection, never auto-adds, and never serializes startup.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub optional_reads: BTreeSet<String>,
+    /// Declaration sites for optional peer references (for load-time validation and sharing audits).
+    #[serde(skip)]
+    optional_read_sites: BTreeMap<String, BTreeSet<String>>,
+    /// Optional export declaration sites for validating export names against candidate/selected envs.
+    #[serde(skip)]
+    optional_export_reads: BTreeMap<(String, String), String>,
+    /// Optional export providers read before launch (promoted into `export_inputs` if selected).
+    #[serde(skip)]
+    optional_export_inputs: BTreeSet<String>,
+    /// Syntax or placement errors inside `{{ ... }}` templates surfaced on load.
+    #[serde(skip)]
+    template_errors: Vec<TemplatePlanError>,
     /// Subset of reads that must be resolved before computing this service's values.
     pub export_inputs: BTreeSet<String>,
     /// Declaration sites for checking public names before any service inputs run.
@@ -281,6 +327,14 @@ impl ServicePlan {
         &self.export_reads
     }
 
+    pub fn optional_read_sites(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.optional_read_sites
+    }
+
+    pub fn optional_export_reads(&self) -> &BTreeMap<(String, String), String> {
+        &self.optional_export_reads
+    }
+
     fn required(&self) -> impl Iterator<Item = &String> {
         self.requirements.keys()
     }
@@ -294,26 +348,81 @@ impl ServicePlan {
             .insert(path.into());
     }
 
-    fn references(&mut self, text: &str, path: &str, before_launch: bool) {
-        if text.contains("contexts.") {
-            for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
-                let reference = cap[1].trim();
-                if reference.starts_with("contexts.") {
-                    self.context_reads
-                        .entry(reference.into())
-                        .or_default()
-                        .insert(path.into());
-                }
-            }
+    fn field_allows_null_fallback(path: &str) -> bool {
+        // Standalone `?? null` is valid in `env`, `envJson`, `envJsonPatch`, `exports`, `exportsPatch`
+        // (excluding computed object key names `~name`).
+        if path.ends_with("/~name") {
+            return false;
         }
-        for caps in REFERENCE.captures_iter(text) {
-            self.read(&caps[1], path);
-            if caps.get(2).is_some_and(|v| v.as_str() == "exports") {
-                self.export_reads
-                    .entry((caps[1].into(), caps[3].into()))
-                    .or_insert_with(|| path.into());
-                if before_launch {
-                    self.export_inputs.insert(caps[1].into());
+        [
+            ".env.",
+            ".envJson.",
+            ".envJsonPatch.",
+            ".exports.",
+            ".exportsPatch.",
+        ]
+        .iter()
+        .any(|seg| path.contains(seg))
+    }
+
+    fn references(&mut self, text: &str, path: &str, before_launch: bool) {
+        use crate::template::{CoalesceTerm, exact_standalone_expr, parse_expr};
+        let is_standalone = exact_standalone_expr(text).is_some();
+        for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
+            let inner = cap[1].trim();
+            let expr = match parse_expr(inner) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.template_errors.push(TemplatePlanError::Syntax {
+                        field: path.into(),
+                        err,
+                    });
+                    continue;
+                }
+            };
+            if expr.has_null_fallback()
+                && (!is_standalone || !Self::field_allows_null_fallback(path))
+            {
+                self.template_errors.push(TemplatePlanError::DisallowedNull {
+                    field: path.into(),
+                });
+            }
+            for term in expr.terms() {
+                match term {
+                    CoalesceTerm::ContextRef(reference) => {
+                        self.context_reads
+                            .entry(reference.clone())
+                            .or_default()
+                            .insert(path.into());
+                    }
+                    CoalesceTerm::ServiceRef(svc_ref) => {
+                        if svc_ref.optional {
+                            self.optional_reads.insert(svc_ref.service.clone());
+                            self.optional_read_sites
+                                .entry(svc_ref.service.clone())
+                                .or_default()
+                                .insert(path.into());
+                            if let Some(export_key) = svc_ref.export_key() {
+                                self.optional_export_reads
+                                    .entry((svc_ref.service.clone(), export_key.into()))
+                                    .or_insert_with(|| path.into());
+                                if before_launch {
+                                    self.optional_export_inputs.insert(svc_ref.service.clone());
+                                }
+                            }
+                        } else {
+                            self.read(&svc_ref.service, path);
+                            if let Some(export_key) = svc_ref.export_key() {
+                                self.export_reads
+                                    .entry((svc_ref.service.clone(), export_key.into()))
+                                    .or_insert_with(|| path.into());
+                                if before_launch {
+                                    self.export_inputs.insert(svc_ref.service.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -533,13 +642,6 @@ fn invalid(code: &str, message: String) -> RuntreeError {
         .with_hint("Run `runtree start -i` to inspect services and environments.")
 }
 
-pub(crate) static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\{\{\s*services\.([a-zA-Z0-9._-]+?)\.(?:(exports|ports)\.([a-zA-Z0-9._-]+)|[a-zA-Z0-9_-]+)\s*\}\}",
-    )
-    .unwrap()
-});
-
 pub(crate) static VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap());
 
@@ -562,6 +664,24 @@ fn template_fields(fields: &mut Value) {
             | "responseHeaders" | "bodyContains" | "bodyNotContains" | "json" => true,
             _ => false,
         });
+    }
+}
+
+fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_strings(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -741,6 +861,9 @@ impl Catalog<'_> {
         plan: &ServicePlan,
         selections: Option<&Selections>,
     ) -> RuntreeResult<()> {
+        if let Some(err) = plan.template_errors.first() {
+            return Err(err.to_runtree_error());
+        }
         if selections.is_none() {
             self.check_context_reads(plan, None)?;
         }
@@ -760,9 +883,46 @@ impl Catalog<'_> {
                 .with_hint("Correct the service ID or declare the provider under services."));
             }
         }
+        for (dep, sites) in &plan.optional_read_sites {
+            if !self.services.contains_key(dep) {
+                let field = sites.iter().next().unwrap();
+                return Err(invalid(
+                    "SERVICE_NOT_FOUND",
+                    format!("{field} references unknown service `{dep}`"),
+                )
+                .with_detail("field", field.clone().into())
+                .with_detail("service", dep.clone().into())
+                .with_detail(
+                    "available",
+                    serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+                )
+                .with_hint("Correct the service ID or declare the provider under services."));
+            }
+        }
         for ((dep, key), field) in &plan.export_reads {
             let environments = &self.services[dep].environments;
             let selected = selections.and_then(|pairs| pairs.get(dep));
+            let candidates = environments
+                .iter()
+                .filter(|(name, _)| selected.is_none_or(|s| s == *name));
+            if !candidates.clone().any(|(_, env)| may_export(env, key)) {
+                let available: BTreeSet<_> =
+                    candidates.flat_map(|(_, env)| env.exports.keys()).collect();
+                let property = format!("services.{dep}.exports.{key}");
+                return Err(invalid("SERVICE_PROPERTY_UNAVAILABLE", format!("{field} references unavailable `{property}`"))
+                    .with_detail("field", field.clone().into())
+                    .with_detail("property", property.into())
+                    .with_detail("available", serde_json::json!(available))
+                    .with_hint(format!("Check the declared exports under services.{dep}.environments. Only exported values are visible to other services.")));
+            }
+        }
+        for ((dep, key), field) in &plan.optional_export_reads {
+            let environments = &self.services[dep].environments;
+            let selected = selections.and_then(|pairs| pairs.get(dep));
+            if selections.is_some() && selected.is_none() {
+                // Optional peer is not selected in this composition; fallback applies.
+                continue;
+            }
             let candidates = environments
                 .iter()
                 .filter(|(name, _)| selected.is_none_or(|s| s == *name));
@@ -807,38 +967,60 @@ impl Catalog<'_> {
             let mut last = BTreeMap::<&str, String>::new();
             let mut add = |path: String,
                            step: ValueStep,
-                           text: String,
+                           texts: Vec<String>,
                            prior: Option<String>,
                            vars: &BTreeMap<&str, String>| {
                 let mut deps = BTreeSet::from_iter(prior);
-                for cap in VARIABLE.captures_iter(&text) {
-                    if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$')
-                    {
-                        continue;
+                for text in &texts {
+                    for cap in VARIABLE.captures_iter(text) {
+                        if cap[0].starts_with('$')
+                            && text[..cap.get(0).unwrap().start()].ends_with('$')
+                        {
+                            continue;
+                        }
+                        if path != base {
+                            deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
+                        }
                     }
-                    if path != base {
-                        deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
+                    for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
+                        if let Ok(expr) = crate::template::parse_expr(&cap[1]) {
+                            for term in expr.terms() {
+                                match term {
+                                    crate::template::CoalesceTerm::ServiceRef(r) => {
+                                        if r.optional && !selections.contains_key(&r.service) {
+                                            continue;
+                                        }
+                                        if let Some(export_key) = r.export_key() {
+                                            references.push((
+                                                path.clone(),
+                                                format!(
+                                                    "services.{}.exports.{export_key}",
+                                                    r.service
+                                                ),
+                                            ));
+                                        } else if let Some(dep) = derived.get(&r.service)
+                                            && r.property != "environment"
+                                        {
+                                            deps.insert(dep.clone());
+                                        }
+                                    }
+                                    crate::template::CoalesceTerm::EnvVar(var)
+                                        if path != base =>
+                                    {
+                                        deps.insert(
+                                            vars.get(var.as_str()).unwrap_or(&base).clone(),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
-                }
-                for cap in REFERENCE.captures_iter(&text) {
-                    if cap.get(2).is_some_and(|m| m.as_str() == "exports") {
-                        references.push((
-                            path.clone(),
-                            format!("services.{}.exports.{}", &cap[1], &cap[3]),
-                        ));
-                    } else if let Some(dep) = derived.get(&cap[1])
-                        && !cap[0]
-                            .trim_end_matches('}')
-                            .trim_end()
-                            .ends_with(".environment")
+                    if let Some(dep) = derived.get(id)
+                        && SELF_ENDPOINT.is_match(text)
                     {
                         deps.insert(dep.clone());
                     }
-                }
-                if let Some(dep) = derived.get(id)
-                    && SELF_ENDPOINT.is_match(&text)
-                {
-                    deps.insert(dep.clone());
                 }
                 graph.insert(path.clone(), deps);
                 nodes.insert(path, step);
@@ -847,7 +1029,7 @@ impl Catalog<'_> {
                 add(
                     path.clone(),
                     ValueStep::Endpoint(id.clone()),
-                    env.url.clone().unwrap(),
+                    vec![env.url.clone().unwrap()],
                     None,
                     &last,
                 );
@@ -855,32 +1037,32 @@ impl Catalog<'_> {
             add(
                 base.clone(),
                 ValueStep::Environment(id.clone()),
-                serde_json::json!(env.env_files).to_string(),
+                env.env_files.iter().map(|e| e.path().to_string()).collect(),
                 None,
                 &last,
             );
             // Same-key writes stay ordered; other keys only depend on values
             // visible at the point of interpolation in the original sequence.
-            for (phase, key, text) in env
+            for (phase, key, texts) in env
                 .env
                 .iter()
-                .map(|(k, v)| ("env", k, v.clone()))
-                .chain(
-                    env.env_json
-                        .iter()
-                        .map(|(k, v)| ("envJson", k, v.to_string())),
-                )
-                .chain(
-                    env.env_json_patch
-                        .iter()
-                        .map(|(k, v)| ("envJsonPatch", k, v.to_string())),
-                )
+                .map(|(k, v)| ("env", k, vec![v.clone()]))
+                .chain(env.env_json.iter().map(|(k, v)| {
+                    let mut out = Vec::new();
+                    collect_json_strings(v, &mut out);
+                    ("envJson", k, out)
+                }))
+                .chain(env.env_json_patch.iter().map(|(k, v)| {
+                    let mut out = Vec::new();
+                    collect_json_strings(v, &mut out);
+                    ("envJsonPatch", k, out)
+                }))
             {
                 let path = format!("{prefix}.{phase}.{key}");
                 add(
                     path.clone(),
                     ValueStep::Variable(id.clone(), phase, key.clone()),
-                    text,
+                    texts,
                     Some(last.get(key.as_str()).unwrap_or(&base).clone()),
                     &last,
                 );
@@ -899,14 +1081,15 @@ impl Catalog<'_> {
                     value,
                     format!("{prefix}.{phase}.{key}"),
                     |path, source, name| {
-                        let text = source.to_string();
+                        let mut texts = Vec::new();
+                        collect_json_strings(&source, &mut texts);
                         let step = ValueStep::Export {
                             id: id.clone(),
                             key: key.clone(),
                             source,
                             name,
                         };
-                        add(path, step, text, None, &last);
+                        add(path, step, texts, None, &last);
                     },
                 );
             }
@@ -1291,8 +1474,13 @@ impl Catalog<'_> {
         if !conflicts.is_empty() {
             return Err(self.incompatible(selections, &conflicts, diagnose));
         }
-        for service in services.values() {
+        for service in services.values_mut() {
             self.check_references(service, Some(selections))?;
+            for dep in &service.optional_export_inputs {
+                if selections.contains_key(dep) {
+                    service.export_inputs.insert(dep.clone());
+                }
+            }
         }
         Ok(Composition {
             contexts,

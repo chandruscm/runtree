@@ -49,6 +49,100 @@ pub static PUBLIC_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*(?:services\.([a-zA-Z0-9._-]+?)\.exports\.([a-zA-Z0-9._-]+)|(contexts\.[a-zA-Z0-9_-]+\.(?:name|values\.[a-zA-Z0-9._-]+)))\s*\}\}").unwrap()
 });
 
+fn is_valid_public_url_template(url: &str) -> bool {
+    let mut rest = url;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return false;
+        };
+        let inner = after[..end].trim();
+        if inner.is_empty() || inner.contains("{{") {
+            return false;
+        }
+        // Split on `??` outside single/double quotes and verify every term is a public
+        // service export, context reference, or quoted string literal.
+        let mut quote: Option<u8> = None;
+        let bytes = inner.as_bytes();
+        let mut term_start = 0usize;
+        let mut i = 0usize;
+        let mut terms = Vec::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b == b'?' && i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+                terms.push(inner[term_start..i].trim());
+                i += 2;
+                term_start = i;
+                continue;
+            }
+            i += 1;
+        }
+        if quote.is_some() {
+            return false;
+        }
+        terms.push(inner[term_start..].trim());
+        let is_token = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        let is_public_term = |t: &str| {
+            if t.is_empty() || t == "null" {
+                return false;
+            }
+            if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+                || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+            {
+                return true;
+            }
+            if let Some(rest_svc) = t.strip_prefix("services.") {
+                if let Some((svc, prop)) = rest_svc.split_once("?.exports.") {
+                    return is_token(svc) && is_token(prop);
+                }
+                if let Some((svc, prop)) = rest_svc.split_once(".exports.") {
+                    return is_token(svc) && is_token(prop);
+                }
+                return false;
+            }
+            if let Some(rest_ctx) = t.strip_prefix("contexts.") {
+                return rest_ctx.split_once('.').is_some_and(|(id, tail)| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                        && (tail == "name"
+                            || tail.strip_prefix("values.").is_some_and(is_token))
+                });
+            }
+            false
+        };
+        if terms.len() == 1 && terms[0].contains("?.") {
+            return false;
+        }
+        if !terms.iter().all(|t| is_public_term(t)) {
+            return false;
+        }
+        rest = &after[end + 2..];
+    }
+    !rest.contains("}}") && !has_interpolation(rest)
+}
+
 pub fn endpoint_context_error(path: &str) -> RuntreeError {
     RuntreeError::new(
         "TEMPLATE_CONTEXT_UNAVAILABLE",
@@ -1537,7 +1631,7 @@ impl RuntreeConfig {
                 }
                 if let Some(url) = &svc.url {
                     if has_interpolation(url) {
-                        if has_interpolation(&PUBLIC_REFERENCE.replace_all(url, "")) {
+                        if !is_valid_public_url_template(url) {
                             return Err(endpoint_context_error(&format!("{path}.url")));
                         }
                     } else if !valid_endpoint(url) {

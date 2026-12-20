@@ -12871,3 +12871,188 @@ services:
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn optional_peer_references_cli_explain_dry_run_env_and_diff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join(".env"),
+        "APP_URL=https://default.example.test:8080\nPUBLIC_URL=https://default.example.test:8080/p\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: opt-cli
+routing:
+  mode: direct
+services:
+  web:
+    environments:
+      local:
+        command: ./web --port {{ port }}
+        route: true
+        exports:
+          publicUrl: "{{ origin }}/p"
+  api:
+    environments:
+      local:
+        command: ./api --port {{ port }}
+        route: true
+        envFiles: [.env]
+        env:
+          APP_URL: "{{ services.web?.origin ?? null }}"
+          PUBLIC_URL: "{{ services.web?.exports.publicUrl ?? null }}"
+          OTEL_ENDPOINT: "{{ services.collector?.origin ?? null }}"
+  collector:
+    environments:
+      local:
+        command: ./collector --port {{ port }}
+        route: true
+"#,
+    )
+    .unwrap();
+
+    // 1. explain --text and --compact --json without optional peers.
+    let exp_without = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "api=local",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_without.status.success());
+    let exp_without_txt = String::from_utf8_lossy(&exp_without.stdout);
+    assert!(
+        exp_without_txt.contains("api optionally reads: collector (not selected; fallback active), web (not selected; fallback active)"),
+        "{exp_without_txt}"
+    );
+
+    let exp_with = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "api=local",
+            "web=local",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_with.status.success());
+    let exp_with_txt = String::from_utf8_lossy(&exp_with.stdout);
+    assert!(
+        exp_with_txt.contains("collector (not selected; fallback active), web (selected)"),
+        "{exp_with_txt}"
+    );
+    assert!(
+        exp_with_txt.contains("web exports publicUrl → read by api"),
+        "{exp_with_txt}"
+    );
+
+    let exp_compact = cli_json(
+        &repo,
+        &state,
+        &["explain", "api=local", "--compact"],
+        0,
+    );
+    assert_eq!(
+        exp_compact["services"]["api"]["optionalReads"],
+        serde_json::json!(["collector", "web"])
+    );
+
+    // 2. start --dry-run --text shows preserved envFile provenance without web, and selected provenance with web.
+    let dry_without = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "start",
+            "api=local",
+            "--dry-run",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_without.status.success());
+    let dry_without_txt = String::from_utf8_lossy(&dry_without.stdout);
+    assert!(
+        dry_without_txt.contains("APP_URL=https://default.example.test:8080  [envFile: .env (kept; web not selected)]"),
+        "{dry_without_txt}"
+    );
+    assert!(!dry_without_txt.contains("OTEL_ENDPOINT="), "{dry_without_txt}");
+
+    // 3. env --explain surfaces optionalNote when kept and coalesce when selected.
+    let explain_kept = cli_json(
+        &repo,
+        &state,
+        &["env", "api", "--select", "api=local", "--explain", "APP_URL"],
+        0,
+    );
+    assert_eq!(
+        explain_kept["sources"][0]["optionalNote"],
+        serde_json::json!("kept; web not selected")
+    );
+    let explain_selected = cli_json(
+        &repo,
+        &state,
+        &[
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--select",
+            "web=local",
+            "--explain",
+            "APP_URL",
+        ],
+        0,
+    );
+    assert_eq!(
+        explain_selected["sources"][0]["coalesce"],
+        serde_json::json!("services.web?.origin")
+    );
+
+    // 4. inspect diff highlights APP_URL and PUBLIC_URL flipping between preserved .env and web origin/export.
+    let diff_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "diff",
+            "api=local",
+            "--vs",
+            "api=local",
+            "web=local",
+            "--service",
+            "api",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_txt.contains("~ APP_URL:"), "{diff_txt}");
+    assert!(diff_txt.contains("kept; web not selected"), "{diff_txt}");
+    assert!(diff_txt.contains("env ← services.web?.origin"), "{diff_txt}");
+    assert!(diff_txt.contains("~ PUBLIC_URL:"), "{diff_txt}");
+    assert!(
+        diff_txt.contains("env ← services.web?.exports.publicUrl"),
+        "{diff_txt}"
+    );
+}

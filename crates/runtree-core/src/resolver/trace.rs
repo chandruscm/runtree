@@ -15,6 +15,9 @@ pub struct EnvironmentTrace {
     edges: BTreeMap<String, BTreeSet<String>>,
     injections: BTreeMap<String, String>,
     loaded_files: BTreeMap<String, Vec<String>>,
+    selected_services: BTreeSet<String>,
+    optional_notes: BTreeMap<(String, String), String>,
+    coalesce_notes: BTreeMap<String, String>,
     pub(super) changes: BTreeMap<String, Vec<Value>>,
 }
 
@@ -25,12 +28,21 @@ impl EnvironmentTrace {
     }
 
     pub fn sources(&self, id: &str, key: &str, sensitive: &SensitiveValues) -> Vec<Value> {
-        let mut pending = Vec::from_iter(self.writes.get(&(id.into(), key.into())));
+        let head = self.writes.get(&(id.into(), key.into()));
+        let mut pending = Vec::from_iter(head);
         let mut seen = BTreeSet::new();
         let mut result = vec![];
         while let Some(path) = pending.pop() {
             if seen.insert(path) {
                 let mut node = serde_json::json!({"source": sensitive.scrub(path)});
+                if head == Some(path)
+                    && let Some(opt_note) = self.optional_notes.get(&(id.into(), key.into()))
+                {
+                    node["optionalNote"] = Value::String(sensitive.scrub(opt_note));
+                }
+                if let Some(coalesce) = self.coalesce_notes.get(path) {
+                    node["coalesce"] = Value::String(sensitive.scrub(coalesce));
+                }
                 if let Some(changes) = self.changes.get(path).filter(|c| !c.is_empty()) {
                     let mut visible = Value::Array(changes.clone());
                     sensitive.hide_json(&mut visible);
@@ -119,6 +131,9 @@ impl EnvironmentTrace {
         } else {
             return path.into();
         };
+        if let Some(note) = self.coalesce_notes.get(path) {
+            return format!("{phase} ← {note}");
+        }
         if let Some(inputs) = self.edges.get(path) {
             let refs: Vec<&str> = inputs
                 .iter()
@@ -156,7 +171,31 @@ impl EnvironmentTrace {
         {
             label.push_str(&format!(" (was {})", self.describe_write_path(prior)));
         }
+        if let Some(opt_note) = self.optional_notes.get(&(id.into(), key.into())) {
+            label.push_str(&format!(" ({opt_note})"));
+        }
         Some(sensitive.scrub(&label))
+    }
+
+    pub(super) fn optional_kept(&mut self, id: &str, key: &str, skipped_peers: &[String]) {
+        if self.writes.contains_key(&(id.into(), key.into())) && !skipped_peers.is_empty() {
+            self.optional_notes.insert(
+                (id.into(), key.into()),
+                format!("kept; {} not selected", skipped_peers.join(", ")),
+            );
+        }
+    }
+
+    pub(super) fn env_coalesce(
+        &mut self,
+        path: &str,
+        id: &str,
+        key: &str,
+        res: &super::CoalesceResolution,
+    ) {
+        self.coalesce_notes.insert(path.into(), res.label.clone());
+        self.connect_term(id, path, &res.chosen_term, true);
+        self.write(id, key, path);
     }
 
     fn connect(&mut self, node: &str, input: String) {
@@ -164,6 +203,7 @@ impl EnvironmentTrace {
     }
 
     fn write(&mut self, id: &str, key: &str, path: &str) {
+        self.optional_notes.remove(&(id.into(), key.into()));
         if let Some(prior) = self.writes.insert((id.into(), key.into()), path.into()) {
             self.previous.insert(path.into(), prior);
         }
@@ -171,6 +211,7 @@ impl EnvironmentTrace {
 
     pub(super) fn begin(&mut self, selection: &Composition, config: &RuntreeConfig) {
         *self = Self::default();
+        self.selected_services = selection.selections.keys().cloned().collect();
         for (id, binding) in &selection.contexts {
             let source = format!("contexts.{id}[{}]", binding.name);
             for pair in &binding.bound_by {
@@ -278,6 +319,57 @@ impl EnvironmentTrace {
         self.write(id, key, &format!("{scope}.envCommand.{key}"));
     }
 
+    fn connect_term(
+        &mut self,
+        id: &str,
+        path: &str,
+        term: &crate::template::CoalesceTerm,
+        include_env_var: bool,
+    ) {
+        use crate::template::CoalesceTerm;
+        match term {
+            CoalesceTerm::ServiceRef(r) => {
+                self.connect(path, r.canonical_path());
+            }
+            CoalesceTerm::ContextRef(c) => {
+                self.connect(path, c.clone());
+            }
+            CoalesceTerm::EnvVar(v) if include_env_var => {
+                let input = self
+                    .writes
+                    .get(&(id.into(), v.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| format!("caller or fallback: {v}"));
+                self.connect(path, input);
+            }
+            CoalesceTerm::Other(expr) => {
+                let input = if matches!(
+                    expr.as_str(),
+                    "url"
+                        | "origin"
+                        | "wsOrigin"
+                        | "localUrl"
+                        | "publicUrl"
+                        | "internalUrl"
+                        | "hostname"
+                        | "port"
+                        | "environment"
+                ) || expr.starts_with("ports.")
+                {
+                    format!("services.{id}.{expr}")
+                } else if expr.starts_with("worktree.")
+                    || matches!(expr.as_str(), "project" | "run.id")
+                {
+                    expr.clone()
+                } else {
+                    return;
+                };
+                self.connect(path, input);
+            }
+            _ => {}
+        }
+    }
+
     fn references(&mut self, id: &str, path: &str, text: &str) {
         for cap in VARIABLE.captures_iter(text) {
             if cap[0].starts_with('$') && text[..cap.get(0).unwrap().start()].ends_with('$') {
@@ -291,34 +383,35 @@ impl EnvironmentTrace {
             self.connect(path, input);
         }
         for cap in TEMPLATE_RE.captures_iter(text) {
-            let expr = cap[1].trim();
-            if expr.starts_with("env.") {
-                continue;
-            }
-            let input = if matches!(
-                expr,
-                "url"
-                    | "origin"
-                    | "wsOrigin"
-                    | "localUrl"
-                    | "publicUrl"
-                    | "internalUrl"
-                    | "hostname"
-                    | "port"
-                    | "environment"
-            ) || expr.starts_with("ports.")
-            {
-                format!("services.{id}.{expr}")
-            } else if expr.starts_with("services.")
-                || expr.starts_with("contexts.")
-                || expr.starts_with("worktree.")
-                || matches!(expr, "project" | "run.id")
-            {
-                expr.into()
-            } else {
+            let Ok(expr) = crate::template::parse_expr(&cap[1]) else {
                 continue;
             };
-            self.connect(path, input);
+            match expr {
+                crate::template::TemplateExpr::Single(term) => {
+                    self.connect_term(id, path, &term, false);
+                }
+                crate::template::TemplateExpr::Coalesce(terms) => {
+                    for term in &terms {
+                        match term {
+                            crate::template::CoalesceTerm::ServiceRef(r)
+                                if r.optional && !self.selected_services.contains(&r.service) =>
+                            {
+                                continue;
+                            }
+                            crate::template::CoalesceTerm::EnvVar(_) => {
+                                self.connect_term(id, path, term, true);
+                                // An env var fallback may be empty at runtime, so continue only if another fallback exists?
+                                // Stop here to avoid adding unreachable fallback edges when present.
+                                break;
+                            }
+                            _ => {
+                                self.connect_term(id, path, term, true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

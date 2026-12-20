@@ -348,6 +348,7 @@ impl Composer {
                         ("Waits for", &service.waits_for),
                         ("Requires", &service.requires),
                         ("Reads from", &service.reads_from),
+                        ("Optional", &service.optional_reads),
                         ("Tasks require", &service.task_requires),
                     ] {
                         if !ids.is_empty() {

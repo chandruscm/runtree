@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod scaffolder;
 pub mod skill;
 pub mod state;
+pub mod template;
 pub mod worktree_state;
 pub mod worktrees;
 
@@ -4471,5 +4472,281 @@ services:
             .compact_source("api", "API_SECRET", &resolved.sensitive)
             .unwrap();
         assert!(!secret_src.contains("canary-secret-42"));
+    }
+
+    #[test]
+    fn optional_peer_references_preserve_env_inject_selected_and_validate_strictly() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "APP_URL=https://default.example.test:8080\nPUBLIC_URL=https://default.example.test:8080/p\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: opt-peers
+routing:
+  mode: direct
+contexts:
+  tier:
+    staging:
+      values:
+        webUrl: https://web.staging.example.test
+services:
+  web:
+    environments:
+      local:
+        command: ./web --port {{ port }}
+        route: true
+        bind: { tier: null }
+        exports:
+          publicUrl: "{{ origin }}/p"
+      hosted:
+        url: https://web.staging.example.test
+        bind: { tier: staging }
+  collector:
+    environments:
+      local:
+        command: ./collector --port {{ port }}
+        route: true
+        bind: { tier: null }
+  proxy:
+    environments:
+      local:
+        bind: { tier: null }
+        exports:
+          baseUrl: https://proxy.local.example.test
+  gateway:
+    environments:
+      auto:
+        url: "{{ services.proxy?.exports.baseUrl ?? 'https://hosted.example.test' }}"
+        bind: { tier: null }
+  db:
+    environments:
+      staging:
+        bind: { tier: staging }
+        exports: { region: eu }
+  api:
+    environments:
+      local:
+        command: ./api --port {{ port }}
+        route: true
+        bind: { tier: null }
+        envFiles: [.env]
+        env:
+          APP_URL: "{{ services.web?.origin ?? null }}"
+          PUBLIC_URL: "{{ services.web?.exports.publicUrl ?? null }}"
+          OTEL_ENDPOINT: "{{ services.collector?.origin ?? null }}"
+          CORS_ORIGIN: "{{ services.web?.origin ?? contexts.tier.values.webUrl }}"
+          CALLBACK_URL: "{{ services.web?.origin ?? 'https://fallback.example.test' }}/cb"
+          CHAINED_URL: "{{ services.web?.origin ?? env.APP_URL ?? 'https://unused.example.test' }}"
+        envJson:
+          TELEMETRY:
+            endpoint: "{{ services.collector?.origin ?? null }}"
+"#,
+        )
+        .unwrap();
+
+        let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "deadbeef".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+
+        // 1. Optional peers absent: preserves .env, omits unset OTEL_ENDPOINT, uses fallbacks.
+        let mut trace_without = resolver::EnvironmentTrace::default();
+        let without = resolver::resolve_inputs(
+            &loaded.config,
+            &wt,
+            "api=local,db=staging,gateway=auto",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+            None,
+            Some(&mut trace_without),
+        )
+        .unwrap();
+        let api_without = without.services.iter().find(|s| s.id == "api").unwrap();
+        let gw_without = without.services.iter().find(|s| s.id == "gateway").unwrap();
+        assert_eq!(
+            api_without.env.get("APP_URL").map(String::as_str),
+            Some("https://default.example.test:8080")
+        );
+        assert_eq!(
+            api_without.env.get("PUBLIC_URL").map(String::as_str),
+            Some("https://default.example.test:8080/p")
+        );
+        assert!(
+            !api_without.env.contains_key("OTEL_ENDPOINT"),
+            "unset key with `?? null` must stay absent"
+        );
+        assert_eq!(
+            api_without.env.get("CORS_ORIGIN").map(String::as_str),
+            Some("https://web.staging.example.test")
+        );
+        assert_eq!(
+            api_without.env.get("CALLBACK_URL").map(String::as_str),
+            Some("https://fallback.example.test/cb")
+        );
+        assert_eq!(
+            api_without.env.get("CHAINED_URL").map(String::as_str),
+            Some("https://default.example.test:8080")
+        );
+        let telemetry_without: serde_json::Value =
+            serde_json::from_str(api_without.env.get("TELEMETRY").unwrap()).unwrap();
+        assert_eq!(telemetry_without["endpoint"], serde_json::Value::Null);
+        assert_eq!(gw_without.endpoint.as_deref(), Some("https://hosted.example.test"));
+
+        assert_eq!(
+            trace_without
+                .compact_source("api", "APP_URL", &without.sensitive)
+                .as_deref(),
+            Some("envFile: .env (kept; web not selected)")
+        );
+        assert_eq!(
+            trace_without
+                .compact_source("api", "CORS_ORIGIN", &without.sensitive)
+                .as_deref(),
+            Some("env ← fallback: contexts.tier.values.webUrl (web not selected)")
+        );
+        let app_sources = trace_without.sources("api", "APP_URL", &without.sensitive);
+        assert_eq!(
+            app_sources[0]["optionalNote"],
+            serde_json::json!("kept; web not selected")
+        );
+
+        // 2. Optional peers selected: injects live origins/exports without startup waits.
+        let mut ports = std::collections::BTreeMap::new();
+        ports.insert("api".into(), 4101);
+        ports.insert("web".into(), 4102);
+        ports.insert("collector".into(), 4103);
+        let mut trace_with = resolver::EnvironmentTrace::default();
+        let with = resolver::resolve_inputs(
+            &loaded.config,
+            &wt,
+            "api=local,db=staging,web=local,collector=local,gateway=auto,proxy=local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                allocated_ports: ports,
+                ..Default::default()
+            },
+            None,
+            Some(&mut trace_with),
+        )
+        .unwrap();
+        let api_with = with.services.iter().find(|s| s.id == "api").unwrap();
+        let gw_with = with.services.iter().find(|s| s.id == "gateway").unwrap();
+        assert_eq!(
+            api_with.env.get("APP_URL").map(String::as_str),
+            Some("http://localhost:4102")
+        );
+        assert_eq!(
+            api_with.env.get("PUBLIC_URL").map(String::as_str),
+            Some("http://localhost:4102/p")
+        );
+        assert_eq!(
+            api_with.env.get("OTEL_ENDPOINT").map(String::as_str),
+            Some("http://localhost:4103")
+        );
+        assert_eq!(
+            api_with.env.get("CORS_ORIGIN").map(String::as_str),
+            Some("http://localhost:4102")
+        );
+        assert_eq!(
+            api_with.env.get("CALLBACK_URL").map(String::as_str),
+            Some("http://localhost:4102/cb")
+        );
+        let telemetry_with: serde_json::Value =
+            serde_json::from_str(api_with.env.get("TELEMETRY").unwrap()).unwrap();
+        assert_eq!(telemetry_with["endpoint"], "http://localhost:4103");
+        assert_eq!(gw_with.endpoint.as_deref(), Some("https://proxy.local.example.test"));
+        assert_eq!(
+            trace_with
+                .compact_source("api", "APP_URL", &with.sensitive)
+                .as_deref(),
+            Some("env ← services.web?.origin")
+        );
+        assert_eq!(
+            trace_with
+                .compact_source("api", "PUBLIC_URL", &with.sensitive)
+                .as_deref(),
+            Some("env ← services.web?.exports.publicUrl")
+        );
+        let with_sources = trace_with.sources("api", "APP_URL", &with.sensitive);
+        assert_eq!(
+            with_sources[0]["coalesce"],
+            serde_json::json!("services.web?.origin")
+        );
+
+        // 3. Selected optional peer missing the requested export fails loudly (no silent fallback).
+        let err = composition::catalog(&loaded.config)
+            .resolve("api=local,web=hosted")
+            .unwrap_err();
+        assert_eq!(err.code, "SERVICE_PROPERTY_UNAVAILABLE");
+
+        // 4. Load-time validation rejects unknown optional peer, bare optional ref, and embedded `?? null`.
+        for (name, bad_yaml, expected_code) in [
+            (
+                "unknown_peer",
+                r#"
+version: 1
+project: bad-opt
+services:
+  api:
+    environments:
+      local:
+        command: ./api
+        env: { X: "{{ services.typo?.origin ?? null }}" }
+"#,
+                "SERVICE_NOT_FOUND",
+            ),
+            (
+                "bare_optional",
+                r#"
+version: 1
+project: bad-opt
+services:
+  web: { environments: { local: { command: ./web, route: true } } }
+  api:
+    environments:
+      local:
+        command: ./api
+        env: { X: "{{ services.web?.origin }}" }
+"#,
+                "TEMPLATE_INVALID",
+            ),
+            (
+                "embedded_null",
+                r#"
+version: 1
+project: bad-opt
+services:
+  web: { environments: { local: { command: ./web, route: true } } }
+  api:
+    environments:
+      local:
+        command: ./api
+        env: { X: "prefix-{{ services.web?.origin ?? null }}" }
+"#,
+                "TEMPLATE_INVALID",
+            ),
+        ] {
+            let bad_dir = TempDir::new().unwrap();
+            fs::write(bad_dir.path().join("runtree.yaml"), bad_yaml).unwrap();
+            let err = config::load_config(bad_dir.path(), bad_dir.path(), None).unwrap_err();
+            assert_eq!(
+                err.code, expected_code,
+                "case {name}: expected {expected_code}, got {} ({})",
+                err.code, err.message
+            );
+        }
     }
 }

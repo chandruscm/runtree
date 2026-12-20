@@ -1898,6 +1898,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if !s.reads_from.is_empty() {
                             entry.insert("readsFrom".into(), json!(s.reads_from));
                         }
+                        if !s.optional_reads.is_empty() {
+                            entry.insert("optionalReads".into(), json!(s.optional_reads));
+                        }
                         if !s.export_inputs.is_empty() {
                             entry.insert("exportInputs".into(), json!(s.export_inputs));
                         }

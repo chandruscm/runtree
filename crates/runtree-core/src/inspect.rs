@@ -81,6 +81,8 @@ pub struct EnvironmentDesign {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_reads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_contexts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_requires: Vec<String>,
@@ -246,6 +248,13 @@ fn shared_launch_variance_fields(plan: &ServicePlan, prefix: &str) -> Vec<String
     }
     for req in plan.requirements.values() {
         for path in &req.reads_from {
+            if matches_launch(path) {
+                fields.insert(path.clone());
+            }
+        }
+    }
+    for paths in plan.optional_read_sites().values() {
+        for path in paths {
             if matches_launch(path) {
                 fields.insert(path.clone());
             }
@@ -788,7 +797,11 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             }
             // 3c. Implicit export incompatibilities with otherwise compatible peers
             if let Some(plan) = plans.get(&(svc_id.clone(), env_name.clone())) {
-                for ((dep, prop), field) in plan.export_reads() {
+                for ((dep, prop), field) in plan
+                    .export_reads()
+                    .iter()
+                    .chain(plan.optional_export_reads().iter())
+                {
                     if let Some(dep_cfg) = config.services.get(dep) {
                         let mut missing_on = Vec::new();
                         for (dep_env_name, dep_env_cfg) in &dep_cfg.environments {
@@ -1011,6 +1024,12 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     requires: plan.requires.iter().cloned().collect(),
                     reads_from: plan
                         .reads_from
+                        .iter()
+                        .filter(|peer| *peer != svc_id)
+                        .cloned()
+                        .collect(),
+                    optional_reads: plan
+                        .optional_reads
                         .iter()
                         .filter(|peer| *peer != svc_id)
                         .cloned()
@@ -1487,5 +1506,62 @@ services:
         assert_eq!(sf.coverage.valid_compositions, 17);
         assert_eq!(sf.coverage.process_running_compositions, 6);
         assert_eq!(sf.coverage.process_free_compositions, 11);
+    }
+
+    #[test]
+    fn optional_reads_avoid_mandatory_coupling_and_flag_shared_identity_hazard() {
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: opt-inspect
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: true
+  api:
+    environments:
+      local:
+        command: ./api
+        route: true
+        env:
+          APP_URL: "{{ services.web?.origin ?? null }}"
+  shared_worker:
+    environments:
+      local:
+        scope: repository
+        command: ./worker
+        env:
+          APP_URL: "{{ services.web?.origin ?? 'https://fallback.example.test' }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let report = inspect_design(&cfg);
+        let api = &report.services["api"].environments["local"];
+        assert_eq!(api.optional_reads, vec!["web".to_string()]);
+        assert!(api.reads_from.is_empty());
+        assert!(api.always_requires.is_empty());
+        assert!(api.standalone_capable);
+        assert!(
+            !report
+                .observations
+                .iter()
+                .any(|o| o.subject == "api=local"
+                    && matches!(o.kind, "mandatoryCoupling" | "verifyOnlyCoupling")),
+            "optional reads must not trigger mandatory coupling: {:?}",
+            report.observations
+        );
+        assert!(
+            report.sharing.shared_identity_hazards.iter().any(|h| {
+                h.pair == "shared_worker=local"
+                    && h.fields
+                        .iter()
+                        .any(|f| f == "services.shared_worker.environments.local.env.APP_URL")
+            }),
+            "repository-scoped service with optional peer env must flag sharedIdentityHazard: {:?}",
+            report.sharing.shared_identity_hazards
+        );
     }
 }

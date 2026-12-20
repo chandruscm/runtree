@@ -1,8 +1,9 @@
 //! The offline portion of the value graph has no environment lookup or shell expansion.
 use super::{ContextInputs, invalid, lookup_export_path};
+use crate::template::{CoalesceTerm, parse_expr};
 use runtree_protocol::{
-    PUBLIC_REFERENCE, RuntreeError, RuntreeResult, SensitiveValues, endpoint_context_error,
-    has_interpolation, is_secret_key, valid_endpoint,
+    RuntreeError, RuntreeResult, SensitiveValues, endpoint_context_error, has_interpolation,
+    is_secret_key, valid_endpoint,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,6 +20,60 @@ fn invalid_url(path: &str) -> RuntreeError {
     .with_hint("Use a string export with a hostname and no credentials or secret parameters.")
 }
 
+fn eval_public_expr(
+    inner: &str,
+    exports: &Exports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+) -> RuntreeResult<Value> {
+    let expr = parse_expr(inner).map_err(|e| e.into_runtree_error(path))?;
+    for term in expr.terms() {
+        match term {
+            CoalesceTerm::Literal(s) => return Ok(Value::String(s.clone())),
+            CoalesceTerm::ContextRef(reference) => {
+                if let Some(v) = contexts.lookup(reference) {
+                    return Ok(v);
+                }
+                return Err(endpoint_context_error(path));
+            }
+            CoalesceTerm::ServiceRef(r) => {
+                let Some(export_key) = r.export_key() else {
+                    return Err(endpoint_context_error(path));
+                };
+                if is_secret_key(export_key) || export_key.split('.').any(is_secret_key) {
+                    return Err(endpoint_context_error(path));
+                }
+                let Some(svc_exports) = exports.get(&r.service) else {
+                    if r.optional {
+                        continue;
+                    }
+                    let property = format!("services.{}.exports.{export_key}", r.service);
+                    return Err(invalid(
+                        "SERVICE_PROPERTY_UNAVAILABLE",
+                        format!("{path} requires `{property}`"),
+                    )
+                    .with_detail("field", path.into())
+                    .with_detail("property", property.into())
+                    .with_hint("Check the selected provider's exports and nested keys."));
+                };
+                if let Some(val) = lookup_export_path(svc_exports, export_key) {
+                    return Ok(val.clone());
+                }
+                let property = format!("services.{}.exports.{export_key}", r.service);
+                return Err(invalid(
+                    "SERVICE_PROPERTY_UNAVAILABLE",
+                    format!("{path} requires `{property}`"),
+                )
+                .with_detail("field", path.into())
+                .with_detail("property", property.into())
+                .with_hint("Check the selected provider's exports and nested keys."));
+            }
+            _ => return Err(endpoint_context_error(path)),
+        }
+    }
+    Err(endpoint_context_error(path))
+}
+
 fn interpolate(
     raw: &str,
     exports: &Exports,
@@ -28,38 +83,15 @@ fn interpolate(
 ) -> RuntreeResult<Value> {
     let mut result = String::new();
     let mut end = 0;
-    for cap in PUBLIC_REFERENCE.captures_iter(raw) {
+    for cap in crate::resolver::TEMPLATE_RE.captures_iter(raw) {
         let token = cap.get(0).unwrap();
-        let context_value;
-        let value = if let Some(reference) = cap.get(3) {
-            context_value = contexts
-                .lookup(reference.as_str())
-                .ok_or_else(|| endpoint_context_error(path))?;
-            &context_value
-        } else {
-            if is_secret_key(&cap[2]) || cap[2].split('.').any(is_secret_key) {
-                return Err(endpoint_context_error(path));
-            }
-            exports
-                .get(&cap[1])
-                .and_then(|values| lookup_export_path(values, &cap[2]))
-                .ok_or_else(|| {
-                    let property = format!("services.{}.exports.{}", &cap[1], &cap[2]);
-                    invalid(
-                        "SERVICE_PROPERTY_UNAVAILABLE",
-                        format!("{path} requires `{property}`"),
-                    )
-                    .with_detail("field", path.into())
-                    .with_detail("property", property.into())
-                    .with_hint("Check the selected provider's exports and nested keys.")
-                })?
-        };
+        let value = eval_public_expr(&cap[1], exports, contexts, path)?;
         if !key && token.as_str() == raw {
-            return Ok(value.clone());
+            return Ok(value);
         }
         result.push_str(&raw[end..token.start()]);
         if key {
-            result.push_str(&crate::resolver::export_value_to_string(value));
+            result.push_str(&crate::resolver::export_value_to_string(&value));
         } else {
             result.push_str(value.as_str().ok_or_else(|| invalid_url(path))?);
         }

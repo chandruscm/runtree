@@ -323,7 +323,11 @@ pub fn print_explanation(
     // Generic export/patch flow (who publishes exports and which peers consume them).
     let mut export_consumers: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     for (consumer, s) in &plan.services {
-        for (provider, prop) in s.export_reads().keys() {
+        for (provider, prop) in s.export_reads().keys().chain(
+            s.optional_export_reads()
+                .keys()
+                .filter(|(provider, _)| plan.selections.contains_key(provider.as_str())),
+        ) {
             let root_key = prop.split('.').next().unwrap_or(prop.as_str());
             export_consumers
                 .entry((provider.as_str(), root_key))
@@ -344,6 +348,23 @@ pub fn print_explanation(
             flow_lines.push(format!(
                 "{service} requires: {} (selection only)",
                 names(&s.requires)
+            ));
+        }
+        if !s.optional_reads.is_empty() {
+            let items: Vec<String> = s
+                .optional_reads
+                .iter()
+                .map(|peer| {
+                    if plan.selections.contains_key(peer) {
+                        format!("{peer} (selected)")
+                    } else {
+                        format!("{peer} (not selected; fallback active)")
+                    }
+                })
+                .collect();
+            flow_lines.push(format!(
+                "{service} optionally reads: {}",
+                items.join(", ")
             ));
         }
         if !read_contexts.is_empty() {
@@ -387,6 +408,11 @@ pub fn print_explanation(
                     if !paths.is_empty() {
                         outln!("{service} {relation} {peer}: {}", names(paths));
                     }
+                }
+            }
+            for (peer, paths) in s.optional_read_sites() {
+                if !paths.is_empty() {
+                    outln!("{service} optionally reads {peer}: {}", names(paths));
                 }
             }
         }
@@ -528,6 +554,9 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                     tags.push(format!("binds {}", concrete_binds.join(", ")));
                 } else if !e.reads_contexts.is_empty() {
                     tags.push(format!("reads {}", e.reads_contexts.join(", ")));
+                }
+                if !e.optional_reads.is_empty() {
+                    tags.push(format!("optional {}", e.optional_reads.join(", ")));
                 }
                 if e.protected {
                     tags.push("protected".into());
