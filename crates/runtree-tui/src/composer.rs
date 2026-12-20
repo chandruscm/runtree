@@ -73,6 +73,7 @@ pub enum Action {
     Edit,
     Cancel,
     Start(Composition),
+    SavePreset(String, Composition),
 }
 
 fn cycle(options: &[String], current: Option<&String>, forward: bool) -> Option<String> {
@@ -108,11 +109,16 @@ impl Composer {
         editor
     }
 
+    pub fn set_message(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+    }
+
     fn plan(&self, config: &RuntreeConfig) -> RuntreeResult<Composition> {
         catalog(config).compose(&self.request)
     }
 
-    fn update(&mut self, config: &RuntreeConfig) {
+    pub fn update(&mut self, config: &RuntreeConfig) {
+        self.cursor = self.cursor.min(config.services.len());
         let cat = catalog(config);
         let result = self.plan(config);
         let (label, choices) = match &self.request {
@@ -126,6 +132,10 @@ impl Composer {
         let conflicting_services: BTreeSet<&str> = active_conflicts
             .iter()
             .flat_map(|c| [c.service.as_str(), c.target_service.as_str()])
+            .collect();
+        let conflicting_contexts: BTreeSet<&str> = active_conflicts
+            .iter()
+            .filter_map(|c| c.binding.as_ref().map(|b| b.context.as_str()))
             .collect();
         self.preview = match &result {
             Ok(plan) => {
@@ -197,7 +207,63 @@ impl Composer {
             .as_ref()
             .err()
             .and_then(|e| e.details.as_ref()?.get("missingContexts")?.as_object());
+        // Compute unbound active contexts directly from selected services so missing contexts
+        // and `Can bind <ctx>` highlights remain visible even while peers are missing or conflicting.
+        let mut needed_contexts: BTreeSet<String> = BTreeSet::new();
+        for (svc_id, env_name) in active_choices {
+            if let Some(env_cfg) = config
+                .services
+                .get(svc_id)
+                .and_then(|s| s.environments.get(env_name))
+            {
+                let svc_plan = cat.service_plan(svc_id, env_name, env_cfg);
+                for reference in svc_plan.active_context_reads(active_choices).keys() {
+                    if let Some(ctx_id) = reference.split('.').nth(1)
+                        && !bindings.contains_key(ctx_id)
+                        && !conflicting_contexts.contains(ctx_id)
+                    {
+                        needed_contexts.insert(ctx_id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(mc) = missing_contexts {
+            for ctx_id in mc.keys() {
+                if !bindings.contains_key(ctx_id) && !conflicting_contexts.contains(ctx_id.as_str())
+                {
+                    needed_contexts.insert(ctx_id.clone());
+                }
+            }
+        }
         let mut missing_ctx_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for ctx_id in &needed_contexts {
+            for (svc_id, svc_cfg) in &config.services {
+                if active_choices.contains_key(svc_id) {
+                    continue;
+                }
+                let can_bind = svc_cfg.environments.iter().any(|(env_name, env_cfg)| {
+                    if env_cfg
+                        .bind
+                        .get(ctx_id)
+                        .and_then(Option::as_ref)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    let mut trial = active_choices.clone();
+                    trial.insert(svc_id.clone(), env_name.clone());
+                    cat.compatibility_conflicts(&trial)
+                        .iter()
+                        .all(|c| c.service != *svc_id && c.target_service != *svc_id)
+                });
+                if can_bind {
+                    missing_ctx_candidates
+                        .entry(svc_id.clone())
+                        .or_default()
+                        .insert(ctx_id.clone());
+                }
+            }
+        }
         if let Some(mc) = missing_contexts {
             for (ctx_id, info) in mc {
                 if let Some(providers) = info.get("providers").and_then(|v| v.as_array()) {
@@ -260,7 +326,7 @@ impl Composer {
                         ContextBarState::Agreed
                     },
                 });
-            } else if missing_contexts.is_some_and(|mc| mc.contains_key(ctx_id)) {
+            } else if needed_contexts.contains(ctx_id) {
                 self.context_bar.push(ContextBarEntry {
                     label: format!("{ctx_id}: missing (select provider)"),
                     state: ContextBarState::Missing,
@@ -329,7 +395,7 @@ impl Composer {
                         }
                     };
                     for context in service
-                        .context_reads
+                        .active_context_reads(active_choices)
                         .keys()
                         .filter_map(|r| r.split('.').nth(1))
                         .collect::<BTreeSet<_>>()
@@ -463,26 +529,27 @@ impl Composer {
         }
     }
 
-    pub fn handle(&mut self, key: KeyEvent, config: &RuntreeConfig, root: &Path) -> Action {
+    pub fn handle(&mut self, key: KeyEvent, config: &RuntreeConfig, _root: &Path) -> Action {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Cancel;
         }
         if let Some(name) = self.save_name.as_mut() {
             match key.code {
                 KeyCode::Esc => self.save_name = None,
-                KeyCode::Char(c) => name.push(c),
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    name.push(c);
+                }
                 KeyCode::Backspace => {
                     name.pop();
                 }
                 KeyCode::Enter => {
                     let name = self.save_name.take().unwrap();
-                    self.message = match self
-                        .plan(config)
-                        .and_then(|p| save_personal_preset(root, config, &name, &p))
-                    {
-                        Ok(()) => format!("Saved: runtree start -p {name}"),
-                        Err(e) => e.message,
-                    };
+                    match self.plan(config) {
+                        Ok(plan) => return Action::SavePreset(name, plan),
+                        Err(e) => self.message = e.message,
+                    }
                 }
                 _ => {}
             }
@@ -512,6 +579,9 @@ impl Composer {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                 let forward = key.code != KeyCode::Left;
                 if self.cursor == 0 {
+                    if config.presets.is_empty() {
+                        return Action::Edit;
+                    }
                     let names: Vec<_> = config.presets.keys().cloned().collect();
                     let current = match &self.request {
                         Request::Preset(name) => Some(name),
@@ -542,6 +612,9 @@ impl Composer {
             KeyCode::Tab | KeyCode::BackTab => {
                 let forward = key.code == KeyCode::Tab;
                 if self.cursor == 0 {
+                    if config.presets.is_empty() {
+                        return Action::Edit;
+                    }
                     let names: Vec<_> = config.presets.keys().cloned().collect();
                     let current = match &self.request {
                         Request::Preset(name) => Some(name),
@@ -857,6 +930,7 @@ pub fn interactive(
                 | "INCOMPLETE_SELECTION"
                 | "INCOMPATIBLE_SELECTION"
                 | "CONTEXT_PROPERTY_UNAVAILABLE"
+                | "SERVICE_PROPERTY_UNAVAILABLE"
                 | "CYCLIC_DEPENDENCY"
         )
     {
@@ -896,6 +970,13 @@ pub fn interactive(
                     Action::Cancel => return Ok(None),
                     Action::Edit => {}
                     Action::Start(plan) => return Ok(Some(plan)),
+                    Action::SavePreset(name, plan) => {
+                        let msg = match save_personal_preset(root, config, &name, &plan) {
+                            Ok(()) => format!("Saved: runtree start -p {name}"),
+                            Err(e) => e.message,
+                        };
+                        editor.set_message(msg);
+                    }
                 }
             }
         }
@@ -1509,5 +1590,110 @@ mod tests {
         assert!(rendered.contains("[staging]"));
         assert!(rendered.contains("testing (functions=staging)"));
         assert!(rendered.contains("runtree start -w main backend=local db=staging functions=staging"));
+    }
+
+    #[test]
+    fn row_zero_empty_presets_save_action_and_missing_context_bar_with_gated_fallback() {
+        let mut cfg = runtree_core::scaffolder::starter_config("composer-edge");
+        let base_env = cfg.services["app"].environments["local"].clone();
+        cfg.services.clear();
+        let mut dev_rec = runtree_protocol::ContextRecord::default();
+        dev_rec.values.insert("url".into(), "https://dev.example.test".into());
+        cfg.contexts
+            .insert("tier".into(), [("dev".into(), dev_rec)].into());
+        let mut web_local = base_env.clone();
+        web_local.command = "./web".into();
+        web_local.route = Some(runtree_protocol::ServiceRouteConfig::Enabled(true));
+        cfg.services.insert(
+            "web".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("local".into(), web_local)].into(),
+            },
+        );
+        let mut db_dev = base_env.clone();
+        db_dev.command = "./db".into();
+        db_dev.bind.insert("tier".into(), Some("dev".into()));
+        cfg.services.insert(
+            "db".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("dev".into(), db_dev)].into(),
+            },
+        );
+        let mut api_local = base_env;
+        api_local.command = "./api".into();
+        api_local.route = Some(runtree_protocol::ServiceRouteConfig::Enabled(true));
+        api_local.env.insert(
+            "WEB_URL".into(),
+            "{{ services.web?.origin ?? contexts.tier.values.url }}".into(),
+        );
+        cfg.services.insert(
+            "api".into(),
+            runtree_protocol::ServiceConfig {
+                environments: [("local".into(), api_local)].into(),
+            },
+        );
+        cfg.validate().unwrap();
+        let mut editor = Composer::new(
+            &cfg,
+            "main",
+            Request::explicit(["api=local", "web=local"]).unwrap(),
+        );
+        // Row 0 cycling with zero presets must NOT wipe existing custom selections.
+        editor.cursor = 0;
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        assert_eq!(
+            editor.request,
+            Request::explicit(["api=local", "web=local"]).unwrap()
+        );
+        // Gated fallback context `tier` is NOT missing when `web=local` is selected.
+        assert_eq!(editor.context_bar[0].state, ContextBarState::Unbound);
+
+        // Saving a preset returns `Action::SavePreset` instead of blocking I/O and ignores Alt/Ctrl chars.
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &cfg,
+            Path::new("."),
+        );
+        let _ = editor.handle(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        let action = editor.handle(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cfg,
+            Path::new("."),
+        );
+        match action {
+            Action::SavePreset(name, plan) => {
+                assert_eq!(name, "dv");
+                assert_eq!(plan.key(), "api=local,web=local");
+            }
+            _ => panic!("expected Action::SavePreset"),
+        }
+
+        // Removing `web=local` activates the gated fallback context `tier`, marking it Missing!
+        let editor_missing = Composer::new(&cfg, "main", Request::explicit(["api=local"]).unwrap());
+        assert_eq!(editor_missing.context_bar[0].state, ContextBarState::Missing);
+        assert!(editor_missing.rows[2].contains("Can bind tier"));
     }
 }

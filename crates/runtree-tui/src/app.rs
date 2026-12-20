@@ -374,20 +374,13 @@ pub async fn run_tui(
     let mut reconnect_backoff_ms: u64 = INITIAL_RECONNECT_BACKOFF_MS;
     let mut subscribed_pane_ids: Option<Vec<String>> = None;
 
-    let (mut term_guard, mut terminal) = TerminalGuard::enter().map_err(|e| {
-        RuntreeError::new(
-            "TUI_INIT_ERROR",
-            format!("Failed initializing interactive terminal: {e}"),
-            ExitCode::GeneralError,
-        )
-    })?;
-
     let mut filtered_wt_indices: Vec<usize> = (0..snapshot.worktrees.len()).collect();
     let mut selected_wt_pos = initial_worktree(
         &snapshot,
         &ctx.current_worktree_path,
         launch_opts.initial_worktree_path.as_deref(),
     );
+    let mut initial_composer_request: Option<runtree_core::composition::Request> = None;
     let mut selected_dep_idx = launch_opts
         .initial_env_name
         .as_deref()
@@ -411,11 +404,20 @@ pub async fn run_tui(
         })
         .map(Ok)
         .unwrap_or_else(|| {
-            if launch_opts
+            if let Some(env) = launch_opts
                 .initial_env_name
-                .as_ref()
-                .is_some_and(|env| env.contains('='))
+                .as_deref()
+                .filter(|env| env.contains('='))
             {
+                if launch_opts.initial_service_id.is_none()
+                    && let Some(group) = snapshot.worktrees.get(selected_wt_pos)
+                    && group.deployments.is_empty()
+                    && configs.contains_key(&group.worktree.path)
+                    && let Ok(req) = runtree_core::composition::Request::explicit(env.split(','))
+                {
+                    initial_composer_request = Some(req);
+                    return Ok(0);
+                }
                 Err(RuntreeError::new(
                     "RUN_NOT_FOUND",
                     "The selected run is no longer available",
@@ -425,6 +427,14 @@ pub async fn run_tui(
                 Ok(0)
             }
         })?;
+
+    let (mut term_guard, mut terminal) = TerminalGuard::enter().map_err(|e| {
+        RuntreeError::new(
+            "TUI_INIT_ERROR",
+            format!("Failed initializing interactive terminal: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
     let mut selected_svc_idx: usize = launch_opts
         .initial_service_id
         .as_deref()
@@ -450,12 +460,14 @@ pub async fn run_tui(
     let mut modal = if let Some(group) = snapshot.worktrees.get(selected_wt_pos)
         && group.deployments.is_empty()
         && let Some(loaded) = configs.get(&group.worktree.path)
-        && loaded.config.default_preset.is_none()
+        && (initial_composer_request.is_some() || loaded.config.default_preset.is_none())
     {
+        let req = initial_composer_request
+            .unwrap_or_else(|| runtree_core::composition::catalog(&loaded.config).default_request());
         ActiveModal::Compose(crate::composer::Composer::new(
             &loaded.config,
             &group.worktree.slug,
-            runtree_core::composition::catalog(&loaded.config).default_request(),
+            req,
         ))
     } else {
         ActiveModal::None
@@ -890,9 +902,28 @@ pub async fn run_tui(
                         let dep = group.and_then(|g| g.deployments.get(selected_dep_idx));
                         selected_svc_idx = dep.and_then(|d| d.services.iter()
                             .position(|s| Some(&s.id) == old_service.as_ref())).unwrap_or(0);
-                        if (same.is_none() || group.is_some_and(|g| g.config_path.is_none())
-                            || dep.map(|d| &d.env_name) != old_env.as_ref())
-                            && !matches!(modal, ActiveModal::Filter { .. } | ActiveModal::Help | ActiveModal::Diagnostic(..))
+                        if same.is_none() || group.is_some_and(|g| g.config_path.is_none()) {
+                            if !matches!(
+                                modal,
+                                ActiveModal::Filter { .. }
+                                    | ActiveModal::Help
+                                    | ActiveModal::Diagnostic(..)
+                            ) {
+                                modal = ActiveModal::None;
+                            }
+                        } else if let ActiveModal::Compose(ref mut editor) = modal {
+                            if let Some(loaded) = group.and_then(|g| configs.get(&g.worktree.path)) {
+                                editor.update(&loaded.config);
+                            } else {
+                                modal = ActiveModal::None;
+                            }
+                        } else if dep.map(|d| &d.env_name) != old_env.as_ref()
+                            && !matches!(
+                                modal,
+                                ActiveModal::Filter { .. }
+                                    | ActiveModal::Help
+                                    | ActiveModal::Diagnostic(..)
+                            )
                         {
                             modal = ActiveModal::None;
                         }
@@ -927,6 +958,9 @@ pub async fn run_tui(
                     }
                     BgOutcome::ActionDone { message, refresh } => {
                         busy_label = None;
+                        if let ActiveModal::Compose(ref mut editor) = modal {
+                            editor.set_message(message.clone());
+                        }
                         status_message = message;
                         if refresh {
                             spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
@@ -944,6 +978,9 @@ pub async fn run_tui(
                     }
                     BgOutcome::ActionError(err) => {
                         busy_label = None;
+                        if let ActiveModal::Compose(ref mut editor) = modal {
+                            editor.set_message(err.clone());
+                        }
                         status_message = format!("Error: {err}");
                         dirty = true;
                         render_deadline = None;
@@ -1976,6 +2013,36 @@ fn handle_modal_key(
             match editor.handle(key, &loaded.config, ctx.repo_root.as_ref()) {
                 crate::composer::Action::Edit => *modal = ActiveModal::Compose(editor),
                 crate::composer::Action::Cancel => *modal = ActiveModal::None,
+                crate::composer::Action::SavePreset(name, plan) => {
+                    editor.set_message(format!("Saving preset `{name}`..."));
+                    *modal = ActiveModal::Compose(editor);
+                    let repo_root = PathBuf::from(&ctx.repo_root);
+                    let cfg_c = loaded.config.clone();
+                    let tx = bg_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            runtree_core::config::save_personal_preset(
+                                &repo_root, &cfg_c, &name, &plan,
+                            )
+                            .map(|()| name)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(saved_name)) => {
+                                let _ = tx.send(BgOutcome::ActionDone {
+                                    message: format!("Saved: runtree start -p {saved_name}"),
+                                    refresh: true,
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                let _ = tx.send(BgOutcome::ActionError(e.message));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgOutcome::ActionError(e.to_string()));
+                            }
+                        }
+                    });
+                }
                 crate::composer::Action::Start(plan) => {
                     if plan.protected.is_empty() {
                         *modal = ActiveModal::None;
@@ -2167,11 +2234,16 @@ fn handle_modal_key(
         }
         ActiveModal::NewWorktree { mut input } => match key.code {
             KeyCode::Esc => *modal = ActiveModal::None,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                *modal = ActiveModal::None;
+            }
             KeyCode::Backspace => {
                 input.pop();
                 *modal = ActiveModal::NewWorktree { input };
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 input.push(c);
                 *modal = ActiveModal::NewWorktree { input };
             }
@@ -2232,13 +2304,20 @@ fn handle_modal_key(
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
                 *modal = ActiveModal::None;
             }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                filter_text.clear();
+                recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
+                *modal = ActiveModal::None;
+            }
             KeyCode::Backspace => {
                 input.pop();
                 *filter_text = input.clone();
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
                 *modal = ActiveModal::Filter { input };
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 input.push(c);
                 *filter_text = input.clone();
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);

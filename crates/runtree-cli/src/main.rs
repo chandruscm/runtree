@@ -71,7 +71,7 @@ use runtree_tui::{TuiLaunchOptions, run_tui};
 
 use crate::attach_raw::attach_pane_raw;
 use crate::output::{
-    lifecycle_json, print_error, print_json_ok, print_json_status, should_emit_json,
+    lifecycle_json, outln, print_error, print_json_ok, print_json_status, should_emit_json,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -743,20 +743,16 @@ enum TlsCommands {
 
 fn main() -> StdExitCode {
     let cli = Cli::parse_command();
-    if !matches!(cli.command, Some(Commands::InternalDaemon)) {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let msg = info
-                .payload()
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
-                .unwrap_or_default();
-            if msg.contains("failed printing to stdout") && msg.contains("Broken pipe") {
-                std::process::exit(0);
-            }
-            default_hook(info);
-        }));
+    if cli.json && cli.text {
+        let err = RuntreeError::new(
+            "INVALID_ARGS",
+            "Cannot combine `--json` and `--text`",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Pass either `--json` for structured output or `--text` for human-readable output.",
+        );
+        return StdExitCode::from((print_error(&err, false) & 0xff) as u8);
     }
     if let Some(ref dir) = cli.state_dir {
         // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
@@ -1590,7 +1586,7 @@ async fn handle_exec_cmd(
                 .as_deref()
                 .map(|s| format!(" via `{s}`"))
                 .unwrap_or_default();
-            println!(
+            outln!(
                 "Dry run exec ({scope_label}) in {} ({env}){shell_note}: `{}`",
                 resolved_exec.cwd,
                 resolved_exec
@@ -1603,16 +1599,22 @@ async fn handle_exec_cmd(
     }
 
     if resolved_exec.confirm && !yes {
+        let protected = runtree_core::composition::catalog(&loaded.config)
+            .resolve(&env)
+            .map(|p| p.protected)
+            .unwrap_or_default();
         return Err(RuntreeError::new(
             "CONFIRMATION_REQUIRED",
             format!(
-                "Environment \"{env}\" has confirm: true. Pass --yes to confirm executing an ad-hoc command against this target."
+                "Environment \"{env}\" requires confirmation. Pass --yes to confirm executing an ad-hoc command against this target."
             ),
             ExitCode::ConfirmationRequired,
         )
+        .with_detail("protected", json!(protected))
         .with_hint(format!(
-            "Re-run with `runtree exec {} {} --yes ...`.",
-            worktree_arg(&wt.path), selector_arg(&env)
+            "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
+            worktree_arg(&wt.path),
+            selector_arg(&env)
         )));
     }
 
@@ -1687,9 +1689,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         &[],
                     );
                 } else {
-                    println!("Available documentation sections (`runtree docs --section <name>`):");
+                    outln!("Available documentation sections (`runtree docs --section <name>`):");
                     for s in &sections {
-                        println!("  - {s}");
+                        outln!("  - {s}");
                     }
                 }
                 return Ok(ExitCode::Ok);
@@ -1752,7 +1754,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         }
         Some(Commands::Completion { shell }) => {
             let mut cmd = Cli::with_selectors();
-            generate(shell, &mut cmd, "runtree", &mut io::stdout());
+            let mut buf = Vec::new();
+            generate(shell, &mut cmd, "runtree", &mut buf);
+            let _ = output::write_stdout(&String::from_utf8_lossy(&buf));
             return Ok(ExitCode::Ok);
         }
         Some(Commands::Daemon { action }) => {
@@ -1792,7 +1796,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .any(|w| find_config_file(Path::new(&w.path)).is_some())
                 && io::stdin().is_terminal()
             {
-                println!("No Runtree configuration found in this repository.");
+                outln!("No Runtree configuration found in this repository.");
                 let mut ctx = ctx;
                 ctx.current_worktree_path = wt.path.clone();
                 ctx.current_worktree = wt;
@@ -2021,7 +2025,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 .map(|value| format!(", every {value}"))
                                 .unwrap_or_default();
                             let scope = format!("{:?}", t.scope).to_lowercase();
-                            println!("{id} {phase}: {task} ({scope}{watch}{interval})");
+                            outln!("{id} {phase}: {task} ({scope}{watch}{interval})");
                         }
                     }
                 }
@@ -2034,14 +2038,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .map(|(k, v)| format!("--select {k}={v}"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    println!(
+                    outln!(
                         "Checks (prerequisites): {prereq_count} configured — run `runtree doctor --services {select_flags}`"
                     );
                 }
                 let verify_count =
                     runtree_core::composition::applicable_verify_count(&loaded.config, &plan);
                 if verify_count > 0 {
-                    println!(
+                    outln!(
                         "Checks (verify): {verify_count} configured — runs after startup readiness (or via `runtree verify --id {id}`)"
                     );
                 }
@@ -2185,10 +2189,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if !configured {
                             for s in &resolved.services {
                                 for (k, ov) in &s.launch_overrides {
-                                    let prop = if ov.source.contains("host") {
-                                        "bindHost"
-                                    } else {
-                                        "port"
+                                    let prop = match ov.source.as_str() {
+                                        "route.bindHost" => "bindHost",
+                                        "route.hostVar" => "hostname",
+                                        _ => "port",
                                     };
                                     trace.planned_route_override(&s.id, k, prop);
                                 }
@@ -2381,6 +2385,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     request,
                 )?
                 else {
+                    if should_emit_json(g_json) {
+                        print_json_ok(json!({"cancelled": true}), &[]);
+                    }
                     return Ok(ExitCode::Ok);
                 };
                 if !dry_run && !yes && !plan.protected.is_empty() {
@@ -2393,6 +2400,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError)
                     })?;
                     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        if should_emit_json(g_json) {
+                            print_json_ok(json!({"cancelled": true}), &[]);
+                        }
                         return Ok(ExitCode::Ok);
                     }
                     yes = true;
@@ -2480,8 +2490,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else {
                 Default::default()
             };
-            let (env_cmd_values, missing_env_cmds) = if dry_run {
-                eval_env_commands_cli(
+            if dry_run {
+                let (env_cmd_values, missing_env_cmds) = eval_env_commands_cli(
                     &loaded.config,
                     &ctx.repo_root,
                     &wt,
@@ -2489,86 +2499,78 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     refresh_env,
                     allow_missing_env,
                 )
-                .await?
-            } else {
-                (BTreeMap::new(), Vec::new())
-            };
+                .await?;
 
-            // Use one daemon sample for reuse decisions and live port interpolation.
-            let mut preview_client = if dry_run {
-                DaemonClient::try_connect().await?
-            } else {
-                None
-            };
-            let (d_panes, d_routes) = match &mut preview_client {
-                Some(c) => (c.list_panes().await?, c.list_routes().await?),
-                None => (vec![], vec![]),
-            };
-            let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
-                &loaded.config,
-                &ctx.repo_root,
-                &wt.path,
-                &env,
-                &d_panes,
-                &d_routes,
-            );
-            let mut preview = EnvFilePreview {
-                preparation_pending: !preparation.is_empty(),
-                setup: wt_setup_result.as_ref(),
-                ..Default::default()
-            };
-            let mut inputs = ResolveOptions {
-                proxy_override: if proxy { Some(true) } else { None },
-                allocated_ports,
-                allocated_named_ports,
-                allow_missing_required_env: if dry_run { allow_missing_env } else { true },
-                env_command_values: env_cmd_values,
-                missing_env_commands: missing_env_cmds,
-                ..Default::default()
-            };
-            let mut dry_trace = dry_run.then(runtree_core::resolver::EnvironmentTrace::default);
-            let resolution = runtree_core::resolver::resolve_inputs(
-                &loaded.config,
-                &wt,
-                &env,
-                &ctx.repo_root,
-                &inputs,
-                dry_run.then_some(&mut preview),
-                dry_trace.as_mut(),
-            );
-            let validation_status = if !preview.missing.is_empty() {
-                Some("missing")
-            } else if !preview.unverified.is_empty() {
-                Some("unverified")
-            } else if !preview.pending.is_empty() {
-                Some("deferred")
-            } else {
-                None
-            };
-            let validation = validation_status.map(|status| {
-                json!({
-                    "status": status,
-                    "pendingEnvFiles": preview.pending,
-                    "unverifiedEnvFiles": preview.unverified,
-                    "missingEnvFiles": preview.missing,
-                })
-            });
-            let resolved = resolution.map_err(|mut err| {
-                if let Some(ref validation) = validation {
-                    err = err.with_detail("validation", validation.clone());
-                    if let Some(setup) = &wt_setup_result {
-                        err = err.with_detail("worktreeSetup", json!(setup));
+                // Use one daemon sample for reuse decisions and live port interpolation.
+                let mut preview_client = DaemonClient::try_connect().await?;
+                let (d_panes, d_routes) = match &mut preview_client {
+                    Some(c) => (c.list_panes().await?, c.list_routes().await?),
+                    None => (vec![], vec![]),
+                };
+                let (allocated_ports, allocated_named_ports) = extract_live_allocated_ports(
+                    &loaded.config,
+                    &ctx.repo_root,
+                    &wt.path,
+                    &env,
+                    &d_panes,
+                    &d_routes,
+                );
+                let mut preview = EnvFilePreview {
+                    preparation_pending: !preparation.is_empty(),
+                    setup: wt_setup_result.as_ref(),
+                    ..Default::default()
+                };
+                let mut inputs = ResolveOptions {
+                    proxy_override: if proxy { Some(true) } else { None },
+                    allocated_ports,
+                    allocated_named_ports,
+                    allow_missing_required_env: allow_missing_env,
+                    env_command_values: env_cmd_values,
+                    missing_env_commands: missing_env_cmds,
+                    ..Default::default()
+                };
+                let mut dry_trace = Some(runtree_core::resolver::EnvironmentTrace::default());
+                let resolution = runtree_core::resolver::resolve_inputs(
+                    &loaded.config,
+                    &wt,
+                    &env,
+                    &ctx.repo_root,
+                    &inputs,
+                    Some(&mut preview),
+                    dry_trace.as_mut(),
+                );
+                let validation_status = if !preview.missing.is_empty() {
+                    Some("missing")
+                } else if !preview.unverified.is_empty() {
+                    Some("unverified")
+                } else if !preview.pending.is_empty() {
+                    Some("deferred")
+                } else {
+                    None
+                };
+                let validation = validation_status.map(|status| {
+                    json!({
+                        "status": status,
+                        "pendingEnvFiles": preview.pending,
+                        "unverifiedEnvFiles": preview.unverified,
+                        "missingEnvFiles": preview.missing,
+                    })
+                });
+                let resolved = resolution.map_err(|mut err| {
+                    if let Some(ref validation) = validation {
+                        err = err.with_detail("validation", validation.clone());
+                        if let Some(setup) = &wt_setup_result {
+                            err = err.with_detail("worktreeSetup", json!(setup));
+                        }
+                        if !preview.unverified.is_empty() {
+                            err = err.with_hint(format!(
+                                "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup {selection}` and retry, or preview with `--dry-run --allow-missing-env`."
+                            ));
+                        }
                     }
-                    if !preview.unverified.is_empty() {
-                        err = err.with_hint(format!(
-                            "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup {selection}` and retry, or preview with `--dry-run --allow-missing-env`."
-                        ));
-                    }
-                }
-                err
-            })?;
+                    err
+                })?;
 
-            if dry_run {
                 // Lightweight non-spawning detection so dry-run flags services that would be reused
                 let existing_dep =
                     RuntimeSnapshot::capture(&loaded.config, &ctx.repo_root, &d_panes, &d_routes)
@@ -2617,10 +2619,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 .is_some_and(|r| r.origin == ServiceOrigin::External);
                             if !is_ext {
                                 for (k, ov) in &s.launch_overrides {
-                                    let prop = if ov.source.contains("host") {
-                                        "bindHost"
-                                    } else {
-                                        "port"
+                                    let prop = match ov.source.as_str() {
+                                        "route.bindHost" => "bindHost",
+                                        "route.hostVar" => "hostname",
+                                        _ => "port",
                                     };
                                     trace.planned_route_override(&s.id, k, prop);
                                 }
@@ -2991,7 +2993,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             {
                                 let joined: Vec<&str> =
                                     items.iter().filter_map(|v| v.as_str()).collect();
-                                println!(
+                                outln!(
                                     "    {label} {}",
                                     resolved.sensitive.hide(&joined.join("; "))
                                 );
@@ -2999,26 +3001,26 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     } else {
                         if !val_validated.is_empty() {
-                            println!(
+                            outln!(
                                 "    Validated:  {}",
                                 resolved.sensitive.hide(&val_validated.join(", "))
                             );
                         }
                         if !val_assumed.is_empty() {
-                            println!(
+                            outln!(
                                 "    Assumed:    {}",
                                 resolved.sensitive.hide(&val_assumed.join("; "))
                             );
                         }
                         if !val_unverified.is_empty() {
-                            println!(
+                            outln!(
                                 "    Unverified: {}",
                                 resolved.sensitive.hide(&val_unverified.join("; "))
                             );
                         }
                     }
                     if !preview.pending.is_empty() {
-                        println!(
+                        outln!(
                             "  validation deferred until setup (previewing main sources): {}",
                             preview
                                 .pending
@@ -3029,7 +3031,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                     if !preview.unverified.is_empty() {
-                        println!(
+                        outln!(
                             "  unverified until setup: {}",
                             preview
                                 .unverified
@@ -3043,7 +3045,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         output::writeln_stdout(&format!("  would evaluate prepare task `{task}`"));
                     }
                     if !resolved.missing_env_files.is_empty() {
-                        println!(
+                        outln!(
                             "  missing envFiles (skipped): {}",
                             resolved.missing_env_files.join(", ")
                         );
@@ -3054,25 +3056,25 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .iter()
                             .map(|(dst, tpl)| format!("{dst} (found {tpl})"))
                             .collect();
-                        println!(
+                        outln!(
                             "  tip: initialize missing env files via `runtree wt setup --from-example {selection}`: {}",
                             pairs.join(", ")
                         );
                     }
                     if !resolved.missing_required_env_files.is_empty() {
-                        println!(
+                        outln!(
                             "  missing required envFiles (tolerated by --allow-missing-env): {}",
                             resolved.missing_required_env_files.join(", ")
                         );
                     }
                     if !resolved.missing_required_env_vars.is_empty() {
-                        println!(
+                        outln!(
                             "  missing required env vars (tolerated by --allow-missing-env): {}",
                             resolved.missing_required_env_vars.join(", ")
                         );
                     }
                     if !resolved.missing_env_commands.is_empty() {
-                        println!(
+                        outln!(
                             "  envCommand skipped/failed: {}",
                             resolved.missing_env_commands.join("; ")
                         );
@@ -3270,36 +3272,25 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         "  Boundary: shows inputs supplied by Runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.",
                     );
                     for warn in &resolved.link_warnings {
-                        println!("  warning: {warn}");
+                        outln!("  warning: {warn}");
                     }
                     for warn in &resolved.env_warnings {
-                        println!("  env warning: {warn}");
+                        outln!("  env warning: {warn}");
                     }
                     for warn in &detect_warnings {
-                        println!("  detect warning: {warn}");
+                        outln!("  detect warning: {warn}");
                     }
                     for warn in &resolved.config_warnings {
-                        println!("  config warning: {warn}");
+                        outln!("  config warning: {warn}");
                     }
                     for warn in &loaded.portability_warnings {
-                        println!("  portability warning: {warn}");
+                        outln!("  portability warning: {warn}");
                     }
                     for warn in &loaded.user_config_warnings {
-                        println!("  user config warning: {warn}");
+                        outln!("  user config warning: {warn}");
                     }
                 }
                 return Ok(ExitCode::Ok);
-            }
-
-            if resolved.confirm && !yes {
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!(
-                        "Environment \"{env}\" has confirm: true. Pass --yes to confirm starting against this target."
-                    ),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_hint(format!("If authorized, run `runtree start {selection} --yes`.")));
             }
 
             let res = match start_deployment(
@@ -3329,16 +3320,19 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             err.code.as_str(),
                             "SERVICE_EXITED" | "TASK_FAILED" | "SERVICE_READY_TIMEOUT"
                         )
+                        && !runtree_core::worktrees::find_missing_env_template_pairs(
+                            &loaded.config,
+                            &wt_path,
+                        )
+                        .is_empty()
                     {
-                        if !resolved.missing_env_templates.is_empty() {
-                            let extra = format!(
-                                "Review missing environment templates with `runtree wt setup --from-example {selection} --dry-run` before retrying."
-                            );
-                            err.hint = Some(match err.hint {
-                                Some(existing) => format!("{existing}\n{extra}"),
-                                None => extra,
-                            });
-                        }
+                        let extra = format!(
+                            "Review missing environment templates with `runtree wt setup --from-example {selection} --dry-run` before retrying."
+                        );
+                        err.hint = Some(match err.hint {
+                            Some(existing) => format!("{existing}\n{extra}"),
+                            None => extra,
+                        });
                     }
                     return Err(err);
                 }
@@ -3372,10 +3366,12 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if should_emit_json(g_json) {
                 let mut val =
                     lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
-                val["preset"] = json!(plan.preset);
+                if !compact || plan.preset.is_some() {
+                    val["preset"] = json!(plan.preset);
+                }
                 print_json_ok(val, &next_actions);
             } else if !g_quiet {
-                println!(
+                outln!(
                     "Started {} ({}) — {} service(s) [id: {}]",
                     res.worktree_slug,
                     res.env_name,
@@ -3389,7 +3385,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         } else {
                             String::new()
                         };
-                        println!(
+                        outln!(
                             "  ✓ worktree setup ({} copied{}, {} symlinked · {}ms)",
                             setup.copied.len(),
                             clone_note,
@@ -3398,11 +3394,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                     for w in &setup.warnings {
-                        println!("  ⚠ worktree setup warning: {w}");
+                        outln!("  ⚠ worktree setup warning: {w}");
                     }
                 }
                 for t in &res.tasks_ran {
-                    println!("  ✓ task {} {} ({}ms)", t.task_id, t.status, t.duration_ms);
+                    outln!("  ✓ task {} {} ({}ms)", t.task_id, t.status, t.duration_ms);
                 }
                 for s in &res.services {
                     let endpoint_str = match (s.url.as_deref(), s.allocated_port) {
@@ -3415,13 +3411,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .as_deref()
                         .map(|n| format!("  ({n})"))
                         .unwrap_or_default();
-                    println!(
+                    outln!(
                         "  ● {:<14} [{}]{}{}",
                         s.service_id, s.action, endpoint_str, note_str
                     );
                 }
                 for v in &res.verify_results {
-                    println!("  ✓ verify {} ({}ms)", v.id, v.duration_ms);
+                    outln!("  ✓ verify {} ({}ms)", v.id, v.duration_ms);
                 }
             }
             Ok(ExitCode::Ok)
@@ -3455,15 +3451,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .count();
                     let cleaned_panes: usize = list.iter().map(|d| d.cleaned_panes).sum();
                     if stopped_deps == 0 && cleaned_panes == 0 {
-                        println!("No active deployments or panes to stop.");
+                        outln!("No active deployments or panes to stop.");
                     } else if stopped_deps > 0 && cleaned_panes > 0 {
-                        println!(
+                        outln!(
                             "Stopped {stopped_deps} active deployment(s) and cleaned {cleaned_panes} leftover pane(s)."
                         );
                     } else if stopped_deps > 0 {
-                        println!("Stopped {stopped_deps} active deployment(s).");
+                        outln!("Stopped {stopped_deps} active deployment(s).");
                     } else {
-                        println!(
+                        outln!(
                             "Cleaned {cleaned_panes} leftover pane(s) from {} deployment(s).",
                             list.len()
                         );
@@ -3488,22 +3484,22 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 }
             } else if !g_quiet {
                 if res.services.is_empty() {
-                    println!(
+                    outln!(
                         "No running services or panes to stop for {} ({}).",
                         res.worktree_slug, res.env_name
                     );
                 } else {
                     let any_stopped = res.services.iter().any(|s| s.action == "stopped");
                     if any_stopped {
-                        println!("Stopped {} ({}):", res.worktree_slug, res.env_name);
+                        outln!("Stopped {} ({}):", res.worktree_slug, res.env_name);
                     } else {
-                        println!(
+                        outln!(
                             "Cleaned {} ({}) ({} exited pane(s)):",
                             res.worktree_slug, res.env_name, res.cleaned_panes
                         );
                     }
                     for s in &res.services {
-                        println!("  ○ {:<14} [{}]", s.service_id, s.action);
+                        outln!("  ○ {:<14} [{}]", s.service_id, s.action);
                     }
                 }
             }
@@ -3532,6 +3528,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     format!("Selection \"{env}\" includes a protected environment or task."),
                     ExitCode::ConfirmationRequired,
                 )
+                .with_detail("protected", json!(plan.protected))
                 .with_hint(format!(
                     "If authorized, run `runtree restart{selected} {} {} --yes`.",
                     worktree_arg(&wt.path),
@@ -3571,10 +3568,12 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if should_emit_json(g_json) {
                 let mut val =
                     lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
-                val["preset"] = json!(plan.preset);
+                if !compact || plan.preset.is_some() {
+                    val["preset"] = json!(plan.preset);
+                }
                 print_json_ok(val, &[]);
             } else if !g_quiet {
-                println!("Restarted {} ({})", res.worktree_slug, res.env_name);
+                outln!("Restarted {} ({})", res.worktree_slug, res.env_name);
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
                         let clone_note = if !setup.cloned.is_empty() {
@@ -3582,7 +3581,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         } else {
                             String::new()
                         };
-                        println!(
+                        outln!(
                             "  ✓ worktree setup ({} copied{}, {} symlinked · {}ms)",
                             setup.copied.len(),
                             clone_note,
@@ -3591,11 +3590,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         );
                     }
                     for w in &setup.warnings {
-                        println!("  ⚠ worktree setup warning: {w}");
+                        outln!("  ⚠ worktree setup warning: {w}");
                     }
                 }
                 for s in &res.services {
-                    println!("  ● {:<14} [{}]", s.service_id, s.action);
+                    outln!("  ● {:<14} [{}]", s.service_id, s.action);
                 }
             }
             Ok(ExitCode::Ok)
@@ -3639,7 +3638,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     print_json_ok(payload, &[]);
                 } else if !g_quiet {
-                    println!(
+                    outln!(
                         "No `verify:` smoke checks configured for {} ({}).",
                         wt.slug, env
                     );
@@ -3682,21 +3681,21 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .with_detail("checks", json!(reported_checks))
                     .with_hint(retry));
                 }
-                println!(
+                outln!(
                     "Verification failed for {} ({env}) — {passed}/{} passed:",
                     wt.slug,
                     checks.len()
                 );
                 for c in &reported_checks {
                     if c.ok {
-                        println!("  ✓ {:<18} ({}ms)", c.id, c.duration_ms);
+                        outln!("  ✓ {:<18} ({}ms)", c.id, c.duration_ms);
                     } else {
                         let phase_note = c
                             .timing
                             .as_ref()
                             .map(|t| format!(" [phase: {}]", t.reached_phase))
                             .unwrap_or_default();
-                        println!(
+                        outln!(
                             "  ✖ {:<18} ({}ms){} — {}",
                             c.id,
                             c.duration_ms,
@@ -3706,9 +3705,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                 }
                 for (id, excerpt) in logs {
-                    println!("--- {id} ---\n{}", excerpt.recent_logs.join("\n"));
+                    outln!("--- {id} ---\n{}", excerpt.recent_logs.join("\n"));
                 }
-                println!("{retry}");
+                outln!("{retry}");
                 return Ok(ExitCode::ReadyTimeout);
             }
 
@@ -3737,6 +3736,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 } else {
                     print_json_ok(
                         json!({
+                            "id": resolved.deployment_id,
                             "worktree": wt.slug,
                             "env": env,
                             "passed": passed,
@@ -3747,13 +3747,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                 }
             } else if !g_quiet {
-                println!(
+                outln!(
                     "Verified {} ({env}) — {passed}/{} check(s) passed:",
                     wt.slug,
                     checks.len()
                 );
                 for c in &checks {
-                    println!("  ✓ {:<18} ({}ms)", c.id, c.duration_ms);
+                    outln!("  ✓ {:<18} ({}ms)", c.id, c.duration_ms);
                 }
             }
             Ok(ExitCode::Ok)
@@ -3885,7 +3885,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         &[next_run],
                     );
                 } else if !g_quiet {
-                    println!(
+                    outln!(
                         "Dry run task `{}` in {} ({}): `{}`",
                         resolved_task.id,
                         resolved_task.cwd,
@@ -3897,25 +3897,46 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
 
             if resolved_task.confirm && !yes {
+                let mut protected = runtree_core::composition::catalog(&loaded.config)
+                    .resolve(&env)
+                    .map(|p| p.protected)
+                    .unwrap_or_default();
+                if loaded
+                    .config
+                    .tasks
+                    .get(&task_id)
+                    .is_some_and(|t| t.confirm == Some(true))
+                {
+                    let task_label = format!("task:{task_id}");
+                    if !protected.contains(&task_label) {
+                        protected.push(task_label);
+                    }
+                }
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
                     format!(
                         "Task \"{task_id}\" in environment \"{env}\" requires confirmation. Pass --yes to run."
                     ),
                     ExitCode::ConfirmationRequired,
-                ));
+                )
+                .with_detail("protected", json!(protected))
+                .with_hint(format!(
+                    "If authorized, run `runtree run {task_id} {} {} --yes`.",
+                    worktree_arg(&wt.path),
+                    selector_arg(&env)
+                )));
             }
 
             let res = execute_task(&resolved_task).await?;
             if should_emit_json(g_json) {
                 print_json_ok(serde_json::to_value(&res).unwrap(), &[]);
             } else if !g_quiet {
-                println!(
+                outln!(
                     "✓ Task `{}` {} in {}ms",
                     res.task_id, res.status, res.duration_ms
                 );
                 if !res.output.is_empty() {
-                    println!("{}", res.output);
+                    outln!("{}", res.output);
                 }
             }
             Ok(ExitCode::Ok)
@@ -4068,7 +4089,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         &[],
                     );
                 } else if resolved.links.is_empty() {
-                    println!("No links configured for {} ({}).", wt.slug, env);
+                    outln!("No links configured for {} ({}).", wt.slug, env);
                 } else {
                     for l in resolved.sensitive.links(&resolved.links) {
                         let app_tag = l
@@ -4076,7 +4097,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .as_deref()
                             .map(|a| format!(" [{a}]"))
                             .unwrap_or_default();
-                        println!("  {:<18} {}{}", l.id, l.url, app_tag);
+                        outln!("  {:<18} {}{}", l.id, l.url, app_tag);
                     }
                 }
                 return Ok(ExitCode::Ok);
@@ -4086,7 +4107,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 Some(t) => t,
                 None => {
                     if resolved.links.is_empty() {
-                        println!("No links configured for {} ({}).", wt.slug, env);
+                        outln!("No links configured for {} ({}).", wt.slug, env);
                         return Ok(ExitCode::Ok);
                     }
                     let hints: Vec<String> = resolved
@@ -4179,10 +4200,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else if !g_quiet {
                 match outcome {
                     OpenOutcome::Launched => {
-                        println!("Opened {} ({})", link.id, link.url);
+                        outln!("Opened {} ({})", link.id, link.url);
                     }
                     OpenOutcome::HeadlessFallback => {
-                        println!(
+                        outln!(
                             "Headless/remote session — open {} in your browser: {}",
                             link.id,
                             format_clickable_url(&link.url)
@@ -4190,7 +4211,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     OpenOutcome::PrintOnly => {
                         let clip = if copied { " (copied to clipboard)" } else { "" };
-                        println!("{}{clip}: {}", link.id, format_clickable_url(&link.url));
+                        outln!("{}{clip}: {}", link.id, format_clickable_url(&link.url));
                     }
                     OpenOutcome::AppFallback {
                         requested_app,
@@ -4202,12 +4223,12 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             Some(a) => format!("App \"{a}\" unavailable ({clean_reason})"),
                             None => clean_reason,
                         };
-                        println!(
+                        outln!(
                             "{app_prefix} — {} URI{clip}: {}",
                             link.id,
                             format_clickable_url(&link.url)
                         );
-                        println!(
+                        outln!(
                             "  Tip: set a preferred client or \"none\" under `open.schemes` in `~/.runtree/config.yaml`."
                         );
                     }
@@ -4289,7 +4310,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         &[],
                     );
                 } else {
-                    println!("{url}");
+                    outln!("{url}");
                 }
                 return Ok(ExitCode::Ok);
             }
@@ -4318,10 +4339,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &[],
                 );
             } else if entries.is_empty() {
-                println!("No URLs or links configured for {} ({}).", wt.slug, env);
+                outln!("No URLs or links configured for {} ({}).", wt.slug, env);
             } else {
                 for (id, (url, _, _)) in &entries {
-                    println!("  {id:<18} {url}");
+                    outln!("  {id:<18} {url}");
                 }
             }
             Ok(ExitCode::Ok)
@@ -4367,6 +4388,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     RuntreeError::new("SERVICE_NOT_FOUND", "No services found", ExitCode::NotFound)
                 })?,
             };
+            if !matches!(format.as_str(), "dotenv" | "shell" | "json") {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    format!("Unsupported --format `{format}`; expected dotenv, shell, or json"),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint("Use `--format dotenv`, `--format shell`, or `--format json`."));
+            }
             let env_map = resolved.sensitive.env(&svc.env, reveal);
             if let (Some(key), Some(trace)) = (explain, trace) {
                 let value = env_map.get(&key).ok_or_else(|| {
@@ -4376,7 +4405,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 })?;
                 let sources = trace.sources(&svc.id, &key, &resolved.sensitive);
                 let result = resolved.sensitive.scrub(value);
-                if g_json || format == "json" {
+                if should_emit_json(g_json) || format == "json" {
                     print_json_ok(
                         json!({
                             "worktree": wt.slug, "env": env, "service": svc.id, "environment": svc.environment,
@@ -4386,21 +4415,27 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         &[],
                     );
                 } else {
-                    println!(
+                    outln!(
                         "{}={} · current configuration (launch values may differ)",
                         svc.id, svc.environment
                     );
-                    println!("{key}={result}");
+                    outln!("{key}={result}");
                     for node in sources {
-                        println!("  {}", node["source"].as_str().unwrap());
+                        outln!("  {}", node["source"].as_str().unwrap());
+                        if let Some(opt_note) = node["optionalNote"].as_str() {
+                            outln!("    optional: {opt_note}");
+                        }
+                        if let Some(coalesce) = node["coalesce"].as_str() {
+                            outln!("    coalesce: {coalesce}");
+                        }
                         if let Some(prior) = node["previous"].as_str() {
-                            println!("    previous: {prior}");
+                            outln!("    previous: {prior}");
                         }
                         for input in node["inputs"].as_array().into_iter().flatten() {
-                            println!("    reads: {}", input.as_str().unwrap());
+                            outln!("    reads: {}", input.as_str().unwrap());
                         }
                         for change in node["changes"].as_array().into_iter().flatten() {
-                            println!("    change: {change}");
+                            outln!("    change: {change}");
                         }
                     }
                 }
@@ -4418,11 +4453,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else if format == "shell" {
                 for (k, v) in &env_map {
                     let escaped = v.replace('\'', "'\\''");
-                    println!("export {k}='{escaped}'");
+                    outln!("export {k}='{escaped}'");
                 }
             } else {
                 for (k, v) in &env_map {
-                    println!("{k}={v}");
+                    outln!("{k}={v}");
                 }
             }
             Ok(ExitCode::Ok)
@@ -4458,23 +4493,23 @@ async fn handle_daemon_cmd(
                     &[],
                 );
             } else if let Some(d) = info {
-                println!(
+                outln!(
                     "runtree daemon running (PID {}, v{}, {} pane(s), {} route(s))",
                     d.pid, d.version, d.pane_count, d.route_count
                 );
-                println!("  socket: {}", d.socket_path);
+                outln!("  socket: {}", d.socket_path);
                 if d.proxy_listening {
                     let scheme = if d.proxy_https { "https" } else { "http" };
                     let bind = d.proxy_bind.as_deref().unwrap_or("127.0.0.1");
-                    println!(
+                    outln!(
                         "  proxy:  {scheme}://{bind}:{}",
                         d.proxy_port.unwrap_or(1356)
                     );
                 } else {
-                    println!("  proxy:  idle");
+                    outln!("  proxy:  idle");
                 }
             } else if !quiet {
-                println!("runtree daemon is not running.");
+                outln!("runtree daemon is not running.");
             }
             Ok(ExitCode::Ok)
         }
@@ -4484,12 +4519,12 @@ async fn handle_daemon_cmd(
                 if should_emit_json(json_flag) {
                     print_json_ok(json!({ "stopped": true }), &[]);
                 } else if !quiet {
-                    println!("Stopped runtree background daemon.");
+                    outln!("Stopped runtree background daemon.");
                 }
             } else if should_emit_json(json_flag) {
                 print_json_ok(json!({ "stopped": false, "wasRunning": false }), &[]);
             } else if !quiet {
-                println!("runtree daemon was not running.");
+                outln!("runtree daemon was not running.");
             }
             Ok(ExitCode::Ok)
         }
@@ -4502,11 +4537,11 @@ async fn handle_daemon_cmd(
                 print_json_ok(json!({ "routes": routes }), &[]);
             } else if routes.is_empty() {
                 if !quiet {
-                    println!("No active reverse-proxy routes.");
+                    outln!("No active reverse-proxy routes.");
                 }
             } else {
                 for r in &routes {
-                    println!(
+                    outln!(
                         "  {:<42} -> 127.0.0.1:{:<5}  ({}/{} · {})",
                         r.url, r.target_port, r.worktree_slug, r.service_id, r.env_name
                     );
@@ -4529,16 +4564,16 @@ async fn handle_daemon_cmd(
                         &[],
                     );
                 } else if !quiet {
-                    println!("✓ Trusted runtree local Root CA: {}", path.display());
+                    outln!("✓ Trusted runtree local Root CA: {}", path.display());
                     #[cfg(not(target_os = "macos"))]
                     {
                         if is_wsl {
-                            println!(
+                            outln!(
                                 "  Note (WSL2): Windows browsers use the Windows trust store — import {} into Windows Trusted Root Certification Authorities if using HTTPS from Windows.",
                                 path.display()
                             );
                         } else {
-                            println!(
+                            outln!(
                                 "  Note: Firefox uses its own NSS trust store unless `security.enterprise_roots.enabled` is true."
                             );
                         }
@@ -4551,7 +4586,7 @@ async fn handle_daemon_cmd(
                 if should_emit_json(json_flag) {
                     print_json_ok(serde_json::to_value(&status).unwrap(), &[]);
                 } else {
-                    println!(
+                    outln!(
                         "Local CA: {} (exists={}, trusted={})",
                         status.ca_cert_path, status.ca_exists, status.trusted
                     );
@@ -4603,12 +4638,14 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "worktree": dep.worktree_slug,
         "id": dep.deployment_id,
         "selections": dep.selections,
-        "preset": dep.preset,
         "active": dep.active,
         "runningCount": dep.running_count,
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
     });
+    if let Some(ref preset) = dep.preset {
+        compact["preset"] = json!(preset);
+    }
     if let Some(ref lv) = dep.last_verify {
         compact["lastVerify"] = json!(lv);
     }
@@ -4771,7 +4808,7 @@ async fn handle_status_cmd(
             print_json_ok(val, &[]);
         }
     } else {
-        println!(
+        outln!(
             "runtree · {}  [daemon: {} | proxy: {}]",
             snap.project,
             if snap.daemon_running {
@@ -4783,16 +4820,16 @@ async fn handle_status_cmd(
         );
         for wg in &snap.worktrees {
             if let Some(err) = &wg.config_error {
-                println!("\n{} — {}", wg.worktree.slug, err.message);
+                outln!("\n{} — {}", wg.worktree.slug, err.message);
             } else if wg.deployments.is_empty() && !active_only && env_filter.is_none() {
-                println!(
+                outln!(
                     "\n{} · idle — choose services with `runtree start -i -w {}`",
                     wg.worktree.slug, wg.worktree.slug
                 );
             }
             for dep in &wg.deployments {
                 let status_str = if dep.active { "ACTIVE" } else { "idle" };
-                println!(
+                outln!(
                     "\n{} · {} [{}] — {}/{} running",
                     wg.worktree.slug,
                     dep.deployment_id,
@@ -4814,7 +4851,7 @@ async fn handle_status_cmd(
                     } else {
                         format!(" [failed: {}]", lv.failed_checks.join(", "))
                     };
-                    println!(
+                    outln!(
                         "    lastVerify: {} ({}/{} passed, observed {}){}{}",
                         lv.status,
                         lv.passed,
@@ -4825,7 +4862,7 @@ async fn handle_status_cmd(
                     );
                 }
                 for (id, task) in &dep.tasks {
-                    println!(
+                    outln!(
                         "    task {id}: {}{} {}",
                         task.status,
                         task.failure_phase
@@ -4837,20 +4874,20 @@ async fn handle_status_cmd(
                     if let Some(err) = &task.failure {
                         let output = err.diagnostic_output();
                         if output.is_empty() {
-                            println!("      {}", err.message);
+                            outln!("      {}", err.message);
                         } else {
-                            println!("      {}\n{output}", err.message);
+                            outln!("      {}\n{output}", err.message);
                         }
                     }
                 }
                 if !dep.missing_required_env_files.is_empty() {
-                    println!(
+                    outln!(
                         "    missing required envFiles: {}",
                         dep.missing_required_env_files.join(", ")
                     );
                 }
                 if !dep.missing_required_env_vars.is_empty() {
-                    println!(
+                    outln!(
                         "    unresolved required variables: {}",
                         dep.missing_required_env_vars.join(", ")
                     );
@@ -4893,7 +4930,7 @@ async fn handle_status_cmd(
                         _ => String::new(),
                     };
                     let port_s = svc.port.map(|p| format!(":{p}")).unwrap_or_default();
-                    println!(
+                    outln!(
                         "  {dot} {:<20} {:<10} {:<13} {:<6} {}{}",
                         format!("{}={}", svc.id, svc.environment),
                         state_label,
@@ -4906,11 +4943,11 @@ async fn handle_status_cmd(
                         if !pane.running
                             && let Some(code) = pane.exit_code
                         {
-                            println!("    exit: {code}");
+                            outln!("    exit: {code}");
                         }
                         if let Some(excerpt) = logs.get(&pane.pane_id) {
                             for line in &excerpt.recent_logs {
-                                println!("    {line}");
+                                outln!("    {line}");
                             }
                         }
                     }
@@ -4918,12 +4955,12 @@ async fn handle_status_cmd(
             }
         }
         if show_routes {
-            println!("\nActive Reverse-Proxy Routes:");
+            outln!("\nActive Reverse-Proxy Routes:");
             if repo_routes.is_empty() {
-                println!("  (none)");
+                outln!("  (none)");
             } else {
                 for r in &repo_routes {
-                    println!(
+                    outln!(
                         "  {:<42} -> 127.0.0.1:{:<5}  ({}/{} · {})",
                         r.url, r.target_port, r.worktree_slug, r.service_id, r.env_name
                     );
@@ -5062,7 +5099,7 @@ async fn handle_logs_cmd(
     }
 
     if !output.is_empty() {
-        println!("{output}");
+        outln!("{output}");
     }
 
     if following {
@@ -5082,10 +5119,19 @@ async fn handle_logs_cmd(
                                 } else {
                                     line.into()
                                 };
-                                let _ = writeln!(stdout, "{line}");
+                                if let Err(e) = writeln!(stdout, "{line}") {
+                                    if e.kind() == io::ErrorKind::BrokenPipe {
+                                        return Ok(ExitCode::Ok);
+                                    }
+                                    break;
+                                }
                             }
                         }
-                        let _ = stdout.flush();
+                        if let Err(e) = stdout.flush()
+                            && e.kind() == io::ErrorKind::BrokenPipe
+                        {
+                            return Ok(ExitCode::Ok);
+                        }
                     }
                 }
                 RpcPushEvent::PaneStatus {
@@ -5275,12 +5321,12 @@ async fn handle_init_cmd(
                     } else {
                         "repo-aware setup"
                     };
-                    println!(
+                    outln!(
                         "✓ Copied {label} prompt to clipboard via {tool} ({} chars).\nPaste it into your coding agent.",
                         prompt.len()
                     );
                 }
-                None => println!("{prompt}"),
+                None => outln!("{prompt}"),
             }
         }
         return Ok(ExitCode::Ok);
@@ -5293,7 +5339,7 @@ async fn handle_init_cmd(
             if let Ok(loaded) = load_config(&wt_path, &repo_root, explicit_cfg) {
                 let default_env = loaded.config.default_preset.as_deref().unwrap_or("none");
                 let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
-                println!(
+                outln!(
                     "Found existing config at {} for \"{}\" ({} service(s), default preset: {default_env}).",
                     loaded.config_path.display(),
                     loaded.config.project,
@@ -5304,12 +5350,12 @@ async fn handle_init_cmd(
                         .iter()
                         .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
                         .collect();
-                    println!(
+                    outln!(
                         "  • Missing local env files (templates found): {}",
                         pairs.join(", ")
                     );
                 }
-                println!();
+                outln!();
 
                 let choice = prompts::select(
                     "This repository already has runtree configured. How would you like to proceed?",
@@ -5357,11 +5403,11 @@ async fn handle_init_cmd(
                         )
                         .await;
                         match copy_to_clipboard(&prompt) {
-                            Ok(tool) => println!(
+                            Ok(tool) => outln!(
                                 "✓ Copied onboarding prompt via {tool} ({} chars).\nGive it to your coding agent to prepare this machine.",
                                 prompt.len()
                             ),
-                            Err(_) => println!("{prompt}"),
+                            Err(_) => outln!("{prompt}"),
                         }
                         return Ok(ExitCode::Ok);
                     }
@@ -5407,12 +5453,12 @@ async fn handle_init_cmd(
                             },
                         )?;
                         if !res.initialized_from_example.is_empty() {
-                            println!(
+                            outln!(
                                 "✓ Initialized from templates: {}",
                                 res.initialized_from_example.join(", ")
                             );
                         }
-                        println!();
+                        outln!();
                         let _ = handle_doctor_cmd(
                             ctx,
                             explicit_cfg,
@@ -5423,7 +5469,7 @@ async fn handle_init_cmd(
                             false,
                         )
                         .await;
-                        println!(
+                        outln!(
                             "\nNext: review initialized values, then choose services with `runtree start -i`."
                         );
                         return Ok(ExitCode::Ok);
@@ -5431,11 +5477,11 @@ async fn handle_init_cmd(
                     "author_prompt" => {
                         let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
                         match copy_to_clipboard(&prompt) {
-                            Ok(tool) => println!(
+                            Ok(tool) => outln!(
                                 "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to update runtree.yaml.",
                                 prompt.len()
                             ),
-                            Err(_) => println!("{prompt}"),
+                            Err(_) => outln!("{prompt}"),
                         }
                         return Ok(ExitCode::Ok);
                     }
@@ -5475,17 +5521,17 @@ async fn handle_init_cmd(
                 return Ok(ExitCode::Ok);
             };
             if mode == "docs" {
-                println!("{}", render_built_in_docs());
+                outln!("{}", render_built_in_docs());
                 return Ok(ExitCode::Ok);
             }
             if mode == "prompt" {
                 let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
                 match copy_to_clipboard(&prompt) {
-                    Ok(tool) => println!(
+                    Ok(tool) => outln!(
                         "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to configure this repository.",
                         prompt.len()
                     ),
-                    Err(_) => println!("{prompt}"),
+                    Err(_) => outln!("{prompt}"),
                 }
                 return Ok(ExitCode::Ok);
             }
@@ -5639,25 +5685,25 @@ async fn handle_init_cmd(
                 &[format!("runtree prompt {prompt} --copy"), next_cmd],
             );
         } else {
-            println!("Project: {} ({project_source})", starter_cfg.project);
-            println!(
+            outln!("Project: {} ({project_source})", starter_cfg.project);
+            outln!(
                 "Repository: {}\nCheckout: {}",
                 ctx.repo_root, ctx.current_worktree_path
             );
             if let Some(path) = existing_any_cfg {
-                println!("Existing configuration: {}", path.display());
+                outln!("Existing configuration: {}", path.display());
             }
-            println!("Dry run — files that would be created/updated:");
+            outln!("Dry run — files that would be created/updated:");
             for f in &planned_files {
-                println!("  • {f}");
+                outln!("  • {f}");
             }
             if template {
-                println!(
+                outln!(
                     "Editable template: replace services.app.environments.local.command before starting."
                 );
-                println!("Note: {STARTER_NOTE}");
+                outln!("Note: {STARTER_NOTE}");
             } else {
-                println!("Configured services: {}", service_ids.join(", "));
+                outln!("Configured services: {}", service_ids.join(", "));
             }
         }
         return Ok(ExitCode::Ok);
@@ -5728,62 +5774,62 @@ async fn handle_init_cmd(
         print_json_ok(payload, &next_actions);
     } else {
         if agents_only {
-            println!("Synced runtree agent docs:");
+            outln!("Synced runtree agent docs:");
             for ch in &agent_changes {
                 match ch.status.as_str() {
-                    "created" => println!("  + {} (created, +{} lines)", ch.path, ch.added_lines),
+                    "created" => outln!("  + {} (created, +{} lines)", ch.path, ch.added_lines),
                     "updated" => {
-                        println!(
+                        outln!(
                             "  ~ {} (updated, +{} / -{} lines)",
                             ch.path, ch.added_lines, ch.removed_lines
                         );
                         for line in &ch.preview {
-                            println!("      {line}");
+                            outln!("      {line}");
                         }
                     }
-                    _ => println!("  = {} (unchanged)", ch.path),
+                    _ => outln!("  = {} (unchanged)", ch.path),
                 }
             }
         } else {
-            println!("Initialized runtree:");
+            outln!("Initialized runtree:");
             if template {
-                println!("{STARTER_NOTE}");
-                println!(
+                outln!("{STARTER_NOTE}");
+                outln!(
                     "Editable template: replace services.app.environments.local.command before starting."
                 );
             }
             for f in &written_files {
-                println!("  ✓ {f}");
+                outln!("  ✓ {f}");
             }
             for ch in &agent_changes {
                 if ch.status == "updated" && !ch.preview.is_empty() {
-                    println!(
+                    outln!(
                         "  ~ {} (+{} / -{} lines):",
                         ch.path, ch.added_lines, ch.removed_lines
                     );
                     for line in &ch.preview {
-                        println!("      {line}");
+                        outln!("      {line}");
                     }
                 }
             }
             let proj_override_hint = project_user_config_path_hint(&repo_root)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "~/.runtree/projects/<hash>/config.yaml".to_string());
-            println!("\nVersion control:");
+            outln!("\nVersion control:");
             if include_agents {
-                println!(
+                outln!(
                     "  Commit:             runtree.yaml, AGENTS.md, .agents/skills/runtree/SKILL.md"
                 );
             } else {
-                println!("  Commit:             runtree.yaml (only repository file created)");
+                outln!("  Commit:             runtree.yaml (only repository file created)");
             }
-            println!(
+            outln!(
                 "  Personal overrides: ~/.runtree/config.yaml or {proj_override_hint} (no .gitignore changes needed)"
             );
             if template {
-                println!("\nNext: edit the example command, then run `runtree start app=local`.");
+                outln!("\nNext: edit the example command, then run `runtree start app=local`.");
             } else {
-                println!(
+                outln!(
                     "\nNext: choose services with `runtree start -i` or open the TUI with `runtree`."
                 );
             }
@@ -5916,11 +5962,11 @@ async fn handle_prompt_cmd(
         );
     } else if copy {
         match copied_via {
-            Some(tool) => println!("✓ Copied `{kind}` prompt to clipboard via {tool}."),
-            None => println!("{prompt_text}"),
+            Some(tool) => outln!("✓ Copied `{kind}` prompt to clipboard via {tool}."),
+            None => outln!("{prompt_text}"),
         }
     } else {
-        println!("{prompt_text}");
+        outln!("{prompt_text}");
     }
     Ok(ExitCode::Ok)
 }
@@ -6864,8 +6910,8 @@ async fn handle_doctor_cmd(
             &[],
         );
     } else {
-        println!("runtree doctor (v{VERSION})");
-        println!(
+        outln!("runtree doctor (v{VERSION})");
+        outln!(
             "  {} git: {}{}",
             if git_version.is_some() && ctx.is_git_repo && !ctx.git_sandbox_restricted {
                 "✓"
@@ -6885,7 +6931,7 @@ async fn handle_doctor_cmd(
                 ""
             }
         );
-        println!(
+        outln!(
             "  proxy bind: {}{}",
             runtime_env.effective_bind,
             runtime_env
@@ -6894,7 +6940,7 @@ async fn handle_doctor_cmd(
                 .map(|u| format!(", preview: {u}"))
                 .unwrap_or_default()
         );
-        println!(
+        outln!(
             "  {} daemon: {}",
             if daemon_info.is_some() {
                 "✓"
@@ -6918,14 +6964,14 @@ async fn handle_doctor_cmd(
         );
         if proxy_port_conflict {
             if let Some(hint) = proxy_port_check["hint"].as_str() {
-                println!(
+                outln!(
                     "  ✖ {}. {hint}",
                     proxy_port_check["error"]
                         .as_str()
                         .unwrap_or("Proxy conflict")
                 );
             } else {
-                println!(
+                outln!(
                     "  ✖ routing proxy port is already in use by another process — configure a different `routing.port` in runtree.yaml"
                 );
             }
@@ -6935,14 +6981,14 @@ async fn handle_doctor_cmd(
                 .and_then(|v| v.as_str())
                 .unwrap_or("permission_denied");
             if status_str == "unverified_in_use" {
-                println!(
+                outln!(
                     "  ! routing proxy port is in use (unverified — daemon socket blocked by sandbox; re-run unsandboxed to confirm)"
                 );
             } else {
-                println!("  ! routing proxy port probe blocked by sandbox/OS permissions");
+                outln!("  ! routing proxy port probe blocked by sandbox/OS permissions");
             }
         }
-        println!(
+        outln!(
             "  {} config: {}",
             if config_ok { "✓" } else { "✖" },
             config_err
@@ -6952,27 +6998,27 @@ async fn handle_doctor_cmd(
                 .unwrap_or("not found")
         );
         if config_ok {
-            println!("  ✓ {preset_count} valid preset(s)");
+            outln!("  ✓ {preset_count} valid preset(s)");
         } else if let Some(hint) = config_err.as_ref().and_then(|e| e.hint.as_deref()) {
-            println!("    → {hint}");
+            outln!("    → {hint}");
         }
         if let Some(ref uc) = user_config_path_str {
-            println!("  ✓ user config: {uc}");
+            outln!("  ✓ user config: {uc}");
         }
         if let Some(ref po) = project_override_path_str {
-            println!("  ✓ project override: {po}");
+            outln!("  ✓ project override: {po}");
         }
         if let Some(ref lc) = local_override_path_str {
-            println!("  ✓ local override: {lc}");
+            outln!("  ✓ local override: {lc}");
         }
         if let Some(ref note) = wildcard_dns_note {
-            println!("  i dns: {note}");
+            outln!("  i dns: {note}");
         }
         if let Some(ref note) = cookie_advisory {
-            println!("  i cookies: {note}");
+            outln!("  i cookies: {note}");
         }
         if let Some(ref svc_list) = service_checks {
-            println!(
+            outln!(
                 "  services preflight ({}):",
                 service_check_env.as_deref().unwrap_or("default")
             );
@@ -6984,12 +7030,12 @@ async fn handle_doctor_cmd(
                         .map(|v| format!(" ({v})"))
                         .unwrap_or_default();
                     let p = s.resolved_path.as_deref().unwrap_or(&s.binary);
-                    println!("    ✓ {:<14} -> {p}{ver}", s.service);
+                    outln!("    ✓ {:<14} -> {p}{ver}", s.service);
                     if let Some(hint) = &s.hint {
-                        println!("      {hint}");
+                        outln!("      {hint}");
                     }
                 } else if s.sandbox_restricted {
-                    println!(
+                    outln!(
                         "    ! {:<14} -> {}",
                         s.service,
                         s.error
@@ -6997,31 +7043,31 @@ async fn handle_doctor_cmd(
                             .unwrap_or("blocked by sandbox permissions")
                     );
                 } else {
-                    println!(
+                    outln!(
                         "    ✖ {:<14} -> {}",
                         s.service,
                         s.error.as_deref().unwrap_or("binary check failed")
                     );
                     if let Some(hint) = &s.hint {
-                        println!("      {hint}");
+                        outln!("      {hint}");
                     }
                 }
             }
         }
         if let Some(ref prereq_list) = prereq_checks {
-            println!("  prerequisites:");
+            outln!("  prerequisites:");
             for p in prereq_list {
                 if p.status == "skipped" {
-                    println!(
+                    outln!(
                         "    ○ {:<14} skipped ({})",
                         p.id,
                         p.hint.as_deref().unwrap_or("reused external service")
                     );
                 } else if p.ok {
-                    println!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
+                    outln!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
                 } else {
                     let icon = if p.required { "✖" } else { "!" };
-                    println!(
+                    outln!(
                         "    {icon} {:<14} {}",
                         p.selection
                             .as_ref()
@@ -7029,45 +7075,45 @@ async fn handle_doctor_cmd(
                         p.error.as_deref().unwrap_or("prerequisite check failed")
                     );
                     if let Some(ref hint) = p.hint {
-                        println!("        hint: {hint}");
+                        outln!("        hint: {hint}");
                     }
                 }
             }
         }
         if let Some(warn) = sandbox_warning {
-            println!("  ! sandbox: {warn}");
+            outln!("  ! sandbox: {warn}");
         }
         for w in &link_warnings {
-            println!("  ! link warning: {w}");
+            outln!("  ! link warning: {w}");
         }
         for w in &env_warnings {
-            println!("  ! env warning: {w}");
+            outln!("  ! env warning: {w}");
         }
         for w in &detect_warnings {
-            println!("  ! detect warning: {w}");
+            outln!("  ! detect warning: {w}");
         }
         for w in &config_warnings {
-            println!("  ! config warning: {w}");
+            outln!("  ! config warning: {w}");
         }
         for w in &portability_warnings {
-            println!("  ! portability warning: {w}");
+            outln!("  ! portability warning: {w}");
         }
         for w in &user_config_warnings {
-            println!("  ! user config warning: {w}");
+            outln!("  ! user config warning: {w}");
         }
         for (dst, tpl) in &missing_env_templates {
-            println!(
+            outln!(
                 "  i env template: missing `{dst}` (found `{tpl}` — run `cp {tpl} {dst}` or `runtree wt setup --from-example`)"
             );
         }
         for (env_k, files) in &missing_env_files_by_env {
-            println!(
+            outln!(
                 "  i envFiles missing ({env_k}): {} (optional; use `{{ path, required: true }}` to fail fast)",
                 files.join(", ")
             );
         }
         if let Some(ref hint) = fresh_clone_hint {
-            println!("  → {hint}");
+            outln!("  → {hint}");
         }
         for (env_k, err_msg) in &env_errors_by_env {
             let icon = if service_check_env.as_deref() == Some(env_k.as_str()) {
@@ -7075,9 +7121,9 @@ async fn handle_doctor_cmd(
             } else {
                 "i"
             };
-            println!("  {icon} env error ({env_k}): {err_msg}");
+            outln!("  {icon} env error ({env_k}): {err_msg}");
             if let Some(hint) = env_error_details.get(env_k).and_then(|e| e.hint.as_deref()) {
-                println!("    → {hint}");
+                outln!("    → {hint}");
             }
         }
         for (env_k, info) in &unconfigured_envs {
@@ -7085,13 +7131,13 @@ async fn handle_doctor_cmd(
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("missing required remote env");
-            println!(
+            outln!(
                 "  i unconfigured env ({env_k}): {msg} (expected locally; check with `runtree doctor -p {env_k}`)"
             );
         }
         if let Some(sk) = skill_sync {
             if sk.exists && !sk.in_sync {
-                println!(
+                outln!(
                     "  ! agent skill out of sync (missing envs: {}) — run `runtree init --agents-only --force --yes`",
                     sk.missing_envs.join(", ")
                 );
@@ -7219,7 +7265,7 @@ async fn handle_wt_cmd(
                     } else {
                         String::new()
                     };
-                    println!(
+                    outln!(
                         "{cur} {:<24} [{:<11}] {}{}",
                         wt.slug,
                         wt.origin.as_str(),
@@ -7228,7 +7274,7 @@ async fn handle_wt_cmd(
                     );
                 }
                 if disk && !ctx.worktrees.is_empty() {
-                    println!(
+                    outln!(
                         "Total across {} worktree(s): {} apparent / {} allocated on disk",
                         ctx.worktrees.len(),
                         format_bytes_human(total_apparent_bytes),
@@ -7266,13 +7312,22 @@ async fn handle_wt_cmd(
                 )?)?),
                 _ => None,
             };
-            if !dry_run && !yes && plan.as_ref().is_some_and(|p| !p.protected.is_empty()) {
+            if !dry_run
+                && !yes
+                && let Some(ref p) = plan
+                && !p.protected.is_empty()
+            {
+                let choices = p.key().replace(',', " ");
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
                     "Protected setup requires --yes",
                     ExitCode::ConfirmationRequired,
                 )
-                .with_hint("Review the selection with --dry-run before passing --yes."));
+                .with_detail("protected", json!(p.protected))
+                .with_hint(format!(
+                    "Review with `--dry-run`, or if authorized run `runtree wt setup {choices} {} --yes`.",
+                    worktree_arg(&target.path)
+                )));
             }
             let step_filter = match only {
                 Some(ref raw) => Some(HydrateStepFilter::parse(raw).map_err(|msg| {
@@ -7319,7 +7374,7 @@ async fn handle_wt_cmd(
                 };
                 if !should_emit_json(json_flag) && !quiet {
                     for task in payload["prepare"].as_array().unwrap() {
-                        println!("  task {} {}", task["taskId"], task["status"]);
+                        outln!("  task {} {}", task["taskId"], task["status"]);
                     }
                 }
             }
@@ -7349,105 +7404,105 @@ async fn handle_wt_cmd(
             } else if !quiet {
                 match res.status.as_str() {
                     "skipped-main" => {
-                        println!(
+                        outln!(
                             "Worktree `{}` is the main worktree — no hydration needed.",
                             res.worktree_slug
                         );
                     }
                     "not-configured" => {
-                        println!(
+                        outln!(
                             "No file setup steps apply. Pass explicit selections for preparation tasks or --from-example for missing env templates."
                         );
                     }
                     "already-hydrated" => {
-                        println!(
+                        outln!(
                             "✓ Worktree `{}` is already hydrated (pass `--force` to re-run).",
                             res.worktree_slug
                         );
                     }
                     "dry-run" => {
-                        println!(
+                        outln!(
                             "Dry run — worktree `{}` (hydrated={}):",
                             res.worktree_slug, res.hydrated
                         );
                         if !res.would_init_from_example.is_empty() {
-                            println!(
+                            outln!(
                                 "  would initialize from templates: {}",
                                 res.would_init_from_example.join(", ")
                             );
                         }
                         if !res.would_copy.is_empty() {
-                            println!(
+                            outln!(
                                 "  would copy ({}): {}",
                                 res.copy_source,
                                 res.would_copy.join(", ")
                             );
                         }
                         if !res.would_clone.is_empty() {
-                            println!("  would CoW-clone: {}", res.would_clone.join(", "));
+                            outln!("  would CoW-clone: {}", res.would_clone.join(", "));
                         }
                         if !res.clone_skipped_unsupported.is_empty() {
-                            println!(
+                            outln!(
                                 "  would skip clone (non-CoW FS): {}",
                                 res.clone_skipped_unsupported.join(", ")
                             );
                         }
                         if !res.would_symlink.is_empty() {
-                            println!("  would symlink: {}", res.would_symlink.join(", "));
+                            outln!("  would symlink: {}", res.would_symlink.join(", "));
                         }
                         if !res.git_visibility.is_empty() {
                             for issue in &res.git_visibility {
-                                println!("  git visibility ({}): {} [{}]", issue.operation, issue.path, issue.status);
+                                outln!("  git visibility ({}): {} [{}]", issue.operation, issue.path, issue.status);
                             }
                         }
                         if !res.skipped_existing.is_empty() {
-                            println!("  would skip existing: {}", res.skipped_existing.join(", "));
+                            outln!("  would skip existing: {}", res.skipped_existing.join(", "));
                         }
                         if !res.missing_sources.is_empty() {
-                            println!("  missing in main: {}", res.missing_sources.join(", "));
+                            outln!("  missing in main: {}", res.missing_sources.join(", "));
                         }
                         for w in &res.warnings {
-                            println!("  ⚠ warning: {w}");
+                            outln!("  ⚠ warning: {w}");
                         }
                     }
                     _ => {
-                        println!(
+                        outln!(
                             "✓ Hydrated worktree `{}` ({}ms):",
                             res.worktree_slug, res.duration_ms
                         );
                         if !res.initialized_from_example.is_empty() {
-                            println!(
+                            outln!(
                                 "  initialized from templates: {}",
                                 res.initialized_from_example.join(", ")
                             );
                         }
                         if !res.copied.is_empty() {
-                            println!("  copied ({}): {}", res.copy_source, res.copied.join(", "));
+                            outln!("  copied ({}): {}", res.copy_source, res.copied.join(", "));
                         }
                         if !res.cloned.is_empty() {
-                            println!("  CoW-cloned: {}", res.cloned.join(", "));
+                            outln!("  CoW-cloned: {}", res.cloned.join(", "));
                         }
                         if !res.clone_skipped_unsupported.is_empty() {
-                            println!(
+                            outln!(
                                 "  clone skipped (non-CoW FS): {}",
                                 res.clone_skipped_unsupported.join(", ")
                             );
                         }
                         if !res.symlinked.is_empty() {
-                            println!("  symlinked: {}", res.symlinked.join(", "));
+                            outln!("  symlinked: {}", res.symlinked.join(", "));
                         }
                         if !res.skipped_existing.is_empty() {
-                            println!("  skipped existing: {}", res.skipped_existing.join(", "));
+                            outln!("  skipped existing: {}", res.skipped_existing.join(", "));
                         }
                         if !res.missing_sources.is_empty() {
-                            println!("  missing in main: {}", res.missing_sources.join(", "));
+                            outln!("  missing in main: {}", res.missing_sources.join(", "));
                         }
                         for w in &res.warnings {
-                            println!("  ⚠ warning: {w}");
+                            outln!("  ⚠ warning: {w}");
                         }
                     }
                 }
-                println!("Next: {}", next_actions[0]);
+                outln!("Next: {}", next_actions[0]);
             }
             Ok(ExitCode::Ok)
         }
@@ -7480,7 +7535,7 @@ async fn handle_wt_cmd(
                     )],
                 );
             } else if !quiet {
-                println!(
+                outln!(
                     "✓ Created worktree `{}` at {}",
                     created.worktree.slug, created.worktree.path
                 );
@@ -7512,7 +7567,7 @@ async fn handle_wt_cmd(
                     &[],
                 );
             } else if !quiet {
-                println!("✓ Removed worktree `{}` ({})", target.slug, target.path);
+                outln!("✓ Removed worktree `{}` ({})", target.slug, target.path);
             }
             Ok(ExitCode::Ok)
         }
@@ -7814,7 +7869,8 @@ async fn handle_wt_cmd(
                         && (has_run || !active_panes.is_empty())
                         && let Some(client) = daemon_client.as_mut()
                     {
-                        client.acquire_op_lock(&shared_lock, "gc", 0).await?;
+                        // Do not hold `shared_lock` across `stop_all_deployments`, which acquires
+                        // the repository lock on its own daemon connection.
                         stop_all_deployments(
                             ctx,
                             Some(&wt.path),
@@ -7825,12 +7881,18 @@ async fn handle_wt_cmd(
                         )
                         .await?;
                         // A manually opened pane can outlive its run record.
-                        for pane in client.list_panes().await? {
-                            if active_panes.contains(&pane.pane_id) {
-                                client.close_pane(&pane.pane_id).await?;
+                        client.acquire_op_lock(&shared_lock, "gc", 0).await?;
+                        let close_res: RuntreeResult<()> = async {
+                            for pane in client.list_panes().await? {
+                                if active_panes.contains(&pane.pane_id) {
+                                    client.close_pane(&pane.pane_id).await?;
+                                }
                             }
+                            Ok(())
                         }
-                        client.release_op_lock(&shared_lock).await?;
+                        .await;
+                        let _ = client.release_op_lock(&shared_lock).await;
+                        close_res?;
                     }
 
                     match remove_worktree(ctx, loaded_cfg.as_ref().map(|l| &l.config), wt, force) {
@@ -7892,7 +7954,7 @@ async fn handle_wt_cmd(
                     || !stale_removed.is_empty()
                     || !stale_skipped.is_empty();
                 if cleaned_reports.is_empty() && !has_stale_activity {
-                    println!(
+                    outln!(
                         "No orphaned{} worktree state found{}.",
                         if stale_threshold_secs.is_some() {
                             " or stale"
@@ -7908,12 +7970,12 @@ async fn handle_wt_cmd(
                 } else {
                     if !cleaned_reports.is_empty() {
                         if dry_run {
-                            println!(
+                            outln!(
                                 "Dry run — found {} orphaned worktree(s) to clean:",
                                 cleaned_reports.len()
                             );
                             for rep in &cleaned_reports {
-                                println!(
+                                outln!(
                                     "  • {} (slot {}, {} orphan pane(s))",
                                     rep["slug"].as_str().unwrap_or("?"),
                                     rep["slot"].as_u64().unwrap_or(0),
@@ -7921,7 +7983,7 @@ async fn handle_wt_cmd(
                                 );
                             }
                         } else {
-                            println!(
+                            outln!(
                                 "✓ Cleaned {} orphaned worktree(s){}:",
                                 cleaned_reports.len(),
                                 if git_pruned {
@@ -7931,7 +7993,7 @@ async fn handle_wt_cmd(
                                 }
                             );
                             for rep in &cleaned_reports {
-                                println!(
+                                outln!(
                                     "  • {} (stopped {} pane(s), released slot {})",
                                     rep["slug"].as_str().unwrap_or("?"),
                                     rep["stoppedPanes"].as_u64().unwrap_or(0),
@@ -7941,12 +8003,12 @@ async fn handle_wt_cmd(
                         }
                     }
                     if dry_run && !stale_candidates.is_empty() {
-                        println!(
+                        outln!(
                             "Dry run — found {} stale worktree(s) eligible for removal:",
                             stale_candidates.len()
                         );
                         for cand in &stale_candidates {
-                            println!(
+                            outln!(
                                 "  • {} ({} / {} on disk)",
                                 cand["slug"].as_str().unwrap_or("?"),
                                 format_bytes_human(cand["apparentBytes"].as_u64().unwrap_or(0)),
@@ -7954,14 +8016,14 @@ async fn handle_wt_cmd(
                             );
                         }
                     } else if !stale_removed.is_empty() {
-                        println!(
+                        outln!(
                             "✓ Removed {} stale worktree(s) (reclaimed {} on disk / {} apparent):",
                             stale_removed.len(),
                             format_bytes_human(reclaimed_bytes),
                             format_bytes_human(reclaimed_apparent_bytes)
                         );
                         for rem in &stale_removed {
-                            println!(
+                            outln!(
                                 "  • {} ({})",
                                 rem["slug"].as_str().unwrap_or("?"),
                                 rem["path"].as_str().unwrap_or("")
@@ -7969,9 +8031,9 @@ async fn handle_wt_cmd(
                         }
                     }
                     if !stale_skipped.is_empty() {
-                        println!("Skipped {} stale worktree(s):", stale_skipped.len());
+                        outln!("Skipped {} stale worktree(s):", stale_skipped.len());
                         for skip in &stale_skipped {
-                            println!(
+                            outln!(
                                 "  • {} ({})",
                                 skip["slug"].as_str().unwrap_or("?"),
                                 skip["reason"].as_str().unwrap_or("protected")
@@ -8037,7 +8099,7 @@ async fn run_foreground_log_stream(
     }
 
     if !quiet {
-        println!(
+        outln!(
             "runtree foreground · {} ({}) — streaming {} service(s) (Ctrl+C / SIGTERM to stop):",
             started.worktree_slug,
             started.env_name,
@@ -8045,7 +8107,7 @@ async fn run_foreground_log_stream(
         );
         for s in &started.services {
             if let Some(ref u) = s.url {
-                println!("  ● {:<14} {}", s.service_id, u);
+                outln!("  ● {:<14} {}", s.service_id, u);
             }
         }
     }
@@ -8111,7 +8173,7 @@ async fn run_foreground_log_stream(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 if !quiet {
-                    println!("\n[runtree] Received SIGINT — stopping {} ({})...", wt.slug, env_name);
+                    outln!("\n[runtree] Received SIGINT — stopping {} ({})...", wt.slug, env_name);
                 }
                 let _ = stop_deployment(
                     ctx,
@@ -8136,7 +8198,7 @@ async fn run_foreground_log_stream(
                 }
             } => {
                 if !quiet {
-                    println!("\n[runtree] Received SIGTERM — stopping {} ({})...", wt.slug, env_name);
+                    outln!("\n[runtree] Received SIGTERM — stopping {} ({})...", wt.slug, env_name);
                 }
                 let _ = stop_deployment(
                     ctx,
@@ -8160,9 +8222,23 @@ async fn run_foreground_log_stream(
                             (B64.decode(&data_b64), pane_to_label.get(&pane_id))
                         {
                             for line in String::from_utf8_lossy(&bytes).lines() {
-                                write_prefixed_line(&mut stdout, svc_name, color, max_name_len, use_color, line);
+                                if !write_prefixed_line(&mut stdout, svc_name, color, max_name_len, use_color, line) {
+                                    return Ok(if any_nonzero_exit {
+                                        ExitCode::ServiceExited
+                                    } else {
+                                        ExitCode::Ok
+                                    });
+                                }
                             }
-                            let _ = stdout.flush();
+                            if let Err(e) = stdout.flush()
+                                && e.kind() == io::ErrorKind::BrokenPipe
+                            {
+                                return Ok(if any_nonzero_exit {
+                                    ExitCode::ServiceExited
+                                } else {
+                                    ExitCode::Ok
+                                });
+                            }
                         }
                     }
                     Ok(Some(RpcPushEvent::PaneStatus { pane_id, running: false, exit_code, .. })) => {
@@ -8215,12 +8291,13 @@ fn write_prefixed_line(
     width: usize,
     use_color: bool,
     line: &str,
-) {
-    if use_color {
-        let _ = writeln!(out, "{color}[{svc_name:<width$}]\x1b[0m {line}");
+) -> bool {
+    let res = if use_color {
+        writeln!(out, "{color}[{svc_name:<width$}]\x1b[0m {line}")
     } else {
-        let _ = writeln!(out, "[{svc_name:<width$}] {line}");
-    }
+        writeln!(out, "[{svc_name:<width$}] {line}")
+    };
+    !matches!(res, Err(e) if e.kind() == io::ErrorKind::BrokenPipe)
 }
 
 fn build_dry_run_validation(

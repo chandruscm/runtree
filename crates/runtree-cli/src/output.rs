@@ -26,7 +26,10 @@ pub fn write_stdout(text: &str) -> bool {
     match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
-        Err(_) => false,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "Error writing stdout: {e}");
+            false
+        }
     }
 }
 
@@ -39,18 +42,32 @@ pub fn writeln_stdout(text: &str) -> bool {
     {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
-        Err(_) => false,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "Error writing stdout: {e}");
+            false
+        }
     }
 }
 
-macro_rules! outln {
-    () => {
-        let _ = crate::output::writeln_stdout("");
-    };
-    ($($arg:tt)*) => {
-        let _ = crate::output::writeln_stdout(&format!($($arg)*));
-    };
+#[allow(unused_macros)]
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = crate::output::write_stdout(&format!($($arg)*));
+    }};
 }
+
+macro_rules! outln {
+    () => {{
+        let _ = crate::output::writeln_stdout("");
+    }};
+    ($($arg:tt)*) => {{
+        let _ = crate::output::writeln_stdout(&format!($($arg)*));
+    }};
+}
+
+#[allow(unused_imports)]
+pub(crate) use out;
+pub(crate) use outln;
 
 pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) {
     if let Value::Object(ref mut map) = payload {

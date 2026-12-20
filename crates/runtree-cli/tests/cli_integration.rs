@@ -13138,3 +13138,154 @@ services:
         assert!(!dumped.contains(canary), "leaked {canary} in {dumped}");
     }
 }
+
+#[test]
+fn pipe_preserves_nonzero_exit_completion_pipe_flag_conflicts_and_env_explain_text() {
+    use std::process::Stdio;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: pipe-flags
+prerequisites:
+  always_fail:
+    command: "exit 1"
+    description: "Always fails so doctor returns non-zero"
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: true
+  api:
+    environments:
+      local:
+        command: ./api
+        route:
+          mode: direct
+          bindHost: 127.0.0.1
+          hostVar: APP_HOST
+        env:
+          APP_URL: "http://default.example.test"
+          KEEP_OR_WEB: "{{ services.web?.origin ?? null }}"
+          COALESCED: "{{ services.web?.origin ?? 'https://fallback.example.test' }}"
+"#,
+    )
+    .unwrap();
+
+    // 1. Failing `doctor --services --text` piped into a closed reader must keep non-zero exit (not 0).
+    let mut doc_child = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "doctor",
+            "--services",
+            "--text",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(doc_child.stdout.take());
+    let doc_status = doc_child.wait().unwrap();
+    assert!(
+        !doc_status.success(),
+        "failing doctor with broken pipe must NOT exit 0 (got {doc_status:?})"
+    );
+
+    // 2. `completion zsh` with early-closed pipe must exit 0 (not 101 panic).
+    let mut comp_child = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["completion", "zsh"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(comp_child.stdout.take());
+    let comp_out = comp_child.wait_with_output().unwrap();
+    assert!(
+        comp_out.status.success(),
+        "completion zsh with broken pipe must exit 0, got {:?} stderr={}",
+        comp_out.status,
+        String::from_utf8_lossy(&comp_out.stderr)
+    );
+
+    // 3. `--json status --text` and `--text status --json` reject with exit code 2.
+    for args in [
+        &["--json", "status", "--text"][..],
+        &["--text", "status", "--json"][..],
+    ] {
+        let out = Command::new(runtree_bin())
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .args(["--state-dir", state.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    // 4. Invalid `env --format` returns exit code 2 (INVALID_ARGS).
+    let bad_fmt = cli_json(
+        &repo,
+        &state,
+        &["env", "api", "--select", "api=local", "--format", "yaml"],
+        2,
+    );
+    assert_eq!(bad_fmt["error"]["code"], "INVALID_ARGS");
+
+    // 5. `env --explain --text` renders `coalesce:` and `optional:` lines cleanly.
+    let exp_coalesce = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "env",
+            "api",
+            "--select",
+            "api=local",
+            "--explain",
+            "COALESCED",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_coalesce.status.success());
+    let coalesce_txt = String::from_utf8_lossy(&exp_coalesce.stdout);
+    assert!(coalesce_txt.contains("coalesce:"), "{coalesce_txt}");
+
+    // 6. `start --dry-run --text` maps `route.hostVar` override cleanly (no bindHost confusion).
+    let dry_txt = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "start",
+            "api=local",
+            "--dry-run",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_txt.status.success());
+    let dry_json = cli_json(
+        &repo,
+        &state,
+        &["start", "api=local", "--dry-run", "--compact"],
+        0,
+    );
+    assert!(
+        dry_json.get("preset").is_none(),
+        "compact dry-run should omit null preset: {dry_json}"
+    );
+}

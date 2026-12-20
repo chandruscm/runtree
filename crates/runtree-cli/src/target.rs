@@ -189,12 +189,20 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         }
         None => vec![],
     };
+    let is_stop = matches!(cli.command, Some(Commands::Stop { .. }));
     runs.retain(|run| {
         run.key.repo_root == ctx.repo_root
             && (explicit && cli.worktree.is_none()
                 || run.key.worktree_path.as_ref() == Some(&wt.path))
             && id.is_none_or(|id| id == &run.id)
-            && (explicit || services.iter().all(|id| run.origins.contains_key(id)))
+            && (explicit
+                || services.iter().all(|svc| {
+                    if is_stop {
+                        run.origins.contains_key(svc)
+                    } else {
+                        run.selections.contains_key(svc)
+                    }
+                }))
     });
     match runs.as_slice() {
         [] if explicit => {

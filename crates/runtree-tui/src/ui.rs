@@ -994,7 +994,7 @@ Navigation Mode (NAV):
 Terminal Input Mode (INPUT):
   All keystrokes go directly to the program in the focused PTY.
   Ctrl+\\        Return to Navigation Mode (or click sidebar/toolbar/tabs)
-  Mouse wheel   Scroll 5,000-line VT100 scrollback locally";
+  Mouse wheel   Scroll 2,000-line VT100 scrollback locally";
             let p = Paragraph::new(help_text).wrap(Wrap { trim: false }).block(
                 Block::default()
                     .borders(Borders::ALL)
