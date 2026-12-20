@@ -12,3 +12,5 @@ runtree.local.jsonc
 packaging/npm/*/bin/runtree
 packaging/npm/*/bin/runtree.exe
 *.tgz
+/evals/workspaces/*
+!/evals/workspaces/.gitkeep

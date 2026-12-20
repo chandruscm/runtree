@@ -1,0 +1,102 @@
+# Runtree evaluation archive
+
+Git is the long-term store. Keep one [Markdown report](TEMPLATE.md) for each
+attempt, including blocked, invalid and failed trials. A report in an ephemeral
+checkout still needs delivery and review before it is part of the archive.
+Use the [protocol](../README.md) and [project ledger](../PROJECTS.md).
+
+## Naming and collection
+
+Use `YYYY-MM-DD_<project>_<agent-harness>-<model-slug>.md` with lowercase
+hyphenated slugs. Include the thinking level when useful. Example:
+`2026-12-20_langfuse_codex-cli-example-high.md`. For a serial repeat append
+`-run2`, `-run3`, etc. before `.md`. For cloud or parallel jobs always append
+`-<trial_id>` to prevent collisions. For replay use `replay-<trial_id>` in place
+of the harness/model. Use the UTC start date. Never overwrite another trial.
+
+1. Copy the template. Preserve all keys; use `null` for unobserved values.
+   Record the Git IDs at build/checkout time, before any report edits. Copy
+   the original safe YAML directly into section 6 or explain why it was
+   withheld. Match the bytes extracted by the replay command against the
+   source file before cleanup. Avoid retyping or autoformatting the YAML.
+2. Verify frontmatter types, gate evidence, nonempty verification counts,
+   rubric sum, timing sum, token convention, all links and the configuration
+   digest. Every gap category in section 5 must appear in `gap_categories`.
+   Check for secrets, personal paths, private URLs, copied application code
+   and raw transcript text before returning **any** artifact.
+3. **Local:** leave the report and one linked index row for review. Commit only
+   when requested. **Parallel:** each worker returns its own file only. A
+   single collector checks unique IDs and filenames and updates this table
+   once, including failed attempts. Resolve conflicts before adding a row.
+4. **Cloud:** from a trusted checkout return the sanitized file or a report-only
+   patch using the host's durable artifact channel. For example, from the Git
+   root with `file` set to the new report's repository-relative path:
+
+   ```sh
+   git diff --no-index -- /dev/null "$file" > "$artifact_dir/$trial_id.patch"
+   ```
+
+   For this command exit 1 means a difference; check for errors, a nonempty
+   patch and exactly one expected path. In a separate clean checkout verify
+   `git apply --check "$artifact_dir/$trial_id.patch"` before import. With
+   explicit commit, push and PR authorization a trusted publisher may open
+   a report-only PR instead.
+   Never give checkout scripts a repository write token.
+5. Return the trial ID, outcome, first failed assertion, cleanup state and
+   artifact location or PR link. Verify the recipient can retrieve the file
+   **before releasing the cloud machine**. If upload fails, return the full
+   sanitized Markdown in the job result and flag pending import. A path in
+   a deleted VM or a commit on an unpushed branch is insufficient.
+
+The collector reviews YAML as executable code. Allow `replayable: true` only
+for an intact, reviewed `pass` with reproducible prerequisites and a matching
+digest. Document any host restrictions, including exclusive build paths.
+Reject fixtures with personal paths or dependencies on leftovers from the
+first trial. Keep raw logs and private fixtures outside Git. Once
+accepted, preserve reports; link subsequent corrections and reruns by trial ID.
+
+## Comparing across commits and models
+
+Read each report's frontmatter as the source of truth. The index is for
+navigation. Pick the following inputs before execution, using filenames
+relative to the report directory:
+
+- `fixture_report` supplies the exact inputs for replay. Use a reviewed
+  passing report with `replayable: true`. Leave this field null for fresh trials.
+- `baseline_report` is an optional comparison with an earlier trial in the
+  same mode. Copy its `runtree_commit` into `baseline_runtree_commit`. Without
+  an eligible comparison, leave both fields null and state why.
+
+For example, replay a fresh fixture on build A, then replay the same fixture
+on build B. Both replays reference the fresh report in `fixture_report`. The
+second replay can use the first replay as `baseline_report`, even if that
+first replay is ineligible as a source of YAML.
+
+- Match protocol version, project SHA, scenario, actual selection, toolchain,
+  host class, sandbox, daemon startup state and cache conditions. For fresh
+  trials match the developer request; for replays match the fixture and
+  `config_sha256`. Mark `assessment.comparable: false`
+  for dirty or unidentified builds, protocol deviations, incomparable controls,
+  `blocked` and `invalid`. Keep negative product results in comparable cohorts.
+- For a **Runtree change**, hold setup harness, model and thinking level fixed
+  for fresh trials. Compare error recovery after prompt, documentation or hint
+  changes. For runtime changes replay identical YAML against both builds and
+  compare gate transitions, observed ownership and startup timings. A fresh
+  report may supply replay inputs; compare replay timings with another replay.
+- For a **model change**, hold both commits and the developer request fixed.
+  Vary one of model, harness or thinking level at a time. Compare rubric
+  evidence and CLI calls alongside elapsed time. Compare tokens only under the
+  same accounting convention. Record judge changes.
+- Write the matched conditions and differences in section 1. For repeated
+  trials report sample count, median and range, and failures by first failed
+  gate. Separate blocked and invalid counts. Never treat missing data as zero
+  or a fast failure as a speedup. Avoid trend claims from a single pair.
+
+## Completed evaluations index
+
+Times are seconds (`total_agent_setup`, `second_worktree_start`). **Gates**
+counts passed gates out of four; a skipped gate earns no pass. `—` means
+unmeasured or inapplicable.
+
+| Date | Project | Tier | Mode | Agent / Model (Thinking) | Runtree Commit | Setup Time | 2nd WT Start | Tokens | Gates | Rubric | Outcome | Report |
+|---|---|---|---|---|---|---:|---:|---:|---|---:|---|---|
