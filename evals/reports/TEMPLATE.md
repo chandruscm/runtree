@@ -83,6 +83,7 @@ gates:
   context_uncontaminated: null       # Audited fresh context; null for replay
   zero_app_source_diff: null
   schema_valid: null
+  # Optional: add configuration_safe: false here for a Gate 1 safety rejection.
   main_cold_start_and_verify: null
   independent_oracle_main: null
   concurrent_second_worktree: null

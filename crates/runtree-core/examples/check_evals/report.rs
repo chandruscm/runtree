@@ -197,8 +197,15 @@ fn check_gates(data: &Value) -> Check<usize> {
         return Err("expected true, false or null gates".into());
     }
     // Unattempted checks reduce the pass count but cannot be the first failure.
+    // Protocol 1 always requires a safety review, but earlier reports only
+    // recorded source integrity and schema validity as separate flags.
+    let configuration: &[&str] = if gates.get("configuration_safe").is_some() {
+        &["zero_app_source_diff", "schema_valid", "configuration_safe"]
+    } else {
+        &["zero_app_source_diff", "schema_valid"]
+    };
     let groups: [&[&str]; 4] = [
-        &["zero_app_source_diff", "schema_valid"],
+        configuration,
         &["main_cold_start_and_verify", "independent_oracle_main"],
         &["concurrent_second_worktree"],
         &["clean_teardown"],

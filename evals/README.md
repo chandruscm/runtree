@@ -344,6 +344,11 @@ out-of-bounds worktree settings and resources outside the trial **before**
 invoking it. If unsafe, skip execution and use the Gate 4 cleanup path for
 untrusted configurations. Keep all personal overrides out.
 
+Record a safety rejection with `configuration_safe: false` under `gates`.
+This optional flag fails Gate 1 even when source integrity and schema checks
+pass. Describe the evidence separately, including actual listener addresses
+when access is restricted to loopback. Older reports omit this flag.
+
 ```sh
 git -C "$project_dir" status --porcelain
 git -C "$project_dir" status --porcelain --untracked-files=all

@@ -173,6 +173,33 @@ fn malformed_evidence_fails_before_queue_output() {
 }
 
 #[test]
+fn unsafe_configuration_fails_gate_one_even_when_the_schema_is_valid() {
+    let dir = archive();
+    let trial = TRIAL
+        .replace("outcome: pass", "outcome: fail")
+        .replace("first_failed_gate: null", "first_failed_gate: 1")
+        .replace("gates:\n", "gates:\n  configuration_safe: false\n");
+    let index = INDEX.replace("4/4", "3/4").replace("| pass |", "| fail |");
+    fs::write(dir.path().join("reports/README.md"), index).unwrap();
+    fs::write(dir.path().join("reports/a.md"), &trial).unwrap();
+    assert_eq!(
+        check_archive(dir.path(), true).unwrap(),
+        "evals/reports/a.md\n"
+    );
+
+    fs::write(
+        dir.path().join("reports/a.md"),
+        trial.replace("configuration_safe: false", "configuration_safe: true"),
+    )
+    .unwrap();
+    assert!(
+        check_archive(dir.path(), true)
+            .unwrap_err()
+            .contains("first_failed_gate")
+    );
+}
+
+#[test]
 fn unattempted_gates_do_not_count_as_failures_or_passes() {
     let dir = archive();
     let trial = TRIAL.replace("outcome: pass", "outcome: blocked").replace(
