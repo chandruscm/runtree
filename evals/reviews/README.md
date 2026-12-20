@@ -61,5 +61,7 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 002 · First batch across all four tiers](002-first-tier-batch.md) —
+  pending starts, listener safety, Compose ownership and preset lookup.
 - [Review 001 · Initial pilots](001-initial-pilots.md) — daemon connectivity,
   workflow verification, state and build isolation, documentation discovery.
