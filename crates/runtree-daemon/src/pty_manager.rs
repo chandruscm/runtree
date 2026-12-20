@@ -384,10 +384,18 @@ impl LogStream {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RunnerLifecycleEvent {
+    pub deployment: runtree_protocol::DeploymentKey,
+    pub service_id: String,
+    pub reason: &'static str,
+}
+
 pub struct PtyManager {
     proxy_start: tokio::sync::Mutex<()>,
     panes: Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
     events_tx: broadcast::Sender<RpcPushEvent>,
+    lifecycle_tx: Option<tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
     proxy: Arc<ProxyManager>,
     next_id: AtomicU64,
 }
@@ -398,9 +406,18 @@ impl PtyManager {
             proxy_start: tokio::sync::Mutex::new(()),
             panes: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
+            lifecycle_tx: None,
             proxy,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_lifecycle_tx(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>,
+    ) -> Self {
+        self.lifecycle_tx = Some(tx);
+        self
     }
 
     fn alloc_pane_id(&self, deployment_id: &str, service_id: &str, name: &str) -> String {
@@ -572,6 +589,22 @@ impl PtyManager {
             } else {
                 None
             };
+        // Ensure proxy is ready before tearing down existing panes for this service.
+        if let Some(ref route_spec) = req.route
+            && route_spec.mode == RouteMode::Proxy
+        {
+            self.proxy
+                .ensure_listening(&runtree_protocol::EnsureProxyRequest {
+                    https: route_spec.https,
+                    port: route_spec.proxy_port,
+                    bind: route_spec.proxy_bind.clone(),
+                    tld: route_spec.proxy_tld.clone(),
+                    cert_path: route_spec.cert_path.clone(),
+                    key_path: route_spec.key_path.clone(),
+                })
+                .await?;
+        }
+
         let existing_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
@@ -590,7 +623,7 @@ impl PtyManager {
             let _ = self.stop_and_remove_pane(&pid, false).await;
         }
 
-        // Allocate dynamic port & ensure built-in reverse proxy is listening ONLY when `mode: proxy`
+        // Allocate dynamic port & check fixed port availability
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
@@ -601,19 +634,6 @@ impl PtyManager {
         if let Some(ref route_spec) = req.route {
             if let Some(fixed_port) = route_spec.app_port {
                 self.check_fixed_port_available(&req.service_id, fixed_port)?;
-            }
-
-            if route_spec.mode == RouteMode::Proxy {
-                self.proxy
-                    .ensure_listening(&runtree_protocol::EnsureProxyRequest {
-                        https: route_spec.https,
-                        port: route_spec.proxy_port,
-                        bind: route_spec.proxy_bind.clone(),
-                        tld: route_spec.proxy_tld.clone(),
-                        cert_path: route_spec.cert_path.clone(),
-                        key_path: route_spec.key_path.clone(),
-                    })
-                    .await?;
             }
 
             let target_port = match route_spec.app_port.or(route_spec.allocated_port) {
@@ -654,7 +674,7 @@ impl PtyManager {
             req.splits.clone()
         };
 
-        let mut spawned_panes = Vec::new();
+        let mut spawned_panes: Vec<PaneInfo> = Vec::new();
         let mut runner_pane_id = String::new();
         let mut runner_pid: Option<u32> = None;
 
@@ -677,7 +697,7 @@ impl PtyManager {
                 LaunchCommand::Shell(s) => req.sensitive.scrub(s),
             };
 
-            let pane_info = self.spawn_pty_pane(
+            let pane_info = match self.spawn_pty_pane(
                 &req.deployment_id,
                 &req.repo_root,
                 &req.worktree_slug,
@@ -711,7 +731,15 @@ impl PtyManager {
                 cols,
                 rows,
                 split.size_pct,
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    for spawned in spawned_panes {
+                        let _ = self.stop_and_remove_pane(&spawned.pane_id, true).await;
+                    }
+                    return Err(err);
+                }
+            };
 
             if let Some(pane) = self.panes.lock().unwrap().get(&pane_info.pane_id) {
                 let mut pane = pane.lock().unwrap();
@@ -1228,6 +1256,8 @@ impl PtyManager {
         // Background child waiter thread -> exponential-backoff auto-restart OR instant fail-fast exit + route teardown
         let waiter_pane = Arc::clone(&managed);
         let waiter_tx = self.events_tx.clone();
+        let waiter_lifecycle_tx = self.lifecycle_tx.clone();
+        let waiter_deployment = info.deployment_key();
         let waiter_proxy = Arc::clone(&self.proxy);
         let waiter_pane_id = pane_id.clone();
         let restart_launch = launch.clone();
@@ -1380,6 +1410,15 @@ impl PtyManager {
                                         pid: new_pid,
                                         exit_code: None,
                                     });
+                                    if kind == PaneKind::Runner
+                                        && let Some(ref ltx) = waiter_lifecycle_tx
+                                    {
+                                        let _ = ltx.send(RunnerLifecycleEvent {
+                                            deployment: waiter_deployment.clone(),
+                                            service_id: restart_svc.clone(),
+                                            reason: "service-restarted",
+                                        });
+                                    }
                                     current_child = new_child;
                                     continue;
                                 }
@@ -1415,6 +1454,13 @@ impl PtyManager {
                 if kind == PaneKind::Runner {
                     waiter_proxy.remove_route_by_pane(&waiter_pane_id);
                     let _ = waiter_tx.send(RpcPushEvent::RoutesChanged);
+                    if let Some(ref ltx) = waiter_lifecycle_tx {
+                        let _ = ltx.send(RunnerLifecycleEvent {
+                            deployment: waiter_deployment.clone(),
+                            service_id: restart_svc.clone(),
+                            reason: "service-exited",
+                        });
+                    }
                 }
                 let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
                     pane_id: waiter_pane_id,
@@ -1452,9 +1498,18 @@ impl PtyManager {
             let panes = Arc::clone(&self.panes);
             let proxy = Arc::clone(&self.proxy);
             let events_tx = self.events_tx.clone();
+            let lifecycle_tx = self.lifecycle_tx.clone();
             let force = req.force;
             join_set.spawn(async move {
-                stop_and_remove_pane_inner(&panes, &proxy, &events_tx, &pane_id, force).await
+                stop_and_remove_pane_inner(
+                    &panes,
+                    &proxy,
+                    &events_tx,
+                    lifecycle_tx.as_ref(),
+                    &pane_id,
+                    force,
+                )
+                .await
             });
         }
         while let Some(res) = join_set.join_next().await {
@@ -1466,7 +1521,15 @@ impl PtyManager {
     }
 
     pub async fn stop_and_remove_pane(&self, pane_id: &str, force: bool) -> RuntreeResult<()> {
-        stop_and_remove_pane_inner(&self.panes, &self.proxy, &self.events_tx, pane_id, force).await
+        stop_and_remove_pane_inner(
+            &self.panes,
+            &self.proxy,
+            &self.events_tx,
+            self.lifecycle_tx.as_ref(),
+            pane_id,
+            force,
+        )
+        .await
     }
 
     pub async fn stop_all_panes(&self) {
@@ -1479,8 +1542,17 @@ impl PtyManager {
             let panes = Arc::clone(&self.panes);
             let proxy = Arc::clone(&self.proxy);
             let events_tx = self.events_tx.clone();
+            let lifecycle_tx = self.lifecycle_tx.clone();
             join_set.spawn(async move {
-                let _ = stop_and_remove_pane_inner(&panes, &proxy, &events_tx, &id, false).await;
+                let _ = stop_and_remove_pane_inner(
+                    &panes,
+                    &proxy,
+                    &events_tx,
+                    lifecycle_tx.as_ref(),
+                    &id,
+                    false,
+                )
+                .await;
             });
         }
         while join_set.join_next().await.is_some() {}
@@ -1778,6 +1850,7 @@ async fn stop_and_remove_pane_inner(
     panes: &Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
     proxy: &Arc<ProxyManager>,
     events_tx: &broadcast::Sender<RpcPushEvent>,
+    lifecycle_tx: Option<&tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
     pane_id: &str,
     force: bool,
 ) -> RuntreeResult<()> {
@@ -1789,7 +1862,7 @@ async fn stop_and_remove_pane_inner(
         return Ok(());
     };
 
-    let (pid_opt, stop_signal, stop_timeout_ms, was_running, kind) = {
+    let (pid_opt, stop_signal, stop_timeout_ms, was_running, kind, deployment, service_id) = {
         let mut g = pane_arc.lock().expect("pane lock");
         // Prevent crash auto-restart loop & health monitor from firing while stopping intentionally
         g.stop_requested.store(true, Ordering::SeqCst);
@@ -1802,12 +1875,21 @@ async fn stop_and_remove_pane_inner(
             g.stop_timeout_ms,
             g.info.running,
             g.info.kind,
+            g.info.deployment_key(),
+            g.info.service_id.clone(),
         )
     };
 
     if kind == PaneKind::Runner {
         proxy.remove_route_by_pane(pane_id);
         let _ = events_tx.send(RpcPushEvent::RoutesChanged);
+        if let Some(ltx) = lifecycle_tx {
+            let _ = ltx.send(RunnerLifecycleEvent {
+                deployment,
+                service_id,
+                reason: "service-exited",
+            });
+        }
     }
 
     if let Some(pid) = pid_opt {
@@ -1930,4 +2012,61 @@ async fn stop_and_remove_pane_inner(
         pane_id: pane_id.to_string(),
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtree_protocol::{RestartPolicy, SensitiveValues, ServiceScope, StopSignal};
+
+    #[tokio::test]
+    async fn lifecycle_channel_emits_runner_exit_with_zero_broadcast_receivers() {
+        let (events_tx, _) = broadcast::channel(16);
+        assert_eq!(events_tx.receiver_count(), 0);
+        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = Arc::new(ProxyManager::new());
+        let pty = PtyManager::new(proxy, events_tx.clone()).with_lifecycle_tx(lifecycle_tx);
+
+        let temp = std::env::temp_dir().to_string_lossy().into_owned();
+        let resp = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-1".into(),
+                repo_root: temp.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: temp.clone(),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Run,
+                cwd: temp,
+                command: "/bin/sh -c 'exit 0'".into(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("start_service");
+
+        assert_eq!(events_tx.receiver_count(), 0);
+        let ev = tokio::time::timeout(Duration::from_secs(5), lifecycle_rx.recv())
+            .await
+            .expect("lifecycle event timed out")
+            .expect("lifecycle channel closed");
+        assert_eq!(ev.service_id, "svc");
+        assert_eq!(ev.reason, "service-exited");
+        assert_eq!(events_tx.receiver_count(), 0);
+        for pane in resp.panes {
+            let _ = pty.stop_and_remove_pane(&pane.pane_id, true).await;
+        }
+    }
 }

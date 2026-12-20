@@ -221,6 +221,11 @@ pub(crate) async fn stop_locked(
     if run.origins.is_empty() {
         client.call(RpcMethod::ForgetRun(run.key.clone())).await?;
     } else {
+        run.startup_readiness
+            .retain(|id, _| run.origins.contains_key(id));
+        if run.verify_observed_at.is_some() && !run.verify_observations.is_empty() {
+            run.verify_stale_reason = Some("service-stopped".into());
+        }
         client
             .call(RpcMethod::RecordRun {
                 run: run.clone(),

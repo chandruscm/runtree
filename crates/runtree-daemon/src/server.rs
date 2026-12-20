@@ -512,7 +512,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
 
     let (events_tx, _) = broadcast::channel::<RpcPushEvent>(2048);
     let proxy = Arc::new(ProxyManager::new());
-    let pty = Arc::new(PtyManager::new(Arc::clone(&proxy), events_tx.clone()));
+    let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pty = Arc::new(
+        PtyManager::new(Arc::clone(&proxy), events_tx.clone()).with_lifecycle_tx(lifecycle_tx),
+    );
     let locks = Arc::new(OpLockManager::new());
     let env_cache = Arc::new(EnvCommandCache::new());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -536,49 +539,40 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         last_activity: Mutex::new(Instant::now()),
     });
 
-    // Mark active runs' lastVerify stale whenever an owned runner pane exits or auto-restarts.
+    // Mark active runs' lastVerify stale via a dedicated lifecycle channel (never subscribing
+    // to `events_tx`, so idle PTY output keeps `receiver_count() == 0` with zero broadcast overhead,
+    // no `Lagged` loss, no `Arc<DaemonCtx>` leak, and no pane-removal race).
     {
-        let watch_ctx = Arc::clone(&ctx);
-        let mut watch_rx = watch_ctx.events_tx.subscribe();
+        let weak_ctx = Arc::downgrade(&ctx);
+        let mut watch_shutdown = shutdown_tx.subscribe();
         tokio::spawn(async move {
             loop {
-                match watch_rx.recv().await {
-                    Ok(RpcPushEvent::PaneStatus {
-                        pane_id,
-                        running,
-                        ..
-                    }) => {
-                        let panes = watch_ctx.pty.list_panes();
-                        let Some(pane) = panes
-                            .iter()
-                            .find(|p| p.pane_id == pane_id && p.kind == runtree_protocol::PaneKind::Runner)
-                        else {
-                            continue;
+                tokio::select! {
+                    _ = watch_shutdown.changed() => {
+                        if *watch_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    ev = lifecycle_rx.recv() => {
+                        let Some(ev) = ev else {
+                            break;
                         };
-                        let reason = if !running {
-                            Some("service-exited")
-                        } else if pane.restart_count > 0 {
-                            Some("service-restarted")
-                        } else {
-                            None
+                        let Some(ctx) = weak_ctx.upgrade() else {
+                            break;
                         };
-                        let Some(reason) = reason else {
-                            continue;
-                        };
-                        let pane_key = pane.deployment_key();
-                        let mut runs = watch_ctx.runs.lock().unwrap();
+                        let mut runs = ctx.runs.lock().unwrap();
                         for run in runs.values_mut() {
                             if run.verify_observed_at.is_some()
-                                && run.scopes.contains_key(&pane.service_id)
-                                && run.service_key(&pane.service_id) == pane_key
+                                && !run.verify_observations.is_empty()
+                                && run.origins.get(&ev.service_id)
+                                    == Some(&runtree_protocol::ServiceOrigin::Runtree)
+                                && run.try_service_key(&ev.service_id).as_ref()
+                                    == Some(&ev.deployment)
                             {
-                                run.verify_stale_reason = Some(reason.into());
+                                run.verify_stale_reason = Some(ev.reason.into());
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -694,10 +688,12 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         }
     }
 
-    // Graceful teardown: stop all child PTYs, close reverse proxy, remove socket + meta
+    // Graceful teardown: stop all child PTYs, clear ephemeral state, close reverse proxy, remove socket + meta
     drop(listener);
     ctx.pty.stop_all_panes().await;
     *ctx.workers.lock().unwrap() = Default::default();
+    ctx.runs.lock().unwrap().clear();
+    ctx.env_cache.clear();
     ctx.proxy.shutdown().await;
     let sock_still_ours = bound_sock_id
         .map(|expected_id| {
@@ -1006,23 +1002,35 @@ async fn process_client_line(
             mut run,
             subscriptions,
         } => {
-            let mut runs = ctx.runs.lock().unwrap();
-            if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+            if !run
+                .scopes
+                .keys()
+                .all(|k| run.selections.contains_key(k))
+            {
                 Err(RuntreeError::new(
-                    "RUN_ID_CONFLICT",
-                    "The run ID is already in use",
-                    ExitCode::Conflict,
+                    "INVALID_RUN_RECORD",
+                    "Run record scopes reference services absent from selections",
+                    ExitCode::InvalidArgs,
                 ))
             } else {
-                run.tasks.clear();
-                ctx.workers
-                    .lock()
-                    .unwrap()
-                    .update(&run, subscriptions)
-                    .map(|()| {
-                        runs.insert(run.key.clone(), run);
-                        RpcResultData::Ok
-                    })
+                let mut runs = ctx.runs.lock().unwrap();
+                if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                    Err(RuntreeError::new(
+                        "RUN_ID_CONFLICT",
+                        "The run ID is already in use",
+                        ExitCode::Conflict,
+                    ))
+                } else {
+                    run.tasks.clear();
+                    ctx.workers
+                        .lock()
+                        .unwrap()
+                        .update(&run, subscriptions)
+                        .map(|()| {
+                            runs.insert(run.key.clone(), run);
+                            RpcResultData::Ok
+                        })
+                }
             }
         }
         RpcMethod::RecordVerify {
@@ -1031,18 +1039,41 @@ async fn process_client_line(
             configured_count,
             replace_all,
             observed_at,
+            valid_ids,
         } => {
+            let panes = ctx.pty.list_panes();
             let mut runs = ctx.runs.lock().unwrap();
             if let Some(run) = runs.get_mut(&key) {
+                let has_exited_runner = run.origins.iter().any(|(svc_id, origin)| {
+                    *origin == runtree_protocol::ServiceOrigin::Runtree
+                        && run.try_service_key(svc_id).is_some_and(|svc_key| {
+                            panes.iter().any(|p| {
+                                p.kind == runtree_protocol::PaneKind::Runner
+                                    && p.service_id == *svc_id
+                                    && p.deployment_key() == svc_key
+                                    && !p.running
+                            })
+                        })
+                });
                 if replace_all {
                     run.verify_observations = checks;
-                    run.verify_stale_reason = None;
+                    run.verify_stale_reason = if has_exited_runner {
+                        Some("service-exited".into())
+                    } else {
+                        None
+                    };
                 } else {
+                    if let Some(valid) = valid_ids {
+                        run.verify_observations
+                            .retain(|id, _| valid.iter().any(|v| v == id));
+                    }
                     let all_checked = configured_count > 0 && checks.len() >= configured_count;
                     for (id, obs) in checks {
                         run.verify_observations.insert(id, obs);
                     }
-                    if all_checked {
+                    if has_exited_runner {
+                        run.verify_stale_reason = Some("service-exited".into());
+                    } else if all_checked {
                         run.verify_stale_reason = None;
                     }
                 }

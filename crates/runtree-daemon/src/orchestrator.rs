@@ -1346,8 +1346,8 @@ async fn start_prepared(
                     action: "configured".into(),
                     scope: svc.scope,
                     origin: Some(provider.origin),
-                    url: provider.url.clone(),
-                    origin_url: provider.origin_url.clone(),
+                    url: svc.endpoint.as_ref().map(|u| resolved.sensitive.scrub(u)),
+                    origin_url: svc.origin_url().map(|u| resolved.sensitive.scrub(&u)),
                     allocated_port: None,
                     allocated_ports: BTreeMap::new(),
                     pid: None,
@@ -1519,12 +1519,25 @@ async fn start_prepared(
             observe_runners(&mut client, &mut actions).await?;
         }
         let mut record = resolved.run_record();
+        let prev_run = client
+            .ping()
+            .await
+            .ok()
+            .and_then(|p| p.runs.into_iter().find(|r| r.key == record.key));
+        let all_managed_reused = prev_run.is_some()
+            && actions
+                .iter()
+                .filter(|a| a.origin == Some(ServiceOrigin::Runtree))
+                .all(|a| a.action == "reused");
         for action in &actions {
             if let Some(origin) = action.origin {
                 record.origins.insert(action.service_id.clone(), origin);
             }
             let readiness = if action.action == "reused" {
-                Some("reused".to_string())
+                prev_run
+                    .as_ref()
+                    .and_then(|prev| prev.startup_readiness.get(&action.service_id).cloned())
+                    .or_else(|| Some("reused".to_string()))
             } else {
                 action.observation.readiness.map(str::to_string)
             };
@@ -1533,7 +1546,17 @@ async fn start_prepared(
             }
         }
         if !opts.run_verify && !resolved.verify.is_empty() {
-            record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
+            if all_managed_reused
+                && let Some(prev) = &prev_run
+                && prev.verify_observed_at.is_some()
+            {
+                record.verify_observations = prev.verify_observations.clone();
+                record.verify_configured_count = prev.verify_configured_count;
+                record.verify_observed_at = prev.verify_observed_at.clone();
+                record.verify_stale_reason = prev.verify_stale_reason.clone();
+            } else {
+                record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
+            }
         }
         if opts.preset.is_some() {
             record.preset = opts.preset.clone();
@@ -1587,6 +1610,7 @@ async fn start_prepared(
                 configured_count: resolved.verify.len(),
                 replace_all: true,
                 observed_at,
+                valid_ids: Some(resolved.verify.iter().map(|v| v.id.clone()).collect()),
             })
             .await;
         // A runner can exit during a check. Refresh the service rows while
@@ -1708,7 +1732,6 @@ pub async fn restart_service_or_deployment_with_refresh(
             ));
         }
     }
-    let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
     let initial = resolve_deployment(
         config,
         worktree,
@@ -1724,28 +1747,54 @@ pub async fn restart_service_or_deployment_with_refresh(
     let env_name = initial.env_name.as_str();
     if !services.is_empty() {
         validate_requested_services(&initial, services)?;
+        // Reject unmanaged/external targets and ownership conflicts BEFORE running mutating `prepare` tasks.
+        let _ = check_ownership(&mut client, &initial).await?;
+        let wanted: BTreeSet<&str> = services.iter().map(String::as_str).collect();
+        let pre_panes = client.list_panes().await?;
+        let pre_runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &pre_panes, &[]);
+        let pre_existing = pre_runtime.evaluate(&initial);
+        for s in &pre_existing.services {
+            if wanted.contains(s.id.as_str())
+                && matches!(
+                    s.origin,
+                    ServiceOrigin::Remote | ServiceOrigin::Configuration | ServiceOrigin::External
+                )
+            {
+                return Err(RuntreeError::new(
+                    "SERVICE_NOT_MANAGED",
+                    format!("Runtree does not own `{}` ({})", s.id, s.ownership),
+                    ExitCode::Conflict,
+                )
+                .with_hint(
+                    "Only restart a managed service. Use `runtree verify` to check availability.",
+                ));
+            }
+        }
+        let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
         let dep_lock = deployment_key(&initial, ServiceScope::Run).lock_key();
         acquire_op_lock_with_notice(&mut client, &dep_lock, "restart", START_LOCK_WAIT_MS, false)
             .await?;
         let previous = check_ownership(&mut client, &initial).await?;
-        let wanted: BTreeSet<&str> = services.iter().map(String::as_str).collect();
         // Hold the repository lock from snapshot through replacement, including
         // when a local restart consumes a shared endpoint.
-        if initial
+        let shared_lock = if initial
             .services
             .iter()
             .any(|s| s.scope != ServiceScope::Run)
         {
-            let shared_lock = deployment_key(&initial, ServiceScope::Repository).operation_lock();
+            let key = deployment_key(&initial, ServiceScope::Repository).operation_lock();
             acquire_op_lock_with_notice(
                 &mut client,
-                &shared_lock,
+                &key,
                 "restart",
                 START_LOCK_WAIT_MS,
                 false,
             )
             .await?;
-        }
+            Some(key)
+        } else {
+            None
+        };
         let existing_panes = client.list_panes().await?;
         let mut inputs = ResolveOptions::default();
         let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
@@ -1830,7 +1879,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             }
         }
 
-        let mut record = previous.unwrap_or_else(|| resolved.run_record());
+        let mut record = previous.clone().unwrap_or_else(|| resolved.run_record());
         let mut preview_record = record.clone();
         for svc in &targets {
             preview_record
@@ -1893,6 +1942,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                     )
                     .await?;
                 action.action = "restarted".into();
+                record.startup_readiness.remove(&svc.id);
                 if let Some(r) = action.observation.readiness {
                     record
                         .startup_readiness
@@ -1907,7 +1957,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                     .dependencies
                     .insert(svc.id.clone(), svc.depends_on.clone());
             }
-            if record.verify_observed_at.is_some() {
+            if record.verify_observed_at.is_some() && !record.verify_observations.is_empty() {
                 record.verify_stale_reason = Some("service-restarted".into());
             }
             if wait_ready {
@@ -1916,7 +1966,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             let subscriptions = Some(crate::triggers::subscriptions(config, &resolved, &record)?);
             client
                 .call(RpcMethod::RecordRun {
-                    run: record,
+                    run: record.clone(),
                     subscriptions,
                 })
                 .await?;
@@ -1925,7 +1975,29 @@ pub async fn restart_service_or_deployment_with_refresh(
         .await;
         if let Err(error) = launch {
             batch.rollback(&mut client, &resolved).await;
+            if let Some(mut prev_rec) = previous {
+                for id in &wanted {
+                    prev_rec.startup_readiness.remove(*id);
+                }
+                if prev_rec.verify_observed_at.is_some() && !prev_rec.verify_observations.is_empty()
+                {
+                    prev_rec.verify_stale_reason = Some("service-restarted".into());
+                }
+                let _ = client
+                    .call(RpcMethod::RecordRun {
+                        run: prev_rec,
+                        subscriptions: None,
+                    })
+                    .await;
+            }
+            if let Some(ref lock) = shared_lock {
+                let _ = client.release_op_lock(lock).await;
+            }
+            let _ = client.release_op_lock(&dep_lock).await;
             return Err(launch_error(&mut client, &resolved, error).await);
+        }
+        if let Some(ref lock) = shared_lock {
+            let _ = client.release_op_lock(lock).await;
         }
         let _ = client.release_op_lock(&dep_lock).await;
 
@@ -1941,6 +2013,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         });
     }
 
+    let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
     let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
         config,
         &ctx.repo_root,
@@ -2051,6 +2124,7 @@ pub async fn record_verify_results(
             configured_count,
             replace_all,
             observed_at,
+            valid_ids: Some(resolved.verify.iter().map(|v| v.id.clone()).collect()),
         })
         .await;
 }

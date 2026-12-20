@@ -141,20 +141,26 @@ impl RunRecord {
         })
     }
 
-    pub fn service_key(&self, id: &str) -> DeploymentKey {
-        match self.scopes[id] {
-            ServiceScope::Repository => DeploymentKey::new(
+    pub fn try_service_key(&self, id: &str) -> Option<DeploymentKey> {
+        let scope = *self.scopes.get(id)?;
+        match scope {
+            ServiceScope::Repository => Some(DeploymentKey::new(
                 &self.key.repo_root,
-                &self.selections[id],
+                self.selections.get(id)?,
                 "",
                 ServiceScope::Repository,
-            ),
-            ServiceScope::Run => self.key.clone(),
-            ServiceScope::Worktree => DeploymentKey {
-                env_name: self.selections[id].clone(),
+            )),
+            ServiceScope::Run => Some(self.key.clone()),
+            ServiceScope::Worktree => Some(DeploymentKey {
+                env_name: self.selections.get(id)?.clone(),
                 ..self.key.clone()
-            },
+            }),
         }
+    }
+
+    pub fn service_key(&self, id: &str) -> DeploymentKey {
+        self.try_service_key(id)
+            .unwrap_or_else(|| self.key.clone())
     }
 }
 
@@ -407,6 +413,8 @@ pub enum RpcMethod {
         configured_count: usize,
         replace_all: bool,
         observed_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_ids: Option<Vec<String>>,
     },
     ForgetRun(DeploymentKey),
     CheckLaunch(Box<StartServiceRequest>),
@@ -497,6 +505,7 @@ impl RpcMethod {
             Self::Ping
                 | Self::ListPanes
                 | Self::ListRoutes
+                | Self::RecentLogs { .. }
                 | Self::ReadLogs { .. }
                 | Self::SnapshotPane { .. }
                 | Self::Subscribe { .. }
