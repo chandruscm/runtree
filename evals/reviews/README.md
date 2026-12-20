@@ -61,4 +61,5 @@ or coordinator review.
 
 ## Reviews
 
-No reviews recorded yet.
+- [Review 001 · Initial pilots](001-initial-pilots.md) — daemon connectivity,
+  workflow verification, state and build isolation, documentation discovery.
