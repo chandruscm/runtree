@@ -19,18 +19,18 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
 **Stage 1 — First runnable loop (start here):**
 1. Inspect the repository's real commands, inputs and observable checks. Read `runtree docs --section authoring`.
 2. Write only `runtree.yaml` (version 1) for one safe explicit `service=environment` selection. Leave application sources and `.env` files intact; keep secrets out of YAML.
-3. Preview with `runtree start PAIRS --dry-run --text` (check pending hydration files and resolved inputs), launch with `runtree start PAIRS --compact --json`, and verify observable behavior. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
+3. Preview with `runtree start PAIRS --dry-run --text` (pending hydration & resolved inputs), launch with `runtree start PAIRS --compact --json`, and verify behavior. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
 If this repository only has 1–2 standalone services, skip straight to Stage 3.
 
 **Stage 2 — Expand combinations & checkout setup (only if needed):**
-4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Read `--section walkthrough`, `composition`, `worktrees`, `tasks`, `patterns`, `model`, or `--schema EnvironmentConfig --fields-only` only for capabilities this repository uses. Use `requires` for selection-only rules and `dependsOn` only for startup order. Use stateless repository checks for `prepare`.
-5. Audit the whole config with `runtree inspect --text` and `runtree wt setup --dry-run --text` (keep `git status` clean). Compare representative selections' resolved inputs with `runtree inspect diff A --vs B --text` to review env-file defaults and overrides. Verify representative combinations live where safe.
+4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Read `--section walkthrough`, `composition`, `worktrees`, `tasks`, `patterns`, `model`, or `--schema EnvironmentConfig --fields-only` only as needed. Use `requires` for selection-only rules and `dependsOn` only for startup order. Use stateless repository checks for `prepare`.
+5. Audit with `runtree inspect --text` and `runtree wt setup --dry-run --text` (keep `git status` clean). Compare representative selections with `runtree inspect diff A --vs B --text` to review env-file defaults and overrides. Verify representative combinations live where safe.
 
 **Stage 3 — Handoff ledger:**
 Check `git status` and report four concise bullets:
-- **Verified live** vs. **preview-only** vs. **blocked/untested** combinations (with exact causes).
-- **Preparation-check limits** (what each `prepare` check proves vs. misses: availability vs. consistency).
-- **Fixed choices & exclusions** (repository evidence for any fixed ports or omitted variants).
+- **Verified live** vs. **preview-only** vs. **blocked/untested** combinations (exact causes).
+- **Preparation-check limits** (availability vs. consistency).
+- **Fixed choices & exclusions** (evidence for fixed ports or omitted variants).
 - **Prerequisites, blockers & runs left active**, plus `runtree start -i`.
 Ask which workflows the user wants saved as presets. Omit `presets` and `defaultPreset` unless requested."#,
         repo_root.display()

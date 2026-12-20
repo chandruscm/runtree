@@ -22,7 +22,9 @@ Start with the repository's development instructions and the commands people act
 Before picking primitives, answer three questions from repository evidence:
 
 1. **What can run together?** Each independently selectable capability is a `service`; each complete
-   way to provide it is an `environment` (`command`, declared `url`, or `exports` alone).
+   way to provide it is an `environment` (`command`, declared `url`, or `exports` alone). Need two
+   things running at the same time? Declare them as separate `services`. Choosing one alternative at
+   a time? Declare them as `environments` of one service.
 2. **What must agree?** If several providers establish the same public settings and must agree,
    use `contexts` and `bind`; use `compatibleWith` for other pairwise limits.
 3. **What does each selection supply?** Commands, routes, public `exports`/`exportsPatch` and
@@ -71,9 +73,12 @@ pair would request compatible launches (`concepts`).
 - **Selection vs. startup order:** Use `requires: [peer]` when a peer must be selected alongside
   this environment without waiting for startup or readiness (parallel launch allowed). Template
   references (`{{ services.<id>.* }}`) also require selecting a peer without serializing startup;
-  mutual endpoint references work because addresses resolve before launch. Use `dependsOn: [peer]`
-  only when startup order and `ready` are genuinely required — never abuse `dependsOn` or `verify`
-  checks to enforce a selection rule (`runtree inspect --text` flags `verifyOnlyCoupling`).
+  mutual endpoint references work because addresses resolve before launch. Use
+  `{{ services.<id>?.<prop> ?? <fallback> }}` when a service should use a peer's endpoint or export
+  if selected without requiring it (`?? null` in `env` preserves any existing value from `envFiles`
+  or leaves the key unset). Use `dependsOn: [peer]` only when startup order and `ready` are
+  genuinely required — never abuse `dependsOn` or `verify` checks to enforce a selection rule
+  (`runtree inspect --text` flags `verifyOnlyCoupling`).
 - **Independent choices (configuration-only services):** When an operator makes an independent
   choice not determined by another provider, declare a **configuration-only service** whose
   environments set `exports:` with no `command` or `url` (no process starts; peers read
@@ -179,6 +184,7 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | `exports` vs `env` | Publishing values for peer services to read | Supplying private inputs to one service process |
 | `exportsPatch` vs `envJsonPatch` | Updating a shared structured export once for every consumer | Adjusting a JSON environment variable for one consumer only |
 | `requires` / template ref vs `dependsOn` | Requiring selection (or reading a peer's value/endpoint) while launching in parallel | Requiring the peer to start and pass `ready` before this service launches |
+| `{{ services.api.origin }}` vs `{{ services.api?.origin ?? fallback }}` | Peer is mandatory whenever this environment is selected | Peer is optional: use its endpoint or export if selected, otherwise apply the explicit fallback (`?? null` preserves existing `env` or omits if unset) |
 | `bind` vs `compatibleWith` | Enforcing equality agreement on a shared context record | Expressing other pairwise environment restrictions |
 | `worktree.{copy,clone,symlink}` vs `prepare` | Seeding missing checkout files once from the main checkout | Running repeatable or conditional work, or live directory sync |
 | `prepare` vs `beforeStart`/`afterReady` | Work runs before service inputs resolve (and even on reuse) | Work needs resolved service inputs and runs around managed launch |
@@ -200,6 +206,7 @@ In the `walkthrough`, `client=local api=hosted` and `client=local api=local` are
 |---|---|
 | `requires: [api]` | Requires `api` to be selected without waiting for startup or readiness (parallel launch allowed). |
 | `{{ services.api.origin }}`, `{{ services.api.environment }}` or `{{ services.api.exports.name }}` | Requires `api` to be selected. Reads a value before launch without serializing startup. |
+| `{{ services.api?.origin ?? fallback }}` | Optional peer reference: never requires `api` or serializes startup; uses `api` when selected and applies the explicit fallback (or `?? null` to keep existing `env`/omit unset) when absent. |
 | `dependsOn: [api]` | Requires `api` and waits for startup and any configured readiness check. |
 | `compatibleWith: {api: [local, hosted]}` | Limits allowed environments **if** `api` is selected. A single name also works. |
 
@@ -215,8 +222,8 @@ including public exports used in declared URLs. It skips service inputs, machine
 allocation and daemon access. Inspect `launchWaves`, `startupOrder` and `services.<id>`:
 
 - `waitsFor` orders launch, `requires` enforces selection without waiting, `readsFrom` includes
-  templates and `envFrom`, `exportInputs` orders values, `taskRequires` describes hook requirements
-  and `compatibleWith` lists restrictions.
+  required templates and `envFrom`, `optionalReads` lists optional peer references, `exportInputs`
+  orders values, `taskRequires` describes hook requirements and `compatibleWith` lists restrictions.
 - `requirements` identifies which fields require each provider. For computed keys see `templates`.
 - `prepare`, `beforeStart` and `afterReady` list planned tasks and triggers.
   `reuseExternalDeclared` describes permission in configuration; actual reuse depends on live conditions.
@@ -631,6 +638,7 @@ Structural fields such as `dir`, `dependsOn` and `route` are literal.
 | Own endpoints | `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ hostname }}`, `{{ localUrl }}`, `{{ publicUrl }}` |
 | Process bindings | `{{ port }}`, `{{ ports.rpc }}`, `{{ internalUrl }}` (direct loopback for HTTP routes) |
 | Selected peer | `{{ services.api.origin }}`, `{{ services.api.ports.rpc }}`, `{{ services.api.exports.urls.primary }}` |
+| Optional peer | `{{ services.web?.origin ?? null }}`, `{{ services.web?.origin ?? contexts.tier.values.webUrl }}`, `{{ services.web?.origin ?? "https://fallback.example.test" }}` |
 | Bound context (`composition`) | `{{ contexts.paper.name }}`, `{{ contexts.paper.values.width }}` (also available during preparation) |
 
 Use `services.<id>.` to read another selected provider's available endpoint properties.
@@ -719,7 +727,57 @@ services:
 
 `runtree start client=local api=local slot=second --dry-run --json` preserves `primary` and
 replaces `secondary` with the API origin. After launch, inspect
-`runtree env client --id ID --explain ENDPOINTS --json` and the client's `/settings` response."#;
+`runtree env client --id ID --explain ENDPOINTS --json` and the client's `/settings` response.
+
+### Optional peer references
+
+Use `{{ services.<id>?.<prop> ?? <fallback> }}` when a service wants a peer's endpoint or export
+only if that peer is selected, without requiring it or adding a startup wait.
+
+- An explicit `??` fallback is always required (bare `{{ services.web?.origin }}` fails on load with
+  `TEMPLATE_INVALID`). Fallback terms can chain literals (`"..."` / `'...'`), `contexts.*`,
+  `env.<VAR>`, another peer, or `null`.
+- Unknown peer IDs fail on load (`SERVICE_NOT_FOUND`). If an optional peer **is** selected and lacks
+  the requested property, resolution fails loudly (`SERVICE_PROPERTY_UNAVAILABLE`) rather than
+  silently falling back.
+- Standalone `?? null` in `env` preserves any prior value loaded from `envFiles`/`envCommand` (shown
+  as `(kept; <peer> not selected)` in previews and diffs) or leaves the variable unset when absent.
+  In `envJson`, `exports` and patches, standalone `?? null` produces JSON `null`. Embedding `?? null`
+  inside surrounding text, `command`, `url` or `envFiles` fails with `TEMPLATE_INVALID`.
+
+```yaml
+version: 1
+project: optional-peers
+routing: {mode: direct, host: 127.0.0.1}
+contexts:
+  tier:
+    beta: {values: {webUrl: https://web-beta.example.test}}
+services:
+  web:
+    environments:
+      local: {command: "./serve-web --port {{ port }}", route: true, bind: {tier: null}}
+  collector:
+    environments:
+      local: {command: "./collect --port {{ port }}", route: true, bind: {tier: null}}
+  db:
+    environments:
+      beta: {url: https://db-beta.example.test, bind: {tier: beta}}
+  api:
+    environments:
+      local:
+        command: ./serve-api --port {{ port }}
+        route: true
+        bind: {tier: null}
+        env:
+          APP_URL: "{{ services.web?.origin ?? null }}"
+          COLLECTOR_URL: "{{ services.collector?.origin ?? null }}"
+          CORS_ORIGIN: "{{ services.web?.origin ?? contexts.tier.values.webUrl }}"
+```
+
+`runtree explain api=local db=beta --text` succeeds without `web` or `collector` (showing fallback
+active), leaves `COLLECTOR_URL` unset and sets `CORS_ORIGIN` to the `beta` context URL. Selecting
+`api=local db=beta web=local collector=local` injects both local origins without adding startup
+waits."#;
 
 const PATTERNS_SECTION: &str = r#"## Multi-feature composition pattern (`patterns`)
 
@@ -883,8 +941,9 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
 (`doctor --compact` validates every preset identically to full `doctor`).
 
 - `runtree inspect --text` (alias for `inspect design`) summarizes contexts, providers, protection
-  coverage (`coverage.bounded` is always `true` or `false`; process-running vs. config/remote-only
-  counts split when process-free selections exist), sharing, representative valid commands and
+  coverage (`coverage.bounded` is always `true` or `false`; full `inspect design --json` always
+  emits `processRunningCompositions` and `processFreeCompositions`, while `--compact --json` omits
+  both when all valid compositions run processes), sharing, representative valid commands and
   objective review observations (`unreachableEnvironment`, `mixedProtection`, `sharedIdentityHazard`,
   `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`).
 - `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
@@ -892,7 +951,9 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
 - `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
   resolved endpoints, public `exports` and process `env` between two selections side-by-side with
   per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
-  by source (such as shared `envFiles`).
+  by source (such as shared `envFiles`). Raw values are compared in memory before redaction so
+  differing secrets appear under `changed` with `redactedDifference: true` (`(redacted values
+  differ)` in `--text`) without revealing values.
 
 ### Preview and launch
 
@@ -1105,14 +1166,34 @@ mod tests {
         let authoring = render_doc_section("authoring").unwrap();
         for needle in [
             "What can run together?",
+            "Declare them as separate `services`",
             "What must agree?",
             "What does each selection supply?",
             "Simple setup fast path",
             "Selection vs. startup order",
+            "services.<id>?.<prop> ?? <fallback>",
             "Avoid redundant choices",
         ] {
             assert!(authoring.contains(needle), "authoring missing {needle}");
         }
+
+        // Also validate the optional-peer YAML example in `templates`.
+        let templates_doc = render_doc_section("templates").unwrap();
+        let opt_yaml = templates_doc
+            .split("```yaml\n")
+            .nth(2)
+            .expect("templates should contain optional-peer YAML example")
+            .split_once("```")
+            .unwrap()
+            .0;
+        let opt_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(opt_yaml).unwrap();
+        opt_cfg.validate().unwrap();
+        assert!(opt_cfg.presets.is_empty() && opt_cfg.default_preset.is_none());
+        let opt_cat = crate::composition::catalog(&opt_cfg);
+        opt_cat.resolve("api=local,db=beta").unwrap();
+        opt_cat
+            .resolve("api=local,db=beta,web=local,collector=local")
+            .unwrap();
 
         let verify = render_doc_section("verify").unwrap();
         for needle in [
@@ -1128,6 +1209,8 @@ mod tests {
         for needle in [
             "services.<id>.originUrl",
             "inspect diff",
+            "redactedDifference",
+            "processRunningCompositions",
             "coverage.bounded",
             "verifyOnlyCoupling",
             "validation.inputs",

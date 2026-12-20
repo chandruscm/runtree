@@ -1286,6 +1286,7 @@ services:
             "skip straight to Stage 3",
             "what can run together",
             "what must agree",
+            "operational variant",
             "`requires`",
             "`dependsOn`",
             "runtree inspect --text",
