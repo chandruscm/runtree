@@ -95,9 +95,9 @@ Getting Started:
 Core Workflow:
   explain [SVC=ENV...]   Inspect a preset or explicit selection and its dependencies offline
   start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
-  stop [SERVICES...]     Stop stack, service(s), or --all              [alias: down]
+  stop [SERVICES...]     Stop stack, service(s), or --all (--compact)  [alias: down]
   restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
-  verify [--check ID]    Run all smoke checks or retry one exact check against the active stack
+  verify [--check ID]    Run smoke checks or retry one exact check (--compact)
   status                 Inspect runs (--compact, --active, --routes, --logs N) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
@@ -110,7 +110,7 @@ Interactive & Inspection:
   open [LINK]            Open configured URL or native app link (interactive picker in TTY)
   url [TARGET]           Print live resolved URL for a service/link (or list all)
   env [SERVICE]          Inspect redacted variables or trace one with --explain KEY
-  inspect [design|config] Review whole-config design or expanded effective config offline
+  inspect [design|config|diff] Review design, expanded config, or selection diffs offline
 
 Setup & Worktrees:
   init                   Interactive setup / onboarding wizard (writes only runtree.yaml by default)
@@ -276,7 +276,7 @@ enum Commands {
         /// Ignore reuseExternal rules; compatible managed services are always reused
         #[arg(long = "no-external-reuse")]
         no_reuse: bool,
-        /// Confirm protected environments and attached tasks
+        /// Confirm protected environments, bound context records, and attached tasks
         #[arg(short = 'y', long)]
         yes: bool,
         /// Skip readiness, verification and the final process check
@@ -332,7 +332,7 @@ enum Commands {
         /// Do not wait for `ready` probes
         #[arg(long)]
         no_wait: bool,
-        /// Confirm protected environments and attached tasks
+        /// Confirm protected environments, bound context records, and attached tasks
         #[arg(short = 'y', long)]
         yes: bool,
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
@@ -395,7 +395,7 @@ enum Commands {
         /// Preview resolved command & env without running (exit 0)
         #[arg(long)]
         dry_run: bool,
-        /// Confirm protected/remote task execution
+        /// Confirm protected tasks, environments, or bound context records
         #[arg(short = 'y', long)]
         yes: bool,
         /// Override or add environment variable(s) for this task run (`KEY=VAL`, repeatable)
@@ -409,7 +409,7 @@ enum Commands {
     /// Run an ad-hoc command inside a service's or worktree's resolved CWD, live ports, and env
     #[command(alias = "x")]
     Exec {
-        /// Target service ID (inherits service CWD & env; omit for worktree root + environment-wide env)
+        /// Target service ID (inherits service CWD & env; omit for worktree root and shared run env)
         #[arg(short = 's', long = "service")]
         service: Option<String>,
         /// With --service, use configured values before live route port/host injection
@@ -430,10 +430,10 @@ enum Commands {
         /// Optional execution timeout (e.g. `30s`, `2m`; defaults to unlimited in passthrough mode, `5m` in --json mode)
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
-        /// Preview resolved directory, command and redacted env without running the task
+        /// Preview resolved directory, command and redacted env without running the command
         #[arg(long)]
         dry_run: bool,
-        /// Confirm execution against protected environments (`confirm: true`)
+        /// Confirm execution against protected environments or bound context records (`confirm: true`)
         #[arg(short = 'y', long)]
         yes: bool,
         /// Command and arguments to execute (place after `--` when passing flags to the command)
@@ -614,7 +614,7 @@ enum WtCommands {
         /// Prepare selected service=environment pairs without starting services
         #[arg(value_name = "SERVICE=ENVIRONMENT")]
         services: Vec<String>,
-        /// Confirm protected selections
+        /// Confirm protected environments, bound context records, and preparation tasks
         #[arg(long)]
         yes: bool,
         /// Replace existing filesystem destinations
@@ -626,7 +626,7 @@ enum WtCommands {
         /// Run only a single phase: copy | clone | symlink
         #[arg(long, value_name = "STEP")]
         only: Option<String>,
-        /// Preview file operations and selected preparation without evaluating task checks
+        /// Preview file operations, Git visibility and selected preparation without running them
         #[arg(long)]
         dry_run: bool,
         /// Emit concise single-line JSON output

@@ -31,8 +31,8 @@ understand applications. Users define workflows.
 The workspace has five crates under `crates/`. Dependencies flow from the CLI
 through the TUI, daemon and core to the protocol layer.
 
-- `runtree-protocol` — Configuration types and validation, JSON Schema, RPC contracts, exit codes and redaction.
-- `runtree-core` — Configuration loading, service selection (`composition.rs`), environment and route resolution (`resolver.rs`), worktree setup and offline docs.
+- `runtree-protocol` — Configuration types and validation, template expression parser (`template.rs`), JSON Schema, RPC contracts, exit codes and redaction.
+- `runtree-core` — Configuration loading, service selection (`composition.rs`), shared contexts (`contexts.rs`), whole-config design audit (`inspect.rs`), selection diffing (`diff.rs`), environment and route resolution (`resolver.rs`), worktree setup and offline docs.
 - `runtree-daemon` — Process lifecycle and ownership (`orchestrator.rs`, `stop.rs`), PTYs, reverse proxy and health checks.
 - `runtree-tui` — Interactive workspace and the composer shared by TUI Start and `runtree start -i`.
 - `runtree-cli` — Arguments and dispatch, active-run targeting (`target.rs`) and structured output (`output.rs`).
@@ -64,7 +64,7 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
   Keep advanced configuration optional so simple applications stay simple.
 - A **service** is a capability. Each **environment** fully defines how to provide it.
   A **preset** selects environments. Never inherit runtime settings or infer behavior from names.
-- Start a complete preset **or** explicit `service=environment` pairs. Dependencies validate and order selections; they never add services.
+- Start a complete preset **or** explicit `service=environment` pairs. `requires`, template references and `dependsOn` validate selections without adding services (`requires` enforces selection without startup ordering; `dependsOn` orders startup and readiness). Use `contexts`/`bind` when multiple providers establish shared public settings and must agree, and optional peer references (`{{ services.<id>?.<prop> ?? <fallback> }}`) when a consumer should use a peer only if selected.
   Apply the same rules to previews and execution. Editing a preset in the composer creates a custom copy.
 - Verify new setups with explicit selections, including providers with only one environment.
   Ask users which workflows they want before creating presets. Omit `presets` and `defaultPreset` unless requested.
@@ -102,7 +102,7 @@ Review and commit the generated diff with the configuration change.
   Preserve redaction through renamed exports, JSON, previews, logs and errors. Passive status must never execute secret commands.
 - Use daemon-recorded owners and dependencies for teardown even if configuration disappears.
   On failure, roll back only resources acquired by that operation.
-- Provide non-interactive equivalents for interactive actions. Use camelCase JSON and the existing `ok` envelopes.
+- Provide non-interactive equivalents for interactive actions. Use camelCase JSON and the existing `ok` envelopes, supporting `--compact` for concise single-line JSON and global `--text` for human-readable output in non-TTY pipes (mutually exclusive with `--json`).
   Return a stable `UPPER_SNAKE_CASE` error code, semantic `ExitCode`, structured details and a concrete recovery hint.
 - For config or flag changes, update CLI help, offline docs, prompts, starter examples and generated guides as applicable.
   `crates/runtree-core/src/skill.rs` generates `.agents/skills/runtree/` in application repositories. Keep personal presets out of committed guides.

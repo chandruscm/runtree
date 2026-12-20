@@ -121,10 +121,10 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         {
             return Err(RuntreeError::new(
                 "INVALID_ARGS",
-                "`runtree inspect` examines the whole configuration; omit --preset and --select",
+                "`runtree inspect` does not accept --preset or --select",
                 ExitCode::InvalidArgs,
             )
-            .with_hint("Use `runtree explain <PAIRS>` to inspect one selection, or `runtree inspect config --service <SVC> --env <ENV>` to expand one environment."));
+            .with_hint("Use `runtree explain <PAIRS>` to inspect one selection, `runtree inspect config --service <SVC> --env <ENV>` to expand one environment, or `runtree inspect diff <A_PAIRS> --vs <B_PAIRS>` (or `--preset-left`/`--preset-right`) to compare two selections."));
         }
         return Ok(preset.cloned());
     }

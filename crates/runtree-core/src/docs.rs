@@ -9,11 +9,13 @@ Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepar
 - `runtree docs --section list` lists topics. Read one with `runtree docs --section authoring`,
   `--section model` (phases and primitive choices) or `--section patterns` (multi-feature example).
 - `runtree docs --schema list` lists definitions. Use `--schema EnvironmentConfig --fields-only`
-  for required fields, types and defaults. Inspect nested objects directly, e.g.
-  `runtree docs --schema ready --field http` or `runtree docs --schema task.watch --fields-only`.
-  Use `--props` for descriptions and template support.
-  Add `--compact` for minified JSON or `--text` for concise human text in non-TTY shells.
-  `runtree docs --schema` prints the full JSON Schema.
+  for types, template support, resolution phases, required flags and defaults (add `--json` or
+  `--compact` for JSON). Inspect nested objects directly, e.g.
+  `runtree docs --schema ready --field http` (full property schema including `x-runtree` metadata
+  and referenced `$defs`) or `runtree docs --schema task.watch --fields-only`.
+  Use `--props` for shallow property descriptions and types without recursive `$defs`.
+  Add `--compact` for minified JSON, or pass global `--text` on commands for concise human-readable
+  text in non-TTY shells. `runtree docs --schema` prints the full JSON Schema.
 - Use `runtree <command> --help` for flags."#;
 
 const AUTHORING_SECTION: &str = r#"## Authoring runtree.yaml (`authoring`)
@@ -168,9 +170,9 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | 2. Compatibility | Offline | Check `compatibleWith` rules in both directions among selected peers. |
 | 3. Context agreement | Offline | Collect explicit `bind:` declarations; require agreement per context and verify every read context is bound. |
 | 4. Static exports & URLs | Offline | Resolve static `exports`/`exportsPatch` and declared `url` templates. Export cycles fail independently of `dependsOn`. |
-| 5. Endpoint & port allocation | Preview / launch | Resolve `proxy`/`direct` routes, named TCP `ports` and symbolic preview ports (`<svc-port>`). Because addresses resolve before launch, mutual endpoint references are valid. |
-| 6. Process inputs | Preview / launch | Apply `envFiles` → `envCommand` → `env` → `envJson` → `envJsonPatch`, then plan launch-time route overrides (`PORT`/`HOST` or custom `portVar`/`hostVar`). |
-| 7. Hydration & preparation | Setup / launch | Seed missing `worktree.{copy,clone,symlink}` paths, then evaluate `prepare` tasks before service inputs resolve (checkout and context templates only). |
+| 5. Hydration & preparation | Setup / launch | Seed missing `worktree.{copy,clone,symlink}` paths, then evaluate `prepare` tasks before service inputs resolve (checkout and context templates only). |
+| 6. Endpoint & port allocation | Preview / launch | Resolve `proxy`/`direct` routes, named TCP `ports` and symbolic preview ports (`<svc-port>`). Because addresses resolve before launch, mutual endpoint references are valid. |
+| 7. Process inputs | Preview / launch | Apply `envFiles` → `envCommand` → `env` → `envJson` → `envJsonPatch`, then plan launch-time route overrides (`PORT`/`HOST` or custom `portVar`/`hostVar`). |
 | 8. Startup & readiness | Launch | Start `dependsOn` waves in topological order: `beforeStart` → launch managed runner → wait for `ready` → `afterReady` before dependents start. |
 | 9. Verification | Post-start / on demand | Run `verify` checks against the running application; record ephemeral observations (`lastVerify`) on the active run and retain the run on `VERIFY_FAILED`. |
 | 10. Steady state & stop | Active run | Monitor optional `health` and `watch`/`interval` tasks; mark `lastVerify` stale on restarts or exits; release shared ownership on `stop` and stop shared processes only when the last owner leaves. |
@@ -216,8 +218,10 @@ in both directions; declaring a restriction on one side suffices.
 
 `runtree explain client=local api=hosted --text` prints a readable summary of contexts, providers,
 endpoints, parallel `Launch waves` (managed processes only) and `Non-process` providers. Use
-`--compact --json` for a concise single-line object or `--json` for full details (both include
-`launchWaves`, `prerequisitesCount` and `verifyCount`). `explain` validates composition offline,
+`--compact --json` for a concise single-line object or `--json` for full details (full `--json`
+always includes `launchWaves`, `prerequisitesCount`, `verifyCount` and per-service `optionalReads`;
+`--compact --json` and `--text` omit `prerequisitesCount`, `verifyCount` and `optionalReads` when
+zero or empty). `explain` validates composition offline,
 including public exports used in declared URLs. It skips service inputs, machine checks, port
 allocation and daemon access. Inspect `launchWaves`, `startupOrder` and `services.<id>`:
 
@@ -417,7 +421,7 @@ to inspect pre-override configured inputs instead.
 
 `runtree env SERVICE --id ID --json`, `shell SERVICE` and `exec -s SERVICE` use available live route
 bindings. `--configured` skips launch-time route overrides. `exec --set KEY=VALUE` applies last.
-`runtree env SERVICE --id ID --explain KEY --json` (or `--select PAIRS` before launch) traces a
+`runtree env SERVICE --id ID --explain KEY --json` (or repeat `--select SERVICE=ENV` before launch) traces a
 redacted value, inputs, previous writes and any planned or live route override. This reconstructs
 current inputs, including normal command resolution. Edited files and refreshed commands can differ
 from launch. Traces are ephemeral. `--reveal` conflicts with `--explain`.
@@ -448,7 +452,7 @@ Omit `ready` when there is no reliable signal. All configured probes must pass:
 - `tcp: "127.0.0.1:{{ ports.rpc }}"` checks a connection. Add `tcpExpect` to check a greeting
   or `tcpSend` and `tcpExpect` to exercise a request and response.
 - `http: "{{ internalUrl }}/health"` expects `status: 200` by default. Supply `headers`,
-  `bodyContains`, `bodyNotContains` or `json` assertions (see `verify`).
+  `responseHeaders`, `bodyContains`, `bodyNotContains` or `json` assertions (see `verify`).
 - `command: ./check-ready` succeeds on exit 0. `dir` defaults to the service directory.
   Use `envFrom` for service inputs and `shell` for an explicit interpreter.
 
@@ -736,14 +740,18 @@ only if that peer is selected, without requiring it or adding a startup wait.
 
 - An explicit `??` fallback is always required (bare `{{ services.web?.origin }}` fails on load with
   `TEMPLATE_INVALID`). Fallback terms can chain literals (`"..."` / `'...'`), `contexts.*`,
-  `env.<VAR>`, another peer, or `null`.
+  `env.<VAR>`, another peer, or `null`. Context and service references inside a `??` fallback are
+  validated for existence on load, and are required at compose time only when all preceding
+  optional peer(s) are absent.
 - Unknown peer IDs fail on load (`SERVICE_NOT_FOUND`). If an optional peer **is** selected and lacks
   the requested property, resolution fails loudly (`SERVICE_PROPERTY_UNAVAILABLE`) rather than
   silently falling back.
-- Standalone `?? null` in `env` preserves any prior value loaded from `envFiles`/`envCommand` (shown
+- Standalone `?? null` is allowed only in values of `env`, `envJson`, `envJsonPatch`, `exports` and
+  `exportsPatch`. In `env`, it preserves any prior value loaded from `envFiles`/`envCommand` (shown
   as `(kept; <peer> not selected)` in previews and diffs) or leaves the variable unset when absent.
-  In `envJson`, `exports` and patches, standalone `?? null` produces JSON `null`. Embedding `?? null`
-  inside surrounding text, `command`, `url` or `envFiles` fails with `TEMPLATE_INVALID`.
+  In `envJson`, `exports` and patches, standalone `?? null` produces JSON `null`. Using `?? null`
+  inside surrounding text, computed object keys, `command`, `url`, `envFiles`, `links`, `ready`,
+  `health`, `verify`, `splits` or `tasks` fails with `TEMPLATE_INVALID`.
 
 ```yaml
 version: 1
@@ -774,8 +782,11 @@ services:
           CORS_ORIGIN: "{{ services.web?.origin ?? contexts.tier.values.webUrl }}"
 ```
 
-`runtree explain api=local db=beta --text` succeeds without `web` or `collector` (showing fallback
-active), leaves `COLLECTOR_URL` unset and sets `CORS_ORIGIN` to the `beta` context URL. Selecting
+`runtree explain api=local db=beta --text` succeeds offline without `web` or `collector` (reporting
+optional reads and active fallbacks); `runtree start api=local db=beta --dry-run --text` resolves
+the process environment, leaving `APP_URL` and `COLLECTOR_URL` unset and setting `CORS_ORIGIN` to
+the `beta` context URL. Selecting `api=local web=local` also succeeds without `db=beta` because
+`web` satisfies `CORS_ORIGIN` before the `contexts.tier` fallback is needed. Selecting
 `api=local db=beta web=local collector=local` injects both local origins without adding startup
 waits."#;
 
@@ -945,15 +956,17 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
   emits `processRunningCompositions` and `processFreeCompositions`, while `--compact --json` omits
   both when all valid compositions run processes), sharing, representative valid commands and
   objective review observations (`unreachableEnvironment`, `mixedProtection`, `sharedIdentityHazard`,
-  `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`).
+  `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`, `unboundContextRecord`,
+  `unusedContext`, `deferredIssue`).
 - `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
   effective YAML definition for a service environment (or the whole config when omitted).
 - `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
   resolved endpoints, public `exports` and process `env` between two selections side-by-side with
   per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
   by source (such as shared `envFiles`). Raw values are compared in memory before redaction so
-  differing secrets appear under `changed` with `redactedDifference: true` (`(redacted values
-  differ)` in `--text`) without revealing values.
+  differing secrets appear under `env.changed[]` with `redactedDifference: true` (`(redacted values
+  differ)` in `--text`) without revealing values (differing redacted values in `exports`, `command`
+  or `url` are likewise detected from raw values).
 
 ### Preview and launch
 
@@ -970,8 +983,9 @@ Omit `--compact` for redacted effective launch inputs (`services.<id>.env`, `env
 startup order, routes and setup details. Pass `--dry-run --configured` to preview pre-override
 configured inputs instead. A preview can evaluate `envCommand` and inspect live bindings. It skips
 preparation checks, launch, readiness and verification. For offline selection inspection use `explain`
-(full `--json`, `--compact --json` and `--text` all report `launchWaves`, `prerequisitesCount` and
-`verifyCount`). Use `doctor --services` for machine checks (`verify`).
+(full `--json` always reports `launchWaves`, `prerequisitesCount`, `verifyCount` and per-service
+`optionalReads`; `--compact --json` and `--text` omit zero counts and empty `optionalReads`). Use
+`doctor --services` for machine checks (`verify`).
 
 `validation.status` describes input resolution: `complete` means no outstanding required input gaps,
 `deferred` uses pending file sources, `unverified` indicates uncertain setup outputs and `missing`
@@ -1139,10 +1153,12 @@ mod tests {
                 assert!(
                     !design.observations.iter().any(|o| matches!(
                         o.kind,
-                        "unreachable-environment"
-                            | "mixed-context-protection"
-                            | "shared-identity-hazard"
-                            | "fixed-port-collision"
+                        "unreachableEnvironment"
+                            | "mixedProtection"
+                            | "sharedIdentityHazard"
+                            | "fixedPortCollision"
+                            | "verifyOnlyCoupling"
+                            | "deferredIssue"
                     )),
                     "patterns example should be clean of design hazards: {:?}",
                     design.observations
@@ -1191,6 +1207,7 @@ mod tests {
         assert!(opt_cfg.presets.is_empty() && opt_cfg.default_preset.is_none());
         let opt_cat = crate::composition::catalog(&opt_cfg);
         opt_cat.resolve("api=local,db=beta").unwrap();
+        opt_cat.resolve("api=local,web=local").unwrap();
         opt_cat
             .resolve("api=local,db=beta,web=local,collector=local")
             .unwrap();
