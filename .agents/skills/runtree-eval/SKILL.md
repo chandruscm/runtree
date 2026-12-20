@@ -10,14 +10,17 @@ and `evals/reports/README.md`. These are coordinator-only materials.
 
 ## Reviewing collected reports
 
-- Follow `evals/reviews/README.md`. Unless the user requests a specific scope,
-  audit only reports with `—` in **Processed** and stop if the queue is empty.
+- Follow `evals/reviews/README.md`. From the repository root run
+  `cargo run --locked -q -p runtree-core --example check_evals -- --unprocessed`.
+  Unless the user requests a specific scope, audit only the listed files and
+  stop if the queue is empty. Report validation errors separately.
 - Check the evidence, frontmatter and redaction against the protocol. Compare
   findings with prior reviews. Cite recurrences and changes; count each trial
   once. Previously processed reports remain available for explicit comparisons.
 - When recording a review, add the review document and its **Processed** links
-  together. Leave trial files intact. Report outstanding trials.
-  A discussion alone leaves the queue unchanged.
+  together. Leave trial files intact. Run
+  `cargo run --locked -q -p runtree-core --example check_evals` and report
+  outstanding trials. A discussion alone leaves the queue unchanged.
 
 ## 1. Define and prepare the job
 

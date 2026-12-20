@@ -33,6 +33,10 @@ jobs:
       - name: Run full workspace test suite
         run: cargo test --locked --workspace
 
+      - name: Validate evaluation reports and review links
+        if: runner.os == 'Linux'
+        run: cargo run --locked -p runtree-core --example check_evals
+
       - name: Verify JSON Schema is in sync
         run: |
           cargo run --locked --bin runtree -- docs --schema > /tmp/runtree.schema.json

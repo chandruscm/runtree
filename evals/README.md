@@ -17,6 +17,12 @@ trial per project, binary, mode, scenario and host.
 
 ### Reviewing results
 
+For an audit, list pending reports from the repository root:
+
+```sh
+cargo run --locked -q -p runtree-core --example check_evals -- --unprocessed
+```
+
 Follow the [review workflow](reviews/README.md) to record findings and mark
 the reports processed. Each new attempt starts unprocessed, including replays,
 blocked jobs and invalid trials. Processing leaves the original measurements,

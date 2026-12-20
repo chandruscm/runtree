@@ -23,3 +23,7 @@ cc = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "check_evals"
+test = true

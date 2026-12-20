@@ -8,7 +8,16 @@ queue.
 
 ## Find new evidence
 
-Find pending rows by looking for `—` under **Processed**.
+Run the [archive checker](../../crates/runtree-core/examples/check_evals/main.rs)
+from the repository root:
+
+```sh
+cargo run --locked -q -p runtree-core --example check_evals -- --unprocessed
+```
+
+This prints one repository-relative path per pending report. Successful empty
+output means the queue is clear. A nonzero exit indicates an archive error.
+You can also find pending rows by looking for `—` under **Processed**.
 
 Audit those reports by default. Check their evidence and redaction against the
 [protocol](../README.md). Read earlier reviews to identify recurring issues.
@@ -38,9 +47,17 @@ and apply the [comparison rules](../reports/README.md#comparing-across-commits-a
 3. In the same change, replace `—` in **Processed** for just those rows with
    `[Review NNN](../reviews/NNN-short-title.md)`. Leave the reports untouched.
    Add a short entry below so the next reviewer can find related work.
-4. Confirm the remaining queue matches your scope. If reviews overlap, reconcile
+4. Run `cargo run --locked -q -p runtree-core --example check_evals`.
+   Confirm the remaining queue matches your scope. If reviews overlap, reconcile
    them before merging. Reruns and corrections get new trial IDs and enter the
    queue independently.
+
+The checker reads Markdown and YAML frontmatter locally. It checks report
+identity, index and review links, duplicate processing, timing and rubric
+totals, verification counts, replay inputs and archived configuration digests.
+It never runs the commands in reports. CI runs the same check and allows
+pending reports. Evidence, redaction and fixture safety still require human
+or coordinator review.
 
 ## Reviews
 

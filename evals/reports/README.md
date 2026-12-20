@@ -29,7 +29,8 @@ of the harness/model. Use the UTC start date. Never overwrite another trial.
    single collector checks unique IDs and filenames and updates this table
    once, including failed attempts. Resolve conflicts before adding a row.
    Use `[trial_id](filename.md)` in **Report** and `—` in **Processed** for
-   every new row.
+   every new row. From the repository root, run
+   `cargo run --locked -q -p runtree-core --example check_evals`.
 4. **Cloud:** from a trusted checkout return the sanitized file or a report-only
    patch using the host's durable artifact channel. For example, from the Git
    root with `file` set to the new report's repository-relative path:
