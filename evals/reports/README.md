@@ -28,6 +28,8 @@ of the harness/model. Use the UTC start date. Never overwrite another trial.
    when requested. **Parallel:** each worker returns its own file only. A
    single collector checks unique IDs and filenames and updates this table
    once, including failed attempts. Resolve conflicts before adding a row.
+   Use `[trial_id](filename.md)` in **Report** and `—` in **Processed** for
+   every new row.
 4. **Cloud:** from a trusted checkout return the sanitized file or a report-only
    patch using the host's durable artifact channel. For example, from the Git
    root with `file` set to the new report's repository-relative path:
@@ -57,8 +59,8 @@ accepted, preserve reports; link subsequent corrections and reruns by trial ID.
 
 ## Comparing across commits and models
 
-Read each report's frontmatter as the source of truth. The index is for
-navigation. Pick the following inputs before execution, using filenames
+Read each report's frontmatter as the source of truth for trial results.
+Pick the following inputs before execution, using filenames
 relative to the report directory:
 
 - `fixture_report` supplies the exact inputs for replay. Use a reviewed
@@ -94,15 +96,19 @@ first replay is ineligible as a source of YAML.
 
 ## Completed evaluations index
 
+**Processed** tracks [cross-report reviews](../reviews/README.md). `—` means
+awaiting analysis. A link identifies the review that recorded the findings.
+Collection checks and fixture approval leave this column unchanged.
+
 Times are seconds (`total_agent_setup`, `second_worktree_start`). **Gates**
 counts passed gates out of four; a skipped gate earns no pass. `—` means
 unmeasured or inapplicable. The four local pilots below used a draft of
 protocol 1 and a dirty build. Exclude them from regression comparisons.
 The reviewed Mosquitto setup can still supply the YAML for new replays.
 
-| Date | Project | Tier | Mode | Agent / Model (Thinking) | Runtree Commit | Setup Time | 2nd WT Start | Tokens | Gates | Rubric | Outcome | Report |
-|---|---|---|---|---|---|---:|---:|---:|---|---:|---|---|
-| 2026-12-20 | memos | 1 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 143.7621 | 9.852 | 975,317 | 2/4 | 8/12 | fail | [mm01](2026-12-20_memos_codex-cli-gpt-6-1-terra-mm01.md) |
-| 2026-12-20 | langfuse | 4 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 230.1044 | — | 1,358,001 | 2/4 | 4/12 | fail | [lf01](2026-12-20_langfuse_codex-cli-gpt-6-1-terra-lf01.md) |
-| 2026-12-20 | mosquitto | 1 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 95.7168 | 0.5342 | 602,477 | 4/4 | 10/12 | pass | [mq01](2026-12-20_mosquitto_codex-cli-gpt-6-1-terra-mq01.md) |
-| 2026-12-20 | mosquitto | 1 | replay | — | `077da94` dirty | — | 0.5237 | — | 4/4 | — | pass | [mq02](2026-12-20_mosquitto_replay-mq02.md) |
+| Date | Project | Tier | Mode | Agent / Model (Thinking) | Runtree Commit | Setup Time | 2nd WT Start | Tokens | Gates | Rubric | Outcome | Report | Processed |
+|---|---|---|---|---|---|---:|---:|---:|---|---:|---|---|---|
+| 2026-12-20 | memos | 1 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 143.7621 | 9.852 | 975,317 | 2/4 | 8/12 | fail | [mm01](2026-12-20_memos_codex-cli-gpt-6-1-terra-mm01.md) | — |
+| 2026-12-20 | langfuse | 4 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 230.1044 | — | 1,358,001 | 2/4 | 4/12 | fail | [lf01](2026-12-20_langfuse_codex-cli-gpt-6-1-terra-lf01.md) | — |
+| 2026-12-20 | mosquitto | 1 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 95.7168 | 0.5342 | 602,477 | 4/4 | 10/12 | pass | [mq01](2026-12-20_mosquitto_codex-cli-gpt-6-1-terra-mq01.md) | — |
+| 2026-12-20 | mosquitto | 1 | replay | — | `077da94` dirty | — | 0.5237 | — | 4/4 | — | pass | [mq02](2026-12-20_mosquitto_replay-mq02.md) | — |

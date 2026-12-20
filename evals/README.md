@@ -13,6 +13,14 @@ trial per project, binary, mode, scenario and host.
 | [PROJECTS.md](PROJECTS.md) | 16 projects in four tiers, technology matrix, Git pins, developer requests and independent checks |
 | `evals/workspaces/` | Ignored clones, linked checkouts, temporary tools and `.state/<trial-id>/`. Only `.gitkeep` belongs in Git. |
 | [reports/](reports/README.md) | Committed trial index and reports using [TEMPLATE.md](reports/TEMPLATE.md) |
+| [reviews/](reviews/README.md) | Audits of collected reports, findings, decisions and follow-up checks |
+
+### Reviewing results
+
+Follow the [review workflow](reviews/README.md) to record findings and mark
+the reports processed. Each new attempt starts unprocessed, including replays,
+blocked jobs and invalid trials. Processing leaves the original measurements,
+comparison eligibility and replay rules unchanged.
 
 ### Dispatch from any agent
 
@@ -31,7 +39,7 @@ Defaults: **fresh**, **pinned**, **standard**, current checkout, local file
 delivery. For a cloud job specify a durable destination before provisioning.
 Record the sanitized request, time/resource budget and permitted network access.
 Choose the replay fixture and any comparison baseline before seeing results.
-Keep protocol, prior reports and judging notes private to the coordinator.
+Keep protocol, prior reports, reviews and judging notes private to the coordinator.
 A failed trial still gets a report.
 
 | Mode | Inputs and procedure | Metrics |
@@ -67,7 +75,7 @@ conversation cannot clear its context.
   `--schema`), `explain`, `doctor`, `--help`, command results and error hints.
 - Forbid reading **any** outer Runtree files, including `crates/`, the outer
   `AGENTS.md`, `schema/runtree.schema.json`, the evaluation skill, this protocol,
-  `evals/PROJECTS.md` and prior `evals/reports/`. Allow the binary to use
+  `evals/PROJECTS.md`, `evals/reports/` and `evals/reviews/`. Allow the binary to use
   its private state. Keep the agent's repository file access inside the clone.
 - After Turn 2 audit the initial context, transcript and tool history, including
   automatically loaded files. Set `gates.context_uncontaminated: true` only with

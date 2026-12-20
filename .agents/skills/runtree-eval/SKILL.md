@@ -7,7 +7,17 @@ description: Use when running or reviewing Runtree qualitative/quantitative agen
 
 Read `evals/README.md`, `evals/PROJECTS.md`, `evals/reports/TEMPLATE.md`
 and `evals/reports/README.md`. These are coordinator-only materials.
-For a review, check the evidence, frontmatter and redaction against this protocol.
+
+## Reviewing collected reports
+
+- Follow `evals/reviews/README.md`. Unless the user requests a specific scope,
+  audit only reports with `—` in **Processed** and stop if the queue is empty.
+- Check the evidence, frontmatter and redaction against the protocol. Compare
+  findings with prior reviews. Cite recurrences and changes; count each trial
+  once. Previously processed reports remain available for explicit comparisons.
+- When recording a review, add the review document and its **Processed** links
+  together. Leave trial files intact. Report outstanding trials.
+  A discussion alone leaves the queue unchanged.
 
 ## 1. Define and prepare the job
 
@@ -57,5 +67,6 @@ turns and rubric. Use null for setup-only metrics. Never edit the configuration.
 Use the template for every attempt. Record evidence, gaps, exact counts or null,
 and matched comparison results. Redact secrets and personal paths. Keep third-party
 source out. Write the uniquely named file under `evals/reports/`. For parallel
-jobs let one collector update the index. Return a durable file or patch from
-cloud jobs and confirm delivery. Commit, push or open a PR only when authorized.
+jobs let one collector update the index. Start each row with `—` in **Processed**.
+Return a durable file or patch from cloud jobs and confirm delivery.
+Commit, push or open a PR only when authorized.
