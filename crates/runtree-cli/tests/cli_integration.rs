@@ -103,6 +103,30 @@ fn free_port() -> u16 {
         .port()
 }
 
+// HTTPServer (including `python3 -m http.server`) calls getfqdn between bind
+// and listen. That lookup can outlast the readiness deadline on macOS runners.
+fn install_loopback_server(root: &Path) {
+    fs::write(
+        root.join("loopback.py"),
+        r#"import http.server, socketserver, sys
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+def serve(port, handler=http.server.SimpleHTTPRequestHandler):
+    with Server(("127.0.0.1", port), handler) as server:
+        if port == 0:
+            print(server.server_address[1], flush=True)
+        server.serve_forever()
+
+if __name__ == "__main__":
+    serve(int(sys.argv[1]))
+"#,
+    )
+    .unwrap();
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
@@ -1061,11 +1085,13 @@ fn walkthrough_and_advanced_example_deliver_selected_values_to_the_client() {
             .0;
         fs::write(root.join("runtree.yaml"), yaml).unwrap();
     };
+    install_loopback_server(root);
     for tool in ["serve-api", "serve-client"] {
         fs::write(
             root.join(tool),
             r#"#!/usr/bin/env python3
 import http.server, json, os, sys
+from loopback import serve
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -1073,7 +1099,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         settings = os.getenv("ENDPOINTS") or json.dumps({"api": os.getenv("API_URL")})
         self.wfile.write((settings if self.path == "/settings" else "{}").encode())
-http.server.HTTPServer(("127.0.0.1",int(sys.argv[2])),Handler).serve_forever()
+serve(int(sys.argv[2]), Handler)
 "#,
         )
         .unwrap();
@@ -2570,6 +2596,7 @@ fn shared_proxy_route_is_stable_across_consumers_and_rejects_rebinding() {
     let repo = tmp.path();
     let state = repo.join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
+    install_loopback_server(repo);
     let config = r#"
 version: 1
 project: shared
@@ -2579,7 +2606,7 @@ services:
     environments:
       dev:
         scope: repository
-        command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
+        command: "python3 loopback.py {{ port }}"
         route: {subdomain: api}
         ready: {http: "{{ internalUrl }}", timeout: 5s}
         env: {LABEL: stable}
@@ -2631,17 +2658,9 @@ fn external_endpoints_drive_readiness_consumers_and_live_views() {
     let repo = TempDir::new().unwrap();
     let state = repo.path().join("state");
     let _guard = DaemonGuard::for_state_dir(&state);
+    install_loopback_server(repo.path());
     let mut child = Command::new("python3")
-        .args([
-            "-c",
-            r#"
-import http.server
-server = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)
-print(server.server_port, flush=True)
-server.serve_forever()
-"#,
-            "private-argv-marker",
-        ])
+        .args(["loopback.py", "0", "private-argv-marker"])
         .current_dir(repo.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2983,6 +3002,7 @@ fn targeted_restart_preserves_shared_endpoints_and_adds_the_invoking_owner() {
     run_git(&repo, &["init", "-b", "main"]);
     run_git(&repo, &["config", "user.email", "dev@example.com"]);
     run_git(&repo, &["config", "user.name", "Dev"]);
+    install_loopback_server(&repo);
     let yaml = r#"
 version: 1
 project: restart
@@ -2991,7 +3011,7 @@ services:
     environments:
       local:
         scope: repository
-        command: "python3 -m http.server {{ port }} --bind 127.0.0.1"
+        command: "python3 loopback.py {{ port }}"
         route: { mode: direct }
         ports: [extra]
         ready: { http: "{{ internalUrl }}", timeout: 5s }
@@ -5621,6 +5641,7 @@ fn doctor_checks_only_effective_routes_and_never_skips_for_managed_services() {
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = occupied.local_addr().unwrap().port();
     let port = free_port();
+    install_loopback_server(repo.path());
     fs::write(
         repo.path().join("runtree.yaml"),
         format!(
@@ -5635,7 +5656,7 @@ services:
     environments:
       local:
         scope: repository
-        command: python3 -m http.server {port} --bind 127.0.0.1
+        command: python3 loopback.py {port}
         reuseExternal: {{ port: {port}, matchCwd: false }}
         ready: {{ tcp: "127.0.0.1:{port}" }}
   web:
@@ -11964,9 +11985,11 @@ fn compact_json_contracts_hold_across_lifecycle_and_inspection_commands() {
     let proxy_port = free_port();
 
     // Minimal Python HTTP server serving 200 on /ok and 500 on /bad
+    install_loopback_server(&repo);
     fs::write(
         repo.join("srv.py"),
-        r#"import http.server, os, sys
+        r#"import http.server, os
+from loopback import serve
 port = int(os.environ["PORT"])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -11980,7 +12003,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"bad")
     def log_message(self, *args): pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+serve(port, H)
 "#,
     )
     .unwrap();
@@ -12352,9 +12375,11 @@ fn verify_failure_orders_failed_checks_first_and_dry_run_aligns_origin_url_and_i
     fs::create_dir_all(&repo).unwrap();
     let proxy_port = free_port();
 
+    install_loopback_server(&repo);
     fs::write(
         repo.join("srv.py"),
         r#"import http.server, os
+from loopback import serve
 port = int(os.environ["PORT"])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -12367,7 +12392,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"fail")
     def log_message(self, *args): pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+serve(port, H)
 "#,
     )
     .unwrap();
