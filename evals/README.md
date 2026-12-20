@@ -23,8 +23,9 @@ No custom runner, service or image is needed.
 > Read `evals/README.md`. Run fresh pinned Memos on this branch, standard scenario.
 > Compare with the last eligible fresh trial. Return the sanitized Markdown report.
 
-> Read `evals/README.md`. Replay the supplied passing report on an isolated
-> host against this candidate. Run the standard gates. Return a report-only patch.
+> Read `evals/README.md`. Replay [Mosquitto mq01](reports/2026-12-20_mosquitto_codex-cli-gpt-6-1-terra-mq01.md)
+> against this candidate on an isolated host. Run the standard gates.
+> Return a report-only patch.
 
 Defaults: **fresh**, **pinned**, **standard**, current checkout, local file
 delivery. For a cloud job specify a durable destination before provisioning.

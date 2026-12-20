@@ -34,6 +34,12 @@ record the actual HEAD and any changed requirements before timing. Change a pin
 in a separate review with the old/new SHA, reason, oracle check and report link.
 Keep old reports immutable. Check component licenses at the tested SHA.
 
+The [Mosquitto fixture](reports/2026-12-20_mosquitto_codex-cli-gpt-6-1-terra-mq01.md)
+has a [successful replay](reports/2026-12-20_mosquitto_replay-mq02.md).
+The [Memos](reports/2026-12-20_memos_codex-cli-gpt-6-1-terra-mm01.md) and
+[Langfuse](reports/2026-12-20_langfuse_codex-cli-gpt-6-1-terra-lf01.md)
+pilots failed Gate 2. The other 13 pins still need live validation.
+
 | Project | Pinned commit |
 |---|---|
 | excalidraw | [9743fa54f920249a594305c9306e8204b6dbeaf7](https://github.com/excalidraw/excalidraw/tree/9743fa54f920249a594305c9306e8204b6dbeaf7) |
