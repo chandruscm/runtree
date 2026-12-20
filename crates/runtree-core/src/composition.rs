@@ -366,10 +366,10 @@ impl ServicePlan {
     }
 
     fn references(&mut self, text: &str, path: &str, before_launch: bool) {
-        use crate::template::{CoalesceTerm, exact_standalone_expr, parse_expr};
+        use crate::template::{CoalesceTerm, exact_standalone_expr, parse_expr, scan_templates};
         let is_standalone = exact_standalone_expr(text).is_some();
-        for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
-            let inner = cap[1].trim();
+        for span in scan_templates(text) {
+            let inner = span.inner.trim();
             let expr = match parse_expr(inner) {
                 Ok(e) => e,
                 Err(err) => {
@@ -982,8 +982,8 @@ impl Catalog<'_> {
                             deps.insert(vars.get(&cap[1]).unwrap_or(&base).clone());
                         }
                     }
-                    for cap in crate::resolver::TEMPLATE_RE.captures_iter(text) {
-                        if let Ok(expr) = crate::template::parse_expr(&cap[1]) {
+                    for span in crate::template::scan_templates(text) {
+                        if let Ok(expr) = crate::template::parse_expr(span.inner) {
                             for term in expr.terms() {
                                 match term {
                                     crate::template::CoalesceTerm::ServiceRef(r) => {

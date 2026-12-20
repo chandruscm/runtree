@@ -438,38 +438,28 @@ fn deep_merge(base: &mut Value, overlay: Value) {
 
 fn filter_user_config_value(raw: Value, path: &Path) -> (Value, Vec<String>) {
     let mut warnings = Vec::new();
-    match raw {
-        Value::Object(map) => {
-            let mut filtered = serde_json::Map::new();
-            let mut ignored_keys = Vec::new();
-            for (k, v) in map {
-                if ALLOWED_USER_CONFIG_KEYS.contains(&k.as_str()) {
-                    filtered.insert(k, v);
-                } else {
-                    ignored_keys.push(k);
-                }
-            }
-            if !ignored_keys.is_empty() {
-                ignored_keys.sort();
-                warnings.push(format!(
-                    "Global user config {} ignored unsupported key(s) [{}] — only personal preference sections ({}) are merged globally.",
-                    path.display(),
-                    ignored_keys.join(", "),
-                    ALLOWED_USER_CONFIG_KEYS.join(", ")
-                ));
-            }
-            (Value::Object(filtered), warnings)
-        }
-        Value::Null => (Value::Object(serde_json::Map::new()), warnings),
-        _ => {
-            warnings.push(format!(
-                "Global user config {} must be a YAML/JSON object with optional keys ({}); ignoring.",
-                path.display(),
-                ALLOWED_USER_CONFIG_KEYS.join(", ")
-            ));
-            (Value::Object(serde_json::Map::new()), warnings)
+    let Value::Object(map) = raw else {
+        return (Value::Object(serde_json::Map::new()), warnings);
+    };
+    let mut filtered = serde_json::Map::new();
+    let mut ignored_keys = Vec::new();
+    for (k, v) in map {
+        if ALLOWED_USER_CONFIG_KEYS.contains(&k.as_str()) {
+            filtered.insert(k, v);
+        } else {
+            ignored_keys.push(k);
         }
     }
+    if !ignored_keys.is_empty() {
+        ignored_keys.sort();
+        warnings.push(format!(
+            "Global user config {} ignored unsupported key(s) [{}] — only personal preference sections ({}) are merged globally.",
+            path.display(),
+            ignored_keys.join(", "),
+            ALLOWED_USER_CONFIG_KEYS.join(", ")
+        ));
+    }
+    (Value::Object(filtered), warnings)
 }
 
 fn scan_value_for_host_paths(
@@ -593,10 +583,11 @@ impl Layers {
         path: &Path,
         personal_roots: Option<[&Path; 2]>,
         global: bool,
+        allow_empty: bool,
     ) -> RuntreeResult<Value> {
         let mut raw = parse_config_value(path, &mut self.sources, global)?;
         let source = self.sources.last().unwrap();
-        if raw.is_null() && personal_roots.is_some() {
+        if raw.is_null() && allow_empty {
             return Ok(serde_json::json!({}));
         }
         if personal_roots.is_some()
@@ -686,20 +677,20 @@ pub fn load_config(
 
     let mut layers = Layers::default();
     let roots = Some([repo_root, worktree_dir]);
-    let mut raw = layers.read(&config_path, None, false)?;
+    let mut raw = layers.read(&config_path, None, false, false)?;
     let portability_warnings = lint_committed_config_portability(&raw);
 
     // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
     let user_config_path = find_user_config_file();
     if let Some(ref user_path) = user_config_path {
-        deep_merge(&mut raw, layers.read(user_path, roots, true)?);
+        deep_merge(&mut raw, layers.read(user_path, roots, true, true)?);
     }
 
     // Layer 3: optional out-of-tree per-repository personal override (`~/.runtree/projects/<hash>/config.*`)
     // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
     let project_override_path = find_project_user_config_file(repo_root);
     if let Some(ref proj_ov_path) = project_override_path {
-        deep_merge(&mut raw, layers.read(proj_ov_path, roots, false)?);
+        deep_merge(&mut raw, layers.read(proj_ov_path, roots, false, true)?);
     }
 
     // Layer 4: optional repo-local gitignored override (`runtree.local.*` wins if present)
@@ -707,7 +698,7 @@ pub fn load_config(
         find_local_override(worktree_dir).or_else(|| find_local_override(repo_root));
 
     if let Some(ref ov_path) = local_override_path {
-        deep_merge(&mut raw, layers.read(ov_path, None, false)?);
+        deep_merge(&mut raw, layers.read(ov_path, None, false, true)?);
     }
 
     let Layers {
@@ -771,8 +762,11 @@ pub fn load_config(
                 }),
             };
             err.message = format!("Invalid preset `{name}`: {}", err.message);
-            err.with_detail("preset", name.clone().into())
-                .with_hint(hint)
+            let annotated = err
+                .with_detail("field", format!("presets.{name}").into())
+                .with_detail("preset", name.clone().into())
+                .with_hint(hint);
+            diagnostics::annotate(annotated, &sources)
         })?;
     }
     // A personal preset is a selection snapshot, never a configuration overlay.
@@ -1282,5 +1276,52 @@ services:
             view["services"]["auth"]["environments"]["local"]["exports"]["publicHost"],
             "auth.example.test"
         );
+    }
+
+    #[test]
+    fn empty_local_override_loads_without_personal_privileges_and_annotates_presets_and_dotted_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let main_file = dir.path().join("runtree.yaml");
+        let local_file = dir.path().join("runtree.local.yaml");
+        fs::write(
+            &main_file,
+            "version: 1\nproject: demo\nservices:\n  api.v2:\n    environments:\n      local:\n        command: ./api\n",
+        )
+        .unwrap();
+        fs::write(&local_file, "# empty comment-only local override\n").unwrap();
+        crate::paths::with_test_home(home.path(), || {
+            let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+            assert!(loaded.config.open.is_none());
+
+            // `runtree.local.yaml` must not gain personal `runtime` privileges.
+            fs::write(&local_file, "runtime:\n  allowExternalReuse: false\n").unwrap();
+            let err = load_config(dir.path(), dir.path(), None).unwrap_err();
+            assert_eq!(err.code, "CONFIG_UNKNOWN_FIELD");
+            fs::write(&local_file, "# empty comment-only local override\n").unwrap();
+
+            // Dotted service ID validation error resolves to line/column in source.rs.
+            fs::write(
+                &main_file,
+                "version: 1\nproject: demo\nservices:\n  api.v2:\n    environments:\n      local:\n        command: ./api\n        dependsOn: [api.v2]\n",
+            )
+            .unwrap();
+            let err = load_config(dir.path(), dir.path(), None).unwrap_err();
+            assert_eq!(err.code, "CONFIG_INVALID");
+            let details = err.details.unwrap();
+            assert_eq!(details["line"], 8, "{details:?}");
+
+            // Preset validation error includes source file/line annotation.
+            fs::write(
+                &main_file,
+                "version: 1\nproject: demo\nservices:\n  api:\n    environments:\n      local:\n        command: ./api\n        requires: [web]\n  web:\n    environments:\n      local:\n        command: ./web\npresets:\n  broken:\n    api: local\n",
+            )
+            .unwrap();
+            let err = load_config(dir.path(), dir.path(), None).unwrap_err();
+            assert_eq!(err.code, "INCOMPLETE_PRESET");
+            let details = err.details.unwrap();
+            assert_eq!(details["path"], "presets.broken");
+            assert_eq!(details["line"], 14, "{details:?}");
+        });
     }
 }

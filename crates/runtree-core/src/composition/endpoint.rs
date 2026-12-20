@@ -83,19 +83,18 @@ fn interpolate(
 ) -> RuntreeResult<Value> {
     let mut result = String::new();
     let mut end = 0;
-    for cap in crate::resolver::TEMPLATE_RE.captures_iter(raw) {
-        let token = cap.get(0).unwrap();
-        let value = eval_public_expr(&cap[1], exports, contexts, path)?;
-        if !key && token.as_str() == raw {
+    for span in crate::template::scan_templates(raw) {
+        let value = eval_public_expr(span.inner, exports, contexts, path)?;
+        if !key && span.start == 0 && span.end == raw.len() {
             return Ok(value);
         }
-        result.push_str(&raw[end..token.start()]);
+        result.push_str(&raw[end..span.start]);
         if key {
             result.push_str(&crate::resolver::export_value_to_string(&value));
         } else {
             result.push_str(value.as_str().ok_or_else(|| invalid_url(path))?);
         }
-        end = token.end();
+        end = span.end;
     }
     result.push_str(&raw[end..]);
     if has_interpolation(&result) || (!key && result.contains("}}")) {

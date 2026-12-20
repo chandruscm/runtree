@@ -26,8 +26,6 @@ use crate::worktrees::{WorktreeHydrateResult, db_slug, slugify};
 static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:[-?])([^}]*))?\}").expect("valid shell var regex")
 });
-pub(crate) static TEMPLATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{\s*([^}]+?)\s*\}\}").expect("valid template regex"));
 
 static PORT_PREVIEW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<[a-zA-Z0-9][a-zA-Z0-9._-]*-port>").expect("valid symbolic port regex")
@@ -998,38 +996,30 @@ fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<Strin
     // Support Docker-Compose-style `$${VAR}` -> literal `${VAR}` escaping across all passes.
     let mut current = input.replace("$${", ESCAPED_DOLLAR_BRACE);
     for _ in 0..3 {
-        let mut eval_err: Option<RuntreeError> = None;
-        let next = TEMPLATE_RE
-            .replace_all(&current, |caps: &regex::Captures| {
-                if eval_err.is_some() {
-                    return String::new();
+        let spans = crate::template::scan_templates(&current);
+        let mut next = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        for span in spans {
+            next.push_str(&current[cursor..span.start]);
+            let inner = span.inner.trim();
+            match eval_template_expr(inner, span.raw(&current), ctx, ctx.scope)? {
+                ExprEval::Value { value, .. } => next.push_str(&export_value_to_string(&value)),
+                ExprEval::Null { .. } => {
+                    return Err(ctx.error(
+                        RuntreeError::new(
+                            "TEMPLATE_INVALID",
+                            "`?? null` cannot be embedded inside a string value",
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_hint(
+                            "Provide a string fallback (for example `?? \"\"` or `?? \"https://fallback.example.test\"`) when embedding inside text or commands.",
+                        ),
+                    ));
                 }
-                let inner = caps[1].trim();
-                match eval_template_expr(inner, &caps[0], ctx, ctx.scope) {
-                    Ok(ExprEval::Value { value, .. }) => export_value_to_string(&value),
-                    Ok(ExprEval::Null { .. }) => {
-                        eval_err = Some(ctx.error(
-                            RuntreeError::new(
-                                "TEMPLATE_INVALID",
-                                "`?? null` cannot be embedded inside a string value",
-                                ExitCode::InvalidArgs,
-                            )
-                            .with_hint(
-                                "Provide a string fallback (for example `?? \"\"` or `?? \"https://fallback.example.test\"`) when embedding inside text or commands.",
-                            ),
-                        ));
-                        String::new()
-                    }
-                    Err(err) => {
-                        eval_err = Some(err);
-                        String::new()
-                    }
-                }
-            })
-            .into_owned();
-        if let Some(err) = eval_err {
-            return Err(err);
+            }
+            cursor = span.end;
         }
+        next.push_str(&current[cursor..]);
         let expanded =
             expand_shell_vars(&next, ctx.sensitive, ctx.env_map, ctx.missing_required_vars)
                 .map_err(|err| ctx.error(err))?;

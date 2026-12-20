@@ -1,6 +1,6 @@
 //! Ephemeral provenance for `env --explain`. Keep identifiers and edges only:
 //! no command bodies, file contents, intermediate values or process snapshots.
-use super::{TEMPLATE_RE, to_env_ident};
+use super::to_env_ident;
 use crate::composition::{Composition, ExportBuffers, PublishedFields, VARIABLE, ValueStep};
 use runtree_protocol::{EnvironmentConfig, RuntreeConfig, SensitiveValues};
 use serde_json::Value;
@@ -382,8 +382,8 @@ impl EnvironmentTrace {
                 .unwrap_or_else(|| format!("caller or fallback: {}", &cap[1]));
             self.connect(path, input);
         }
-        for cap in TEMPLATE_RE.captures_iter(text) {
-            let Ok(expr) = crate::template::parse_expr(&cap[1]) else {
+        for span in crate::template::scan_templates(text) {
+            let Ok(expr) = crate::template::parse_expr(span.inner) else {
                 continue;
             };
             match expr {

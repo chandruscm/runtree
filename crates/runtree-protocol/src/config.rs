@@ -44,103 +44,73 @@ pub fn has_interpolation(raw: &str) -> bool {
     raw.contains("{{") || raw.contains("${")
 }
 
-/// Endpoint references must be recognizable even without a complete selection.
-pub static PUBLIC_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{\{\s*(?:services\.([a-zA-Z0-9._-]+?)\.exports\.([a-zA-Z0-9._-]+)|(contexts\.[a-zA-Z0-9_-]+\.(?:name|values\.[a-zA-Z0-9._-]+)))\s*\}\}").unwrap()
-});
+fn validate_public_url_template(url: &str, path: &str) -> RuntreeResult<()> {
+    use crate::template::{CoalesceTerm, parse_expr, scan_templates};
 
-fn is_valid_public_url_template(url: &str) -> bool {
-    let mut rest = url;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            return false;
-        };
-        let inner = after[..end].trim();
-        if inner.is_empty() || inner.contains("{{") {
-            return false;
+    let spans = scan_templates(url);
+    let mut cursor = 0usize;
+    for span in &spans {
+        let literal = &url[cursor..span.start];
+        if has_interpolation(literal) || literal.contains("}}") {
+            return Err(endpoint_context_error(path));
         }
-        // Split on `??` outside single/double quotes and verify every term is a public
-        // service export, context reference, or quoted string literal.
-        let mut quote: Option<u8> = None;
-        let bytes = inner.as_bytes();
-        let mut term_start = 0usize;
-        let mut i = 0usize;
-        let mut terms = Vec::new();
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
+        let expr = parse_expr(span.inner).map_err(|e| e.into_runtree_error(path))?;
+        if expr.has_null_fallback() {
+            return Err(RuntreeError::new(
+                "TEMPLATE_INVALID",
+                format!("{path}: `?? null` is not allowed in `url`"),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", path.into())
+            .with_hint(
+                "Provide a non-null fallback such as a string literal, public export, or bound context value in `url`.",
+            ));
+        }
+        for term in expr.terms() {
+            match term {
+                CoalesceTerm::Literal(_) => {}
+                CoalesceTerm::ServiceRef(r) if r.export_key().is_some() => {}
+                CoalesceTerm::ContextRef(c) => {
+                    let valid = c
+                        .strip_prefix("contexts.")
+                        .and_then(|rest| rest.split_once('.'))
+                        .is_some_and(|(id, tail)| {
+                            is_valid_identifier(id)
+                                && !id.contains('.')
+                                && (tail == "name"
+                                    || tail.strip_prefix("values.").is_some_and(|v| {
+                                        !v.is_empty()
+                                            && v.split('.').all(|seg| {
+                                                !seg.is_empty()
+                                                    && seg.bytes().all(|b| {
+                                                        b.is_ascii_alphanumeric()
+                                                            || matches!(b, b'_' | b'-')
+                                                    })
+                                            })
+                                    }))
+                        });
+                    if !valid {
+                        return Err(RuntreeError::new(
+                            "TEMPLATE_INVALID",
+                            format!("{path}: invalid context reference `{c}` in `url`"),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", path.into())
+                        .with_hint(
+                            "Use `{{ contexts.<id>.name }}` or `{{ contexts.<id>.values.<key> }}`.",
+                        ));
+                    }
                 }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
+                _ => return Err(endpoint_context_error(path)),
             }
-            if b == b'"' || b == b'\'' {
-                quote = Some(b);
-                i += 1;
-                continue;
-            }
-            if b == b'?' && i + 1 < bytes.len() && bytes[i + 1] == b'?' {
-                terms.push(inner[term_start..i].trim());
-                i += 2;
-                term_start = i;
-                continue;
-            }
-            i += 1;
         }
-        if quote.is_some() {
-            return false;
-        }
-        terms.push(inner[term_start..].trim());
-        let is_token = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        };
-        let is_public_term = |t: &str| {
-            if t.is_empty() || t == "null" {
-                return false;
-            }
-            if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-                || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-            {
-                return true;
-            }
-            if let Some(rest_svc) = t.strip_prefix("services.") {
-                if let Some((svc, prop)) = rest_svc.split_once("?.exports.") {
-                    return is_token(svc) && is_token(prop);
-                }
-                if let Some((svc, prop)) = rest_svc.split_once(".exports.") {
-                    return is_token(svc) && is_token(prop);
-                }
-                return false;
-            }
-            if let Some(rest_ctx) = t.strip_prefix("contexts.") {
-                return rest_ctx.split_once('.').is_some_and(|(id, tail)| {
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                        && (tail == "name"
-                            || tail.strip_prefix("values.").is_some_and(is_token))
-                });
-            }
-            false
-        };
-        if terms.len() == 1 && terms[0].contains("?.") {
-            return false;
-        }
-        if !terms.iter().all(|t| is_public_term(t)) {
-            return false;
-        }
-        rest = &after[end + 2..];
+        cursor = span.end;
     }
-    !rest.contains("}}") && !has_interpolation(rest)
+    let tail = &url[cursor..];
+    if has_interpolation(tail) || tail.contains("}}") {
+        return Err(endpoint_context_error(path));
+    }
+    Ok(())
 }
 
 pub fn endpoint_context_error(path: &str) -> RuntreeError {
@@ -1425,6 +1395,13 @@ impl RuntreeConfig {
 
     /// Performs full semantic and security validation after deserialization.
     pub fn validate(&self) -> RuntreeResult<()> {
+        if self.version != 1 {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Unsupported config version {}; expected 1", self.version),
+                ExitCode::InvalidArgs,
+            ));
+        }
         contexts::validate(self)?;
         if self.open.as_ref().is_some_and(|p| {
             p.trusted_schemes
@@ -1440,15 +1417,9 @@ impl RuntreeConfig {
                 "Use bare native scheme names such as `my-editor` in your personal preferences.",
             ));
         }
-        if self.version != 1 {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("Unsupported config version {}; expected 1", self.version),
-                ExitCode::InvalidArgs,
-            ));
-        }
         if self.project.trim().is_empty()
             || self.project.len() > 64
+            || has_interpolation(&self.project)
             || self.project.contains('/')
             || self.project.contains('\\')
             || self.project.contains("..")
@@ -1456,9 +1427,10 @@ impl RuntreeConfig {
         {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
-                "`project` must be 1..=64 characters without path separators, `..`, or control characters",
+                "`project` must be 1..=64 literal characters without templates, path separators, `..`, or control characters",
                 ExitCode::InvalidArgs,
-            ));
+            )
+            .with_detail("field", "project".into()));
         }
         if !is_valid_tld(&self.routing.tld) {
             return Err(RuntreeError::new(
@@ -1631,9 +1603,7 @@ impl RuntreeConfig {
                 }
                 if let Some(url) = &svc.url {
                     if has_interpolation(url) {
-                        if !is_valid_public_url_template(url) {
-                            return Err(endpoint_context_error(&format!("{path}.url")));
-                        }
+                        validate_public_url_template(url, &format!("{path}.url"))?;
                     } else if !valid_endpoint(url) {
                         return Err(invalid(format!(
                             "{path}.url must be an HTTP(S) endpoint without embedded credentials"
@@ -1778,6 +1748,15 @@ impl RuntreeConfig {
                     }
                 }
                 for dep in &svc.depends_on {
+                    if dep == svc_id {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!("{path}.dependsOn cannot reference itself (\"{svc_id}\")"),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", format!("{path}.dependsOn").into())
+                        .with_hint("Remove the self-reference from `dependsOn`."));
+                    }
                     if !self.services.contains_key(dep) {
                         return Err(RuntreeError::new(
                             "CONFIG_INVALID",
@@ -1911,9 +1890,10 @@ impl RuntreeConfig {
                 let paths = opts.paths.to_vec();
                 if paths.is_empty()
                     || paths.iter().any(|p| {
-                        p.trim().is_empty()
-                            || std::path::Path::new(p).is_absolute()
-                            || std::path::Path::new(p)
+                        let trimmed = p.trim();
+                        trimmed.is_empty()
+                            || std::path::Path::new(trimmed).is_absolute()
+                            || std::path::Path::new(trimmed)
                                 .components()
                                 .any(|c| matches!(c, std::path::Component::ParentDir))
                     })
@@ -1956,17 +1936,11 @@ impl RuntreeConfig {
                     ExitCode::InvalidArgs,
                 ));
             }
-            let has_cmd = task
-                .command
-                .as_deref()
-                .map(|c| !c.trim().is_empty())
-                .unwrap_or(false);
-            let has_file = task
-                .file
-                .as_deref()
-                .map(|f| !f.trim().is_empty())
-                .unwrap_or(false);
-            if has_cmd == has_file {
+            if (task.command.is_some() && task.file.is_some())
+                || (task.command.is_none() && task.file.is_none())
+                || task.command.as_deref().is_some_and(|c| c.trim().is_empty())
+                || task.file.as_deref().is_some_and(|f| f.trim().is_empty())
+            {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!("tasks.{task_id} must specify exactly one of non-empty \"command\" or \"file\""),
@@ -2233,6 +2207,7 @@ fn validate_ready_check(
             ("status", ready.status != default_ready_status()),
         ],
     )?;
+    validate_header_names(&ready.headers, &format!("{path}.headers"))?;
     validate_header_names(&ready.response_headers, &format!("{path}.responseHeaders"))?;
     require_probe(
         path,
@@ -2241,6 +2216,7 @@ fn validate_ready_check(
         &[
             ("shell", ready.shell.is_some()),
             ("dir", ready.dir.is_some()),
+            ("envFrom", ready.env_from.is_some()),
         ],
     )?;
     require_probe(
@@ -2317,12 +2293,17 @@ fn validate_health_check(
                     ("status", obj.status != default_ready_status()),
                 ],
             )?;
+            validate_header_names(&obj.headers, &format!("{path}.headers"))?;
             validate_header_names(&obj.response_headers, &format!("{path}.responseHeaders"))?;
             require_probe(
                 path,
                 "command",
                 obj.command.as_deref(),
-                &[("shell", obj.shell.is_some()), ("dir", obj.dir.is_some())],
+                &[
+                    ("shell", obj.shell.is_some()),
+                    ("dir", obj.dir.is_some()),
+                    ("envFrom", obj.env_from.is_some()),
+                ],
             )?;
             require_probe(
                 path,
@@ -2423,6 +2404,7 @@ fn validate_verify_check(
             ("method", !check.method.eq_ignore_ascii_case("GET")),
         ],
     )?;
+    validate_header_names(&check.headers, &format!("{path}.headers"))?;
     validate_header_names(&check.response_headers, &format!("{path}.responseHeaders"))?;
     require_probe(
         path,
@@ -2498,7 +2480,7 @@ fn validate_header_names(headers: &BTreeMap<String, String>, path: &str) -> Runt
         if !valid {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
-                format!("{path}: invalid HTTP header name \"{name}\""),
+                format!("{path}: invalid HTTP header name"),
                 ExitCode::InvalidArgs,
             )
             .with_detail("field", path.to_string().into()));
@@ -2673,9 +2655,7 @@ pub fn build_runtree_json_schema() -> Value {
 
 fn template_metadata(definition: &str, field: &str) -> Value {
     let (mode, phase) = match (definition, field) {
-        ("RuntreeConfig", "services" | "worktree" | "tasks" | "verify" | "contexts") => {
-            ("nested", "config")
-        }
+        ("RuntreeConfig", "services" | "worktree" | "tasks" | "verify") => ("nested", "config"),
         ("WorktreeHooksConfig", "preRemove" | "postRemove") => ("restricted", "removal"),
         ("EnvironmentConfig", "url") => ("restricted", "endpoint"),
         ("EnvironmentConfig", "exports" | "exportsPatch") => ("recursive", "values"),
@@ -2725,7 +2705,7 @@ fn template_metadata(definition: &str, field: &str) -> Value {
                 "Worktree hook variables only. See `runtree docs --section templates`."
             }
             ("restricted", ..) => {
-                "Only public configuration strings from {{ services.<id>.exports.<name> }}, {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }}, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL)."
+                "Only public configuration strings from {{ services.<id>.exports.<name> }}, {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }} (including optional peer fallbacks with `?.` and `??`), including nested paths. No env, shell, route or port inputs, even transitively, and no `?? null`. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL)."
             }
             ("nested", ..) => "See the referenced type for individual fields.",
             (_, "TaskConfig" | "TaskCheck", _) => {

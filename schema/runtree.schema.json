@@ -627,7 +627,7 @@
             "null"
           ],
           "x-runtree": {
-            "context": "Only public configuration strings from {{ services.<id>.exports.<name> }}, {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }}, including nested paths. No env, shell, route or port inputs, even transitively. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL).",
+            "context": "Only public configuration strings from {{ services.<id>.exports.<name> }}, {{ contexts.<id>.name }} or {{ contexts.<id>.values.<key> }} (including optional peer fallbacks with `?.` and `??`), including nested paths. No env, shell, route or port inputs, even transitively, and no `?? null`. See `runtree docs --section templates` (TEMPLATE_CONTEXT_UNAVAILABLE, INVALID_RESOLVED_URL).",
             "phase": "endpoint",
             "templates": "restricted"
           }
@@ -2496,9 +2496,8 @@
       "description": "Public static records by context and record name. Only explicitly selected environments bind records.",
       "type": "object",
       "x-runtree": {
-        "context": "See the referenced type for individual fields.",
         "phase": "config",
-        "templates": "nested"
+        "templates": "no"
       }
     },
     "defaultPreset": {

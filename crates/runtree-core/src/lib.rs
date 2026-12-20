@@ -16,7 +16,7 @@ pub mod runtime;
 pub mod scaffolder;
 pub mod skill;
 pub mod state;
-pub mod template;
+pub use runtree_protocol::template;
 pub mod worktree_state;
 pub mod worktrees;
 

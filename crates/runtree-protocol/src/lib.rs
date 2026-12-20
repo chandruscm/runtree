@@ -3,6 +3,7 @@ pub mod exit_code;
 pub mod redact;
 pub mod rpc;
 pub mod status;
+pub mod template;
 
 pub use config::*;
 pub use exit_code::*;
@@ -674,5 +675,98 @@ mod tests {
                 .unwrap()
                 .contains("inline-pw")
         );
+    }
+
+    #[test]
+    fn validates_public_url_templates_and_hardened_config_rules() {
+        let base = |url: &str| {
+            serde_json::from_value::<RuntreeConfig>(serde_json::json!({
+                "version": 1,
+                "project": "demo",
+                "services": {
+                    "api": {
+                        "environments": {
+                            "remote": { "url": url }
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        // Prefix `${...}` before a valid `{{ ... }}` must be rejected.
+        let err = base("https://${HOST}/{{ services.api.exports.path }}")
+            .validate()
+            .unwrap_err();
+        assert_eq!(err.code, "TEMPLATE_CONTEXT_UNAVAILABLE");
+
+        // Bare/trailing optional ref and `?? null` in `url` return TEMPLATE_INVALID.
+        let err = base("{{ services.api?.exports.url }}").validate().unwrap_err();
+        assert_eq!(err.code, "TEMPLATE_INVALID");
+        let err = base("{{ services.api?.exports.url ?? null }}")
+            .validate()
+            .unwrap_err();
+        assert_eq!(err.code, "TEMPLATE_INVALID");
+
+        // Optional peer export fallback with quoted literal succeeds.
+        base(r#"{{ services.api?.exports.url ?? "https://fallback.example.test" }}"#)
+            .validate()
+            .unwrap();
+
+        // Version check runs before contexts::validate.
+        let v2: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "project": "demo",
+            "contexts": { "bad.id": {} },
+            "services": { "api": { "environments": { "local": { "command": "./run" } } } }
+        }))
+        .unwrap();
+        let err = v2.validate().unwrap_err();
+        assert!(err.message.contains("Unsupported config version 2"), "{}", err.message);
+
+        // Self-dependsOn, templated project, command+blank file, ready.envFrom without command,
+        // invalid request header names, and leading-space absolute task.watch are all rejected.
+        let bad_cases = vec![
+            serde_json::json!({
+                "version": 1, "project": "{{ worktree.slug }}",
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "demo",
+                "services": { "a": { "environments": { "local": { "command": "./a", "dependsOn": ["a"] } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "demo",
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } },
+                "tasks": { "t": { "command": "echo hi", "file": "" } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "demo",
+                "services": { "a": { "environments": { "local": {
+                    "command": "./a",
+                    "ready": { "http": "http://127.0.0.1:8080/health", "envFrom": "a" }
+                } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "demo",
+                "services": { "a": { "environments": { "local": {
+                    "command": "./a",
+                    "ready": { "http": "http://127.0.0.1:8080/health", "headers": { "Bad Header": "v" } }
+                } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "demo",
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } },
+                "tasks": { "t": { "command": "echo hi", "watch": " /etc/hosts" } }
+            }),
+        ];
+        for (idx, val) in bad_cases.into_iter().enumerate() {
+            let cfg: RuntreeConfig = serde_json::from_value(val).unwrap();
+            assert!(cfg.validate().is_err(), "case {idx} should fail validation");
+        }
+
+        // Schema metadata marks `contexts` as `templates: "no"`.
+        let schema = build_runtree_json_schema();
+        assert_eq!(schema["properties"]["contexts"]["x-runtree"]["templates"], "no");
     }
 }
