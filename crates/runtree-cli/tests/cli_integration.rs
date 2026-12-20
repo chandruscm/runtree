@@ -13056,3 +13056,85 @@ services:
         "{diff_txt}"
     );
 }
+
+#[test]
+fn inspect_diff_flags_differing_redacted_secrets_without_leaking() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join(".env.left"),
+        "SAME_SECRET=shared-canary\nDIFF_SECRET=left-canary-111\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".env.right"),
+        "SAME_SECRET=shared-canary\nDIFF_SECRET=right-canary-222\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: secret-diff-cli
+routing:
+  mode: direct
+services:
+  api:
+    environments:
+      left:
+        command: ./serve
+        envFiles: [.env.left]
+      right:
+        command: ./serve
+        envFiles: [.env.right]
+"#,
+    )
+    .unwrap();
+
+    let txt = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "inspect",
+            "diff",
+            "api=left",
+            "--vs",
+            "api=right",
+            "--all",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(txt.status.success());
+    let stdout = String::from_utf8_lossy(&txt.stdout);
+    assert!(
+        stdout.contains("~ DIFF_SECRET: ***REDACTED***")
+            && stdout.contains("(redacted values differ)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("SAME_SECRET=***REDACTED***"), "{stdout}");
+    for canary in ["shared-canary", "left-canary-111", "right-canary-222"] {
+        assert!(!stdout.contains(canary), "leaked {canary} in {stdout}");
+    }
+
+    let json = cli_json(
+        &repo,
+        &state,
+        &["inspect", "diff", "api=left", "--vs", "api=right"],
+        0,
+    );
+    assert_eq!(json["services"]["api"]["env"]["changed"][0]["key"], "DIFF_SECRET");
+    assert_eq!(
+        json["services"]["api"]["env"]["changed"][0]["redactedDifference"],
+        serde_json::json!(true)
+    );
+    let dumped = json.to_string();
+    for canary in ["shared-canary", "left-canary-111", "right-canary-222"] {
+        assert!(!dumped.contains(canary), "leaked {canary} in {dumped}");
+    }
+}

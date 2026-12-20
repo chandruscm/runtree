@@ -79,6 +79,8 @@ pub struct DiffEnvChange {
     pub right_value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_source: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted_difference: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,23 +225,35 @@ fn effective_ports(s: &ResolvedService) -> BTreeMap<String, Option<u16>> {
     ports
 }
 
-fn effective_env(
-    s: &ResolvedService,
-    configured: bool,
-    own: &SensitiveValues,
-    other: &SensitiveValues,
-) -> BTreeMap<String, String> {
+fn raw_effective_env(s: &ResolvedService, configured: bool) -> BTreeMap<String, String> {
     let mut raw = s.env.clone();
     if !configured {
         for (k, ov) in &s.launch_overrides {
             raw.insert(k.clone(), ov.effective.clone());
         }
     }
-    let redacted = own.env(&raw, false);
-    redacted
+    raw
+}
+
+fn redact_env(
+    raw: &BTreeMap<String, String>,
+    own: &SensitiveValues,
+    other: &SensitiveValues,
+) -> BTreeMap<String, String> {
+    own.env(raw, false)
         .into_iter()
         .map(|(k, v)| (k, other.scrub(&v)))
         .collect()
+}
+
+fn effective_env(
+    s: &ResolvedService,
+    configured: bool,
+    own: &SensitiveValues,
+    other: &SensitiveValues,
+) -> BTreeMap<String, String> {
+    let raw = raw_effective_env(s, configured);
+    redact_env(&raw, own, other)
 }
 
 fn redacted_exports(
@@ -493,7 +507,7 @@ pub fn compare_resolutions(
                     right: r_ports,
                 });
 
-                // Exports diff
+                // Exports diff (compare raw values before redaction so differing secrets are detected)
                 let l_exp = redacted_exports(l, ls, rs);
                 let r_exp = redacted_exports(r, rs, ls);
                 let exp_keys: BTreeSet<&String> = l_exp.keys().chain(r_exp.keys()).collect();
@@ -506,7 +520,9 @@ pub fn compare_resolutions(
                         (Some(lv), None) => {
                             exports.removed.insert(k.clone(), lv.clone());
                         }
-                        (Some(lv), Some(rv)) if lv != rv => {
+                        (Some(lv), Some(rv))
+                            if l.exports.get(k) != r.exports.get(k) || lv != rv =>
+                        {
                             exports.changed.insert(
                                 k.clone(),
                                 FieldChange {
@@ -522,9 +538,11 @@ pub fn compare_resolutions(
                     }
                 }
 
-                // Env diff (skipping pure auto-injected RUNTREE_* vars unless they actually differ)
-                let l_env = effective_env(l, configured, ls, rs);
-                let r_env = effective_env(r, configured, rs, ls);
+                // Env diff (compare raw values in memory before redaction; never store/emit raw secrets)
+                let l_raw_env = raw_effective_env(l, configured);
+                let r_raw_env = raw_effective_env(r, configured);
+                let l_env = redact_env(&l_raw_env, ls, rs);
+                let r_env = redact_env(&r_raw_env, rs, ls);
                 let env_keys: BTreeSet<&String> = l_env.keys().chain(r_env.keys()).collect();
                 let mut env_diff = EnvDiff::default();
                 for k in env_keys {
@@ -559,37 +577,40 @@ pub fn compare_resolutions(
                                 source: l_src,
                             });
                         }
-                        (Some(lv), Some(rv)) if lv != rv => {
-                            if l_inj && r_inj {
-                                continue;
-                            }
-                            env_diff.changed.push(DiffEnvChange {
-                                key: k.clone(),
-                                left_value: lv.clone(),
-                                left_source: l_src,
-                                right_value: rv.clone(),
-                                right_source: r_src,
-                            });
-                        }
-                        (Some(lv), Some(_)) => {
-                            if l_inj && r_inj {
-                                env_diff.unchanged_injected_count += 1;
-                                continue;
-                            }
-                            let group = match (l_src, r_src) {
-                                (Some(a), Some(b)) if a == b => a,
-                                (Some(a), Some(b)) => format!("{a} / {b}"),
-                                (Some(a), None) | (None, Some(a)) => a,
-                                (None, None) => "other".into(),
-                            };
-                            env_diff
-                                .unchanged_by_source
-                                .entry(group)
-                                .or_default()
-                                .push(UnchangedEnvEntry {
+                        (Some(lv), Some(rv)) => {
+                            let raw_differs = l_raw_env.get(k) != r_raw_env.get(k);
+                            if raw_differs || lv != rv {
+                                if l_inj && r_inj {
+                                    continue;
+                                }
+                                env_diff.changed.push(DiffEnvChange {
                                     key: k.clone(),
-                                    value: include_unchanged_values.then(|| lv.clone()),
+                                    left_value: lv.clone(),
+                                    left_source: l_src,
+                                    right_value: rv.clone(),
+                                    right_source: r_src,
+                                    redacted_difference: raw_differs && lv == rv,
                                 });
+                            } else {
+                                if l_inj && r_inj {
+                                    env_diff.unchanged_injected_count += 1;
+                                    continue;
+                                }
+                                let group = match (l_src, r_src) {
+                                    (Some(a), Some(b)) if a == b => a,
+                                    (Some(a), Some(b)) => format!("{a} / {b}"),
+                                    (Some(a), None) | (None, Some(a)) => a,
+                                    (None, None) => "other".into(),
+                                };
+                                env_diff
+                                    .unchanged_by_source
+                                    .entry(group)
+                                    .or_default()
+                                    .push(UnchangedEnvEntry {
+                                        key: k.clone(),
+                                        value: include_unchanged_values.then(|| lv.clone()),
+                                    });
+                            }
                         }
                         (None, None) => {}
                     }
@@ -774,5 +795,143 @@ services:
         let json = serde_json::to_string(&diff).unwrap();
         assert!(!json.contains("top-secret-canary"), "{json}");
         assert!(json.contains("***REDACTED***"), "{json}");
+    }
+
+    #[test]
+    fn diff_detects_differing_secrets_before_redaction_without_leaking() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(".env.left"),
+            "SAME_SECRET=shared-canary\nDIFF_SECRET=left-canary-111\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env.right"),
+            "SAME_SECRET=shared-canary\nDIFF_SECRET=right-canary-222\n",
+        )
+        .unwrap();
+        let config: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: secret-diff
+routing: { mode: direct, host: 127.0.0.1 }
+services:
+  api:
+    environments:
+      left:
+        command: ./serve
+        envFiles: [.env.left]
+        exports:
+          token: "{{ env.DIFF_SECRET }}"
+          sharedToken: "{{ env.SAME_SECRET }}"
+      right:
+        command: ./serve
+        envFiles: [.env.right]
+        exports:
+          token: "{{ env.DIFF_SECRET }}"
+          sharedToken: "{{ env.SAME_SECRET }}"
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().to_string(),
+            head: "deadbeef".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let cat = catalog(&config);
+        let left_plan = cat
+            .compose(&Request::explicit(["api=left"]).unwrap())
+            .unwrap();
+        let right_plan = cat
+            .compose(&Request::explicit(["api=right"]).unwrap())
+            .unwrap();
+        let mut l_trace = EnvironmentTrace::default();
+        let l_res = resolve_inputs(
+            &config,
+            &wt,
+            &left_plan.key(),
+            &wt.path,
+            &ResolveOptions::default(),
+            None,
+            Some(&mut l_trace),
+        )
+        .unwrap();
+        let mut r_trace = EnvironmentTrace::default();
+        let r_res = resolve_inputs(
+            &config,
+            &wt,
+            &right_plan.key(),
+            &wt.path,
+            &ResolveOptions::default(),
+            None,
+            Some(&mut r_trace),
+        )
+        .unwrap();
+
+        let diff = compare_resolutions(
+            &DiffSide {
+                plan: &left_plan,
+                resolved: &l_res,
+                trace: &l_trace,
+            },
+            &DiffSide {
+                plan: &right_plan,
+                resolved: &r_res,
+                trace: &r_trace,
+            },
+            &config,
+            Some("api"),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let api = &diff.services["api"];
+        assert_eq!(api.status, "changed");
+
+        // DIFF_SECRET lands in changed with both values redacted and redacted_difference: true.
+        assert_eq!(api.env.changed.len(), 1, "{:?}", api.env.changed);
+        let ch = &api.env.changed[0];
+        assert_eq!(ch.key, "DIFF_SECRET");
+        assert_eq!(ch.left_value, "***REDACTED***");
+        assert_eq!(ch.right_value, "***REDACTED***");
+        assert!(ch.redacted_difference);
+
+        // SAME_SECRET stays in unchanged_by_source with ***REDACTED***.
+        let all_unchanged: Vec<&UnchangedEnvEntry> = api
+            .env
+            .unchanged_by_source
+            .values()
+            .flat_map(|v| v.iter())
+            .collect();
+        let same = all_unchanged
+            .iter()
+            .find(|e| e.key == "SAME_SECRET")
+            .expect("SAME_SECRET must remain in unchanged_by_source");
+        assert_eq!(same.value.as_deref(), Some("***REDACTED***"));
+        assert!(
+            !all_unchanged.iter().any(|e| e.key == "DIFF_SECRET"),
+            "DIFF_SECRET must not appear as unchanged"
+        );
+
+        // Secret exports also distinguish differing vs. equal secrets.
+        assert!(api.exports.changed.contains_key("token"));
+        assert_eq!(api.exports.changed["token"].left, "***REDACTED***");
+        assert_eq!(api.exports.changed["token"].right, "***REDACTED***");
+        assert!(api.exports.unchanged_keys.contains(&"sharedToken".into()));
+
+        // Zero raw secret canaries leak anywhere in serialized JSON.
+        let json = serde_json::to_string(&diff).unwrap();
+        for canary in ["shared-canary", "left-canary-111", "right-canary-222"] {
+            assert!(!json.contains(canary), "leaked canary {canary} in {json}");
+        }
+        assert!(json.contains("\"redactedDifference\":true"), "{json}");
     }
 }

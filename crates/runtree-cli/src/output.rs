@@ -740,7 +740,16 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
                 outln!("    - {k}={}", fmt_json(v));
             }
             for (k, ch) in &svc.exports.changed {
-                outln!("    ~ {k}: {} → {}", fmt_json(&ch.left), fmt_json(&ch.right));
+                let note = if ch.left == ch.right {
+                    " (redacted values differ)"
+                } else {
+                    ""
+                };
+                outln!(
+                    "    ~ {k}: {} → {}{note}",
+                    fmt_json(&ch.left),
+                    fmt_json(&ch.right)
+                );
             }
         }
 
@@ -757,8 +766,13 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
                     .as_deref()
                     .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
+                let redacted_note = if ch.redacted_difference {
+                    " (redacted values differ)"
+                } else {
+                    ""
+                };
                 outln!(
-                    "    ~ {}: {}{ls} → {}{rs}",
+                    "    ~ {}: {}{ls} → {}{rs}{redacted_note}",
                     ch.key, ch.left_value, ch.right_value
                 );
             }
