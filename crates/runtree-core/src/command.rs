@@ -166,7 +166,12 @@ pub fn inspect_service_executable(
         caller_path,
         externally_satisfied,
     );
-    let prepare = &config.services[&svc.id].environments[&svc.environment].prepare;
+    let prepare = config
+        .services
+        .get(&svc.id)
+        .and_then(|s| s.environments.get(&svc.environment))
+        .map(|e| e.prepare.as_slice())
+        .unwrap_or(&[]);
     if check.status == "missing" && !prepare.is_empty() {
         let pairs = deployment
             .services
@@ -287,6 +292,7 @@ fn resolve_executable_in_path(
     }
 
     let mut first_perm_denied: Option<ResolveBinError> = None;
+    let mut first_broken: Option<ResolveBinError> = None;
     if let Some(path_str) = effective_path {
         for dir in std::env::split_paths(path_str) {
             let candidate = cwd.join(dir).join(bin);
@@ -297,12 +303,20 @@ fn resolve_executable_in_path(
                         first_perm_denied = Some(err);
                     }
                 }
+                Some(Err(err @ ResolveBinError::Broken(_))) => {
+                    if first_broken.is_none() {
+                        first_broken = Some(err);
+                    }
+                }
                 Some(Err(err)) => return Err(err),
                 None => {}
             }
         }
     }
 
+    if let Some(broken_err) = first_broken {
+        return Err(broken_err);
+    }
     if let Some(perm_err) = first_perm_denied {
         return Err(perm_err);
     }

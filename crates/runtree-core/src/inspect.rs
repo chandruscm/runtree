@@ -214,24 +214,14 @@ fn fixed_ports_for_env(env: &EnvironmentConfig) -> BTreeSet<u16> {
     ports
 }
 
-fn may_export_property(env: &EnvironmentConfig, property: &str) -> bool {
-    crate::composition::lookup_export_path(&env.exports, property).is_some()
-        || env.exports.iter().any(|(key, value)| {
-            property
-                .strip_prefix(key)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-                && (env.exports_patch.contains_key(key)
-                    || runtree_protocol::has_interpolation(&value.to_string()))
-        })
-}
-
-fn shared_launch_variance_fields(plan: &ServicePlan, prefix: &str) -> Vec<String> {
+fn shared_launch_variance_fields(svc_id: &str, plan: &ServicePlan, prefix: &str) -> Vec<String> {
     let launch_prefixes = [
         format!("{prefix}.command"),
         format!("{prefix}.envFiles"),
         format!("{prefix}.env."),
         format!("{prefix}.envJson."),
         format!("{prefix}.envJsonPatch."),
+        format!("{prefix}.splits["),
     ];
     let matches_launch = |path: &str| {
         launch_prefixes
@@ -239,21 +229,27 @@ fn shared_launch_variance_fields(plan: &ServicePlan, prefix: &str) -> Vec<String
             .any(|p| path == p.trim_end_matches('.') || path.starts_with(p))
     };
     let mut fields = BTreeSet::new();
-    for paths in plan.context_reads.values() {
+    for paths in plan.all_context_reads().values() {
         for path in paths {
             if matches_launch(path) {
                 fields.insert(path.clone());
             }
         }
     }
-    for req in plan.requirements.values() {
+    for (peer, req) in &plan.requirements {
+        if peer == svc_id {
+            continue;
+        }
         for path in &req.reads_from {
             if matches_launch(path) {
                 fields.insert(path.clone());
             }
         }
     }
-    for paths in plan.optional_read_sites().values() {
+    for (peer, paths) in plan.optional_read_sites() {
+        if peer == svc_id {
+            continue;
+        }
         for path in paths {
             if matches_launch(path) {
                 fields.insert(path.clone());
@@ -411,11 +407,11 @@ fn search_seeded(
         *seed_steps += 1;
         *total_steps += 1;
 
-        // 1. Close direct missing service requirements
+        // 1. Close direct missing service requirements (including active fallback reads)
         let mut missing_svc: Option<String> = None;
         for (svc, env) in current.iter() {
             if let Some(plan) = plans.get(&(svc.clone(), env.clone())) {
-                for dep in plan.requirements.keys() {
+                for dep in plan.active_requirements(current).keys() {
                     if !current.contains_key(dep) {
                         missing_svc = Some(dep.clone());
                         break;
@@ -452,12 +448,12 @@ fn search_seeded(
             return;
         }
 
-        // 2. Close missing context bindings
+        // 2. Close missing context bindings (services + applicable top-level verify checks)
         let bindings = cat.bindings(current);
         let mut missing_ctx: Option<String> = None;
         for (svc, env) in current.iter() {
             if let Some(plan) = plans.get(&(svc.clone(), env.clone())) {
-                for reference in plan.context_reads.keys() {
+                for reference in plan.active_context_reads(current).keys() {
                     if let Some(ctx_id) = reference.split('.').nth(1)
                         && !bindings.contains_key(ctx_id)
                     {
@@ -468,6 +464,32 @@ fn search_seeded(
             }
             if missing_ctx.is_some() {
                 break;
+            }
+        }
+        if missing_ctx.is_none() && !config.contexts.is_empty() {
+            for (chk_id, chk) in &config.verify {
+                let vplan = crate::composition::check_plan_for_selection(
+                    chk,
+                    &format!("verify.{chk_id}"),
+                    current,
+                );
+                if vplan
+                    .requirements
+                    .keys()
+                    .all(|dep| current.contains_key(dep))
+                {
+                    for reference in vplan.context_reads.keys() {
+                        if let Some(ctx_id) = reference.split('.').nth(1)
+                            && !bindings.contains_key(ctx_id)
+                        {
+                            missing_ctx = Some(ctx_id.to_owned());
+                            break;
+                        }
+                    }
+                }
+                if missing_ctx.is_some() {
+                    break;
+                }
             }
         }
         if let Some(ctx_id) = missing_ctx {
@@ -626,7 +648,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
     }
 
     // 1. Run bounded search for reachability, coverage, and invariants
-    let search = if cartesian_product_within_limit(config).is_some() {
+    let mut search = if cartesian_product_within_limit(config).is_some() {
         search_exhaustive(&cat, config)
     } else {
         search_seeded(&cat, config, &plans)
@@ -666,7 +688,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 }
                 if let Some(plan) = plans.get(&(svc_id.clone(), env_name.clone()))
                     && plan
-                        .context_reads
+                        .all_context_reads()
                         .keys()
                         .any(|r| r.split('.').nth(1) == Some(ctx_id.as_str()))
                 {
@@ -760,26 +782,21 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
 
     // 3. Deferred issues sweep (errors that load_config defers until selection time)
     let mut deferred_issues = Vec::new();
-    let runtime_re = regex::Regex::new(
-        r"\{\{\s*(?:(?:services|ports)\.[^}]+|environment|origin|wsOrigin|url|localUrl|publicUrl|hostname|port|internalUrl)\s*\}\}",
-    )
-    .unwrap();
     for (svc_id, svc_cfg) in &config.services {
         for (env_name, env_cfg) in &svc_cfg.environments {
             let pair = format!("{svc_id}={env_name}");
             // 3a. prepare tasks referencing runtime templates
             for task_id in &env_cfg.prepare {
-                if let Some(task) = config.tasks.get(task_id) {
-                    let text = serde_json::to_string(task).unwrap_or_default();
-                    if runtime_re.is_match(&text) {
-                        deferred_issues.push(DeferredIssue {
-                            code: "INVALID_PREPARATION".into(),
-                            subject: pair.clone(),
-                            message: format!(
-                                "Prepare task `{task_id}` attached to `{pair}` references runtime service/endpoint values unavailable before resolution."
-                            ),
-                        });
-                    }
+                if let Some(task) = config.tasks.get(task_id)
+                    && crate::composition::task_uses_runtime_template(task)
+                {
+                    deferred_issues.push(DeferredIssue {
+                        code: "INVALID_PREPARATION".into(),
+                        subject: pair.clone(),
+                        message: format!(
+                            "Prepare task `{task_id}` attached to `{pair}` references runtime service/endpoint values unavailable before resolution."
+                        ),
+                    });
                 }
             }
             // 3b. Verify check ID collisions with top-level verify
@@ -802,6 +819,9 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     .iter()
                     .chain(plan.optional_export_reads().iter())
                 {
+                    if dep == svc_id {
+                        continue;
+                    }
                     if let Some(dep_cfg) = config.services.get(dep) {
                         let mut missing_on = Vec::new();
                         for (dep_env_name, dep_env_cfg) in &dep_cfg.environments {
@@ -809,7 +829,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                             trial.insert(svc_id.clone(), env_name.clone());
                             trial.insert(dep.clone(), dep_env_name.clone());
                             if cat.compatibility_conflicts(&trial).is_empty()
-                                && !may_export_property(dep_env_cfg, prop)
+                                && !crate::composition::may_export(dep_env_cfg, prop)
                             {
                                 missing_on.push(format!("{dep}={dep_env_name}"));
                             }
@@ -853,7 +873,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 }
                 if env_cfg.scope != ServiceScope::Run {
                     let prefix = format!("services.{svc_id}.environments.{env_name}");
-                    let variance = shared_launch_variance_fields(plan, &prefix);
+                    let variance = shared_launch_variance_fields(svc_id, plan, &prefix);
                     if !variance.is_empty() {
                         let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
                         let msg = format!(
@@ -890,6 +910,18 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
             )]));
             let standalone_res = cat.compose(&standalone_req);
             let standalone_capable = standalone_res.is_ok();
+            if let Ok(ref comp) = standalone_res
+                && !compositions_for.contains_key(&(svc_id.clone(), env_name.clone()))
+            {
+                let new_idx = search.valid_compositions.len();
+                for (s, e) in &comp.selections {
+                    compositions_for
+                        .entry((s.clone(), e.clone()))
+                        .or_default()
+                        .push(new_idx);
+                }
+                search.valid_compositions.push(comp.clone());
+            }
 
             let matching = compositions_for
                 .get(&(svc_id.clone(), env_name.clone()))
@@ -1005,7 +1037,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     .all(|&idx| !search.valid_compositions[idx].protected.is_empty());
 
             let reads_contexts: Vec<String> = plan
-                .context_reads
+                .all_context_reads()
                 .keys()
                 .filter_map(|r| r.split('.').nth(1).map(str::to_owned))
                 .collect::<BTreeSet<_>>()
@@ -1104,7 +1136,11 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
     let process_running_compositions = search
         .valid_compositions
         .iter()
-        .filter(|c| !c.launch_waves().is_empty())
+        .filter(|c| {
+            c.services
+                .values()
+                .any(|s| !matches!(s.ownership, "remote" | "configuration"))
+        })
         .count();
     let process_free_compositions = search
         .valid_compositions
@@ -1561,6 +1597,78 @@ services:
                         .any(|f| f == "services.shared_worker.environments.local.env.APP_URL")
             }),
             "repository-scoped service with optional peer env must flag sharedIdentityHazard: {:?}",
+            report.sharing.shared_identity_hazards
+        );
+    }
+
+    #[test]
+    fn inspect_preparation_respects_interpolate_false_and_splits_flag_shared_hazards() {
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: inspect-edge
+contexts:
+  tier:
+    dev: { values: { flag: "on" } }
+tasks:
+  safe_desc:
+    description: "Do not use {{ services.api.origin }} here"
+    command: "echo ok"
+  safe_literal:
+    interpolate: false
+    command: "echo '{{ services.api.origin }}'"
+  bad_coalesce:
+    command: "echo {{ services.api?.origin ?? 'http://fallback' }}"
+services:
+  api:
+    environments:
+      local:
+        command: ./api
+        route: true
+        prepare: [safe_desc, safe_literal, bad_coalesce]
+        exports:
+          base: "hello"
+          copy: "{{ services.api.exports.base }}"
+      other:
+        command: ./api-other
+  worker:
+    environments:
+      shared:
+        scope: repository
+        command: ./worker
+        bind: { tier: dev }
+        splits:
+          - name: runner
+            run: true
+            command: "./worker --flag {{ contexts.tier.values.flag }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let report = inspect_design(&cfg);
+        let prep_issues: Vec<_> = report
+            .deferred_issues
+            .iter()
+            .filter(|i| i.code == "INVALID_PREPARATION")
+            .collect();
+        assert_eq!(prep_issues.len(), 1, "{prep_issues:?}");
+        assert!(prep_issues[0].message.contains("bad_coalesce"));
+        assert!(
+            !report
+                .deferred_issues
+                .iter()
+                .any(|i| i.code == "IMPLICIT_EXPORT_INCOMPATIBILITY"),
+            "self-export read must not flag IMPLICIT_EXPORT_INCOMPATIBILITY: {:?}",
+            report.deferred_issues
+        );
+        assert!(
+            report.sharing.shared_identity_hazards.iter().any(|h| {
+                h.pair == "worker=shared"
+                    && h.fields
+                        .iter()
+                        .any(|f| f == "services.worker.environments.shared.splits[0].command")
+            }),
+            "splits command reading context must flag sharedIdentityHazard: {:?}",
             report.sharing.shared_identity_hazards
         );
     }

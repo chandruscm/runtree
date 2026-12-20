@@ -844,9 +844,47 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn copy_recursive(src_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+fn ensure_canonical_within(root: &Path, path: &Path, label: &str) -> std::io::Result<PathBuf> {
+    let canon_root = fs::canonicalize(root)?;
+    let canon_path = fs::canonicalize(path)?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Path `{label}` resolves outside root {}", root.display()),
+        ));
+    }
+    Ok(canon_path)
+}
+
+fn ensure_dst_parent_confined(dst_root: &Path, dst: &Path, label: &str) -> std::io::Result<()> {
+    let canon_root = fs::canonicalize(dst_root)?;
+    let mut ancestor = dst.parent().unwrap_or(dst_root).to_path_buf();
+    while !ancestor.exists() {
+        if !ancestor.pop() {
+            break;
+        }
+    }
+    let canon_ancestor = fs::canonicalize(&ancestor)?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Destination `{label}` resolves outside worktree root {}",
+                dst_root.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+    let label = src.display().to_string();
+    ensure_dst_parent_confined(dst_root, dst, &label)?;
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
+        if let Some(src_parent) = src.parent() {
+            ensure_canonical_within(src_root, src_parent, &label)?;
+        }
         let link_target = fs::read_link(src)?;
         if link_target.is_absolute() {
             return Err(std::io::Error::new(
@@ -873,20 +911,24 @@ fn copy_recursive(src_root: &Path, src: &Path, dst: &Path) -> std::io::Result<()
         }
         std::os::unix::fs::symlink(&link_target, dst)?;
     } else if meta.is_dir() {
+        ensure_canonical_within(src_root, src, &label)?;
         if let Ok(dst_meta) = fs::symlink_metadata(dst) {
             if dst_meta.file_type().is_symlink() || dst_meta.is_file() {
                 fs::remove_file(dst)?;
             }
         }
         fs::create_dir_all(dst)?;
+        ensure_canonical_within(dst_root, dst, &label)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_recursive(src_root, &entry.path(), &dst.join(entry.file_name()))?;
+            copy_recursive(src_root, dst_root, &entry.path(), &dst.join(entry.file_name()))?;
         }
     } else {
+        ensure_canonical_within(src_root, src, &label)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        ensure_dst_parent_confined(dst_root, dst, &label)?;
         if let Ok(dst_meta) = fs::symlink_metadata(dst) {
             if dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
                 fs::remove_dir_all(dst)?;
@@ -1175,7 +1217,7 @@ fn git_tracked_set(wt_dir: &Path, rels: &[String]) -> Option<std::collections::B
     let mut cmd = Command::new("git");
     cmd.args(["ls-files", "-z", "--"]).current_dir(wt_dir);
     for rel in rels {
-        cmd.arg(rel);
+        cmd.arg(format!(":(literal){rel}"));
     }
     let output = cmd.output().ok()?;
     if !output.status.success() {
@@ -1279,12 +1321,14 @@ fn inspect_planned_git_visibility(
             continue;
         }
         if entry.is_real_dir {
-            // A real directory is invisible to Git if every file copied into it is gitignored
-            // (e.g. `.gitignore` ignores `certs/*.pem` rather than `certs/`).
+            // A real directory is invisible to Git if it is empty or every file copied into it
+            // is gitignored (e.g. `.gitignore` ignores `certs/*.pem` rather than `certs/`).
             let mut sample_files = Vec::new();
             collect_sample_files(main_repo_root, rel, &mut sample_files, 128);
-            if !sample_files.is_empty()
-                && let Some(ignored_children) = git_ignored_set(wt_dir, &sample_files)
+            if sample_files.is_empty() {
+                continue;
+            }
+            if let Some(ignored_children) = git_ignored_set(wt_dir, &sample_files)
                 && sample_files.iter().all(|f| ignored_children.contains(f))
             {
                 continue;
@@ -1456,7 +1500,30 @@ pub fn hydrate_worktree(
         let mut warnings = Vec::new();
         let mut planned_visibility = Vec::new();
         if run_copy {
+            let mut planned_copy_rels = std::collections::BTreeSet::new();
+            for rel in &effective_copy_entries {
+                let src = resolve_confined_path(main_repo_root, rel)?;
+                let dst = resolve_confined_path(wt_dir, rel)?;
+                let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                    missing_sources.push(rel.clone());
+                    continue;
+                };
+                if dst.symlink_metadata().is_ok() && !opts.force {
+                    skipped_existing.push(rel.clone());
+                } else {
+                    would_copy.push(rel.clone());
+                    planned_copy_rels.insert(normalize_git_rel(rel));
+                    planned_visibility.push(PlannedHydrateEntry {
+                        path: rel.clone(),
+                        operation: "copy",
+                        is_real_dir: src_meta.is_dir() && !src_meta.file_type().is_symlink(),
+                    });
+                }
+            }
             for (target_rel, tpl_rel) in &missing_example_pairs {
+                if planned_copy_rels.contains(&normalize_git_rel(target_rel)) {
+                    continue;
+                }
                 would_init_from_example.push(format!("{tpl_rel} -> {target_rel}"));
                 planned_visibility.push(PlannedHydrateEntry {
                     path: target_rel.clone(),
@@ -1464,37 +1531,23 @@ pub fn hydrate_worktree(
                     is_real_dir: false,
                 });
             }
-            for rel in &effective_copy_entries {
-                let src = resolve_confined_path(main_repo_root, rel)?;
-                let dst = resolve_confined_path(wt_dir, rel)?;
-                if !src.exists() {
-                    missing_sources.push(rel.clone());
-                } else if dst.symlink_metadata().is_ok() && !opts.force {
-                    skipped_existing.push(rel.clone());
-                } else {
-                    would_copy.push(rel.clone());
-                    planned_visibility.push(PlannedHydrateEntry {
-                        path: rel.clone(),
-                        operation: "copy",
-                        is_real_dir: src.is_dir(),
-                    });
-                }
-            }
         }
         if run_clone {
             for rel in &effective_clone_entries {
                 let src = resolve_confined_path(main_repo_root, rel)?;
                 let dst = resolve_confined_path(wt_dir, rel)?;
-                if !src.exists() {
+                let Ok(src_meta) = fs::symlink_metadata(&src) else {
                     missing_sources.push(rel.clone());
-                } else if dst.symlink_metadata().is_ok() && !opts.force {
+                    continue;
+                };
+                if dst.symlink_metadata().is_ok() && !opts.force {
                     skipped_existing.push(rel.clone());
                 } else if is_same_filesystem(&src, wt_dir) {
                     would_clone.push(rel.clone());
                     planned_visibility.push(PlannedHydrateEntry {
                         path: rel.clone(),
                         operation: "clone",
-                        is_real_dir: src.is_dir(),
+                        is_real_dir: src_meta.is_dir() && !src_meta.file_type().is_symlink(),
                     });
                 } else {
                     clone_skipped_unsupported.push(rel.clone());
@@ -1508,11 +1561,17 @@ pub fn hydrate_worktree(
             for rel in &effective_symlink_entries {
                 let src = resolve_confined_path(main_repo_root, rel)?;
                 let dst = resolve_confined_path(wt_dir, rel)?;
-                if !src.exists() {
+                if fs::metadata(&src).is_err() {
                     missing_sources.push(rel.clone());
                 } else if fs::symlink_metadata(&dst).is_ok() && !opts.force {
                     skipped_existing.push(rel.clone());
                 } else {
+                    ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     would_symlink.push(rel.clone());
                     planned_visibility.push(PlannedHydrateEntry {
                         path: rel.clone(),
@@ -1558,13 +1617,6 @@ pub fn hydrate_worktree(
     let _lock = acquire_worktree_lock(&wt.path)?;
     register_worktree_metadata(ctx, config, config_path, wt);
 
-    // Re-check after acquiring lock in case a concurrent caller just finished hydration
-    let missing_example_pairs = if opts.from_example {
-        find_missing_env_template_pairs(config, wt_dir)
-    } else {
-        BTreeMap::new()
-    };
-
     let mut copied = Vec::new();
     let mut cloned = Vec::new();
     let mut clone_skipped_unsupported = Vec::new();
@@ -1575,29 +1627,6 @@ pub fn hydrate_worktree(
     let mut warnings = Vec::new();
 
     if run_copy {
-        for (target_rel, tpl_rel) in &missing_example_pairs {
-            let src = resolve_confined_path(wt_dir, tpl_rel)?;
-            let dst = resolve_confined_path(wt_dir, target_rel)?;
-            if dst.symlink_metadata().is_ok() {
-                skipped_existing.push(target_rel.clone());
-                continue;
-            }
-            if opts.show_progress {
-                eprintln!("  initializing {target_rel} from {tpl_rel}...");
-            }
-            copy_recursive(wt_dir, &src, &dst).map_err(|e| {
-                RuntreeError::new(
-                    "HOOK_COPY_ERROR",
-                    format!("Failed initializing {target_rel} from {tpl_rel}: {e}"),
-                    ExitCode::GeneralError,
-                )
-            })?;
-            if dst.is_file() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
-            }
-            initialized_from_example.push(format!("{tpl_rel} -> {target_rel}"));
-        }
         for rel in &effective_copy_entries {
             let src = resolve_confined_path(main_repo_root, rel)?;
             let dst = resolve_confined_path(wt_dir, rel)?;
@@ -1610,7 +1639,7 @@ pub fn hydrate_worktree(
                     if opts.show_progress {
                         eprintln!("  copying {rel} from main worktree...");
                     }
-                    copy_recursive(main_repo_root, &src, &dst).map_err(|e| {
+                    copy_recursive(main_repo_root, wt_dir, &src, &dst).map_err(|e| {
                         RuntreeError::new(
                             "HOOK_COPY_ERROR",
                             format!("Failed copying {rel} into worktree: {e}"),
@@ -1638,6 +1667,35 @@ pub fn hydrate_worktree(
                     missing_sources.push(rel.clone());
                 }
             }
+        }
+        // Run `--from-example` after `worktree.copy` so real `.env` files from `main` take precedence.
+        let missing_example_pairs = if opts.from_example {
+            find_missing_env_template_pairs(config, wt_dir)
+        } else {
+            BTreeMap::new()
+        };
+        for (target_rel, tpl_rel) in &missing_example_pairs {
+            let src = resolve_confined_path(wt_dir, tpl_rel)?;
+            let dst = resolve_confined_path(wt_dir, target_rel)?;
+            if dst.symlink_metadata().is_ok() {
+                skipped_existing.push(target_rel.clone());
+                continue;
+            }
+            if opts.show_progress {
+                eprintln!("  initializing {target_rel} from {tpl_rel}...");
+            }
+            copy_recursive(wt_dir, wt_dir, &src, &dst).map_err(|e| {
+                RuntreeError::new(
+                    "HOOK_COPY_ERROR",
+                    format!("Failed initializing {target_rel} from {tpl_rel}: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
+            if dst.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            }
+            initialized_from_example.push(format!("{tpl_rel} -> {target_rel}"));
         }
     }
 
@@ -1734,9 +1792,18 @@ pub fn hydrate_worktree(
                             let _ = fs::remove_file(&dst);
                         }
                     }
+                    ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     if let Some(parent) = dst.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     if opts.show_progress {
                         eprintln!("  symlinking {rel} from main worktree...");
                     }
@@ -2083,6 +2150,7 @@ pub fn remove_worktree(
                     slot,
                     Some(&ctx.repo_root),
                 );
+                let display = scrub_text(&cmd);
                 let (code, output) = run_shell_hook_with_timeout(
                     "PRE_REMOVE",
                     &cmd,
@@ -2094,10 +2162,10 @@ pub fn remove_worktree(
                 if code != 0 && !force {
                     let mut err = RuntreeError::new(
                         "PRE_REMOVE_FAILED",
-                        format!("preRemove hook \"{cmd}\" exited with code {code}"),
+                        format!("preRemove hook \"{display}\" exited with code {code}"),
                         ExitCode::GeneralError,
                     )
-                    .with_detail("command", serde_json::json!(cmd))
+                    .with_detail("command", serde_json::json!(display))
                     .with_detail("exitCode", serde_json::json!(code));
                     if !output.is_empty() {
                         err = err.with_detail("output", serde_json::json!(output));
@@ -2106,7 +2174,7 @@ pub fn remove_worktree(
                         "Pass `--force` to remove the worktree even if preRemove fails.",
                     ));
                 }
-                pre_remove_ran.push(cmd);
+                pre_remove_ran.push(display);
             }
         }
     }

@@ -141,6 +141,24 @@ impl TemplatePlanError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatedContextRead {
+    /// Preceding optional peers in a `??` chain; active iff none of these peers are selected.
+    pub guarded_by: BTreeSet<String>,
+    pub reference: String,
+    pub field: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatedServiceRead {
+    /// Preceding optional peers in a `??` chain; active iff none of these peers are selected.
+    pub guarded_by: BTreeSet<String>,
+    pub service: String,
+    pub field: String,
+    pub export_key: Option<String>,
+    pub before_launch: bool,
+}
+
 /// Static relationships only. A declared managed process may be reused at
 /// launch; determining that requires runtime inspection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -166,6 +184,12 @@ pub struct ServicePlan {
     /// Optional export providers read before launch (promoted into `export_inputs` if selected).
     #[serde(skip)]
     optional_export_inputs: BTreeSet<String>,
+    /// Fallback context reads guarded by preceding optional peers in a `??` chain.
+    #[serde(skip)]
+    gated_context_reads: Vec<GatedContextRead>,
+    /// Fallback required service reads guarded by preceding optional peers in a `??` chain.
+    #[serde(skip)]
+    gated_service_reads: Vec<GatedServiceRead>,
     /// Syntax or placement errors inside `{{ ... }}` templates surfaced on load.
     #[serde(skip)]
     template_errors: Vec<TemplatePlanError>,
@@ -335,6 +359,77 @@ impl ServicePlan {
         &self.optional_export_reads
     }
 
+    /// Returns all unconditional and fallback-gated context reads declared by this plan.
+    pub fn all_context_reads(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut reads = self.context_reads.clone();
+        for gated in &self.gated_context_reads {
+            reads
+                .entry(gated.reference.clone())
+                .or_default()
+                .insert(gated.field.clone());
+        }
+        reads
+    }
+
+    /// Returns context reads that are active for `selections` (unconditional reads plus
+    /// fallback reads whose preceding optional peers are all absent).
+    pub fn active_context_reads(&self, selections: &Selections) -> BTreeMap<String, BTreeSet<String>> {
+        let mut reads = self.context_reads.clone();
+        for gated in &self.gated_context_reads {
+            if gated.guarded_by.iter().all(|p| !selections.contains_key(p)) {
+                reads
+                    .entry(gated.reference.clone())
+                    .or_default()
+                    .insert(gated.field.clone());
+            }
+        }
+        reads
+    }
+
+    /// Returns peer requirements that are active for `selections` (unconditional requirements
+    /// plus fallback service reads whose preceding optional peers are all absent).
+    pub fn active_requirements(&self, selections: &Selections) -> BTreeMap<String, RequirementFields> {
+        let mut reqs = self.requirements.clone();
+        for gated in &self.gated_service_reads {
+            if gated.guarded_by.iter().all(|p| !selections.contains_key(p)) {
+                reqs.entry(gated.service.clone())
+                    .or_default()
+                    .reads_from
+                    .insert(gated.field.clone());
+            }
+        }
+        reqs
+    }
+
+    fn materialize_gated(&mut self, selections: &Selections) {
+        let active_contexts: Vec<(String, String)> = self
+            .gated_context_reads
+            .iter()
+            .filter(|g| g.guarded_by.iter().all(|p| !selections.contains_key(p)))
+            .map(|g| (g.reference.clone(), g.field.clone()))
+            .collect();
+        for (reference, field) in active_contexts {
+            self.context_reads.entry(reference).or_default().insert(field);
+        }
+        let active_services: Vec<GatedServiceRead> = self
+            .gated_service_reads
+            .iter()
+            .filter(|g| g.guarded_by.iter().all(|p| !selections.contains_key(p)))
+            .cloned()
+            .collect();
+        for gated in active_services {
+            self.read(&gated.service, &gated.field);
+            if let Some(export_key) = gated.export_key {
+                self.export_reads
+                    .entry((gated.service.clone(), export_key))
+                    .or_insert_with(|| gated.field.clone());
+                if gated.before_launch {
+                    self.export_inputs.insert(gated.service);
+                }
+            }
+        }
+    }
+
     fn required(&self) -> impl Iterator<Item = &String> {
         self.requirements.keys()
     }
@@ -348,24 +443,7 @@ impl ServicePlan {
             .insert(path.into());
     }
 
-    fn field_allows_null_fallback(path: &str) -> bool {
-        // Standalone `?? null` is valid in `env`, `envJson`, `envJsonPatch`, `exports`, `exportsPatch`
-        // (excluding computed object key names `~name`).
-        if path.ends_with("/~name") {
-            return false;
-        }
-        [
-            ".env.",
-            ".envJson.",
-            ".envJsonPatch.",
-            ".exports.",
-            ".exportsPatch.",
-        ]
-        .iter()
-        .any(|seg| path.contains(seg))
-    }
-
-    fn references(&mut self, text: &str, path: &str, before_launch: bool) {
+    fn references(&mut self, text: &str, path: &str, before_launch: bool, allow_null: bool) {
         use crate::template::{CoalesceTerm, exact_standalone_expr, parse_expr, scan_templates};
         let is_standalone = exact_standalone_expr(text).is_some();
         for span in scan_templates(text) {
@@ -380,20 +458,27 @@ impl ServicePlan {
                     continue;
                 }
             };
-            if expr.has_null_fallback()
-                && (!is_standalone || !Self::field_allows_null_fallback(path))
-            {
+            if expr.has_null_fallback() && (!is_standalone || !allow_null) {
                 self.template_errors.push(TemplatePlanError::DisallowedNull {
                     field: path.into(),
                 });
             }
+            let mut preceding_optional = BTreeSet::<String>::new();
             for term in expr.terms() {
                 match term {
                     CoalesceTerm::ContextRef(reference) => {
-                        self.context_reads
-                            .entry(reference.clone())
-                            .or_default()
-                            .insert(path.into());
+                        if preceding_optional.is_empty() {
+                            self.context_reads
+                                .entry(reference.clone())
+                                .or_default()
+                                .insert(path.into());
+                        } else {
+                            self.gated_context_reads.push(GatedContextRead {
+                                guarded_by: preceding_optional.clone(),
+                                reference: reference.clone(),
+                                field: path.into(),
+                            });
+                        }
                     }
                     CoalesceTerm::ServiceRef(svc_ref) => {
                         if svc_ref.optional {
@@ -410,7 +495,8 @@ impl ServicePlan {
                                     self.optional_export_inputs.insert(svc_ref.service.clone());
                                 }
                             }
-                        } else {
+                            preceding_optional.insert(svc_ref.service.clone());
+                        } else if preceding_optional.is_empty() {
                             self.read(&svc_ref.service, path);
                             if let Some(export_key) = svc_ref.export_key() {
                                 self.export_reads
@@ -420,6 +506,14 @@ impl ServicePlan {
                                     self.export_inputs.insert(svc_ref.service.clone());
                                 }
                             }
+                        } else {
+                            self.gated_service_reads.push(GatedServiceRead {
+                                guarded_by: preceding_optional.clone(),
+                                service: svc_ref.service.clone(),
+                                field: path.into(),
+                                export_key: svc_ref.export_key().map(str::to_owned),
+                                before_launch,
+                            });
                         }
                     }
                     _ => {}
@@ -430,21 +524,34 @@ impl ServicePlan {
 
     // Visit only fields with template support. Application payload keys may
     // themselves be sensitive, so identify nested members by position.
-    fn scan(&mut self, value: &Value, path: &str, before_launch: bool, keys: bool) {
+    fn scan(
+        &mut self,
+        value: &Value,
+        path: &str,
+        before_launch: bool,
+        keys: bool,
+        allow_null: bool,
+    ) {
         match value {
-            Value::String(text) => self.references(text, path, before_launch),
+            Value::String(text) => self.references(text, path, before_launch, allow_null),
             Value::Array(values) => {
                 for (i, child) in values.iter().enumerate() {
-                    self.scan(child, &format!("{path}[{i}]"), before_launch, keys);
+                    self.scan(
+                        child,
+                        &format!("{path}[{i}]"),
+                        before_launch,
+                        keys,
+                        allow_null,
+                    );
                 }
             }
             Value::Object(map) => {
                 for (i, (key, child)) in map.iter().enumerate() {
                     let member = format!("{path}/~k{i}");
                     if keys {
-                        self.references(key, &format!("{member}/~name"), before_launch);
+                        self.references(key, &format!("{member}/~name"), before_launch, false);
                     }
-                    self.scan(child, &member, before_launch, keys);
+                    self.scan(child, &member, before_launch, keys, allow_null);
                 }
             }
             _ => {}
@@ -457,6 +564,7 @@ impl ServicePlan {
             name,
             "exports" | "exportsPatch" | "envJson" | "envJsonPatch"
         );
+        let allow_null = keys || name == "env";
         if name == "links"
             && let Some(map) = value.as_object()
         {
@@ -465,7 +573,12 @@ impl ServicePlan {
                 if let Some(obj) = child.as_object() {
                     for field in ["url", "label"] {
                         if let Some(text) = obj.get(field).and_then(Value::as_str) {
-                            self.references(text, &format!("{target}.{field}"), before_launch);
+                            self.references(
+                                text,
+                                &format!("{target}.{field}"),
+                                before_launch,
+                                false,
+                            );
                         }
                     }
                     if let Some(query) = obj.get("query").and_then(Value::as_object) {
@@ -475,12 +588,13 @@ impl ServicePlan {
                                     text,
                                     &format!("{target}.query.{param}"),
                                     before_launch,
+                                    false,
                                 );
                             }
                         }
                     }
                 } else {
-                    self.scan(child, &target, before_launch, false);
+                    self.scan(child, &target, before_launch, false, false);
                 }
             }
         } else if name == "envFiles"
@@ -489,19 +603,25 @@ impl ServicePlan {
             for (i, item) in items.iter().enumerate() {
                 let target = format!("{path}[{i}]");
                 if let Some(text) = item.get("path").and_then(Value::as_str) {
-                    self.references(text, &format!("{target}.path"), before_launch);
+                    self.references(text, &format!("{target}.path"), before_launch, false);
                 } else {
-                    self.scan(item, &target, before_launch, false);
+                    self.scan(item, &target, before_launch, false, false);
                 }
             }
         } else if (keys || name == "env" || name == "headers" || name == "responseHeaders")
             && let Some(map) = value.as_object()
         {
             for (key, child) in map {
-                self.scan(child, &format!("{path}.{key}"), before_launch, keys);
+                self.scan(
+                    child,
+                    &format!("{path}.{key}"),
+                    before_launch,
+                    keys,
+                    allow_null,
+                );
             }
         } else {
-            self.scan(value, &path, before_launch, false);
+            self.scan(value, &path, before_launch, false, false);
         }
     }
 
@@ -645,13 +765,48 @@ fn invalid(code: &str, message: String) -> RuntreeError {
 pub(crate) static VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\{\{\s*env\.|\$\{)([A-Za-z_][A-Za-z0-9_]*)").unwrap());
 
-static RUNTIME_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{\{\s*(?:(?:services|ports)\.[^}]+|environment|origin|wsOrigin|url|localUrl|publicUrl|hostname|port|internalUrl)\s*\}\}").unwrap()
-});
+pub(crate) fn expr_uses_runtime_value(expr: &crate::template::TemplateExpr) -> bool {
+    use crate::template::CoalesceTerm;
+    expr.terms().iter().any(|term| match term {
+        CoalesceTerm::ServiceRef(_) => true,
+        CoalesceTerm::Other(other) => {
+            other.starts_with("ports.")
+                || matches!(
+                    other.as_str(),
+                    "environment"
+                        | "origin"
+                        | "wsOrigin"
+                        | "url"
+                        | "localUrl"
+                        | "publicUrl"
+                        | "hostname"
+                        | "port"
+                        | "internalUrl"
+                )
+        }
+        _ => false,
+    })
+}
 
-static SELF_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\{\{\s*(?:origin|wsOrigin|url|localUrl|publicUrl|hostname|port)\s*\}\}").unwrap()
-});
+pub(crate) fn task_uses_runtime_template(task: &TaskConfig) -> bool {
+    let mut fields = serde_json::to_value(task).unwrap();
+    template_fields(&mut fields);
+    if task.interpolate
+        && let Some(check) = &task.check
+    {
+        fields["check"] = Value::String(check.expanded().command);
+    }
+    let mut texts = Vec::new();
+    collect_json_strings(&fields, &mut texts);
+    texts.iter().any(|text| {
+        crate::template::scan_templates(text)
+            .into_iter()
+            .any(|span| {
+                crate::template::parse_expr(span.inner)
+                    .is_ok_and(|expr| expr_uses_runtime_value(&expr))
+            })
+    })
+}
 
 // Inspect only interpolated fields of a task or probe. Descriptions, working
 // directories and literal script payloads do not declare providers.
@@ -691,6 +846,31 @@ pub(crate) fn check_services(check: &runtree_protocol::VerifyCheckConfig) -> BTr
     plan.reads_from
 }
 
+pub(crate) fn check_plan_for_selection(
+    check: &runtree_protocol::VerifyCheckConfig,
+    prefix: &str,
+    selections: &Selections,
+) -> ServicePlan {
+    let mut plan = ServicePlan::default();
+    plan.probe(&mut serde_json::to_value(check).unwrap(), prefix, false);
+    plan.materialize_gated(selections);
+    plan
+}
+
+pub(crate) fn check_related_services(
+    check: &runtree_protocol::VerifyCheckConfig,
+    selections: &Selections,
+) -> BTreeSet<String> {
+    let plan = check_plan_for_selection(check, "verify", selections);
+    let mut related = plan.reads_from;
+    for opt in plan.optional_reads {
+        if selections.contains_key(&opt) {
+            related.insert(opt);
+        }
+    }
+    related
+}
+
 pub fn applicable_prerequisite_count(
     config: &runtree_protocol::RuntreeConfig,
     plan: &Composition,
@@ -727,7 +907,8 @@ pub fn applicable_verify_count(
         .verify
         .values()
         .filter(|chk| {
-            check_services(chk)
+            check_plan_for_selection(chk, "verify", &plan.selections)
+                .reads_from
                 .iter()
                 .all(|svc| plan.selections.contains_key(svc))
         })
@@ -800,7 +981,7 @@ pub fn catalog(config: &runtree_protocol::RuntreeConfig) -> Catalog<'_> {
 
 // Exact dotted names take precedence. Patches, computed member names and
 // interpolated values can change the shape; leave those to value resolution.
-fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
+pub(crate) fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
     lookup_export_path(&env.exports, property).is_some()
         || env.exports.iter().any(|(key, value)| {
             property
@@ -849,6 +1030,7 @@ impl ServicePlan {
                 &check.expanded().command,
                 &format!("{prefix}.{path}"),
                 false,
+                false,
             );
         }
         self.probe(&mut serde_json::to_value(task).unwrap(), &prefix, false);
@@ -865,7 +1047,7 @@ impl Catalog<'_> {
             return Err(err.to_runtree_error());
         }
         if selections.is_none() {
-            self.check_context_reads(plan, None)?;
+            self.check_context_reads(&plan.all_context_reads(), None)?;
         }
         for (dep, reasons) in &plan.requirements {
             if !self.services.contains_key(dep) {
@@ -881,6 +1063,38 @@ impl Catalog<'_> {
                     serde_json::json!(self.services.keys().collect::<Vec<_>>()),
                 )
                 .with_hint("Correct the service ID or declare the provider under services."));
+            }
+        }
+        if selections.is_none() {
+            for gated in &plan.gated_service_reads {
+                if !self.services.contains_key(&gated.service) {
+                    return Err(invalid(
+                        "SERVICE_NOT_FOUND",
+                        format!("{} references unknown service `{}`", gated.field, gated.service),
+                    )
+                    .with_detail("field", gated.field.clone().into())
+                    .with_detail("service", gated.service.clone().into())
+                    .with_detail(
+                        "available",
+                        serde_json::json!(self.services.keys().collect::<Vec<_>>()),
+                    )
+                    .with_hint("Correct the service ID or declare the provider under services."));
+                }
+                if let Some(ref key) = gated.export_key {
+                    let environments = &self.services[&gated.service].environments;
+                    if !environments.values().any(|env| may_export(env, key)) {
+                        let available: BTreeSet<_> = environments
+                            .values()
+                            .flat_map(|env| env.exports.keys())
+                            .collect();
+                        let property = format!("services.{}.exports.{key}", gated.service);
+                        return Err(invalid("SERVICE_PROPERTY_UNAVAILABLE", format!("{} references unavailable `{property}`", gated.field))
+                            .with_detail("field", gated.field.clone().into())
+                            .with_detail("property", property.into())
+                            .with_detail("available", serde_json::json!(available))
+                            .with_hint(format!("Check the declared exports under services.{}.environments. Only exported values are visible to other services.", gated.service)));
+                    }
+                }
             }
         }
         for (dep, sites) in &plan.optional_read_sites {
@@ -1003,6 +1217,10 @@ impl Catalog<'_> {
                                         {
                                             deps.insert(dep.clone());
                                         }
+                                        if r.optional {
+                                            // Selected optional peer short-circuits remaining fallbacks.
+                                            break;
+                                        }
                                     }
                                     crate::template::CoalesceTerm::EnvVar(var)
                                         if path != base =>
@@ -1011,15 +1229,26 @@ impl Catalog<'_> {
                                             vars.get(var.as_str()).unwrap_or(&base).clone(),
                                         );
                                     }
+                                    crate::template::CoalesceTerm::Other(other)
+                                        if matches!(
+                                            other.as_str(),
+                                            "origin"
+                                                | "wsOrigin"
+                                                | "url"
+                                                | "localUrl"
+                                                | "publicUrl"
+                                                | "hostname"
+                                                | "port"
+                                        ) =>
+                                    {
+                                        if let Some(dep) = derived.get(id) {
+                                            deps.insert(dep.clone());
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
                         }
-                    }
-                    if let Some(dep) = derived.get(id)
-                        && SELF_ENDPOINT.is_match(text)
-                    {
-                        deps.insert(dep.clone());
                     }
                 }
                 graph.insert(path.clone(), deps);
@@ -1135,17 +1364,28 @@ impl Catalog<'_> {
                 let id = step.service();
                 if matches!(step, ValueStep::Endpoint(_)) {
                     let env = self.environment(id, &selections[id])?;
-                    let url =
-                        endpoint::resolve(env.url.as_ref().unwrap(), &public, contexts, path)?;
+                    let url = endpoint::resolve(
+                        env.url.as_ref().unwrap(),
+                        selections,
+                        &public,
+                        contexts,
+                        path,
+                    )?;
                     endpoints.insert(id.clone(), url);
                     done.insert(path.clone());
                     continue;
                 }
                 if let ValueStep::Export { source, name, .. } = step {
                     let value = if *name {
-                        endpoint::render_key(source.as_str().unwrap(), &public, contexts, path)
+                        endpoint::render_key(
+                            source.as_str().unwrap(),
+                            selections,
+                            &public,
+                            contexts,
+                            path,
+                        )
                     } else {
-                        endpoint::render(source, &public, contexts, path)
+                        endpoint::render(source, selections, &public, contexts, path)
                     };
                     if !required && value.is_err() {
                         continue;
@@ -1183,7 +1423,7 @@ impl Catalog<'_> {
     pub fn service_plan(&self, id: &str, name: &str, env: &EnvironmentConfig) -> ServicePlan {
         let origin = if env.url.is_some() {
             ServiceOrigin::Remote
-        } else if env.command.is_empty() {
+        } else if env.command.trim().is_empty() {
             ServiceOrigin::Configuration
         } else {
             ServiceOrigin::Runtree
@@ -1395,14 +1635,7 @@ impl Catalog<'_> {
             }
             for task_id in &env.prepare {
                 let task = &self.tasks[task_id];
-                let mut fields = serde_json::to_value(task).unwrap();
-                template_fields(&mut fields);
-                if task.interpolate
-                    && let Some(check) = &task.check
-                {
-                    fields["check"] = Value::String(check.expanded().command);
-                }
-                if RUNTIME_TEMPLATE.is_match(&fields.to_string()) {
+                if task_uses_runtime_template(task) {
                     return Err(invalid(
                         "INVALID_PREPARATION",
                         format!("tasks.{task_id} requires service values before resolution"),
@@ -1410,8 +1643,9 @@ impl Catalog<'_> {
                     .with_hint("Use beforeStart to consume service endpoints or exports."));
                 }
             }
-            let service = self.service_plan(id, name, env);
+            let mut service = self.service_plan(id, name, env);
             self.check_references(&service, None)?;
+            service.materialize_gated(selections);
             for dep in service.required() {
                 if selections.contains_key(dep) && self.services.contains_key(dep) {
                     continue;
@@ -1434,20 +1668,15 @@ impl Catalog<'_> {
                 .with_detail("field", serde_json::json!(missing_fields.first()))
                 .with_detail("fields", serde_json::json!(missing_fields)));
         }
-        let (contexts, mut binding_conflicts) = self.collect_bindings(selections);
-        if !binding_conflicts.is_empty() {
-            binding_conflicts.extend(self.peer_conflicts(selections));
-            return Err(self.incompatible(selections, &binding_conflicts, diagnose));
+        let (contexts, mut conflicts) = self.collect_bindings(selections);
+        conflicts.extend(self.peer_conflicts(selections));
+        if !conflicts.is_empty() {
+            return Err(self.incompatible(selections, &conflicts, diagnose));
         }
         let mut checks = vec![];
         if !self.contexts.is_empty() {
             for (id, check) in self.verify {
-                let mut plan = ServicePlan::default();
-                plan.probe(
-                    &mut serde_json::to_value(check).unwrap(),
-                    &format!("verify.{id}"),
-                    false,
-                );
+                let plan = check_plan_for_selection(check, &format!("verify.{id}"), selections);
                 if plan.required().all(|dep| selections.contains_key(dep)) {
                     checks.push(plan);
                 }
@@ -1470,10 +1699,6 @@ impl Catalog<'_> {
                 bindings: &contexts,
             },
         )?;
-        let conflicts = self.peer_conflicts(selections);
-        if !conflicts.is_empty() {
-            return Err(self.incompatible(selections, &conflicts, diagnose));
-        }
         for service in services.values_mut() {
             self.check_references(service, Some(selections))?;
             for dep in &service.optional_export_inputs {
@@ -1559,7 +1784,7 @@ impl Catalog<'_> {
                     conflicts,
                     additionally_requires: self
                         .service_plan(service_id, env_name, env)
-                        .requirements
+                        .active_requirements(&trial)
                         .into_keys()
                         .filter(|id| !trial.contains_key(id))
                         .collect(),
@@ -2258,5 +2483,131 @@ services:
         let no_proc = cat.resolve("currency=eur,gateway=hosted").unwrap();
         assert!(no_proc.launch_waves().is_empty());
         assert_eq!(no_proc.format_launch_waves(), "(none — no managed processes)");
+    }
+
+    #[test]
+    fn gated_fallback_contexts_and_services_endpoint_no_silent_fallback_and_dotted_ids() {
+        let config: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: gated-opt
+contexts:
+  tier:
+    staging:
+      values:
+        webUrl: https://web-staging.example.test
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: true
+      exported:
+        exports:
+          url: https://web-exported.example.test
+  db:
+    environments:
+      staging:
+        exports: { host: db.staging }
+        bind: { tier: staging }
+  api:
+    environments:
+      local:
+        command: ./api
+        route: true
+        env:
+          CORS_ORIGIN: "{{ services.web?.origin ?? contexts.tier.values.webUrl }}"
+  gateway:
+    environments:
+      remote:
+        url: "{{ services.web?.exports.url ?? 'https://fallback.example.test' }}"
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        validate_references(&config).unwrap();
+        let cat = catalog(&config);
+
+        // Decision 2 Option A: when `web` is selected, fallback `contexts.tier` is bypassed!
+        let local_pair = cat.resolve("api=local,web=local").unwrap();
+        assert!(local_pair.contexts.is_empty());
+        assert!(local_pair.services["api"].context_reads.is_empty());
+
+        // When `web` is NOT selected, fallback `contexts.tier` is required.
+        let missing_ctx = cat.resolve("api=local").unwrap_err();
+        assert_eq!(missing_ctx.code, "INCOMPLETE_SELECTION");
+        assert!(
+            missing_ctx.message.contains("tier"),
+            "{}",
+            missing_ctx.message
+        );
+
+        // Binding `tier` via `db=staging` satisfies the fallback cleanly.
+        let with_db = cat.resolve("api=local,db=staging").unwrap();
+        assert!(with_db.contexts.contains_key("tier"));
+        assert!(
+            with_db.services["api"]
+                .context_reads
+                .contains_key("contexts.tier.values.webUrl")
+        );
+
+        // Endpoint resolution must NOT silently fall back when optional peer `web` IS selected
+        // but lacks `exports.url` (`web=local` has no exports).
+        let err = cat.resolve("gateway=remote,web=local").unwrap_err();
+        assert_eq!(err.code, "SERVICE_PROPERTY_UNAVAILABLE");
+
+        // When `web` is absent, `gateway=remote` uses the literal fallback URL cleanly.
+        let gw_only = cat.resolve("gateway=remote").unwrap();
+        assert_eq!(
+            gw_only.endpoints.get("gateway").map(String::as_str),
+            Some("https://fallback.example.test")
+        );
+
+        // Dotted service ID containing `.env.` cannot bypass `?? null` restriction in `command`.
+        let dotted_bad: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: dotted-null
+services:
+  web: { environments: { local: { command: ./web } } }
+  my.env.svc:
+    environments:
+      local:
+        command: "{{ services.web?.origin ?? null }}"
+"#,
+        )
+        .unwrap();
+        dotted_bad.validate().unwrap();
+        assert_eq!(
+            validate_references(&dotted_bad).unwrap_err().code,
+            "TEMPLATE_INVALID"
+        );
+
+        // `peer_conflicts` runs before `require_contexts` so incompatible selections report
+        // `INCOMPATIBLE_SELECTION` rather than `INCOMPLETE_SELECTION`.
+        let conflict_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: conflict-order
+contexts:
+  tier:
+    dev: { values: { url: https://dev.example.test } }
+services:
+  a:
+    environments:
+      dev:
+        command: ./a
+        compatibleWith: { b: [dev] }
+        env: { U: "{{ contexts.tier.values.url }}" }
+  b:
+    environments:
+      dev: { command: ./b, bind: { tier: dev } }
+      prod: { command: ./b, bind: { tier: null } }
+"#,
+        )
+        .unwrap();
+        conflict_cfg.validate().unwrap();
+        let err = catalog(&conflict_cfg).resolve("a=dev,b=prod").unwrap_err();
+        assert_eq!(err.code, "INCOMPATIBLE_SELECTION");
     }
 }

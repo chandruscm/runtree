@@ -980,10 +980,21 @@ fn interpolate_env_value(
     {
         return match eval_template_expr(inner, input, ctx, field)? {
             ExprEval::Null { skipped_peers } => Ok(EnvEval::KeepExisting { skipped_peers }),
-            ExprEval::Value { value, coalesce } => Ok(EnvEval::Value {
-                value: export_value_to_string(&value),
-                coalesce,
-            }),
+            ExprEval::Value { value, coalesce } => {
+                let rendered = export_value_to_string(&value).replace("$${", ESCAPED_DOLLAR_BRACE);
+                let expanded = expand_shell_vars(
+                    &rendered,
+                    ctx.sensitive,
+                    ctx.env_map,
+                    ctx.missing_required_vars,
+                )
+                .map_err(|err| ctx.error(err))?
+                .replace(ESCAPED_DOLLAR_BRACE, "${");
+                Ok(EnvEval::Value {
+                    value: expanded,
+                    coalesce,
+                })
+            }
         };
     }
     Ok(EnvEval::Value {
@@ -1337,14 +1348,16 @@ impl EnvFilePreview<'_> {
             return Ok(None);
         };
         let path = normalize_lexical_path(candidate);
-        let Ok(rel) = path.strip_prefix(&plan.worktree_path) else {
+        let wt_root = normalize_lexical_path(Path::new(&plan.worktree_path));
+        let Ok(rel) = path.strip_prefix(&wt_root) else {
             return Ok(None);
         };
         if !plan
             .would_copy
             .iter()
             .chain(&plan.would_symlink)
-            .any(|p| rel.starts_with(p))
+            .map(|p| normalize_lexical_path(Path::new(p)))
+            .any(|p| rel.starts_with(&p))
         {
             return Ok(None);
         }
@@ -1367,11 +1380,17 @@ impl EnvFilePreview<'_> {
         sensitive: &runtree_protocol::SensitiveValues,
     ) {
         let path = normalize_lexical_path(candidate);
-        let rel = path.strip_prefix(worktree).ok();
+        let wt_root = normalize_lexical_path(worktree);
+        let rel = path.strip_prefix(&wt_root).ok();
         let label = sensitive.hide(&rel.unwrap_or(&path).to_string_lossy());
         let uncertain = self.preparation_pending
             || self.setup.is_some_and(|plan| {
-                rel.is_some_and(|rel| plan.would_clone.iter().any(|p| rel.starts_with(p)))
+                rel.is_some_and(|rel| {
+                    plan.would_clone
+                        .iter()
+                        .map(|p| normalize_lexical_path(Path::new(p)))
+                        .any(|p| rel.starts_with(&p))
+                })
             });
         if uncertain {
             self.unverified.insert(label);
@@ -1907,7 +1926,6 @@ pub fn resolve_inputs(
     let env_resolved = env_base;
     let mut env_warnings: Vec<String> = Vec::new();
     let empty_tctx_env = BTreeMap::new();
-    let project_endpoints = service_endpoints.clone();
     let sensitive = std::cell::RefCell::new(runtree_protocol::SensitiveValues::default());
     for url in service_endpoints
         .values()
@@ -1918,30 +1936,6 @@ pub fn resolve_inputs(
     let contexts = crate::composition::ContextInputs {
         definitions: &config.contexts,
         bindings: &selection.contexts,
-    };
-    let root_tctx = TemplateCtx {
-        contexts,
-        sensitive: &sensitive,
-        project: &config.project,
-        run_id: &run_id,
-        service_id: None,
-        scope: "root",
-        worktree,
-        worktree_db_slug: &wt_db_slug,
-        worktree_slot: &wt_slot_str,
-        env_name,
-        service_origin: None,
-        service_ws_origin: None,
-        service_url: None,
-        service_local_url: None,
-        service_public_url: None,
-        service_hostname: None,
-        service_port: None,
-        service_internal_url: None,
-        service_ports: None,
-        service_endpoints: &project_endpoints,
-        env_map: &empty_tctx_env,
-        missing_required_vars: missing_vars_sink,
     };
     // Second pass: resolve each service completely
     let mut resolved_services = Vec::new();
@@ -2148,19 +2142,9 @@ pub fn resolve_inputs(
                     EnvFileEntry::Path(p) => p,
                     EnvFileEntry::Detailed(f) => &mut f.path,
                 };
-                *path = interpolate_string(
-                    path,
-                    &TemplateCtx {
-                        scope: &svc_scope,
-                        service_id: Some(svc_id),
-                        service_endpoints: &service_endpoints,
-                        env_map: &svc_env,
-                        ..root_tctx
-                    },
-                )
-                .map_err(|err| {
-                    err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
-                })?;
+                *path = interpolate_string(path, &base_svc_tctx.with_env(&svc_env)).map_err(
+                    |err| err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into()),
+                )?;
             }
             let (base_file_vars, base_missing) = resolve_env_files(
                 &svc_cwd_path,
@@ -2721,7 +2705,7 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
-                    service_id: Some(&resolved_services[svc_idx].id),
+                    service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.ready", resolved_services[svc_idx].id),
                     worktree,
                     worktree_db_slug: &wt_db_slug,
@@ -2776,7 +2760,7 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
-                    service_id: Some(&resolved_services[svc_idx].id),
+                    service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.health", resolved_services[svc_idx].id),
                     worktree,
                     worktree_db_slug: &wt_db_slug,
@@ -2880,7 +2864,8 @@ pub fn resolve_inputs(
     }
     let mut resolved_verify = Vec::with_capacity(merged_verify.len());
     for (check_id, (config_path, chk)) in merged_verify {
-        let mut related_services = crate::composition::check_services(&chk);
+        let mut related_services =
+            crate::composition::check_related_services(&chk, &selection.selections);
         related_services.extend(check_owners.remove(&check_id));
         let mut chk_env = env_resolved.clone();
         let mut src_ep: Option<&ServiceEndpointRef> = None;
@@ -3381,7 +3366,7 @@ pub fn resolve_exec_target(
             ExitCode::InvalidArgs,
         )
         .with_hint(
-            "Pass a command after `--`, e.g. `runtree exec -s api -- pytest` or `runtree exec -- env`.",
+            "Pass a command after `--`, e.g. `runtree exec -s api -- ./test` or `runtree exec -- env`.",
         ));
     }
 

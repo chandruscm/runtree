@@ -4750,4 +4750,190 @@ services:
             );
         }
     }
+
+    #[test]
+    fn dotted_injected_service_id_quoted_brace_fallback_shell_expand_and_path_scan() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: core-fixes
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: true
+  app.injected.v1:
+    environments:
+      local:
+        command: ./app
+        env:
+          DEFAULT_WEB: https://default.example.test
+          APP_FOO: custom-val
+          JSON_CFG: "{{ services.web?.origin ?? '{\"mode\":\"local\"}' }}"
+          EXPANDED_WEB: "{{ services.web?.origin ?? '${DEFAULT_WEB}' }}"
+"#,
+        )
+        .unwrap();
+        let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+        let wt = WorktreeInfo {
+            path: dir.path().to_string_lossy().into_owned(),
+            head: "deadbeef".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut trace = resolver::EnvironmentTrace::default();
+        let resolved = resolver::resolve_inputs(
+            &loaded.config,
+            &wt,
+            "app.injected.v1=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+            None,
+            Some(&mut trace),
+        )
+        .unwrap();
+        let svc = &resolved.services[0];
+        assert_eq!(svc.env.get("JSON_CFG").map(String::as_str), Some(r#"{"mode":"local"}"#));
+        assert_eq!(
+            svc.env.get("EXPANDED_WEB").map(String::as_str),
+            Some("https://default.example.test")
+        );
+        // Dotted service ID containing `.injected.` must not be misclassified as injected!
+        assert!(!trace.is_injected("app.injected.v1", "APP_FOO"));
+        assert!(trace.is_injected("app.injected.v1", "RUNTREE_PROJECT"));
+        let src = trace
+            .compact_source("app.injected.v1", "APP_FOO", &resolved.sensitive)
+            .unwrap();
+        assert_eq!(src, "env");
+
+        // PATH scan continues past a broken symlink in an earlier PATH entry to find a valid binary.
+        let p1 = dir.path().join("bin1");
+        let p2 = dir.path().join("bin2");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), p1.join("mytool"))
+            .unwrap();
+        let good_bin = p2.join("mytool");
+        fs::write(&good_bin, "#!/bin/sh\necho ok\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_val = format!("{}:{}", p1.display(), p2.display());
+        let check = command::check_service_binary_preflight(
+            "api",
+            "mytool --flag",
+            dir.path(),
+            &std::collections::BTreeMap::new(),
+            Some(&path_val),
+        );
+        assert!(check.ok, "{check:?}");
+        assert_eq!(check.status, "ok");
+    }
+
+    #[test]
+    fn worktree_copy_runs_before_from_example_and_symlink_enforces_canonical_confinement() {
+        let base = TempDir::new().unwrap();
+        let main_dir = base.path().join("main");
+        let wt_dir = base.path().join("wt");
+        let outside = base.path().join("outside-secret.txt");
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(&outside, "SECRET_OUTSIDE=1\n").unwrap();
+        fs::write(main_dir.join(".env"), "REAL=from-main\n").unwrap();
+        fs::write(wt_dir.join(".env.example"), "REAL=from-example\n").unwrap();
+        std::os::unix::fs::symlink(&outside, main_dir.join("escape.txt")).unwrap();
+
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: wt-confine
+worktree:
+  copy: [".env"]
+services:
+  api:
+    environments:
+      local:
+        command: ./api
+        envFiles: [".env"]
+"#,
+        )
+        .unwrap();
+        let wt_info = WorktreeInfo {
+            path: wt_dir.to_string_lossy().into_owned(),
+            head: "deadbeef".into(),
+            branch: Some("feat".into()),
+            slug: "feat".into(),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Git,
+        };
+        let ctx = runtree_protocol::RepoContext {
+            repo_root: main_dir.to_string_lossy().into_owned(),
+            repo_name: "wt-confine".into(),
+            repo_name_source: "directory",
+            current_worktree_path: wt_info.path.clone(),
+            worktrees: vec![wt_info.clone()],
+            current_worktree: wt_info.clone(),
+            is_git_repo: false,
+            git_sandbox_restricted: false,
+        };
+        let home = TempDir::new().unwrap();
+        paths::with_test_home(home.path(), || {
+            let dry = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_info,
+                &worktrees::HydrateOptions {
+                    dry_run: true,
+                    from_example: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(dry.would_copy, vec![".env".to_string()]);
+            assert!(dry.would_init_from_example.is_empty());
+
+            let live = worktrees::hydrate_worktree(
+                &ctx,
+                &cfg,
+                None,
+                &wt_info,
+                &worktrees::HydrateOptions {
+                    from_example: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(live.copied, vec![".env".to_string()]);
+            assert!(live.initialized_from_example.is_empty());
+            assert_eq!(fs::read_to_string(wt_dir.join(".env")).unwrap(), "REAL=from-main\n");
+
+            // Symlink escaping main repo root must fail confinement in dry-run and live.
+            let mut escape_cfg = cfg.clone();
+            escape_cfg.worktree.copy.clear();
+            escape_cfg.worktree.symlink = vec!["escape.txt".into()];
+            let err = worktrees::hydrate_worktree(
+                &ctx,
+                &escape_cfg,
+                None,
+                &wt_info,
+                &worktrees::HydrateOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "PATH_ESCAPE");
+        });
+    }
 }

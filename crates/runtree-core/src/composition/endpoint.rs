@@ -2,8 +2,8 @@
 use super::{ContextInputs, invalid, lookup_export_path};
 use crate::template::{CoalesceTerm, parse_expr};
 use runtree_protocol::{
-    RuntreeError, RuntreeResult, SensitiveValues, endpoint_context_error, has_interpolation,
-    is_secret_key, valid_endpoint,
+    RuntreeError, RuntreeResult, Selections, SensitiveValues, endpoint_context_error,
+    has_interpolation, is_secret_key, valid_endpoint,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ fn invalid_url(path: &str) -> RuntreeError {
 
 fn eval_public_expr(
     inner: &str,
+    selections: &Selections,
     exports: &Exports,
     contexts: ContextInputs<'_>,
     path: &str,
@@ -43,10 +44,10 @@ fn eval_public_expr(
                 if is_secret_key(export_key) || export_key.split('.').any(is_secret_key) {
                     return Err(endpoint_context_error(path));
                 }
+                if r.optional && !selections.contains_key(&r.service) {
+                    continue;
+                }
                 let Some(svc_exports) = exports.get(&r.service) else {
-                    if r.optional {
-                        continue;
-                    }
                     let property = format!("services.{}.exports.{export_key}", r.service);
                     return Err(invalid(
                         "SERVICE_PROPERTY_UNAVAILABLE",
@@ -76,6 +77,7 @@ fn eval_public_expr(
 
 fn interpolate(
     raw: &str,
+    selections: &Selections,
     exports: &Exports,
     contexts: ContextInputs<'_>,
     path: &str,
@@ -84,7 +86,7 @@ fn interpolate(
     let mut result = String::new();
     let mut end = 0;
     for span in crate::template::scan_templates(raw) {
-        let value = eval_public_expr(span.inner, exports, contexts, path)?;
+        let value = eval_public_expr(span.inner, selections, exports, contexts, path)?;
         if !key && span.start == 0 && span.end == raw.len() {
             return Ok(value);
         }
@@ -105,28 +107,30 @@ fn interpolate(
 
 pub(super) fn render_key(
     raw: &str,
+    selections: &Selections,
     exports: &Exports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
-    interpolate(raw, exports, contexts, path, true)
+    interpolate(raw, selections, exports, contexts, path, true)
 }
 
 pub(super) fn render(
     value: &Value,
+    selections: &Selections,
     exports: &Exports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
     match value {
-        Value::String(s) => interpolate(s, exports, contexts, path, false),
+        Value::String(s) => interpolate(s, selections, exports, contexts, path, false),
         Value::Array(items) => items
             .iter()
-            .map(|v| render(v, exports, contexts, path))
+            .map(|v| render(v, selections, exports, contexts, path))
             .collect(),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| Ok((k.clone(), render(v, exports, contexts, path)?)))
+            .map(|(k, v)| Ok((k.clone(), render(v, selections, exports, contexts, path)?)))
             .collect(),
         other => Ok(other.clone()),
     }
@@ -134,11 +138,12 @@ pub(super) fn render(
 
 pub(super) fn resolve(
     raw: &str,
+    selections: &Selections,
     exports: &Exports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<String> {
-    let Value::String(url) = interpolate(raw, exports, contexts, path, false)? else {
+    let Value::String(url) = interpolate(raw, selections, exports, contexts, path, false)? else {
         return Err(invalid_url(path));
     };
     let mut sensitive = SensitiveValues::default();

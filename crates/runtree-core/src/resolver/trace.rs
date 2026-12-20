@@ -11,6 +11,8 @@ pub struct EnvironmentTrace {
     // Each write points at its predecessor, so a later override never changes
     // the explanation of a reference that read the earlier value.
     writes: BTreeMap<(String, String), String>,
+    write_phases: BTreeMap<String, &'static str>,
+    injected_keys: BTreeSet<(String, String)>,
     previous: BTreeMap<String, String>,
     edges: BTreeMap<String, BTreeSet<String>>,
     injections: BTreeMap<String, String>,
@@ -25,6 +27,8 @@ impl EnvironmentTrace {
     pub(super) fn exclude(&mut self, id: &str, patterns: &[String]) {
         self.writes
             .retain(|(owner, key), _| owner != id || !super::matches_env_exclude(key, patterns));
+        self.injected_keys
+            .retain(|(owner, key)| owner != id || !super::matches_env_exclude(key, patterns));
     }
 
     pub fn sources(&self, id: &str, key: &str, sensitive: &SensitiveValues) -> Vec<Value> {
@@ -69,13 +73,13 @@ impl EnvironmentTrace {
 
     pub fn route_override(&mut self, id: &str, key: &str, property: &str) {
         let path = format!("live.{id}.route.{key}");
-        self.write(id, key, &path);
+        self.write(id, key, &path, "live route override");
         self.connect(&path, format!("services.{id}.{property}"));
     }
 
     pub fn planned_route_override(&mut self, id: &str, key: &str, property: &str) {
         let path = format!("planned.{id}.route.{key}");
-        self.write(id, key, &path);
+        self.write(id, key, &path, "planned route override");
         self.connect(&path, format!("services.{id}.{property}"));
     }
 
@@ -94,43 +98,29 @@ impl EnvironmentTrace {
     }
 
     pub fn is_injected(&self, id: &str, key: &str) -> bool {
-        self.writes
-            .get(&(id.into(), key.into()))
-            .is_some_and(|p| p.contains(".injected."))
+        self.injected_keys.contains(&(id.into(), key.into()))
     }
 
     fn describe_write_path(&self, path: &str) -> String {
-        if path.starts_with("planned.") {
-            return "planned route override".into();
-        }
-        if path.starts_with("live.") {
-            return "live route override".into();
-        }
-        if path.contains(".injected.") {
-            return "runtree".into();
-        }
-        if path.contains(".envCommand.") {
-            return "envCommand".into();
-        }
-        if path.contains(".envFiles[") {
-            if let Some(file_edge) = self
-                .edges
-                .get(path)
-                .and_then(|s| s.iter().find_map(|e| e.strip_prefix("file: ")))
-            {
-                return format!("envFile: {file_edge}");
-            }
-            return "envFile".into();
-        }
-        let phase = if path.contains(".envJsonPatch.") {
-            "envJsonPatch"
-        } else if path.contains(".envJson.") {
-            "envJson"
-        } else if path.contains(".env.") {
-            "env"
-        } else {
+        let Some(phase) = self.write_phases.get(path).copied() else {
             return path.into();
         };
+        match phase {
+            "planned route override" | "live route override" | "runtree" | "envCommand" => {
+                return phase.into();
+            }
+            "envFile" => {
+                if let Some(file_edge) = self
+                    .edges
+                    .get(path)
+                    .and_then(|s| s.iter().find_map(|e| e.strip_prefix("file: ")))
+                {
+                    return format!("envFile: {file_edge}");
+                }
+                return "envFile".into();
+            }
+            _ => {}
+        }
         if let Some(note) = self.coalesce_notes.get(path) {
             return format!("{phase} ← {note}");
         }
@@ -166,8 +156,10 @@ impl EnvironmentTrace {
     ) -> Option<String> {
         let path = self.writes.get(&(id.into(), key.into()))?;
         let mut label = self.describe_write_path(path);
-        if (path.starts_with("planned.") || path.starts_with("live."))
-            && let Some(prior) = self.previous.get(path)
+        if matches!(
+            self.write_phases.get(path).copied(),
+            Some("planned route override" | "live route override")
+        ) && let Some(prior) = self.previous.get(path)
         {
             label.push_str(&format!(" (was {})", self.describe_write_path(prior)));
         }
@@ -195,15 +187,21 @@ impl EnvironmentTrace {
     ) {
         self.coalesce_notes.insert(path.into(), res.label.clone());
         self.connect_term(id, path, &res.chosen_term, true);
-        self.write(id, key, path);
+        self.write(id, key, path, "env");
     }
 
     fn connect(&mut self, node: &str, input: String) {
         self.edges.entry(node.into()).or_default().insert(input);
     }
 
-    fn write(&mut self, id: &str, key: &str, path: &str) {
+    fn write(&mut self, id: &str, key: &str, path: &str, phase: &'static str) {
         self.optional_notes.remove(&(id.into(), key.into()));
+        self.write_phases.insert(path.into(), phase);
+        if phase == "runtree" {
+            self.injected_keys.insert((id.into(), key.into()));
+        } else {
+            self.injected_keys.remove(&(id.into(), key.into()));
+        }
         if let Some(prior) = self.writes.insert((id.into(), key.into()), path.into()) {
             self.previous.insert(path.into(), prior);
         }
@@ -243,6 +241,13 @@ impl EnvironmentTrace {
                 self.references(id, &format!("{scope}.envFiles[{i}]"), path);
             }
             let upper = to_env_ident(id);
+            let route_enabled = matches!(
+                env.route,
+                Some(
+                    runtree_protocol::ServiceRouteConfig::Enabled(true)
+                        | runtree_protocol::ServiceRouteConfig::Detailed(_)
+                )
+            );
             for (var, prop) in [
                 ("URL", "url"),
                 ("ORIGIN", "origin"),
@@ -258,7 +263,7 @@ impl EnvironmentTrace {
                     .insert(format!("RUNTREE_{var}_{upper}"), reference.clone());
                 let field = if env.url.is_some() {
                     "url"
-                } else if env.route.is_some() {
+                } else if route_enabled {
                     "route"
                 } else if env.ports.is_some() {
                     "ports"
@@ -267,7 +272,7 @@ impl EnvironmentTrace {
                 };
                 self.connect(&reference, format!("{scope}.{field}"));
             }
-            if env.route.is_some() {
+            if route_enabled {
                 self.connect(
                     &format!("services.{id}.bindHost"),
                     format!("{scope}.route"),
@@ -298,7 +303,7 @@ impl EnvironmentTrace {
         for key in keys {
             let key = key.as_ref();
             let path = format!("{scope}.injected.{key}");
-            self.write(id, key, &path);
+            self.write(id, key, &path, "runtree");
             if let Some(input) = self.injections.get(key) {
                 self.connect(&path, input.clone());
             }
@@ -311,12 +316,12 @@ impl EnvironmentTrace {
         if self.edges.contains_key(&input) {
             self.connect(&field, input);
         }
-        self.write(id, key, &field);
+        self.write(id, key, &field, "envFile");
         self.connect(&field, format!("file: {path}"));
     }
 
     pub(super) fn command(&mut self, id: &str, scope: &str, key: &str) {
-        self.write(id, key, &format!("{scope}.envCommand.{key}"));
+        self.write(id, key, &format!("{scope}.envCommand.{key}"), "envCommand");
     }
 
     fn connect_term(
@@ -445,12 +450,21 @@ impl EnvironmentTrace {
         let id = step.service();
         match step {
             ValueStep::Variable(_, phase, key) => {
-                match *phase {
-                    "env" => self.references(id, path, &env.env[key]),
-                    "envJson" => self.structured(id, path, &env.env_json[key]),
-                    _ => self.structured(id, path, &env.env_json_patch[key]),
-                }
-                self.write(id, key, path);
+                let phase_label = match *phase {
+                    "env" => {
+                        self.references(id, path, &env.env[key]);
+                        "env"
+                    }
+                    "envJson" => {
+                        self.structured(id, path, &env.env_json[key]);
+                        "envJson"
+                    }
+                    _ => {
+                        self.structured(id, path, &env.env_json_patch[key]);
+                        "envJsonPatch"
+                    }
+                };
+                self.write(id, key, path, phase_label);
             }
             ValueStep::Export { source, .. } => {
                 self.structured(id, path, source);

@@ -44,15 +44,25 @@ pub struct BindingConflict {
 impl Catalog<'_> {
     pub(super) fn check_context_reads(
         &self,
-        plan: &ServicePlan,
+        reads: &BTreeMap<String, BTreeSet<String>>,
         bindings: Option<&Bindings>,
     ) -> RuntreeResult<()> {
-        for (reference, fields) in &plan.context_reads {
+        for (reference, fields) in reads {
             let field = fields.first().unwrap();
-            let (id, key) = reference
+            let Some((id, key)) = reference
                 .strip_prefix("contexts.")
                 .and_then(|r| r.split_once('.'))
-                .unwrap_or_default();
+                .filter(|(id, key)| !id.is_empty() && !key.is_empty())
+            else {
+                return Err(invalid(
+                    "TEMPLATE_INVALID",
+                    format!("{field}: malformed context reference `{reference}`"),
+                )
+                .with_detail("field", field.clone().into())
+                .with_hint(
+                    "Use `{{ contexts.<id>.name }}` or `{{ contexts.<id>.values.<key> }}`.",
+                ));
+            };
             let Some(records) = self.contexts.get(id) else {
                 return Err(invalid("CONTEXT_NOT_FOUND",format!("{field} references an unknown context `{id}`"))
                     .with_detail("field", field.clone().into())
@@ -92,7 +102,7 @@ impl Catalog<'_> {
         }
         let mut missing = BTreeMap::<&str, Missing<'_>>::new();
         for plan in plans {
-            self.check_context_reads(plan, Some(bindings))?;
+            self.check_context_reads(&plan.context_reads, Some(bindings))?;
             for (reference, fields) in &plan.context_reads {
                 let (id, key) = reference["contexts.".len()..].split_once('.').unwrap();
                 if !bindings.contains_key(id) {
