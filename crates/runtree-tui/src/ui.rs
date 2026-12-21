@@ -38,6 +38,7 @@ pub enum ActiveModal {
     Diagnostic(String, u16),
     Compose(crate::composer::Composer),
     ConfirmEnv {
+        confirmation: crate::menu::Confirmation,
         plan: runtree_core::composition::Composition,
         restart: Option<Option<String>>,
         worktree: String,
@@ -46,6 +47,7 @@ pub enum ActiveModal {
         selected: usize,
     },
     ConfirmTask {
+        confirmation: crate::menu::Confirmation,
         task_id: String,
         protected: Vec<String>,
     },
@@ -823,86 +825,64 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             frame,
             centered_rect(85, area.height.saturating_sub(4), area),
         ),
-        ActiveModal::ConfirmEnv { plan, restart, .. } => {
-            let popup = centered_rect(80, 10, area);
-            frame.render_widget(Clear, popup);
-            let text = format!(
-                "\nProtected: {}\n\nPress [y] to {} or [Esc] to cancel.",
-                plan.protected.join(", "),
-                if restart.is_some() {
-                    "restart"
-                } else {
-                    "start"
-                }
-            );
-            let p = Paragraph::new(text)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow))
-                        .title(" Confirm Protected Environments "),
-                );
-            frame.render_widget(p, popup);
-        }
-        ActiveModal::ConfirmTask { task_id, protected } => {
-            let popup = centered_rect(75, 10, area);
-            frame.render_widget(Clear, popup);
-            let targets = if protected.is_empty() {
-                String::new()
-            } else {
-                format!("\nProtected: {}", protected.join(", "))
+        ActiveModal::ConfirmEnv {
+            plan,
+            restart,
+            confirmation,
+            ..
+        } => {
+            let question = match restart {
+                Some(Some(service)) => format!("Restart {service}?"),
+                Some(None) => "Restart these services?".into(),
+                None => "Start these services?".into(),
             };
-            let text = format!(
-                "\nTask `{task_id}` requires confirmation.{targets}\n\n\
-                 Press [y] or [Enter] to run, or [n] / [Esc] to cancel."
-            );
-            let p = Paragraph::new(text)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow))
-                        .title(" Confirm Protected Task "),
+            confirmation
+                .menu(
+                    &question,
+                    &crate::menu::confirmation_targets(&plan.protected),
+                )
+                .draw(
+                    frame,
+                    centered_rect(80, area.height.saturating_sub(4), area),
+                    confirmation.scroll,
                 );
-            frame.render_widget(p, popup);
+        }
+        ActiveModal::ConfirmTask {
+            task_id,
+            protected,
+            confirmation,
+        } => {
+            let targets = if protected.is_empty() {
+                vec![]
+            } else {
+                crate::menu::confirmation_targets(protected)
+            };
+            confirmation
+                .menu(&format!("Run task {task_id}?"), &targets)
+                .draw(
+                    frame,
+                    centered_rect(80, area.height.saturating_sub(4), area),
+                    confirmation.scroll,
+                );
         }
         ActiveModal::TaskPicker { selected } => {
-            let popup = centered_rect(55, (view.task_ids.len() as u16 + 5).max(8), area);
-            frame.render_widget(Clear, popup);
-            let items: Vec<ListItem> = if view.task_ids.is_empty() {
-                vec![ListItem::new("No tasks configured under `tasks:`")]
-            } else {
-                view.task_ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (id, desc))| {
-                        let prefix = if i == *selected { "▸ " } else { "  " };
-                        let label = match desc {
-                            Some(d) => format!("{prefix}{id} — {d}"),
-                            None => format!("{prefix}{id}"),
-                        };
-                        let style = if i == *selected {
-                            Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::White)
-                        };
-                        ListItem::new(label).style(style)
-                    })
-                    .collect()
-            };
-            let list = List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Magenta))
-                    .title(" Run One-Shot Task (Enter to run · Esc to cancel) "),
+            let mut menu = crate::menu::Menu::new("Select task to run:");
+            if view.task_ids.is_empty() {
+                menu.note("No tasks configured under `tasks:`");
+            }
+            for (i, (id, desc)) in view.task_ids.iter().enumerate() {
+                menu.option(id, i == *selected);
+                if i == *selected
+                    && let Some(hint) = desc
+                {
+                    menu.hint(hint);
+                }
+            }
+            menu.draw(
+                frame,
+                centered_rect(80, area.height.saturating_sub(4), area),
+                0,
             );
-            frame.render_widget(list, popup);
         }
         ActiveModal::LinkPicker { selected } => {
             let cur_links = view
@@ -912,41 +892,26 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 .and_then(|wg| wg.deployments.get(view.selected_dep_idx))
                 .map(|d| d.links.as_slice())
                 .unwrap_or(&[]);
-            let popup = centered_rect(65, (cur_links.len() as u16 + 5).max(8), area);
-            frame.render_widget(Clear, popup);
-            let items: Vec<ListItem> = if cur_links.is_empty() {
-                vec![ListItem::new("No links configured for this run")]
-            } else {
-                cur_links
-                    .iter()
-                    .enumerate()
-                    .map(|(i, link)| {
-                        let prefix = if i == *selected { "▸ " } else { "  " };
-                        let app_tag = link
-                            .app
-                            .as_deref()
-                            .map(|a| format!(" [{a}]"))
-                            .unwrap_or_default();
-                        let style = if i == *selected {
-                            Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Blue)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::White)
-                        };
-                        ListItem::new(format!("{prefix}{}{} → {}", link.id, app_tag, link.url))
-                            .style(style)
-                    })
-                    .collect()
-            };
-            let list = List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Blue))
-                    .title(" Open Link (Enter to open · Esc to cancel) "),
+            let mut menu = crate::menu::Menu::new("Select link to open:");
+            if cur_links.is_empty() {
+                menu.note("No links configured for this run");
+            }
+            for (i, link) in cur_links.iter().enumerate() {
+                let tag = link
+                    .app
+                    .as_deref()
+                    .map(|app| format!(" [{app}]"))
+                    .unwrap_or_default();
+                menu.option(&format!("{}{tag}", link.id), i == *selected);
+                if i == *selected {
+                    menu.hint(&link.url);
+                }
+            }
+            menu.draw(
+                frame,
+                centered_rect(80, area.height.saturating_sub(4), area),
+                0,
             );
-            frame.render_widget(list, popup);
         }
         ActiveModal::NewWorktree { input } => {
             let popup = centered_rect(55, 7, area);

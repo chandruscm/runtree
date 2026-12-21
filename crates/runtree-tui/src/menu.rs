@@ -20,6 +20,12 @@ use unicode_width::UnicodeWidthStr;
 pub const NAV: &str = "↑/↓ move · Enter select · Esc cancel";
 pub const BACK: &str = "↑/↓ move · Enter select · Esc back";
 
+pub fn confirmation_targets(targets: &[String]) -> Vec<String> {
+    let mut lines = vec!["The following selections require confirmation:".into()];
+    lines.extend_from_slice(targets);
+    lines
+}
+
 pub fn cancelled(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
 }
@@ -168,7 +174,7 @@ impl Menu {
     pub fn hint(&mut self, text: &str) {
         self.push("     ", text, Tone::Normal);
     }
-    pub fn path(&mut self, text: &str) {
+    pub fn detail(&mut self, text: &str) {
         self.push("     ", text, Tone::Dim);
     }
     pub fn note(&mut self, text: &str) {
@@ -182,11 +188,30 @@ impl Menu {
     }
 
     pub fn option(&mut self, label: &str, selected: bool) {
+        self.choice(label, selected, false);
+    }
+
+    pub fn choice(&mut self, label: &str, selected: bool, warning: bool) {
         if selected {
             self.focus = self.rows.len();
             self.push("   ● ", label, Tone::Bold);
         } else {
-            self.push("   ○ ", label, Tone::Normal);
+            self.push(
+                "   ○ ",
+                label,
+                if warning { Tone::Warning } else { Tone::Normal },
+            );
+        }
+    }
+
+    pub fn action(&mut self, label: &str, selected: bool, enabled: bool) {
+        if enabled {
+            self.option(label, selected);
+        } else {
+            if selected {
+                self.focus = self.rows.len();
+            }
+            self.push(if selected { "   › " } else { "     " }, label, Tone::Dim);
         }
     }
 
@@ -199,7 +224,15 @@ impl Menu {
                 tone: Tone::Answer,
             },
         );
-        self.focus += 1;
+        self.rows.insert(
+            1,
+            Row {
+                prefix: "",
+                text: String::new(),
+                tone: Tone::Normal,
+            },
+        );
+        self.focus += 2;
     }
 
     fn layout(&self, width: usize, height: usize, scroll: i32) -> Vec<Row> {
@@ -229,16 +262,22 @@ impl Menu {
         if lines.len() > room {
             // Keep the question visible while moving through long lists.
             let pinned = if room >= 5 {
-                lines
+                let question = lines
                     .iter()
-                    .position(|row| row.text.is_empty())
-                    .unwrap_or(0)
-                    .min(room / 3)
+                    .position(|row| row.prefix == "◆  ")
+                    .unwrap_or(0);
+                let header_end = lines
+                    .iter()
+                    .enumerate()
+                    .skip(question)
+                    .find(|(_, row)| row.text.is_empty())
+                    .map_or(0, |(i, _)| i);
+                if header_end > room / 2 { 0 } else { header_end }
             } else {
                 0
             };
             let start = focus
-                .saturating_sub(room / 3)
+                .saturating_sub((room / 3).max(pinned))
                 .min(lines.len() - room)
                 .saturating_add_signed(scroll as isize)
                 .min(lines.len() - room);
@@ -273,7 +312,7 @@ mod tests {
             "目录e\u{301}".repeat(12)
         );
         menu.option("Personal", true);
-        menu.path(&path);
+        menu.detail(&path);
         for width in [40, 60, 80, 120, 160] {
             let rows = menu.layout(width, 24, 0);
             assert!(
@@ -313,13 +352,15 @@ mod tests {
 /// Keep the cursor at the first row between frames so resize and collapse
 /// never need to guess how many terminal rows the previous menu occupied.
 pub struct Inline<W: Write> {
-    out: W,
+    out: io::BufWriter<W>,
 }
 
 impl<W: Write> Inline<W> {
     pub fn enter(out: W) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let mut inline = Self { out };
+        let mut inline = Self {
+            out: io::BufWriter::new(out),
+        };
         execute!(inline.out, Hide)?;
         Ok(inline)
     }

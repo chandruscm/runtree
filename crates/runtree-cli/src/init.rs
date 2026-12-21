@@ -232,18 +232,9 @@ fn display_paths_use_the_callers_directory_and_home() {
 fn choose(
     title: &str,
     summary: &str,
-    choices: &[(&str, &str, &str)],
-    paths: &[String],
+    choices: &[SelectOption<'_>],
 ) -> RuntreeResult<Option<String>> {
-    let options: Vec<_> = choices
-        .iter()
-        .map(|&(value, label, hint)| SelectOption {
-            value,
-            label,
-            hint: Some(hint),
-        })
-        .collect();
-    prompts::select_setup(title, summary, &options, paths).map_err(prompt_error)
+    prompts::select_setup(title, summary, choices).map_err(prompt_error)
 }
 
 fn copy(prompt: &str) {
@@ -318,18 +309,17 @@ fn personal_choice(
                 "Which configuration should runtree use?",
                 "Configuration mode",
                 &[
-                    (
+                    SelectOption::new(
                         "merge",
                         "Merge (recommended)",
                         "Use the repo config with your personal changes applied.",
                     ),
-                    (
+                    SelectOption::new(
                         "override",
                         "Override",
                         "Use only your personal config and ignore the repo config.",
                     ),
                 ],
-                &[],
             )?
             .as_deref()
             {
@@ -349,14 +339,13 @@ fn personal_choice(
             "Start your personal config from:",
             "Starting point",
             &[
-                (
+                SelectOption::new(
                     "copy",
                     "Copy of the repo config",
                     "Future repository changes won't sync.",
                 ),
-                ("starter", "Blank starter", "Define your own services."),
+                SelectOption::new("starter", "Blank starter", "Define your own services."),
             ],
-            &[],
         )? {
             Some(choice) => choice == "copy",
             None => return Ok(None),
@@ -440,7 +429,7 @@ fn select_destination(
             "Where should runtree create the config?",
             "Configuration",
             &[
-                (
+                SelectOption::new(
                     "repo",
                     "Repository (recommended)",
                     if has_repo {
@@ -448,8 +437,9 @@ fn select_destination(
                     } else {
                         "Create runtree.yaml in your repo for version control."
                     },
-                ),
-                (
+                )
+                .detail(destination(&paths.repository, paths.inherited)),
+                SelectOption::new(
                     "personal",
                     "Personal",
                     if has_repo {
@@ -457,11 +447,8 @@ fn select_destination(
                     } else {
                         "Use runtree without adding runtree.yaml to your repo."
                     },
-                ),
-            ],
-            &[
-                destination(&paths.repository, paths.inherited),
-                destination(&paths.personal, false),
+                )
+                .detail(destination(&paths.personal, false)),
             ],
         )?;
         let Some(answer) = answer else {
@@ -485,18 +472,19 @@ fn select_destination(
             "This checkout inherits the main config.",
             "Repository config",
             &[
-                (
+                SelectOption::new(
                     "use",
                     "Use inherited config",
                     "Leave the main checkout unchanged.",
-                ),
-                (
+                )
+                .detail(display_path(&paths.repository)),
+                SelectOption::new(
                     "copy",
                     "Create a branch-local copy",
                     "Copy into this checkout.",
-                ),
+                )
+                .detail(display_path(&target)),
             ],
-            &[display_path(&paths.repository), display_path(&target)],
         )?
         .as_deref()
         {
@@ -522,41 +510,54 @@ fn select_destination(
             .with_detail("existingConfig", json!(target))
             .with_hint("Use `runtree prompt onboard`, or --force to replace this file."));
         }
-        outln!("   {}", display_path(&target));
         let selected = paths.select(None);
+        let mut context = Vec::new();
         if let Ok(selection) = &selected {
             if personal && let Some(mode) = selection.mode {
-                outln!(
+                context.push(format!(
                     "Mode: {}. Edit configMode in this file to change it.",
                     mode.name()
-                );
+                ));
             }
             if personal && !selection.personal_active || !personal && !selection.repository_active {
-                outln!("This file is inactive. Onboarding uses the active config.");
+                context.push("This file is inactive. Onboarding uses the active config.".into());
             }
         }
+        let mut onboard = SelectOption::new(
+            "onboard",
+            "Set up this machine",
+            "Copy an onboarding prompt.",
+        );
+        if !context.is_empty() {
+            onboard = onboard.detail(context.join(" "));
+        }
         let mut actions = vec![
-            (
-                "onboard",
-                "Set up this machine",
-                "Copy an onboarding prompt.",
-            ),
-            (
+            onboard,
+            SelectOption::new(
                 "edit",
                 "Update with a coding agent",
                 "Copy a prompt for this file.",
-            ),
-            (
+            )
+            .detail(display_path(&target)),
+            SelectOption::new(
                 "bootstrap",
                 "Bootstrap now",
                 "Prepare this checkout and run doctor.",
             ),
         ];
         if !personal && !args.no_agents {
-            actions.push(("agents", "Sync agent guides", "Use repository YAML only."));
+            actions.push(SelectOption::new(
+                "agents",
+                "Sync agent guides",
+                "Use repository YAML only.",
+            ));
         }
-        actions.push(("replace", "Replace configuration", "Start over."));
-        match choose("Choose an action:", "Action", &actions, &[])?.as_deref() {
+        actions.push(SelectOption::new(
+            "replace",
+            "Replace configuration",
+            "Start over.",
+        ));
+        match choose("Choose an action:", "Action", &actions)?.as_deref() {
             Some("onboard") => return Ok(InitAction::Onboard),
             Some("bootstrap") => return Ok(InitAction::Bootstrap),
             Some("agents") => agents_only = true,

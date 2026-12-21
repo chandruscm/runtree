@@ -256,7 +256,7 @@ enum Commands {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
         services: Vec<String>,
-        /// Pick or complete selections and preview the command, e.g. start -i web=local
+        /// Pick a preset or choose environments with ↑/↓ and Enter, e.g. start -i web=local
         #[arg(short = 'i', long)]
         interactive: bool,
         /// Save this selection as a personal preset outside the checkout
@@ -1400,11 +1400,7 @@ fn pick_service_interactively(
             .services
             .iter()
             .zip(hints.iter())
-            .map(|(s, h)| prompts::SelectOption {
-                value: &s.id,
-                label: &s.id,
-                hint: Some(h.as_str()),
-            })
+            .map(|(s, h)| prompts::SelectOption::new(&s.id, &s.id, h.as_str()))
             .collect();
         return prompts::select(prompt_msg, &options)
             .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError));
@@ -2380,14 +2376,58 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
+            let supplied =
+                g_env.is_some() || !services.is_empty() || !cli.selectors.select.is_empty();
             let request =
                 target::composition_request(&catalog, g_env, services, cli.selectors.select)?;
+            let prefix =
+                CommandContext::new(&cwd, Some(&wt_path), cli.state_dir.as_deref(), g_cfg).prefix;
+            let launch_flags = || {
+                let mut flags = String::new();
+                for (enabled, flag) in [
+                    (no_reuse, " --no-external-reuse"),
+                    (no_setup, " --no-setup"),
+                    (no_tasks, " --no-tasks"),
+                    (no_wait, " --no-wait"),
+                    (no_verify, " --no-verify"),
+                    (proxy, " --proxy"),
+                    (refresh_env, " --refresh-env"),
+                ] {
+                    if enabled {
+                        flags.push_str(flag);
+                    }
+                }
+                for key in env_passthrough.iter().filter(|key| is_valid_env_key(key)) {
+                    flags.push_str(&format!(" --env-passthrough {}", shell_arg(key)));
+                }
+                flags
+            };
             let plan = if interactive {
+                let mut flags = launch_flags();
+                for (enabled, flag) in [
+                    (dry_run, " --dry-run"),
+                    (allow_missing_env, " --allow-missing-env"),
+                    (configured, " --configured"),
+                    (foreground, " --foreground"),
+                    (yes, " --yes"),
+                ] {
+                    if enabled {
+                        flags.push_str(flag);
+                    }
+                }
+                if let Some(name) = &save_preset {
+                    flags.push_str(&format!(" --save-preset {}", shell_arg(name)));
+                }
                 let Some(plan) = runtree_tui::composer::interactive(
                     &loaded.config,
                     &repo_root,
                     &wt.slug,
-                    request,
+                    supplied.then_some(request),
+                    runtree_tui::composer::StartCommand {
+                        prefix: commands().prefix,
+                        flags,
+                        dry_run,
+                    },
                 )?
                 else {
                     if should_emit_json(g_json) {
@@ -2396,15 +2436,17 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     return Ok(ExitCode::Ok);
                 };
                 if !dry_run && !yes && !plan.protected.is_empty() {
-                    eprint!(
-                        "Start with protected selections {}? [y/N] ",
-                        plan.protected.join(", ")
-                    );
-                    let mut answer = String::new();
-                    io::stdin().read_line(&mut answer).map_err(|e| {
+                    let confirmed = prompts::confirm(
+                        io::stderr(),
+                        "Start these services?",
+                        "Start services",
+                        &runtree_tui::menu::confirmation_targets(&plan.protected),
+                        false,
+                    )
+                    .map_err(|e| {
                         RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError)
                     })?;
-                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    if confirmed != Some(true) {
                         if should_emit_json(g_json) {
                             print_json_ok(json!({"cancelled": true}), &[]);
                         }
@@ -2418,8 +2460,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             };
             let env = plan.key();
 
-            let prefix =
-                CommandContext::new(&cwd, Some(&wt_path), cli.state_dir.as_deref(), g_cfg).prefix;
             let selection = env.replace(',', " ");
             // Confirm before setup can change files.
             let env_requires_confirm = !plan.protected.is_empty();
@@ -2938,24 +2978,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     }
                     payload["validation"] = dry_validation;
-                    let mut next_start = format!("{prefix} start {selection}");
-                    for (enabled, flag) in [
-                        (resolved.confirm, " --yes"),
-                        (no_reuse, " --no-external-reuse"),
-                        (no_setup, " --no-setup"),
-                        (no_tasks, " --no-tasks"),
-                        (no_wait, " --no-wait"),
-                        (no_verify, " --no-verify"),
-                        (proxy, " --proxy"),
-                        (refresh_env, " --refresh-env"),
-                    ] {
-                        if enabled {
-                            next_start.push_str(flag);
-                        }
-                    }
-                    for key in env_passthrough.iter().filter(|key| is_valid_env_key(key)) {
-                        next_start.push_str(&format!(" --env-passthrough {}", shell_arg(key)));
-                    }
+                    let confirm = if resolved.confirm { " --yes" } else { "" };
+                    let next_start =
+                        format!("{prefix} start {selection}{confirm}{}", launch_flags());
                     print_json_ok(payload, &[next_start]);
                 } else if !g_quiet {
                     output::writeln_stdout(&format!(
@@ -3873,11 +3898,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .collect();
                         let opts: Vec<prompts::SelectOption<'_>> = items
                             .iter()
-                            .map(|(id, desc)| prompts::SelectOption {
-                                value: id.as_str(),
-                                label: id.as_str(),
-                                hint: desc.as_deref(),
-                            })
+                            .map(|(id, desc)| prompts::SelectOption::new(id, id, desc.as_deref()))
                             .collect();
                         let Some(chosen) =
                             prompts::select("Select task to run:", &opts).map_err(|e| {
@@ -4173,11 +4194,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .links
                         .iter()
                         .zip(hints.iter())
-                        .map(|(l, h)| prompts::SelectOption {
-                            value: &l.id,
-                            label: &l.id,
-                            hint: Some(h.as_str()),
-                        })
+                        .map(|(l, h)| prompts::SelectOption::new(&l.id, &l.id, h.as_str()))
                         .collect();
                     let Some(chosen) =
                         prompts::select("Select link to open:", &opts).map_err(|e| {
@@ -5229,11 +5246,7 @@ fn pick_observed_service(
         .origins
         .iter()
         .filter(|(_, origin)| **origin == ServiceOrigin::Runtree)
-        .map(|(id, _)| prompts::SelectOption {
-            value: id,
-            label: id,
-            hint: Some(&run.selections[id]),
-        })
+        .map(|(id, _)| prompts::SelectOption::new(id, id, run.selections[id].as_str()))
         .collect();
     if options.len() > 1 && is_tty_interactive(json_flag) {
         return prompts::select(prompt, &options)
@@ -5308,21 +5321,10 @@ impl CommandContext {
         state: Option<&Path>,
         config: Option<&Path>,
     ) -> Self {
-        let mut prefix = String::from("runtree");
-        if let Some(path) = worktree {
-            prefix.push(' ');
-            prefix.push_str(&worktree_arg(&path.to_string_lossy()));
-        }
-        if let Some(path) = state {
-            prefix.push_str(&format!(
-                " --state-dir {}",
-                shell_arg(&cwd.join(path).to_string_lossy())
-            ));
-        }
+        let state = state.map(|path| cwd.join(path));
         let explicit = config.map(|path| cwd.join(path));
-        if let Some(path) = &explicit {
-            prefix.push_str(&format!(" --config {}", shell_arg(&path.to_string_lossy())));
-        }
+        let prefix =
+            runtree_core::command::command_prefix(worktree, state.as_deref(), explicit.as_deref());
         Self { prefix, explicit }
     }
 

@@ -144,6 +144,25 @@ pub fn worktree_arg(path: &str) -> String {
     format!("-w {}", shell_arg(path))
 }
 
+/// Keep explicit targets in commands shown by both the wizard and the workspace.
+pub fn command_prefix(
+    worktree: Option<&Path>,
+    state: Option<&Path>,
+    config: Option<&Path>,
+) -> String {
+    let mut prefix = String::from("runtree");
+    for (flag, path) in [
+        ("-w", worktree),
+        ("--state-dir", state),
+        ("--config", config),
+    ] {
+        if let Some(path) = path {
+            prefix.push_str(&format!(" {flag} {}", shell_arg(&path.to_string_lossy())));
+        }
+    }
+    prefix
+}
+
 /// Inspect the current filesystem. Preparation may supply a missing executable,
 /// but the check cannot establish what an arbitrary task will produce.
 pub fn inspect_service_executable(

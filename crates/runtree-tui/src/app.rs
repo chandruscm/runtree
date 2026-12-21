@@ -462,13 +462,11 @@ pub async fn run_tui(
         && let Some(loaded) = configs.get(&group.worktree.path)
         && (initial_composer_request.is_some() || loaded.config.default_preset.is_none())
     {
-        let req = initial_composer_request.unwrap_or_else(|| {
-            runtree_core::composition::catalog(&loaded.config).default_request()
-        });
-        ActiveModal::Compose(crate::composer::Composer::new(
+        ActiveModal::Compose(crate::composer::Composer::workspace(
             &loaded.config,
-            &group.worktree.slug,
-            req,
+            &group.worktree,
+            initial_composer_request,
+            explicit_config.as_deref(),
         ))
     } else {
         ActiveModal::None
@@ -1216,7 +1214,7 @@ async fn trigger_toolbar_action(
     action: ToolbarAction,
     ctx: &RepoContext,
     loaded: Option<&LoadedConfig>,
-    _explicit_config: &Option<PathBuf>,
+    explicit_config: &Option<PathBuf>,
     snapshot: &RepoStatusSnapshot,
     filtered: &[usize],
     selected_wt_pos: usize,
@@ -1241,10 +1239,11 @@ async fn trigger_toolbar_action(
     match action {
         ToolbarAction::Start => {
             if let (Some(loaded), Some(group)) = (loaded, cur_wg) {
-                *modal = ActiveModal::Compose(crate::composer::Composer::new(
+                *modal = ActiveModal::Compose(crate::composer::Composer::workspace(
                     &loaded.config,
-                    &group.worktree.slug,
-                    runtree_core::composition::catalog(&loaded.config).default_request(),
+                    &group.worktree,
+                    None,
+                    explicit_config.as_deref(),
                 ));
             }
         }
@@ -1294,6 +1293,7 @@ async fn trigger_toolbar_action(
                     );
                 } else {
                     *modal = ActiveModal::ConfirmEnv {
+                        confirmation: Default::default(),
                         plan,
                         restart: Some(svc_id),
                         worktree: wg.worktree.path.clone(),
@@ -2031,7 +2031,7 @@ fn handle_modal_key(
                         match res {
                             Ok(Ok(saved_name)) => {
                                 let _ = tx.send(BgOutcome::ActionDone {
-                                    message: format!("Saved: runtree start -p {saved_name}"),
+                                    message: format!("✓  Saved personal preset › {saved_name}"),
                                     refresh: true,
                                 });
                             }
@@ -2059,6 +2059,7 @@ fn handle_modal_key(
                         );
                     } else {
                         *modal = ActiveModal::ConfirmEnv {
+                            confirmation: Default::default(),
                             plan,
                             restart: None,
                             worktree: wg.worktree.path.clone(),
@@ -2068,11 +2069,12 @@ fn handle_modal_key(
             }
         }
         ActiveModal::ConfirmEnv {
+            mut confirmation,
             plan,
             restart,
             worktree,
-        } => match key.code {
-            KeyCode::Char('y') => {
+        } => match confirmation.handle(key) {
+            Some(true) => {
                 *modal = ActiveModal::None;
                 if let (
                     Some(wg),
@@ -2121,19 +2123,21 @@ fn handle_modal_key(
                     }
                 }
             }
-            KeyCode::Char('n') | KeyCode::Esc => *modal = ActiveModal::None,
-            _ => {}
-        },
-        ActiveModal::TaskPicker { selected } => match key.code {
-            KeyCode::Esc => *modal = ActiveModal::None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                *modal = ActiveModal::TaskPicker {
-                    selected: selected.saturating_sub(1),
-                };
+            Some(false) => *modal = ActiveModal::None,
+            None => {
+                *modal = ActiveModal::ConfirmEnv {
+                    confirmation,
+                    plan,
+                    restart,
+                    worktree,
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let next = (selected + 1).min(task_ids.len().saturating_sub(1));
-                *modal = ActiveModal::TaskPicker { selected: next };
+        },
+        ActiveModal::TaskPicker { mut selected } => match key.code {
+            KeyCode::Esc => *modal = ActiveModal::None,
+            _ if crate::menu::cancelled(key) => *modal = ActiveModal::None,
+            code if crate::menu::navigate(&mut selected, task_ids.len(), code) => {
+                *modal = ActiveModal::TaskPicker { selected };
             }
             KeyCode::Enter => {
                 *modal = ActiveModal::None;
@@ -2152,6 +2156,7 @@ fn handle_modal_key(
                                 || config.tasks[task_id].confirm.unwrap_or(false) =>
                         {
                             *modal = ActiveModal::ConfirmTask {
+                                confirmation: Default::default(),
                                 task_id: task_id.clone(),
                                 protected: p.protected,
                             };
@@ -2170,8 +2175,12 @@ fn handle_modal_key(
             }
             _ => {}
         },
-        ActiveModal::ConfirmTask { task_id, protected } => match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
+        ActiveModal::ConfirmTask {
+            task_id,
+            protected,
+            mut confirmation,
+        } => match confirmation.handle(key) {
+            Some(true) => {
                 *modal = ActiveModal::None;
                 if let (Some(wg), Some(dep), Some(LoadedConfig { config, .. })) =
                     (cur_wg, cur_dep, loaded)
@@ -2195,24 +2204,25 @@ fn handle_modal_key(
                     }
                 }
             }
-            KeyCode::Char('n') | KeyCode::Esc => {
+            Some(false) => {
                 *modal = ActiveModal::None;
-                *status_message = "Cancelled protected task".into();
+                *status_message = "Task cancelled".into();
             }
-            _ => {}
+            None => {
+                *modal = ActiveModal::ConfirmTask {
+                    task_id,
+                    protected,
+                    confirmation,
+                }
+            }
         },
-        ActiveModal::LinkPicker { selected } => {
+        ActiveModal::LinkPicker { mut selected } => {
             let links = cur_dep.map(|d| d.links.as_slice()).unwrap_or(&[]);
             match key.code {
                 KeyCode::Esc => *modal = ActiveModal::None,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *modal = ActiveModal::LinkPicker {
-                        selected: selected.saturating_sub(1),
-                    };
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    let next = (selected + 1).min(links.len().saturating_sub(1));
-                    *modal = ActiveModal::LinkPicker { selected: next };
+                _ if crate::menu::cancelled(key) => *modal = ActiveModal::None,
+                code if crate::menu::navigate(&mut selected, links.len(), code) => {
+                    *modal = ActiveModal::LinkPicker { selected };
                 }
                 KeyCode::Enter => {
                     *modal = ActiveModal::None;

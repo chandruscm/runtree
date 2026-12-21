@@ -1,20 +1,13 @@
 //! Shared terminal editor for `start -i` and the workspace Start action.
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
-};
+use crate::menu::{self, Inline, Menu};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Frame, layout::Rect};
 use runtree_core::{
     composition::{Composition, Request, catalog},
     config::save_personal_preset,
 };
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io::{self, IsTerminal},
     path::Path,
@@ -43,27 +36,55 @@ struct ContextBarEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct OptionChip {
+struct EnvironmentChoice {
     environment: String,
-    label: String,
+    description: String,
     selected: bool,
     compatible: bool,
-    protected: bool,
     conflict_peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServiceRow {
+    id: String,
+    selection: String,
+    state: RowState,
+    options: Vec<EnvironmentChoice>,
+    relationships: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Screen {
+    Presets,
+    Services,
+    Environments {
+        service: String,
+        index: usize,
+        required_by: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartCommand {
+    pub prefix: String,
+    pub flags: String,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composer {
     pub worktree: String,
+    command: StartCommand,
+    screen: Screen,
+    presets: Vec<(String, String)>,
+    preset_cursor: Option<usize>,
+    valid: bool,
     request: Request,
     cursor: usize,
-    rows: Vec<String>,
-    row_states: Vec<RowState>,
+    rows: Vec<ServiceRow>,
     context_bar: Vec<ContextBarEntry>,
-    row_options: Vec<Vec<OptionChip>>,
-    row_notes: Vec<Vec<String>>,
-    relationships: Vec<String>,
-    detail_offset: Cell<u16>,
+    launch_waves: String,
+    scroll: i32,
     preview: String,
     message: String,
     save_name: Option<String>,
@@ -76,37 +97,88 @@ pub enum Action {
     SavePreset(String, Composition),
 }
 
-fn cycle(options: &[String], current: Option<&String>, forward: bool) -> Option<String> {
-    let index = current
-        .and_then(|v| options.iter().position(|o| o == v))
-        .map_or(0, |i| i + 1);
-    let next = if forward {
-        index + 1
-    } else {
-        index + options.len()
-    } % (options.len() + 1);
-    next.checked_sub(1).map(|i| options[i].clone())
-}
-
 impl Composer {
-    pub fn new(config: &RuntreeConfig, worktree: &str, request: Request) -> Self {
+    pub fn workspace(
+        config: &RuntreeConfig,
+        worktree: &runtree_protocol::WorktreeInfo,
+        request: Option<Request>,
+        explicit: Option<&Path>,
+    ) -> Self {
+        let state = std::env::var_os("RUNTREE_HOME").filter(|p| !p.is_empty());
+        let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let prefix = runtree_core::command::command_prefix(
+            Some(Path::new(&worktree.path)),
+            state.as_deref().map(Path::new).map(absolute).as_deref(),
+            explicit.map(absolute).as_deref(),
+        );
+        Self::open(
+            config,
+            &worktree.slug,
+            request,
+            StartCommand {
+                prefix,
+                flags: String::new(),
+                dry_run: false,
+            },
+        )
+    }
+
+    fn open(
+        config: &RuntreeConfig,
+        worktree: &str,
+        request: Option<Request>,
+        command: StartCommand,
+    ) -> Self {
+        let browse = request.is_none() && !config.presets.is_empty();
+        let request = request.unwrap_or_else(|| catalog(config).default_request());
         let mut editor = Self {
             worktree: worktree.into(),
+            command,
+            screen: if browse {
+                Screen::Presets
+            } else {
+                Screen::Services
+            },
+            presets: vec![],
+            preset_cursor: browse.then(|| {
+                config
+                    .presets
+                    .keys()
+                    .position(|name| Some(name) == config.default_preset.as_ref())
+                    .unwrap_or(0)
+            }),
+            valid: false,
             request,
             cursor: 0,
             rows: vec![],
-            row_states: vec![],
             context_bar: vec![],
-            row_options: vec![],
-            row_notes: vec![],
-            relationships: vec![],
-            detail_offset: Cell::new(0),
+            launch_waves: String::new(),
+            scroll: 0,
             preview: String::new(),
             message: String::new(),
             save_name: None,
         };
         editor.update(config);
+        editor.focus_review();
         editor
+    }
+
+    fn focus_review(&mut self) {
+        self.cursor = if self.valid { self.rows.len() } else { 0 };
+    }
+
+    #[cfg(test)]
+    fn new(config: &RuntreeConfig, worktree: &str, request: Request) -> Self {
+        Self::open(
+            config,
+            worktree,
+            Some(request),
+            StartCommand {
+                prefix: "runtree".into(),
+                flags: String::new(),
+                dry_run: false,
+            },
+        )
     }
 
     pub fn set_message(&mut self, msg: impl Into<String>) {
@@ -118,12 +190,61 @@ impl Composer {
     }
 
     pub fn update(&mut self, config: &RuntreeConfig) {
-        self.cursor = self.cursor.min(config.services.len());
+        // A live refresh can insert or remove a service. Keep the same service
+        // focused; a removed row must never turn Enter into a launch.
+        if self
+            .rows
+            .iter()
+            .map(|row| &row.id)
+            .ne(config.services.keys())
+        {
+            self.cursor = self
+                .rows
+                .get(self.cursor)
+                .and_then(|row| config.services.keys().position(|id| id == &row.id))
+                .unwrap_or(0);
+        }
+        self.presets = config
+            .presets
+            .iter()
+            .map(|(name, values)| {
+                let suffix = if Some(name) == config.default_preset.as_ref() {
+                    " (default)"
+                } else {
+                    ""
+                };
+                (
+                    format!("{name}{suffix}"),
+                    values
+                        .iter()
+                        .map(|(id, env)| format!("{id}={env}"))
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                )
+            })
+            .collect();
+        if let Some(index) = &mut self.preset_cursor {
+            *index = (*index).min(self.presets.len());
+        }
+        if let Screen::Environments { service, index, .. } = &mut self.screen {
+            if let Some((pos, (_, cfg))) = config
+                .services
+                .iter()
+                .enumerate()
+                .find(|(_, (id, _))| *id == service)
+            {
+                self.cursor = pos;
+                *index = (*index).min(cfg.environments.len());
+            } else {
+                self.screen = Screen::Services;
+            }
+        }
         let cat = catalog(config);
         let result = self.plan(config);
-        let (label, choices) = match &self.request {
-            Request::Preset(name) => (name.as_str(), config.presets.get(name)),
-            Request::Explicit(map) => ("Custom", Some(map)),
+        self.valid = result.is_ok();
+        let choices = match &self.request {
+            Request::Preset(name) => config.presets.get(name),
+            Request::Explicit(map) => Some(map),
         };
         let empty = Selections::new();
         let active_choices = choices.unwrap_or(&empty);
@@ -139,10 +260,13 @@ impl Composer {
             .collect();
         self.preview = match &result {
             Ok(plan) => {
+                let selection = match &self.request {
+                    Request::Preset(name) => format!("-p {name}"),
+                    Request::Explicit(_) => plan.key().replace(',', " "),
+                };
                 format!(
-                    "runtree start -w {} {}",
-                    self.worktree,
-                    plan.key().replace(',', " ")
+                    "{} start {selection}{}",
+                    self.command.prefix, self.command.flags
                 )
             }
             Err(err) if err.code == "INCOMPATIBLE_SELECTION" => {
@@ -186,19 +310,11 @@ impl Composer {
             }
             Err(err) => err.message.clone(),
         };
-        self.rows = vec![format!("Preset: {label}")];
-        self.row_states = vec![RowState::Normal];
-        self.relationships = vec![result.as_ref().map_or_else(
+        self.rows.clear();
+        self.launch_waves = result.as_ref().map_or_else(
             |_| String::new(),
             |plan| format!("Launch waves: {}", plan.format_launch_waves()),
-        )];
-        for (id, binding) in &bindings {
-            self.relationships[0].push_str(&format!(
-                "\nContext {id}: {} (from {})",
-                binding.name,
-                binding.bound_by.join(", ")
-            ));
-        }
+        );
         let missing = result
             .as_ref()
             .err()
@@ -306,7 +422,11 @@ impl Composer {
                 });
             } else if let Some(binding) = bindings.get(ctx_id) {
                 let is_protected = records.get(&binding.name).is_some_and(|rec| rec.confirm);
-                let suffix = if is_protected { " [protected]" } else { "" };
+                let suffix = if is_protected {
+                    " · Requires confirmation"
+                } else {
+                    ""
+                };
                 self.context_bar.push(ContextBarEntry {
                     label: format!(
                         "{ctx_id}: {} ({}){suffix}",
@@ -332,15 +452,6 @@ impl Composer {
             }
         }
 
-        self.row_options = vec![vec![]];
-        self.row_notes = vec![
-            self.relationships[0]
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        ];
-
         for (id, service) in &config.services {
             let mut relationships = vec![];
             let has_conflict = conflicting_services.contains(id.as_str());
@@ -354,7 +465,7 @@ impl Composer {
                     Some(required) => {
                         row_state = RowState::Missing;
                         format!(
-                            "—  Required by {}",
+                            "Not selected · Required by {}",
                             required
                                 .iter()
                                 .filter_map(|s| s.as_str())
@@ -366,11 +477,11 @@ impl Composer {
                         Some(ctxs) if !ctxs.is_empty() => {
                             row_state = RowState::Missing;
                             format!(
-                                "—  Can bind {}",
+                                "Not selected · Can bind {}",
                                 ctxs.iter().cloned().collect::<Vec<_>>().join(", ")
                             )
                         }
-                        _ => "—".into(),
+                        _ => "Not selected".into(),
                     },
                 },
                 Some((name, env)) => {
@@ -426,7 +537,7 @@ impl Composer {
                         relationships.push("External reuse declared".into());
                     }
                     let protected = if cat.protected(env) {
-                        " · protected"
+                        " · Requires confirmation"
                     } else {
                         ""
                     };
@@ -436,94 +547,78 @@ impl Composer {
                     } else {
                         ""
                     };
-                    let provider = if service.ownership == "shared" {
-                        format!("shared ({:?})", service.scope).to_lowercase()
-                    } else {
-                        service.ownership.into()
-                    };
-                    format!("{name} · {provider}{protected}{conflict_tag}")
+                    format!("{name}{protected}{conflict_tag}")
                 }
             };
             let option_compat = cat.service_option_compatibility(active_choices, id);
-            let notes_only = relationships.clone();
-            let mut chips = Vec::with_capacity(option_compat.len());
-            if !option_compat.is_empty() {
-                for opt in &option_compat {
-                    let peers: Vec<String> = opt
-                        .conflicts
-                        .iter()
-                        .map(|c| {
-                            if c.service == *id {
-                                format!("{}={}", c.target_service, c.target_environment)
-                            } else {
-                                format!("{}={}", c.service, c.environment)
-                            }
-                        })
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    chips.push(OptionChip {
-                        environment: opt.environment.clone(),
-                        label: opt.label(),
-                        selected: selected_env == Some(opt.environment.as_str()),
-                        compatible: opt.conflicts.is_empty(),
-                        protected: opt.protected,
-                        conflict_peers: peers,
-                    });
-                }
-                let compat_names: Vec<_> = option_compat
+            let mut options = Vec::with_capacity(option_compat.len());
+            for opt in &option_compat {
+                let peers: Vec<String> = opt
+                    .conflicts
                     .iter()
-                    .filter(|opt| opt.conflicts.is_empty())
-                    .map(|opt| opt.label())
-                    .collect();
-                let incompat_parts: Vec<String> = option_compat
-                    .iter()
-                    .filter(|opt| !opt.conflicts.is_empty())
-                    .map(|opt| {
-                        let peers: BTreeSet<String> = opt
-                            .conflicts
-                            .iter()
-                            .map(|c| {
-                                if c.service == *id {
-                                    format!("{}={}", c.target_service, c.target_environment)
-                                } else {
-                                    format!("{}={}", c.service, c.environment)
-                                }
-                            })
-                            .collect();
-                        format!(
-                            "{} ({})",
-                            opt.label(),
-                            peers.into_iter().collect::<Vec<_>>().join(", ")
-                        )
+                    .map(|c| {
+                        if c.service == *id {
+                            format!("{}={}", c.target_service, c.target_environment)
+                        } else {
+                            format!("{}={}", c.service, c.environment)
+                        }
                     })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect();
-                let compat_line = if incompat_parts.is_empty() {
-                    format!("Options: {}", compat_names.join(", "))
-                } else if compat_names.is_empty() {
+                let env = &service.environments[&opt.environment];
+                let mut description = if env.url.is_some() {
+                    "Existing endpoint".to_string()
+                } else if env.command.is_empty() {
+                    "Configuration only".into()
+                } else if env.scope != runtree_protocol::ServiceScope::Run {
                     format!(
-                        "No compatible choice · Incompatible: {}",
-                        incompat_parts.join(", ")
+                        "Shared process ({})",
+                        format!("{:?}", env.scope).to_lowercase()
                     )
                 } else {
-                    format!(
-                        "Compatible: {} · Incompatible: {}",
-                        compat_names.join(", "),
-                        incompat_parts.join(", ")
-                    )
+                    "Managed process".into()
                 };
-                relationships.insert(0, compat_line);
+                if !opt.additionally_requires.is_empty() {
+                    description.push_str(&format!(
+                        " · Requires {}",
+                        opt.additionally_requires
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if opt.protected {
+                    description.push_str(" · Requires confirmation");
+                    for source in cat.protection_sources(env) {
+                        if let Some(name) = source.strip_prefix("context:") {
+                            description.push_str(&format!(" ({name})"));
+                        } else if let Some(task) = source.strip_prefix("task:") {
+                            description.push_str(&format!(" (task: {task})"));
+                        }
+                    }
+                }
+                options.push(EnvironmentChoice {
+                    environment: opt.environment.clone(),
+                    description,
+                    selected: selected_env == Some(opt.environment.as_str()),
+                    compatible: opt.conflicts.is_empty(),
+                    conflict_peers: peers,
+                });
             }
-            self.rows.push(format!("{id}: {label}"));
-            self.row_states.push(row_state);
-            self.row_options.push(chips);
-            self.row_notes.push(notes_only);
-            self.relationships.push(relationships.join(" · "));
+            self.rows.push(ServiceRow {
+                id: id.clone(),
+                selection: label,
+                state: row_state,
+                options,
+                relationships: relationships.join(" · "),
+            });
         }
     }
 
     pub fn handle(&mut self, key: KeyEvent, config: &RuntreeConfig, _root: &Path) -> Action {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if menu::cancelled(key) {
             return Action::Cancel;
         }
         if let Some(name) = self.save_name.as_mut() {
@@ -550,363 +645,298 @@ impl Composer {
             }
             return Action::Edit;
         }
-        self.message.clear();
-        self.cursor = self.cursor.min(config.services.len());
         match key.code {
-            KeyCode::PageUp => self
-                .detail_offset
-                .set(self.detail_offset.get().saturating_sub(2)),
-            KeyCode::PageDown => self
-                .detail_offset
-                .set(self.detail_offset.get().saturating_add(2)),
-            _ => self.detail_offset.set(0),
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(3);
+                return Action::Edit;
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(3);
+                return Action::Edit;
+            }
+            _ => self.scroll = 0,
+        }
+        self.message.clear();
+        if self.screen == Screen::Presets {
+            let index = self.preset_cursor.as_mut().expect("preset menu is active");
+            if menu::navigate(index, config.presets.len() + 1, key.code) {
+                return Action::Edit;
+            }
+            match key.code {
+                KeyCode::Esc => return Action::Cancel,
+                KeyCode::Enter => {
+                    self.request = match config.presets.keys().nth(*index) {
+                        Some(name) => Request::Preset(name.clone()),
+                        None => Request::Explicit(Selections::new()),
+                    };
+                    self.screen = Screen::Services;
+                    self.update(config);
+                    self.focus_review();
+                }
+                _ => {}
+            }
+            return Action::Edit;
+        }
+        let count = self.rows.len();
+        if let Screen::Environments { service, index, .. } = &mut self.screen {
+            let options = &self.rows[self.cursor].options;
+            if menu::navigate(index, options.len() + 1, key.code) {
+                return Action::Edit;
+            }
+            match key.code {
+                KeyCode::Esc => self.screen = Screen::Services,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let step = if key.code == KeyCode::Tab {
+                        1
+                    } else {
+                        options.len()
+                    };
+                    let next = (1..=options.len())
+                        .map(|n| (*index + n * step) % (options.len() + 1))
+                        .find(|&i| options.get(i).is_some_and(|opt| opt.compatible));
+                    if let Some(i) = next {
+                        *index = i;
+                    }
+                }
+                KeyCode::Enter => {
+                    let id = service.clone();
+                    let name = options.get(*index).map(|opt| opt.environment.clone());
+                    self.screen = Screen::Services;
+                    self.change(config, id, name);
+                }
+                _ => {}
+            }
+            return Action::Edit;
+        }
+        let actions = if self.command.dry_run { 1 } else { 2 };
+        if menu::navigate(&mut self.cursor, count + actions, key.code) {
+            return Action::Edit;
         }
         match key.code {
+            KeyCode::Esc if self.preset_cursor.is_some() => self.screen = Screen::Presets,
             KeyCode::Esc => return Action::Cancel,
-            KeyCode::Char('s') => match self.plan(config) {
-                Ok(_) => self.save_name = Some(String::new()),
-                Err(e) => self.message = e.message,
-            },
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.cursor = (self.cursor + 1).min(config.services.len())
+            KeyCode::Enter if self.cursor < count => {
+                let service = self.rows[self.cursor].id.clone();
+                let index = self.rows[self.cursor]
+                    .options
+                    .iter()
+                    .position(|o| o.selected)
+                    .unwrap_or(0);
+                let required_by = self.required_by(config, &service);
+                self.screen = Screen::Environments {
+                    service,
+                    index,
+                    required_by,
+                };
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
-                let forward = key.code != KeyCode::Left;
-                if self.cursor == 0 {
-                    if config.presets.is_empty() {
-                        return Action::Edit;
-                    }
-                    let names: Vec<_> = config.presets.keys().cloned().collect();
-                    let current = match &self.request {
-                        Request::Preset(name) => Some(name),
-                        Request::Explicit(_) => None,
-                    };
-                    self.request = match cycle(&names, current, forward) {
-                        Some(name) => Request::Preset(name),
-                        None => Request::Explicit(Selections::new()),
-                    };
-                } else {
-                    let (id, service) = config.services.iter().nth(self.cursor - 1).unwrap();
-                    // The first edit detaches a complete copy of the preset.
-                    let mut choices = match &self.request {
-                        Request::Preset(name) => {
-                            config.presets.get(name).cloned().unwrap_or_default()
-                        }
-                        Request::Explicit(map) => map.clone(),
-                    };
-                    let names: Vec<_> = service.environments.keys().cloned().collect();
-                    match cycle(&names, choices.get(id), forward) {
-                        Some(name) => choices.insert(id.clone(), name),
-                        None => choices.remove(id),
-                    };
-                    self.request = Request::Explicit(choices);
-                }
-                self.update(config);
-            }
-            KeyCode::Tab | KeyCode::BackTab => {
-                let forward = key.code == KeyCode::Tab;
-                if self.cursor == 0 {
-                    if config.presets.is_empty() {
-                        return Action::Edit;
-                    }
-                    let names: Vec<_> = config.presets.keys().cloned().collect();
-                    let current = match &self.request {
-                        Request::Preset(name) => Some(name),
-                        Request::Explicit(_) => None,
-                    };
-                    self.request = match cycle(&names, current, forward) {
-                        Some(name) => Request::Preset(name),
-                        None => Request::Explicit(Selections::new()),
-                    };
-                    self.update(config);
-                } else {
-                    let (id, _) = config.services.iter().nth(self.cursor - 1).unwrap();
-                    let mut choices = match &self.request {
-                        Request::Preset(name) => {
-                            config.presets.get(name).cloned().unwrap_or_default()
-                        }
-                        Request::Explicit(map) => map.clone(),
-                    };
-                    let cat = catalog(config);
-                    let compat_names: Vec<String> = cat
-                        .service_option_compatibility(&choices, id)
-                        .into_iter()
-                        .filter(|opt| opt.conflicts.is_empty())
-                        .map(|opt| opt.environment)
-                        .collect();
-                    if compat_names.is_empty() {
-                        self.message = format!(
-                            "No compatible environment for `{id}` — use ←→ to switch and repair peers"
-                        );
-                    } else {
-                        let mut without = choices.clone();
-                        without.remove(id);
-                        let is_required = match cat.compose(&Request::Explicit(without)) {
-                            Err(err) if err.code == "INCOMPLETE_SELECTION" => err
-                                .details
-                                .as_ref()
-                                .and_then(|d| d.get("missing")?.as_object())
-                                .is_some_and(|m| m.contains_key(id)),
-                            _ => false,
-                        };
-                        let current = choices.get(id);
-                        let next = match current
-                            .and_then(|cur| compat_names.iter().position(|n| n == cur))
-                        {
-                            Some(pos) if is_required => {
-                                let idx = if forward {
-                                    (pos + 1) % compat_names.len()
-                                } else {
-                                    (pos + compat_names.len() - 1) % compat_names.len()
-                                };
-                                Some(compat_names[idx].clone())
-                            }
-                            Some(_) => cycle(&compat_names, current, forward),
-                            None => {
-                                if forward {
-                                    Some(compat_names[0].clone())
-                                } else {
-                                    Some(compat_names[compat_names.len() - 1].clone())
-                                }
-                            }
-                        };
-                        match next {
-                            Some(name) => choices.insert(id.clone(), name),
-                            None => choices.remove(id),
-                        };
-                        self.request = Request::Explicit(choices);
-                        self.update(config);
-                    }
-                }
-            }
-            KeyCode::Enter => match self.plan(config) {
+            KeyCode::Enter if self.cursor == count => match self.plan(config) {
                 Ok(plan) => return Action::Start(plan),
                 Err(e) => self.message = e.message,
             },
+            KeyCode::Char('s') | KeyCode::Enter if !self.command.dry_run => match self.plan(config)
+            {
+                Ok(_) => self.save_name = Some(String::new()),
+                Err(e) => self.message = e.message,
+            },
+            KeyCode::Tab | KeyCode::BackTab if self.cursor < count => {
+                self.cycle_compatible(config, key.code == KeyCode::Tab);
+            }
             _ => {}
         }
         Action::Edit
     }
 
-    fn build_context_bar_line(&self) -> Line<'_> {
-        let mut spans = vec![Span::styled(
-            "Contexts: ",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )];
-        for (idx, entry) in self.context_bar.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            }
-            let style = match entry.state {
-                ContextBarState::Agreed => Style::default().fg(Color::Green),
-                ContextBarState::Protected => Style::default().fg(Color::Yellow),
-                ContextBarState::Missing => Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-                ContextBarState::Conflict => {
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                }
-                ContextBarState::Unbound => Style::default().fg(Color::DarkGray),
-            };
-            spans.push(Span::styled(entry.label.as_str(), style));
+    fn choices(&self, config: &RuntreeConfig) -> Selections {
+        match &self.request {
+            Request::Preset(name) => config.presets.get(name).cloned().unwrap_or_default(),
+            Request::Explicit(map) => map.clone(),
         }
-        Line::from(spans)
     }
 
-    fn build_detail_lines(&self) -> Vec<Line<'_>> {
-        let mut lines = Vec::new();
-        if let Some(chips) = self.row_options.get(self.cursor)
-            && !chips.is_empty()
-        {
-            let mut spans = vec![Span::styled(
-                "Options: ",
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )];
-            for (idx, chip) in chips.iter().enumerate() {
-                if idx > 0 {
-                    spans.push(Span::styled("  ", Style::default()));
-                }
-                let text = if chip.compatible {
-                    if chip.selected {
-                        format!("[{}]", chip.label)
-                    } else {
-                        chip.label.clone()
-                    }
-                } else {
-                    let body = format!("{} ({})", chip.label, chip.conflict_peers.join(", "));
-                    if chip.selected {
-                        format!("[{body}]")
-                    } else {
-                        body
-                    }
-                };
-                let mut style = if !chip.compatible {
-                    Style::default().fg(Color::Red)
-                } else if chip.protected {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::Green)
-                };
-                if chip.selected {
-                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-                }
-                spans.push(Span::styled(text, style));
-            }
-            lines.push(Line::from(spans));
+    fn change(&mut self, config: &RuntreeConfig, id: String, name: Option<String>) {
+        let mut choices = self.choices(config);
+        if choices.get(&id) == name.as_ref() {
+            return;
         }
-        if let Some(notes) = self.row_notes.get(self.cursor)
-            && !notes.is_empty()
-        {
-            if self.cursor == 0 {
-                for note in notes {
-                    lines.push(Line::from(Span::styled(
-                        note.as_str(),
-                        Style::default().fg(Color::Cyan),
-                    )));
+        match name {
+            Some(name) => choices.insert(id, name),
+            None => choices.remove(&id),
+        };
+        self.request = Request::Explicit(choices);
+        self.update(config);
+    }
+
+    fn required_by(&self, config: &RuntreeConfig, id: &str) -> Option<String> {
+        let mut without = self.choices(config);
+        without.remove(id);
+        let details = catalog(config)
+            .compose(&Request::Explicit(without))
+            .err()?
+            .details?;
+        let required = details
+            .get("missing")?
+            .get(id)?
+            .get("requiredBy")?
+            .as_array()?;
+        Some(
+            required
+                .iter()
+                .filter_map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
+    fn cycle_compatible(&mut self, config: &RuntreeConfig, forward: bool) {
+        let row = &self.rows[self.cursor];
+        let id = &row.id;
+        let current = row
+            .options
+            .iter()
+            .find(|o| o.selected)
+            .map(|o| o.environment.clone());
+        let mut names: Vec<_> = row
+            .options
+            .iter()
+            .filter(|o| o.compatible)
+            .map(|o| Some(o.environment.clone()))
+            .collect();
+        if names.is_empty() {
+            self.message =
+                format!("No compatible environment for {id}. Press Enter to review all options.");
+            return;
+        }
+        if names.contains(&current) && self.required_by(config, id).is_none() {
+            names.push(None);
+        }
+        let n = names.len();
+        let next = match names.iter().position(|o| *o == current) {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.change(config, id.clone(), names.swap_remove(next));
+    }
+
+    fn menu(&self) -> Menu {
+        if let Some(name) = &self.save_name {
+            let mut menu = Menu::new("Save as personal preset");
+            menu.note(&format!("Name: {name}▏"));
+            menu.footer("Enter save · Esc back");
+            return menu;
+        }
+        match &self.screen {
+            Screen::Presets => {
+                let mut menu = Menu::new("What would you like to start?");
+                for (i, (name, description)) in self.presets.iter().enumerate() {
+                    menu.option(name, self.preset_cursor == Some(i));
+                    menu.hint(description);
+                    menu.space();
                 }
-            } else {
-                lines.push(Line::from(Span::styled(
-                    notes.join(" · "),
-                    Style::default().fg(Color::Cyan),
-                )));
+                menu.option("Custom", self.preset_cursor == Some(self.presets.len()));
+                menu.hint("Choose an environment for each service.");
+                menu
+            }
+            Screen::Environments {
+                service,
+                index,
+                required_by,
+            } => {
+                let mut menu = Menu::new(&format!("Which environment for {service}?"));
+                let options = &self.rows[self.cursor].options;
+                for (i, option) in options.iter().enumerate() {
+                    menu.option(&option.environment, i == *index);
+                    menu.hint(&option.description);
+                    if !option.compatible {
+                        menu.warning(&format!(
+                            "Incompatible with {}",
+                            option.conflict_peers.join(", ")
+                        ));
+                    }
+                    menu.space();
+                }
+                menu.option("Not selected", *index == options.len());
+                if let Some(peers) = required_by {
+                    menu.hint(&format!("Required by {peers}"));
+                }
+                menu.footer(menu::BACK);
+                menu
+            }
+            Screen::Services => self.review(),
+        }
+    }
+
+    fn review(&self) -> Menu {
+        let mut menu = Menu::new(if matches!(self.request, Request::Preset(_)) {
+            "Review your selection"
+        } else {
+            "Which services would you like to start?"
+        });
+        match &self.request {
+            Request::Preset(name) => menu.summary(&format!("Preset › {name}")),
+            Request::Explicit(_) if self.preset_cursor.is_some() => menu.summary("Preset › Custom"),
+            _ => {}
+        }
+        if self.preset_cursor.is_some() {
+            menu.footer(menu::BACK);
+        }
+        let count = self.rows.len();
+        let column = self
+            .rows
+            .iter()
+            .map(|row| row.id.len())
+            .max()
+            .unwrap_or(0)
+            .min(18);
+        for (i, row) in self.rows.iter().enumerate() {
+            let label = format!("{:<column$}   {}", row.id, row.selection);
+            menu.choice(&label, i == self.cursor, row.state != RowState::Normal);
+        }
+        menu.space();
+        let action = if self.command.dry_run {
+            "Preview services"
+        } else {
+            "Start services"
+        };
+        menu.action(action, self.cursor == count, self.valid);
+        if !self.command.dry_run {
+            menu.action(
+                "Save as personal preset",
+                self.cursor == count + 1,
+                self.valid,
+            );
+        }
+        menu.space();
+        if !self.message.is_empty() {
+            menu.note(&self.message);
+        }
+        for entry in &self.context_bar {
+            match entry.state {
+                ContextBarState::Missing | ContextBarState::Conflict => menu.warning(&entry.label),
+                ContextBarState::Unbound => (),
+                _ => menu.note(&entry.label),
             }
         }
-        lines
+        let note = self
+            .rows
+            .get(self.cursor)
+            .map_or(&self.launch_waves, |row| &row.relationships);
+        if !note.is_empty() {
+            menu.muted(note);
+        }
+        if self.valid {
+            menu.note(&self.preview);
+        } else if !matches!(&self.request, Request::Explicit(map) if map.is_empty()) {
+            for line in self.preview.lines() {
+                menu.warning(line);
+            }
+        }
+        menu
     }
 
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
-        frame.render_widget(Clear, area);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" Start · {} ", self.worktree));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let context_para = (!self.context_bar.is_empty())
-            .then(|| Paragraph::new(self.build_context_bar_line()).wrap(Wrap { trim: true }));
-        let context_height = match &context_para {
-            Some(p) if inner.height >= 10 => p.line_count(inner.width).clamp(1, 2) as u16,
-            _ => 0,
-        };
-
-        let detail_lines = self.build_detail_lines();
-        let detail_para = Paragraph::new(detail_lines.clone()).wrap(Wrap { trim: true });
-        let preview_para = Paragraph::new(self.preview.as_str()).wrap(Wrap { trim: true });
-
-        let help_base_hint = if let Some(name) = &self.save_name {
-            format!("Save personal preset: {name}▏")
-        } else if self.message.is_empty() {
-            "↑↓ move · ←→ all · Tab compatible · s save · Enter continue · Esc cancel".into()
-        } else {
-            self.message.clone()
-        };
-        let help_height = Paragraph::new(help_base_hint.as_str())
-            .wrap(Wrap { trim: true })
-            .line_count(inner.width)
-            .clamp(1, 2) as u16;
-
-        let min_list_height = (self.rows.len() as u16).min(inner.height / 2).max(2);
-        let avail = inner
-            .height
-            .saturating_sub(context_height + help_height + min_list_height);
-        let preview_needed = preview_para.line_count(inner.width).max(1) as u16;
-        let detail_needed = if detail_lines.is_empty() {
-            0
-        } else {
-            detail_para.line_count(inner.width).max(1) as u16
-        };
-        let preview_cap = avail
-            .saturating_sub(detail_needed.min(2))
-            .max(avail.min(2))
-            .min(6);
-        let preview_height = preview_needed.min(preview_cap).max(avail.min(1));
-        let detail_height = if detail_lines.is_empty() || inner.height < 9 {
-            0
-        } else {
-            detail_needed
-                .min(avail.saturating_sub(preview_height))
-                .min(8)
-        };
-
-        let [ctx_area, list, relationships, preview, help] = Layout::vertical([
-            Constraint::Length(context_height),
-            Constraint::Min(2),
-            Constraint::Length(detail_height),
-            Constraint::Length(preview_height),
-            Constraint::Length(help_height),
-        ])
-        .areas(inner);
-
-        if let Some(para) = context_para
-            && context_height > 0
-        {
-            frame.render_widget(para, ctx_area);
-        }
-
-        let list_items: Vec<ListItem<'_>> = self
-            .rows
-            .iter()
-            .zip(&self.row_states)
-            .map(|(row, state)| {
-                let style = match state {
-                    RowState::Conflict => Style::default().fg(Color::Red),
-                    RowState::Missing => Style::default().fg(Color::Yellow),
-                    RowState::Normal => Style::default(),
-                };
-                ListItem::new(row.as_str()).style(style)
-            })
-            .collect();
-        let items = List::new(list_items)
-            .highlight_symbol("▸ ")
-            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
-        frame.render_stateful_widget(
-            items,
-            list,
-            &mut ListState::default().with_selected(Some(self.cursor)),
-        );
-
-        let limit = if detail_height > 0 {
-            detail_para
-                .line_count(relationships.width)
-                .saturating_sub(relationships.height as usize)
-                .min(u16::MAX as usize) as u16
-        } else {
-            0
-        };
-        self.detail_offset.set(self.detail_offset.get().min(limit));
-        if detail_height > 0 {
-            frame.render_widget(
-                detail_para.scroll((self.detail_offset.get(), 0)),
-                relationships,
-            );
-        }
-
-        frame.render_widget(preview_para, preview);
-        let hint = if let Some(name) = &self.save_name {
-            format!("Save personal preset: {name}▏")
-        } else if self.message.is_empty() {
-            let scroll = if limit > 0 && detail_height > 0 {
-                " · PgUp/PgDn details"
-            } else {
-                ""
-            };
-            format!(
-                "↑↓ move · ←→ all · Tab compatible · s save · Enter continue · Esc cancel{scroll}"
-            )
-        } else {
-            self.message.clone()
-        };
-        frame.render_widget(
-            Paragraph::new(hint)
-                .wrap(Wrap { trim: true })
-                .style(Style::default().fg(Color::Yellow)),
-            help,
-        );
+        self.menu().draw(frame, area, self.scroll);
     }
 }
 
@@ -914,10 +944,12 @@ pub fn interactive(
     config: &RuntreeConfig,
     root: &Path,
     worktree: &str,
-    request: Request,
+    request: Option<Request>,
+    command: StartCommand,
 ) -> RuntreeResult<Option<Composition>> {
     // Missing or incompatible choices are editable. Unknown names have no corresponding row.
-    if let Err(e) = catalog(config).compose(&request)
+    if let Some(request) = &request
+        && let Err(e) = catalog(config).compose(request)
         && !matches!(
             e.code.as_str(),
             "SELECTION_REQUIRED"
@@ -938,39 +970,27 @@ pub fn interactive(
         )
         .with_hint("Use `runtree start -p <preset>` or `runtree start service=environment`."));
     }
-    use crossterm::terminal::{
-        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    };
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-            let _ =
-                crossterm::execute!(io::stderr(), crossterm::cursor::Show, LeaveAlternateScreen);
-        }
-    }
     let run = || -> io::Result<_> {
-        enable_raw_mode()?;
-        let _guard = Guard;
-        crossterm::execute!(io::stderr(), EnterAlternateScreen)?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
-        let mut editor = Composer::new(config, worktree, request);
+        let mut terminal = Inline::enter(io::stderr())?;
+        let mut editor = Composer::open(config, worktree, request, command);
         loop {
-            terminal.draw(|f| editor.draw(f, f.area()))?;
-            if let Event::Key(key) = crossterm::event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                match editor.handle(key, config, root) {
-                    Action::Cancel => return Ok(None),
-                    Action::Edit => {}
-                    Action::Start(plan) => return Ok(Some(plan)),
-                    Action::SavePreset(name, plan) => {
-                        let msg = match save_personal_preset(root, config, &name, &plan) {
-                            Ok(()) => format!("Saved: runtree start -p {name}"),
-                            Err(e) => e.message,
-                        };
-                        editor.set_message(msg);
-                    }
+            let key = terminal.read(&editor.menu(), editor.scroll)?;
+            match editor.handle(key, config, root) {
+                Action::Cancel => {
+                    terminal.finish("Selection", None)?;
+                    return Ok(None);
+                }
+                Action::Edit => {}
+                Action::Start(plan) => {
+                    terminal.finish("Selection", Some(&plan.key().replace(',', " ")))?;
+                    return Ok(Some(plan));
+                }
+                Action::SavePreset(name, plan) => {
+                    let msg = match save_personal_preset(root, config, &name, &plan) {
+                        Ok(()) => format!("✓  Saved personal preset › {name}"),
+                        Err(e) => e.message,
+                    };
+                    editor.set_message(msg);
                 }
             }
         }
@@ -981,6 +1001,77 @@ pub fn interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+
+    fn render(editor: &Composer) -> String {
+        let backend = ratatui::backend::TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| editor.draw(f, f.area())).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn default_preset_is_focused_and_back_preserves_unedited_selection() {
+        let mut cfg = runtree_core::scaffolder::starter_config("sample");
+        for name in ["another", "dev"] {
+            cfg.presets
+                .insert(name.into(), [("app".into(), "local".into())].into());
+        }
+        cfg.default_preset = Some("dev".into());
+        let mut editor = Composer::open(
+            &cfg,
+            "main",
+            None,
+            StartCommand {
+                prefix: "runtree -w 'feature branch'".into(),
+                flags: " --no-tasks".into(),
+                dry_run: false,
+            },
+        );
+        let press = |editor: &mut Composer, key| {
+            editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
+        };
+        assert!(render(&editor).contains("● dev (default)"));
+        press(&mut editor, KeyCode::Enter);
+        assert_eq!(
+            editor.preview,
+            "runtree -w 'feature branch' start -p dev --no-tasks"
+        );
+        assert!(matches!(
+            press(&mut editor, KeyCode::Enter),
+            Action::Start(_)
+        ));
+        for key in [KeyCode::Up, KeyCode::Enter, KeyCode::Down, KeyCode::Esc] {
+            press(&mut editor, key);
+        }
+        assert_eq!(editor.request, Request::Preset("dev".into()));
+        press(&mut editor, KeyCode::Esc);
+        assert_eq!(editor.screen, Screen::Presets);
+        assert!(matches!(press(&mut editor, KeyCode::Esc), Action::Cancel));
+    }
+
+    #[test]
+    fn removing_a_service_during_review_cannot_focus_start() {
+        let mut cfg = runtree_core::scaffolder::starter_config("sample");
+        cfg.services
+            .insert("extra".into(), cfg.services["app"].clone());
+        let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
+        editor.cursor = 1;
+        cfg.services.remove("extra");
+        editor.update(&cfg);
+        assert_eq!(editor.cursor, 0);
+        assert!(matches!(
+            editor.handle(KeyCode::Enter.into(), &cfg, Path::new(".")),
+            Action::Edit
+        ));
+        assert!(matches!(editor.screen, Screen::Environments { .. }));
+    }
 
     #[test]
     fn contexts_are_read_only_and_conflicts_can_be_repaired() {
@@ -1026,28 +1117,33 @@ mod tests {
             },
         );
         let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
-        assert_eq!(editor.rows.len(), 4);
+        assert_eq!(editor.rows.len(), 3);
         assert!(editor.preview.contains("Missing context bindings"));
         let press = |editor: &mut Composer, key| {
             editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
         };
         for key in [
             KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Enter,
             KeyCode::Down,
-            KeyCode::Right,
-            KeyCode::Down,
-            KeyCode::Right,
+            KeyCode::Enter,
+            KeyCode::Enter,
         ] {
             press(&mut editor, key);
         }
-        assert_eq!(editor.row_states[2], RowState::Conflict);
-        assert_eq!(editor.row_states[3], RowState::Conflict);
+        assert_eq!(editor.rows[1].state, RowState::Conflict);
+        assert_eq!(editor.rows[2].state, RowState::Conflict);
+        press(&mut editor, KeyCode::Down);
         assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
         press(&mut editor, KeyCode::Up);
-        press(&mut editor, KeyCode::Right);
-        assert!(
-            editor.relationships[0].contains("Context size: large (from device=b, template=big)")
-        );
+        press(&mut editor, KeyCode::Up);
+        press(&mut editor, KeyCode::Enter);
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Enter);
+        assert!(render(&editor).contains("size: large (device=b, template=big)"));
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Down);
         let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
             panic!("expected a valid composition")
         };
@@ -1081,28 +1177,49 @@ mod tests {
         let press = |editor: &mut Composer, key| {
             editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &config, root)
         };
-        press(&mut editor, KeyCode::Down);
-        press(&mut editor, KeyCode::Right);
-        assert!(editor.rows[0].contains("Custom"));
-        assert!(editor.rows[2].contains("Required by app=test"));
+        for key in [
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            press(&mut editor, key);
+        }
+        assert!(matches!(editor.request, Request::Explicit(_)));
+        assert!(editor.rows[1].selection.contains("Required by app=test"));
         assert_eq!(
-            editor.relationships[1],
-            "Options: local, test (protected) (requires db) · Waits for: db · Reads from: db"
+            editor.rows[0].relationships,
+            "Waits for: db · Reads from: db"
+        );
+        assert!(
+            editor.rows[0].options[1]
+                .description
+                .contains("Requires db")
         );
         press(&mut editor, KeyCode::PageDown);
-        assert_eq!(editor.detail_offset.get(), 2);
-        assert!(editor.relationships[0].is_empty());
+        assert_eq!(editor.scroll, 3);
+        assert!(editor.launch_waves.is_empty());
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Down);
         assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
         press(&mut editor, KeyCode::Char('s'));
         assert!(editor.save_name.is_none());
-        press(&mut editor, KeyCode::Down);
-        press(&mut editor, KeyCode::Right);
-        assert_eq!(editor.relationships[0], "Launch waves: db → app");
-        assert_eq!(editor.detail_offset.get(), 0);
-        assert_eq!(
-            editor.relationships[1],
-            "Options: local, test (protected) · Waits for: db · Reads from: db"
+        press(&mut editor, KeyCode::Up);
+        press(&mut editor, KeyCode::Enter);
+        press(&mut editor, KeyCode::Enter);
+        assert_eq!(editor.launch_waves, "Launch waves: db → app");
+        assert_eq!(editor.scroll, 0);
+        assert!(
+            !editor.rows[0].options[1]
+                .description
+                .contains("Requires db")
         );
+        assert_eq!(
+            editor.rows[0].relationships,
+            "Waits for: db · Reads from: db"
+        );
+        press(&mut editor, KeyCode::Down);
         let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
             panic!("complete selection did not launch");
         };
@@ -1231,17 +1348,25 @@ mod tests {
         // Start from an incompatible selection: backend=staging, functions=testing
         let initial = Request::explicit(["backend=staging", "functions=testing"]).unwrap();
         let mut editor = Composer::new(&config, "main", initial);
-        // Service rows in BTreeMap order: 1=backend, 2=db, 3=functions
-        assert_eq!(editor.row_states[1], RowState::Conflict);
-        assert_eq!(editor.row_states[3], RowState::Conflict);
-        assert!(editor.rows[1].contains("incompatible"));
-        assert!(editor.rows[3].contains("incompatible"));
-        assert!(editor.relationships[3].contains("Compatible: local (requires db), staging"));
-        assert!(editor.relationships[3].contains("Incompatible: testing (backend=staging)"));
+        assert_eq!(editor.rows[0].state, RowState::Conflict);
+        assert_eq!(editor.rows[2].state, RowState::Conflict);
+        assert!(editor.rows[0].selection.contains("incompatible"));
+        assert!(editor.rows[2].selection.contains("incompatible"));
+        assert!(
+            editor.rows[2].options[0]
+                .description
+                .contains("Requires db")
+        );
+        assert!(editor.rows[2].options[1].compatible);
+        assert_eq!(
+            editor.rows[2].options[2].conflict_peers,
+            ["backend=staging"]
+        );
         assert!(editor.preview.contains("Incompatible:"));
         assert!(editor.preview.contains("Try:"));
 
         // Enter & save blocked while incompatible
+        editor.cursor = config.services.len();
         assert!(matches!(press(&mut editor, KeyCode::Enter), Action::Edit));
         press(&mut editor, KeyCode::Char('s'));
         assert!(editor.save_name.is_none());
@@ -1249,10 +1374,18 @@ mod tests {
         // Switch backend=local + functions=staging (db unselected) and inspect db options
         let partial = Request::explicit(["backend=local", "functions=staging"]).unwrap();
         let mut editor2 = Composer::new(&config, "main", partial);
-        assert_eq!(editor2.row_states[2], RowState::Missing);
-        assert!(editor2.relationships[2].contains("Compatible: staging"));
-        assert!(editor2.relationships[2].contains("Incompatible: testing (functions=staging)"));
-        assert!(editor2.relationships[1].contains("local (requires db)"));
+        assert_eq!(editor2.rows[1].state, RowState::Missing);
+        assert!(editor2.rows[1].options[0].compatible);
+        assert_eq!(
+            editor2.rows[1].options[1].conflict_peers,
+            ["functions=staging"]
+        );
+        assert!(
+            editor2.rows[0].options[0]
+                .description
+                .contains("Requires db")
+        );
+        editor2.cursor = config.services.len();
         assert!(matches!(
             press(&mut editor2, KeyCode::Char('s')),
             Action::Edit
@@ -1261,10 +1394,14 @@ mod tests {
         assert!(matches!(press(&mut editor2, KeyCode::Enter), Action::Edit));
 
         // Move to db (row 2) and pick first option (`staging`)
+        press(&mut editor2, KeyCode::Up);
+        press(&mut editor2, KeyCode::Up);
+        press(&mut editor2, KeyCode::Enter);
+        assert!(render(&editor2).contains("Incompatible with functions=staging"));
+        press(&mut editor2, KeyCode::Enter);
+        assert_eq!(editor2.rows[1].state, RowState::Normal);
         press(&mut editor2, KeyCode::Down);
         press(&mut editor2, KeyCode::Down);
-        press(&mut editor2, KeyCode::Right);
-        assert_eq!(editor2.row_states[2], RowState::Normal);
         let Action::Start(plan) = press(&mut editor2, KeyCode::Enter) else {
             panic!("compatible selection did not start");
         };
@@ -1306,13 +1443,25 @@ mod tests {
         );
         let editor = Composer::new(&cfg, "main", Request::explicit(["api=production"]).unwrap());
         // Row 1 is api (alphabetically before app)
-        assert!(editor.rows[1].contains("protected"));
-        assert!(editor.relationships[1].contains("production (protected)"));
-        assert!(!editor.relationships[1].contains("staging (protected)"));
+        assert!(editor.rows[0].selection.contains("Requires confirmation"));
+        assert!(
+            editor.rows[0].options[0]
+                .description
+                .contains("Requires confirmation (tier=production)")
+        );
+        assert!(
+            !editor.rows[0].options[1]
+                .description
+                .contains("Requires confirmation")
+        );
         assert_eq!(editor.context_bar.len(), 1);
         assert_eq!(editor.context_bar[0].state, ContextBarState::Protected);
         assert!(editor.context_bar[0].label.contains("production"));
-        assert!(editor.context_bar[0].label.contains("[protected]"));
+        assert!(
+            editor.context_bar[0]
+                .label
+                .contains("Requires confirmation")
+        );
     }
 
     #[test]
@@ -1401,17 +1550,15 @@ mod tests {
 
         // Only app=local is selected -> tier context is missing; api and db can bind tier!
         let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
-        // Row order: 0=Preset, 1=api, 2=app, 3=db
         assert_eq!(editor.context_bar.len(), 1);
         assert_eq!(editor.context_bar[0].state, ContextBarState::Missing);
         assert!(editor.context_bar[0].label.contains("tier: missing"));
-        assert_eq!(editor.row_states[1], RowState::Missing);
-        assert!(editor.rows[1].contains("—  Can bind tier"));
-        assert_eq!(editor.row_states[3], RowState::Missing);
-        assert!(editor.rows[3].contains("—  Can bind tier"));
+        assert_eq!(editor.rows[0].state, RowState::Missing);
+        assert!(editor.rows[0].selection.contains("Can bind tier"));
+        assert_eq!(editor.rows[2].state, RowState::Missing);
+        assert!(editor.rows[2].selection.contains("Can bind tier"));
 
         // Render with TestBackend while cursor is on app (row 2) -> Context bar still visible
-        press(&mut editor, KeyCode::Down);
         press(&mut editor, KeyCode::Down);
         let backend = ratatui::backend::TestBackend::new(100, 22);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -1423,7 +1570,6 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect::<String>();
-        assert!(rendered.contains("Contexts:"));
         assert!(rendered.contains("tier: missing"));
         assert!(rendered.contains("Can bind tier"));
 
@@ -1436,12 +1582,13 @@ mod tests {
                 .label
                 .contains("tier: production (db=production)")
         );
-        assert_eq!(editor.row_states[1], RowState::Normal);
+        assert_eq!(editor.rows[0].state, RowState::Normal);
 
-        // Move to api (row 1) and verify option chips show staging conflicting with db=production
+        // Move to api and verify staging conflicts with db=production.
         press(&mut editor, KeyCode::Up);
         press(&mut editor, KeyCode::Up);
-        let staging_chip = editor.row_options[1]
+        let staging_chip = editor.rows[0]
+            .options
             .iter()
             .find(|c| c.environment == "staging")
             .unwrap();
@@ -1450,31 +1597,35 @@ mod tests {
             staging_chip.conflict_peers,
             vec!["db=production".to_string()]
         );
-        let prod_chip = editor.row_options[1]
+        let prod_chip = editor.rows[0]
+            .options
             .iter()
             .find(|c| c.environment == "production")
             .unwrap();
         assert!(prod_chip.compatible);
-        assert!(prod_chip.protected);
+        assert!(prod_chip.description.contains("Requires confirmation"));
 
         // Tab skips staging, cycles compatible options: local -> production
         press(&mut editor, KeyCode::Tab);
-        assert!(editor.rows[1].starts_with("api: local"));
+        assert_eq!(editor.rows[0].selection, "local");
         press(&mut editor, KeyCode::Tab);
-        assert!(editor.rows[1].starts_with("api: production"));
+        assert!(editor.rows[0].selection.starts_with("production"));
 
-        // Full cycling via Right still reaches staging (creating a visible conflict in context bar)
-        press(&mut editor, KeyCode::Right);
-        assert!(editor.rows[1].starts_with("api: staging"));
+        // A manual selection can still reach staging while repairing peers.
+        press(&mut editor, KeyCode::Enter);
+        press(&mut editor, KeyCode::Down);
+        press(&mut editor, KeyCode::Enter);
+        assert!(editor.rows[0].selection.starts_with("staging"));
         assert_eq!(editor.context_bar[0].state, ContextBarState::Conflict);
         assert!(editor.context_bar[0].label.contains("tier: conflict"));
 
         // Pressing BackTab from conflicting api=staging jumps directly to last compatible option (`production`)
         press(&mut editor, KeyCode::BackTab);
-        assert!(editor.rows[1].starts_with("api: production"));
+        assert!(editor.rows[0].selection.starts_with("production"));
         assert_eq!(editor.context_bar[0].state, ContextBarState::Protected);
 
         // Enter produces exact explicit selection parity
+        editor.cursor = cfg.services.len();
         let Action::Start(plan) = press(&mut editor, KeyCode::Enter) else {
             panic!("expected valid composition after BackTab repair");
         };
@@ -1573,34 +1724,23 @@ mod tests {
             "main",
             Request::explicit(["backend=local", "functions=staging"]).unwrap(),
         );
-        // Row order: 0=Preset, 1=backend, 2=db, 3=functions
         press(&mut editor, KeyCode::Down);
-        press(&mut editor, KeyCode::Down);
-        assert_eq!(editor.row_states[2], RowState::Missing);
+        assert_eq!(editor.rows[1].state, RowState::Missing);
         // First Tab picks db=staging
         press(&mut editor, KeyCode::Tab);
-        assert!(editor.rows[2].starts_with("db: staging"));
+        assert_eq!(editor.rows[1].selection, "staging");
         // Second Tab keeps db=staging because db is required and staging is the only compatible option
         press(&mut editor, KeyCode::Tab);
-        assert!(editor.rows[2].starts_with("db: staging"));
+        assert_eq!(editor.rows[1].selection, "staging");
 
-        // Draw on tall terminal verifies unclipped Options strip and preview
-        let backend = ratatui::backend::TestBackend::new(100, 28);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| editor.draw(f, f.area())).unwrap();
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect::<String>();
-        assert!(rendered.contains("Options:"));
-        assert!(rendered.contains("[staging]"));
-        assert!(rendered.contains("testing (functions=staging)"));
         assert!(
-            rendered.contains("runtree start -w main backend=local db=staging functions=staging")
+            render(&editor).contains("runtree start backend=local db=staging functions=staging")
         );
+        press(&mut editor, KeyCode::Enter);
+        let rendered = render(&editor);
+        assert!(rendered.contains("● staging"));
+        assert!(rendered.contains("○ testing"));
+        assert!(rendered.contains("Incompatible with functions=staging"));
     }
 
     #[test]
@@ -1651,8 +1791,7 @@ mod tests {
             "main",
             Request::explicit(["api=local", "web=local"]).unwrap(),
         );
-        // Row 0 cycling with zero presets must NOT wipe existing custom selections.
-        editor.cursor = 0;
+        // Neither arrow cycling nor Tab on Start may clear a custom selection.
         let _ = editor.handle(
             KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
             &cfg,
@@ -1710,6 +1849,6 @@ mod tests {
             editor_missing.context_bar[0].state,
             ContextBarState::Missing
         );
-        assert!(editor_missing.rows[2].contains("Can bind tier"));
+        assert!(editor_missing.rows[1].selection.contains("Can bind tier"));
     }
 }

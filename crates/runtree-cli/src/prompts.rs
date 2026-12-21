@@ -4,28 +4,43 @@ use std::io::{self, Write};
 
 pub struct SelectOption<'a> {
     pub value: &'a str,
-    pub label: &'a str,
-    pub hint: Option<&'a str>,
+    label: &'a str,
+    hint: Option<&'a str>,
+    detail: Option<String>,
+}
+
+impl<'a> SelectOption<'a> {
+    pub fn new(value: &'a str, label: &'a str, hint: impl Into<Option<&'a str>>) -> Self {
+        Self {
+            value,
+            label,
+            hint: hint.into(),
+            detail: None,
+        }
+    }
+
+    pub fn detail(mut self, text: String) -> Self {
+        self.detail = Some(text);
+        self
+    }
 }
 
 pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<String>> {
-    select_layout(message, message, options, &[], false)
+    select_layout(message, message, options, false)
 }
 
 pub fn select_setup(
     message: &str,
     summary: &str,
     options: &[SelectOption<'_>],
-    paths: &[String],
 ) -> io::Result<Option<String>> {
-    select_layout(message, summary, options, paths, true)
+    select_layout(message, summary, options, true)
 }
 
 fn select_layout(
     message: &str,
     summary: &str,
     options: &[SelectOption<'_>],
-    paths: &[String],
     detailed: bool,
 ) -> io::Result<Option<String>> {
     if options.is_empty() {
@@ -46,8 +61,8 @@ fn select_layout(
             {
                 menu.hint(hint);
             }
-            if let Some(path) = paths.get(i) {
-                menu.path(path);
+            if let Some(detail) = &option.detail {
+                menu.detail(detail);
             }
         }
         let key = terminal.read(&menu, scroll)?;

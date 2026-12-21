@@ -147,7 +147,7 @@ fn personal_config_wizard_uses_real_tty_and_matches_scripted_choices() {
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
     let script = r#"
-import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess
+import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess, re
 from pathlib import Path
 binary, state, root, personal = sys.argv[1:]
 os.environ.pop('RUNTREE_DAEMON_SOCKET', None)
@@ -155,13 +155,16 @@ personal = Path(personal)
 repo = Path(root) / 'runtree.yaml'
 def run(*args):
     return json.loads(subprocess.check_output([binary,'--state-dir',state,'--json',*args],cwd=root))
-def drive(args, steps):
+def drive(args, steps, width=120, height=40):
     pid, fd=pty.fork()
     if pid==0:
         os.chdir(root)
         os.execv(binary, [binary,'--state-dir',state]+args)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',40,48 if args==['init'] else 120,0,0))
+    def resize(cols):
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',height,cols,0,0))
+    resize(width)
     buf=b''
+    transcript=b''
     deadline=time.monotonic()+12
     try:
         while True:
@@ -171,33 +174,46 @@ def drive(args, steps):
             except OSError: break
             if not chunk: break
             buf+=chunk
+            transcript+=chunk
             if steps and steps[0][0] in buf:
                 marker, keys=steps.pop(0)
                 buf=b''
-                os.write(fd,keys)
+                if isinstance(keys, int): resize(keys)
+                else: os.write(fd,keys)
         assert not steps,(steps,buf)
     finally:
         os.close(fd)
         _,status=os.waitpid(pid,0)
     assert status==0,buf
-    return buf
+    return re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', transcript)
 choose=b'Esc cancel'
-done=b'Esc cancel'
-drive(['init'],[(choose,b'\x1b')])
+done=b'Copy setup prompt for'
+for width in [40,60,80,120,160]:
+    screen=drive([],[(choose,b'\x1b')],width).decode()
+    assert screen.startswith('◆  Where should runtree'),screen
+    assert screen.index('Repository') < screen.index('./runtree.yaml') < screen.index('Personal') < screen.index('Use runtree'),screen
+    assert 'runtree.local.yaml' in ''.join(screen.split()),screen
+drive(['init'],[(choose,40),(choose,120),(choose,b'\x03')])
 assert not personal.exists() and not repo.exists()
-drive(['init'],[(choose,b'\x1b[B\r'),(done,b'\x1b[B\r')])
+screen=drive(['init'],[(choose,b'\x1b[B\r'),(b'Copy setup prompt for',b'\x1b[B\r')],48).decode()
+assert 'Configuration › Personal' in screen and 'Copy setup prompt › No' in screen,screen
+assert '● Yes\r\n   ○ No' in screen and '○ Yes\r\n   ● No' in screen,screen
 assert not repo.exists() and 'configMode: fallback' in personal.read_text()
-drive([],[(b'Enter continue',b'\x1b'),(b'Personal',b'q')])
+drive([],[(choose,b'\x1b'),(b'Personal',b'q')])
 before=personal.read_bytes()
-drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(done,b'\r')])
+drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(b'Overwrite this file?',b'\r')])
 assert personal.read_bytes()==before
 personal.unlink()
+repo.write_text('broken: [')
+drive(['init'],[(choose,b'j\r'),(b'Repo config is invalid',b'\r')])
+assert not personal.exists() and repo.read_text()=='broken: ['
+repo.unlink()
 drive(['init'],[(choose,b'\r'),(done,b'\x1b')])
 assert 'Primary runtree' in repo.read_text()
 repo.write_text(repo.read_text().replace('./replace-with-your-command','./custom'))
 drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'\r'),(done,b'n')])
 assert 'configMode: merge' in personal.read_text() and 'services:' not in personal.read_text()
-drive([],[(b'Enter continue',b'\x1b'),(b'Merged',b'q')])
+drive([],[(choose,b'\x1b'),(b'Merged',b'q')])
 personal.unlink()
 drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter',b'\r'),(done,b'n')])
 assert 'configMode: override' in personal.read_text() and './custom' in personal.read_text()
@@ -206,11 +222,53 @@ drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter
 assert 'configMode: override' in personal.read_text() and './custom' not in personal.read_text()
 personal.write_text(personal.read_text().replace('./replace-with-your-command','sleep 60'))
 expected=run('start','app=local','--dry-run')['id']
-preview=drive(['start','-i','--json','--dry-run'],[(b'Enter continue',b'j \r')])
+preview=drive(['start','-i','--json','--dry-run'],[(choose,b'\r\rj\r')])
 assert expected.encode() in preview,preview[-500:]
 try:
-    drive([],[(b'Enter continue',b'j \r'),(expected.encode(),b'q')])
+    drive([],[(choose,b'\r\rj\r'),(expected.encode(),b'q')])
     assert [d['id'] for d in run('status','--active','--compact')['deployments']]==[expected]
+finally:
+    run('stop','--all')
+
+# Exercise the same selection through a preset, a custom copy, and a saved preset.
+personal.write_text('''version: 1
+configMode: override
+project: sample
+defaultPreset: dev
+presets:
+  dev: {app: local}
+services:
+  app:
+    environments:
+      local: {command: sleep 60}
+      review: {command: sleep 60, confirm: true}
+''')
+expected = run('start','app=local','--dry-run')['id'].encode()
+review = run('start','app=review','--dry-run')['id'].encode()
+preview=['start','-i','--json','--dry-run']
+screen=drive(preview,[(choose,b'\r\r')])
+assert b'dev (default)' in screen and b'Review your selection' in screen and expected in screen,screen
+screen=drive(preview+['-p','dev'],[(choose,b'k\rj\rj\r')])
+assert b'What would you like to start?' not in screen and review in screen,screen
+assert run('start','-p','dev','--dry-run')['id'].encode()==expected
+screen=drive(preview,[(choose,b'j\r\r'),(b'Which environment',b'\x1b'),(b'Which services',b'\x1b'),(b'What would',b'\x1b')])
+assert b'"cancelled": true' in screen,screen
+screen=drive(['start','-i','-p','dev','--json'],[(choose,b'smine\r'),(b'Saved personal preset',b'\x1b')])
+assert run('start','-p','mine','--dry-run')['id'].encode()==expected
+live=['start','-i','app=review','--json']
+screen=drive(live,[(choose,b'\r'),(b'Start these services?',b'\r')])
+assert b'Requires confirmation' in screen and b'"cancelled": true' in screen,screen
+assert not run('status','--active','--compact')['deployments']
+try:
+    screen=drive([],[(b'[s] Start',b's'),(b'What would',b'\r\r'),(b'readiness checks passed',b'q')])
+    active=run('status','--active','--compact')['deployments']
+    assert [d['id'].encode() for d in active]==[expected], (active,screen[-1500:])
+finally:
+    run('stop','--all')
+try:
+    screen=drive(live,[(choose,b'\r'),(b'Start these services?',b'k\r')])
+    assert review in screen,screen
+    assert [d['id'].encode() for d in run('status','--active','--compact')['deployments']]==[review]
 finally:
     run('stop','--all')
 "#;
@@ -11496,8 +11554,8 @@ def drain(timeout=0.35):
             except OSError:
                 break
 drain(0.6)
-# Move to row 3 (`functions`: Down x3), cycle Left from `testing` -> `staging`, then Enter
-for seq in [b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[D", b"\r"]:
+# Open functions, move up from testing to staging, then preview.
+for seq in [b"\x1b[B", b"\x1b[B", b"\r", b"\x1b[A", b"\r", b"\x1b[B", b"\r"]:
     os.write(fd, seq)
     drain(0.15)
 drain(1.5)
