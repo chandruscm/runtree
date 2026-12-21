@@ -9,7 +9,8 @@ use std::sync::LazyLock;
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
 
 mod discovery;
-pub use discovery::{ConfigMode, ConfigPaths, ConfigSelection};
+pub use discovery::{ConfigInspection, ConfigPaths, ConfigReport, ConfigSelection, ConfigSources};
+pub use runtree_protocol::ConfigMode;
 mod diagnostics;
 mod source;
 pub use diagnostics::{edit_distance, suggest_fields};
@@ -543,18 +544,8 @@ impl Layers {
             .and_then(Value::as_object_mut)
             .and_then(|open| open.remove("trustedSchemes"))
         {
-            let personal = personal_roots.is_some_and(|roots| {
-                let (Ok(file), Some(parent)) = (path.canonicalize(), path.parent()) else {
-                    return false;
-                };
-                let Ok(parent) = parent.canonicalize() else {
-                    return false;
-                };
-                roots.iter().all(|r| {
-                    r.canonicalize()
-                        .is_ok_and(|root| !file.starts_with(&root) && !parent.starts_with(&root))
-                })
-            });
+            let personal = personal_roots
+                .is_some_and(|roots| crate::paths::check_outside_checkouts(path, roots).is_ok());
             if personal {
                 self.grants = serde_json::from_value(value).map_err(|_| {
                     RuntreeError::new(
@@ -681,9 +672,14 @@ fn load_selected(
     }
     // A personal preset is a selection snapshot, never a configuration overlay.
     // A branch may not contain the same services as the checkout where it was saved.
-    let presets_dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
     let mut personal_presets = Vec::new();
-    if let Ok(entries) = fs::read_dir(presets_dir) {
+    if selection.explicit.is_none() {
+        user_config_warnings.extend(selection.paths.migration_warning(worktree_dir, repo_root));
+    }
+    if selection.explicit.is_none()
+        && let Ok(entries) =
+            fs::read_dir(selection.paths.personal.parent().unwrap().join("presets"))
+    {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") {

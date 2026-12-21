@@ -196,7 +196,7 @@ Global flags: `-w, --worktree <wt>`, `-p, --preset <name>`, `--id <id>`, `--sele
 
 Run `runtree init` and choose **Repository** for a `runtree.yaml` intended for Git, or **Personal** for `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`. Both support the full configuration format. The selected worktree uses its own repo file when present, then the main checkout’s. A clone and its linked worktrees use one personal file.
 
-Use `runtree inspect config --paths` to find the files and see which are active. An explicit `--config FILE` selects that file alone. Personal YAML accepts `configMode`:
+Use `runtree inspect config --paths` to find the files and see which are active. An explicit `--config FILE` selects that file alone and excludes saved personal presets. The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
 
 | Mode | With repo YAML | Without repo YAML |
 | --- | --- | --- |
@@ -225,7 +225,7 @@ Only an active personal file outside the checkout can authorize native link sche
 
 **For agents:** `runtree prompt setup --json` returns instructions, source paths and initialization commands without writing files. `runtree init --json` creates repo YAML. `runtree init --personal --json` creates a fallback starter or a merge stub if repo YAML exists. Add `--mode override` for a fresh independent config or `--from-repo` for a one-time copy. Preview with `--dry-run`.
 
-**Migration:** Machine-wide `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only project directories are ignored. No files are moved or deleted. Use `runtree inspect config --paths` to find the new destination. Move applicable settings, including any external reuse restrictions, to the personal file for each clone. Use `configMode: merge` for existing overlays. Copy saved `presets/` into the new project directory. Moving a clone changes its path hash; move the personal directory to the new calculated location.
+**Migration:** Machine-wide `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only project directories are ignored. No files are moved or deleted. Use `runtree inspect config --paths` to see warnings for legacy config files and find the new destination. Move applicable settings, including any external reuse restrictions, to the personal file for each clone. Use `configMode: merge` for existing overlays. Copy saved `presets/` into the new project directory. Moving a clone changes its path hash; move the personal directory to the new calculated location.
 
 ## License
 

@@ -1,7 +1,12 @@
 use super::*;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use prompts::SelectOption;
-use runtree_core::config::ConfigMode;
+use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources};
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
+
+fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
+    PossibleValuesParser::new(ConfigMode::ALL.map(ConfigMode::name)).try_map(ConfigMode::try_from)
+}
 
 #[derive(Args, Debug, Default)]
 pub(super) struct InitArgs {
@@ -9,8 +14,8 @@ pub(super) struct InitArgs {
     #[arg(long, conflicts_with_all=["agents","agents_only"])]
     personal: bool,
     /// Personal config mode (default: merge with an existing repo, fallback otherwise)
-    #[arg(long,requires="personal", value_parser=["fallback","merge","override"])]
-    mode: Option<String>,
+    #[arg(long, requires = "personal", value_parser = mode_parser())]
+    mode: Option<ConfigMode>,
     /// Copy the repo config into a personal override or an inheriting worktree
     #[arg(long, conflicts_with = "agents_only")]
     from_repo: bool,
@@ -37,38 +42,40 @@ pub(super) struct InitArgs {
     copy_prompt: bool,
 }
 
-pub(super) fn print_paths(report: &serde_json::Value) {
-    for (name, label) in [("repository", "Repository"), ("personal", "Personal")] {
-        let file = &report[name];
-        let status = if file["exists"] == false {
+pub(super) fn print_paths(sources: &ConfigSources) {
+    let repo = &sources.repository;
+    let personal = &sources.personal;
+    for (label, path, exists, active, inherited, mode) in [
+        (
+            "Repository",
+            &repo.path,
+            repo.exists,
+            repo.active,
+            repo.inherited,
+            None,
+        ),
+        (
+            "Personal",
+            &personal.path,
+            personal.exists,
+            personal.active,
+            false,
+            personal.mode,
+        ),
+    ] {
+        let status = if !exists {
             "not created"
-        } else if file["active"] == true {
+        } else if active {
             "active"
         } else {
             "inactive"
         };
-        let inherited = if file["inherited"] == true {
-            ", inherited"
-        } else {
-            ""
-        };
-        let mode = file["mode"]
-            .as_str()
-            .map(|m| format!(", {m}"))
-            .unwrap_or_default();
-        outln!(
-            "{label}: {} ({status}{mode}{inherited})",
-            file["path"].as_str().unwrap_or_default()
-        );
+        let inherited = if inherited { ", inherited" } else { "" };
+        let mode = mode.map(|m| format!(", {}", m.name())).unwrap_or_default();
+        outln!("{label}: {} ({status}{mode}{inherited})", path.display());
     }
-    if let Some(path) = report["explicit"].as_str() {
-        outln!("Explicit: {path}");
-    }
-    if let Some(message) = report["diagnostic"]["message"].as_str() {
-        outln!("Error: {message}");
-        if let Some(hint) = report["diagnostic"]["hint"].as_str() {
-            outln!("  {hint}");
-        }
+    if let Some(path) = &sources.explicit {
+        outln!("Explicit: {}", path.display());
     }
 }
 
@@ -78,13 +85,26 @@ pub(super) fn inspect_paths(
     explicit: Option<&Path>,
     json_flag: bool,
     quiet: bool,
+    compact: bool,
 ) -> RuntreeResult<ExitCode> {
-    let report = ConfigPaths::inspect(wt, root, explicit)?;
+    let report = ConfigPaths::inspect(wt, root, explicit)?.report;
     if should_emit_json(json_flag) {
-        print_json_ok(report, &[]);
+        let mut payload = json!(report);
+        if compact {
+            payload["compact"] = json!(true);
+        }
+        print_json_ok(payload, &[]);
     } else if !quiet {
-        print_paths(&report);
-        if report["activeSources"] == json!([]) && report.get("diagnostic").is_none() {
+        print_paths(&report.sources);
+        for warning in &report.user_config_warnings {
+            outln!("Warning: {warning}");
+        }
+        if let Some(err) = report.diagnostic {
+            outln!("Error: {}", err.message);
+            if let Some(hint) = err.hint {
+                outln!("  {hint}");
+            }
+        } else if report.sources.active_sources.is_empty() {
             outln!("Run `runtree init` to get started.");
         }
     }
@@ -105,32 +125,27 @@ pub(super) fn repo_config(
     Ok(loaded.agent_config().into_owned())
 }
 
-pub(super) fn setup_prompt(wt: &Path, name: &str, report: &serde_json::Value) -> String {
-    if let Some(file) = report["explicit"].as_str() {
+pub(super) fn setup_prompt(wt: &Path, name: &str, report: &ConfigReport) -> String {
+    let sources = &report.sources;
+    if let Some(file) = &sources.explicit {
         return runtree_core::prompt::build_authoring_prompt(
             wt,
             name,
-            &format!("Edit only `{file}`. Use `--config {file}` for all configuration commands."),
+            &format!("Edit only `{}`.", file.display()),
         );
     }
-    let status = if report.get("diagnostic").is_some() {
+    let status = if report.diagnostic.is_some() {
         "Check `runtree inspect config --paths` for the configuration error before editing.".into()
-    } else if report["activeSources"] == json!([]) {
+    } else if sources.active_sources.is_empty() {
         "No config exists yet.".into()
     } else {
         format!(
             "Active sources: {}. Personal mode: {}.",
-            report["activeSources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(" + "),
-            report["personal"]["mode"].as_str().unwrap_or("none")
+            sources.active_sources.join(" + "),
+            sources.personal.mode.map_or("none", ConfigMode::name)
         )
     };
-    let inherited = if report["repository"]["inherited"] == true {
+    let inherited = if sources.repository.inherited {
         " (inherited; use `runtree init --from-repo --json` for a branch-local copy)"
     } else {
         ""
@@ -138,8 +153,8 @@ pub(super) fn setup_prompt(wt: &Path, name: &str, report: &serde_json::Value) ->
     format!(
         "Repository: `{}`{inherited}. Personal: `{}`. {status}\n\
          Personal configMode: fallback yields to repo YAML, merge applies personal changes over it, override uses the personal file alone. Use `runtree prompt onboard` to prepare an existing setup.\n{}",
-        report["repository"]["path"].as_str().unwrap_or_default(),
-        report["personal"]["path"].as_str().unwrap_or_default(),
+        sources.repository.path.display(),
+        sources.personal.path.display(),
         build_setup_prompt(wt, name)
     )
 }
@@ -199,25 +214,23 @@ fn copy(prompt: &str) {
 
 async fn copy_existing(
     ctx: &RepoContext,
-    explicit: Option<&Path>,
+    commands: &CommandContext,
     json_mode: bool,
 ) -> RuntreeResult<ExitCode> {
     let root = Path::new(&ctx.repo_root);
     let wt = Path::new(&ctx.current_worktree_path);
-    let (kind, prompt) = match load_config(wt, root, explicit) {
+    let inspection = ConfigPaths::inspect(wt, root, commands.explicit.as_deref())?;
+    let (kind, prompt) = match inspection.loaded {
         Ok(loaded) => (
             "onboard",
             build_onboard_prompt(root, wt, &ctx.current_worktree, &loaded).await,
         ),
         Err(_) => (
             "setup",
-            setup_prompt(
-                wt,
-                &ctx.repo_name,
-                &ConfigPaths::inspect(wt, root, explicit)?,
-            ),
+            setup_prompt(wt, &ctx.repo_name, &inspection.report),
         ),
     };
+    let prompt = commands.prompt(prompt);
     if json_mode {
         let tool = copy_to_clipboard(&prompt).ok();
         print_json_ok(
@@ -239,10 +252,8 @@ fn personal_choice(
     valid_repo: bool,
 ) -> RuntreeResult<Option<(ConfigMode, bool)>> {
     let has_repo = paths.repository.is_file();
-    let mode = match args.mode.as_deref() {
-        Some("merge") => ConfigMode::Merge,
-        Some("override") => ConfigMode::Override,
-        Some("fallback") => ConfigMode::Fallback,
+    let mode = match args.mode {
+        Some(mode) => mode,
         _ if args.from_repo => ConfigMode::Override,
         _ if !has_repo => ConfigMode::Fallback,
         _ if interactive && !valid_repo => {
@@ -311,26 +322,60 @@ fn personal_choice(
     Ok(Some((mode, from_repo)))
 }
 
-pub(super) async fn run(
+enum InitAction {
+    Done,
+    Onboard,
+    Bootstrap,
+    Write(Destination),
+}
+
+struct Destination {
+    target: PathBuf,
+    mode: Option<ConfigMode>,
+    from_repo: bool,
+    existing: bool,
+    replace: bool,
+    agents_only: bool,
+    include_agents: bool,
+}
+
+impl Destination {
+    fn next_action(&self, prefix: &str, dry_run: bool) -> String {
+        if !dry_run {
+            return if self.agents_only {
+                format!("{prefix} status")
+            } else {
+                format!("{prefix} inspect config --paths")
+            };
+        }
+        let mut cmd = format!("{prefix} init");
+        if let Some(mode) = self.mode {
+            cmd.push_str(&format!(" --personal --mode {}", mode.name()));
+        }
+        if self.from_repo {
+            cmd.push_str(" --from-repo");
+        }
+        if self.replace {
+            cmd.push_str(" --force");
+        }
+        if self.agents_only {
+            cmd.push_str(" --agents-only");
+        } else if self.include_agents {
+            cmd.push_str(" --agents");
+        }
+        format!("{cmd} --json")
+    }
+}
+
+fn select_destination(
     ctx: &RepoContext,
-    explicit: Option<&Path>,
+    commands: &CommandContext,
     args: &InitArgs,
-    json_flag: bool,
-) -> RuntreeResult<ExitCode> {
+    paths: &ConfigPaths,
+    interactive: bool,
+) -> RuntreeResult<InitAction> {
     let wt = Path::new(&ctx.current_worktree_path);
     let root = Path::new(&ctx.repo_root);
-    let json_mode = should_emit_json(json_flag);
-    if args.copy_prompt {
-        return copy_existing(ctx, explicit, json_mode).await;
-    }
-    if explicit.is_some() {
-        return Err(invalid(
-            "Use `runtree init` without --config to create project files.",
-        ));
-    }
-    let interactive =
-        is_tty_interactive(json_flag) && !args.yes && !args.dry_run && !args.agents_only;
-    let paths = ConfigPaths::discover(wt, root)?;
     let has_repo = paths.repository.is_file();
     let mut personal = args.personal;
     let mut from_repo = args.from_repo;
@@ -380,7 +425,7 @@ pub(super) async fn run(
             ],
         )?;
         let Some(answer) = answer else {
-            return Ok(ExitCode::Ok);
+            return Ok(InitAction::Done);
         };
         personal = answer == "personal";
     }
@@ -413,9 +458,9 @@ pub(super) async fn run(
         )?
         .as_deref()
         {
-            Some("use") => return copy_existing(ctx, None, false).await,
+            Some("use") => return Ok(InitAction::Onboard),
             Some(_) => from_repo = true,
-            None => return Ok(ExitCode::Ok),
+            None => return Ok(InitAction::Done),
         }
     }
     if !personal && from_repo && !paths.inherited {
@@ -470,69 +515,92 @@ pub(super) async fn run(
         }
         actions.push(("replace", "Replace configuration", "Start over."));
         match choose("Choose an action:", &actions)?.as_deref() {
-            Some("onboard") => return copy_existing(ctx, None, false).await,
-            Some("bootstrap") => return bootstrap(ctx, None).await,
+            Some("onboard") => return Ok(InitAction::Onboard),
+            Some("bootstrap") => return Ok(InitAction::Bootstrap),
             Some("agents") => agents_only = true,
             Some("edit") => {
                 let mode = if personal { selected?.mode } else { None };
-                copy(&author_prompt(wt, &ctx.repo_name, &target, mode, &paths));
-                return Ok(ExitCode::Ok);
+                copy(&commands.prompt(author_prompt(wt, &ctx.repo_name, &target, mode, paths)));
+                return Ok(InitAction::Done);
             }
             Some("replace") => {
                 replace = prompts::confirm("Overwrite this file?", false).map_err(prompt_error)?
                     == Some(true);
                 if !replace {
-                    return Ok(ExitCode::Ok);
+                    return Ok(InitAction::Done);
                 }
             }
-            _ => return Ok(ExitCode::Ok),
+            _ => return Ok(InitAction::Done),
         }
     }
     let mode = if personal {
-        let valid = interactive && has_repo && repo_config(wt, root, &paths).is_ok();
-        let Some((mode, copy)) = personal_choice(args, &paths, interactive, valid)? else {
-            return Ok(ExitCode::Ok);
+        let valid = interactive && has_repo && repo_config(wt, root, paths).is_ok();
+        let Some((mode, copy)) = personal_choice(args, paths, interactive, valid)? else {
+            return Ok(InitAction::Done);
         };
         from_repo = copy;
         Some(mode)
     } else {
         None
     };
-    let overlay = mode == Some(ConfigMode::Merge) && has_repo;
-    let template = !agents_only && !from_repo && !overlay;
+    Ok(InitAction::Write(Destination {
+        target,
+        mode,
+        from_repo,
+        existing,
+        replace,
+        agents_only,
+        include_agents: agents_only || args.agents,
+    }))
+}
+
+struct Setup {
+    config: RuntreeConfig,
+    plan: Option<InitPlan>,
+    template: bool,
+    active: bool,
+    warning: Option<&'static str>,
+    planned: Vec<PathBuf>,
+}
+
+fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> RuntreeResult<Setup> {
+    let wt = Path::new(&ctx.current_worktree_path);
+    let root = Path::new(&ctx.repo_root);
+    let has_repo = paths.repository.is_file();
+    let overlay = dest.mode == Some(ConfigMode::Merge) && has_repo;
+    let template = !dest.agents_only && !dest.from_repo && !overlay;
     let cfg = if template {
         starter_config(&ctx.repo_name)
     } else {
-        repo_config(wt, root, &paths)?
+        repo_config(wt, root, paths)?
     };
     let source = if overlay {
         Template::Overlay
-    } else if from_repo {
+    } else if dest.from_repo {
         Template::Copy(&paths.repository)
     } else {
         Template::Starter(&ctx.repo_name)
     };
-    let plan = if agents_only {
+    let plan = if dest.agents_only {
         None
     } else {
-        Some(InitPlan::new(target.clone(), root, mode, source)?)
+        Some(InitPlan::new(dest.target.clone(), root, dest.mode, source)?)
     };
-    let include_agents = agents_only || args.agents;
     let mut planned = vec![];
     if plan.is_some() {
-        planned.push(target.clone());
+        planned.push(dest.target.clone());
     }
-    if include_agents {
+    if dest.include_agents {
         planned.extend([skill_file_path(wt), agents_md_path(wt)]);
     }
-    let active = if personal {
-        mode != Some(ConfigMode::Fallback) || !has_repo
+    let active = if let Some(mode) = dest.mode {
+        mode != ConfigMode::Fallback || !has_repo
     } else {
         paths
             .select(None)
             .is_ok_and(|s| s.mode != Some(ConfigMode::Override))
     };
-    let warning = if !active && !agents_only {
+    let warning = if !active && !dest.agents_only {
         Some(
             "This file will be inactive. Check `runtree inspect config --paths` and edit the personal configMode.",
         )
@@ -543,104 +611,140 @@ pub(super) async fn run(
     } else {
         None
     };
-    if !json_mode && let Some(message) = warning {
+    Ok(Setup {
+        config: cfg,
+        plan,
+        template,
+        active,
+        warning,
+        planned,
+    })
+}
+
+fn write_files(
+    ctx: &RepoContext,
+    dest: &Destination,
+    setup: &Setup,
+) -> RuntreeResult<(Vec<PathBuf>, Vec<FileDiffSummary>)> {
+    let mut written = vec![];
+    let mut changes = vec![];
+    if let Some(plan) = &setup.plan {
+        plan.write(dest.replace, &ctx.worktrees)?;
+        written.push(plan.path.clone());
+    }
+    if dest.include_agents {
+        let docs = write_agent_docs(Path::new(&ctx.current_worktree_path), &setup.config)?;
+        if docs.updated_skill {
+            written.push(docs.skill_path);
+        }
+        if docs.updated_agents_md {
+            written.push(docs.agents_md_path);
+        }
+        changes = docs.changes;
+    }
+    Ok((written, changes))
+}
+
+pub(super) async fn run(
+    ctx: &RepoContext,
+    commands: &CommandContext,
+    args: &InitArgs,
+    json_flag: bool,
+) -> RuntreeResult<ExitCode> {
+    let wt = Path::new(&ctx.current_worktree_path);
+    let root = Path::new(&ctx.repo_root);
+    let json_mode = should_emit_json(json_flag);
+    if args.copy_prompt {
+        return copy_existing(ctx, commands, json_mode).await;
+    }
+    if commands.explicit.is_some() {
+        return Err(invalid(
+            "Use `runtree init` without --config to create project files.",
+        ));
+    }
+    let interactive =
+        is_tty_interactive(json_flag) && !args.yes && !args.dry_run && !args.agents_only;
+    let paths = ConfigPaths::discover(wt, root)?;
+    let dest = match select_destination(ctx, commands, args, &paths, interactive)? {
+        InitAction::Done => return Ok(ExitCode::Ok),
+        InitAction::Onboard => return copy_existing(ctx, commands, json_mode).await,
+        InitAction::Bootstrap => return bootstrap(ctx, None).await,
+        InitAction::Write(dest) => dest,
+    };
+    let setup = plan_setup(ctx, &paths, &dest)?;
+    if !json_mode && let Some(message) = setup.warning {
         outln!("Warning: {message}");
     }
-    let mut written = vec![];
-    let mut changes: Vec<FileDiffSummary> = vec![];
-    if !args.dry_run {
-        if let Some(plan) = &plan {
-            plan.write(replace)?;
-            written.push(target.clone());
-        }
-        if include_agents {
-            let docs = write_agent_docs(wt, &cfg)?;
-            if docs.updated_skill {
-                written.push(docs.skill_path);
-            }
-            if docs.updated_agents_md {
-                written.push(docs.agents_md_path);
-            }
-            changes = docs.changes;
-        }
-    }
-    let prompt = author_prompt(wt, &ctx.repo_name, &target, mode, &paths);
+    let (written, changes) = if args.dry_run {
+        (vec![], vec![])
+    } else {
+        write_files(ctx, &dest, &setup)?
+    };
+    let prompt = || {
+        commands.prompt(author_prompt(
+            wt,
+            &ctx.repo_name,
+            &dest.target,
+            dest.mode,
+            &paths,
+        ))
+    };
     if json_mode {
+        let cfg = &setup.config;
         let mut payload = json!({
             "repoRoot": root,
             "worktreePath": wt,
-            "path": target,
-            "active": active,
-            "warning": warning,
-            "role": if personal { "personal" } else { "repository" },
-            "configMode": mode,
+            "path": dest.target,
+            "active": setup.active,
+            "warning": setup.warning,
+            "role": if dest.mode.is_some() { "personal" } else { "repository" },
+            "configMode": dest.mode,
             "format": "yaml",
-            "includeAgents": include_agents,
+            "includeAgents": dest.include_agents,
             "project": cfg.project,
-            "projectSource": if template { ctx.repo_name_source } else { "configuration" },
-            "existingConfig": existing.then_some(&target),
+            "projectSource": if setup.template { ctx.repo_name_source } else { "configuration" },
+            "existingConfig": dest.existing.then_some(&dest.target),
             "services": cfg.services.keys().collect::<Vec<_>>(),
             "presets": cfg.presets.keys().collect::<Vec<_>>(),
             "defaultPreset": cfg.default_preset,
-            "editableTemplate": template,
+            "editableTemplate": setup.template,
             "dryRun": args.dry_run,
-            "plannedFiles": planned,
+            "plannedFiles": setup.planned,
             "writtenFiles": written,
             "changes": changes,
         });
-        if template {
-            payload["note"] = json!("Replace the example command or use `runtree prompt setup`.");
+        if setup.template {
+            payload["note"] = json!(format!(
+                "Replace the example command or use `{} prompt setup`.",
+                commands.prefix
+            ));
         }
-        if !agents_only && !args.dry_run {
-            payload["prompt"] = json!(prompt);
+        if !dest.agents_only && !args.dry_run {
+            payload["prompt"] = json!(prompt());
         }
-        let next = if args.dry_run {
-            let mut cmd = String::from("runtree init");
-            if personal {
-                cmd.push_str(" --personal");
-            }
-            if let Some(mode) = mode {
-                cmd.push_str(&format!(" --mode {}", mode.name()));
-            }
-            if from_repo {
-                cmd.push_str(" --from-repo");
-            }
-            if replace {
-                cmd.push_str(" --force");
-            }
-            if agents_only {
-                cmd.push_str(" --agents-only");
-            } else if include_agents {
-                cmd.push_str(" --agents");
-            }
-            format!("{cmd} --json")
-        } else if agents_only {
-            "runtree status".into()
-        } else {
-            "runtree inspect config --paths".into()
-        };
+        let next = dest.next_action(&commands.prefix, args.dry_run);
         print_json_ok(payload, &[next]);
     } else if args.dry_run {
-        for path in planned {
+        for path in setup.planned {
             outln!("Would write {}", path.display());
         }
     } else {
-        if !agents_only {
+        if !dest.agents_only {
             outln!(
                 "✓ {} {}",
-                if existing { "Replaced" } else { "Created" },
-                target.display()
+                if dest.existing { "Replaced" } else { "Created" },
+                dest.target.display()
             );
         }
         for change in changes {
             outln!("{} ({})", change.path, change.status);
         }
-        if interactive && !agents_only {
+        if interactive && !dest.agents_only {
             match prompts::confirm("Copy setup prompt for your coding agent?", true)
                 .map_err(prompt_error)?
             {
-                Some(true) => copy(&prompt),
-                Some(false) => outln!("Edit the config, then run `runtree start -i`."),
+                Some(true) => copy(&prompt()),
+                Some(false) => outln!("Edit the config, then run `{} start -i`.", commands.prefix),
                 None => {}
             }
         }

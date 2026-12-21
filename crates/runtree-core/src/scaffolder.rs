@@ -134,12 +134,16 @@ impl InitPlan {
         })
     }
 
-    pub fn write(&self, replace: bool) -> RuntreeResult<()> {
+    pub fn write(
+        &self,
+        replace: bool,
+        worktrees: &[runtree_protocol::WorktreeInfo],
+    ) -> RuntreeResult<()> {
         use std::io::Write;
         let parent = self.path.parent().unwrap();
         if self.mode.is_some() {
             use std::os::unix::fs::DirBuilderExt;
-            crate::paths::check_personal_path(&self.path)?;
+            crate::paths::check_personal_destination(&self.path, worktrees)?;
             // Create new directories privately without chmod'ing an existing
             // user-supplied state directory.
             fs::DirBuilder::new()
@@ -147,7 +151,7 @@ impl InitPlan {
                 .mode(0o700)
                 .create(parent)
                 .map_err(|e| io_error(parent, e))?;
-            crate::paths::check_personal_path(&self.path)?;
+            crate::paths::check_personal_destination(&self.path, worktrees)?;
         }
         if self.path.is_symlink() {
             return Err(RuntreeError::new(

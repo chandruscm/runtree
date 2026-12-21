@@ -599,7 +599,8 @@ work already performed may have changed files. For `TASK_CONFIG_CHANGED`, inspec
 const WORKTREES_SECTION: &str = r#"## Worktree setup and cleanup (`worktrees`)
 
 `-w` selects a checkout by path, slug or branch. Use an exact path to disambiguate.
-`--config FILE` loads only that file and requires a complete config. Otherwise the selected
+`--config FILE` loads only that file and requires a complete config. It excludes saved personal
+presets and checks a personal file's `configMode` without applying its precedence. Otherwise the selected
 checkout's `runtree.yaml` wins over the main checkout's. Both accept `.yml`.
 One personal file, `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`, covers all linked
 worktrees of this clone. Run `runtree inspect config --paths` to locate it after moving a repo.
@@ -622,7 +623,8 @@ Keep the state directory outside all checkouts. Personal files and their directo
 belong to you, without symlinks or group/other write access.
 
 Migration: `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only
-project directories are ignored. Move applicable settings, especially external reuse restrictions,
+project directories are ignored. `runtree inspect config --paths` warns about legacy config files.
+Move applicable settings, especially external reuse restrictions,
 to each clone's personal file. Use `merge` for overlays. Copy saved `presets/` to the new
 project directory. After moving a clone, move its personal directory to the new path.
 

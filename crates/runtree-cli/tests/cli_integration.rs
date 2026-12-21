@@ -30,38 +30,27 @@ impl DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        let mut cmd = Command::new(runtree_bin());
-        let meta_path = if let Some(ref dir) = self.state_dir {
-            cmd.args([
-                "--state-dir",
-                dir.to_str().unwrap_or(""),
-                "daemon",
-                "stop",
-                "--json",
-            ]);
-            Some(dir.join("daemon.json"))
+        let (mut cmd, meta_path) = if let Some(ref dir) = self.state_dir {
+            (state_command(dir), Some(dir.join("daemon.json")))
         } else if let Some(ref sock) = self.socket_path {
-            cmd.args(["daemon", "stop", "--json"])
-                .env("RUNTREE_DAEMON_SOCKET", sock);
-            sock.parent().map(|p| p.join("daemon.json"))
+            let mut cmd = Command::new(runtree_bin());
+            cmd.env("RUNTREE_DAEMON_SOCKET", sock);
+            (cmd, sock.parent().map(|p| p.join("daemon.json")))
         } else {
-            None
+            return;
         };
-        let _ = cmd.output();
+        let _ = cmd.args(["daemon", "stop", "--json"]).output();
 
         // Fallback: if the daemon failed to respond (e.g. sandbox EPERM), terminate PID from daemon.json
-        if let Some(mp) = meta_path {
-            if let Ok(raw) = fs::read_to_string(&mp) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(pid) = v["pid"].as_u64() {
-                        if pid > 1 {
-                            let _ = Command::new("kill")
-                                .args(["-TERM", &pid.to_string()])
-                                .output();
-                        }
-                    }
-                }
-            }
+        if let Some(mp) = meta_path
+            && let Ok(raw) = fs::read_to_string(&mp)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(pid) = v["pid"].as_u64()
+            && pid > 1
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
         }
     }
 }
@@ -93,6 +82,14 @@ impl Drop for ChildGuard {
 
 fn runtree_bin() -> &'static str {
     env!("CARGO_BIN_EXE_runtree")
+}
+
+fn state_command(state: &Path) -> Command {
+    let mut cmd = Command::new(runtree_bin());
+    cmd.env_remove("RUNTREE_DAEMON_SOCKET")
+        .arg("--state-dir")
+        .arg(state);
+    cmd
 }
 
 fn free_port() -> u16 {
@@ -258,7 +255,10 @@ fn personal_config_resolution_and_agent_handoff() {
     assert_eq!(setup["configuration"]["personal"], initial["personal"]);
     assert_eq!(
         setup["commands"]["personal"],
-        "runtree init --personal --json"
+        format!(
+            "runtree --state-dir '{}' init --personal --json",
+            state.display()
+        )
     );
     let field = run(
         &["docs", "--schema", "personal", "--field", "configMode"],
@@ -434,6 +434,264 @@ fn personal_config_resolution_and_agent_handoff() {
 }
 
 #[test]
+fn init_actions_preserve_checkout_state_and_quoted_paths() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("main");
+    let linked = tmp.path().join("feature's checkout");
+    let state = tmp.path().join("user's state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.email=dev@example.com",
+            "-c",
+            "user.name=Dev",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+    );
+    let repo_yaml =
+        "version: 1\nproject: original\nservices: {app: {environments: {local: {command: run}}}}\n";
+    fs::write(repo.join("runtree.yaml"), repo_yaml).unwrap();
+    let replay = |command: &Value| -> Value {
+        let args = command.as_str().unwrap().strip_prefix("runtree ").unwrap();
+        let output = Command::new("sh")
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .env("RUNTREE_HOME", tmp.path().join("other-state"))
+            .arg("-c")
+            .arg(format!(r#""$0" {args}"#))
+            .arg(runtree_bin())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let preview = cli_json(
+        &repo,
+        &state,
+        &["-w", "feature", "init", "--force", "--dry-run"],
+        0,
+    );
+    assert!(!linked.join("runtree.yaml").exists());
+    let written = replay(&preview["nextActions"][0]);
+    assert_eq!(written["writtenFiles"], preview["plannedFiles"]);
+    assert!(linked.join("runtree.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("runtree.yaml")).unwrap(),
+        repo_yaml
+    );
+    let setup = cli_json(&repo, &state, &["-w", "feature", "prompt", "setup"], 0);
+    let personal = replay(&setup["commands"]["personal"]);
+    assert_eq!(personal["worktreePath"], preview["worktreePath"]);
+    assert_eq!(personal["path"], setup["configuration"]["personal"]["path"]);
+    assert_eq!(
+        replay(&personal["nextActions"][0])["personal"]["active"],
+        true
+    );
+    let config = "dev's config.yaml";
+    fs::write(
+        repo.join(config),
+        repo_yaml.replace("command: run", "command: sleep 50"),
+    )
+    .unwrap();
+    for kind in ["setup", "onboard", "operate"] {
+        let response = cli_json(
+            &repo,
+            &state,
+            &["-w", "feature", "--config", config, "prompt", kind],
+            0,
+        );
+        let prompt = response["prompt"].as_str().unwrap();
+        let prefix = prompt.split('`').nth(1).unwrap();
+        let inspected = replay(&serde_json::json!(format!(
+            "{prefix} inspect config --paths --json"
+        )));
+        assert_eq!(
+            inspected["explicit"],
+            serde_json::json!(repo.canonicalize().unwrap().join(config))
+        );
+        assert_eq!(inspected["worktreePath"], preview["worktreePath"]);
+        assert_eq!(inspected["personal"]["path"], personal["path"]);
+        assert!(inspected.get("diagnostic").is_none());
+    }
+    let dry = cli_json(
+        &repo,
+        &state,
+        &[
+            "-w",
+            "feature",
+            "--config",
+            config,
+            "start",
+            "app=local",
+            "--no-external-reuse",
+            "--no-setup",
+            "--dry-run",
+        ],
+        0,
+    );
+    let launch = &dry["nextActions"][0];
+    assert!(launch.as_str().unwrap().contains("--no-external-reuse"));
+    let started = replay(launch);
+    assert_eq!(started["id"], dry["id"]);
+    assert_eq!(
+        replay(&started["nextActions"][1])["deployments"][0]["id"],
+        dry["id"]
+    );
+    cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", started["id"].as_str().unwrap()],
+        0,
+    );
+
+    // A personal file placed by hand in a sibling must never grant trust.
+    let inside = linked.join("state");
+    let file = personal_file(&repo, &inside);
+    fs::write(file, "configMode: merge\nopen: {trustedSchemes: [custom]}").unwrap();
+    let inspected = cli_json(&repo, &inside, &["inspect", "config"], 0);
+    assert!(
+        inspected["userConfigWarnings"]
+            .to_string()
+            .contains("trustedSchemes")
+    );
+    assert!(
+        !inspected["config"]["open"]["trustedSchemes"]
+            .to_string()
+            .contains("custom")
+    );
+    assert_eq!(
+        cli_json(&repo, &inside, &["init", "--personal", "--force"], 2)["error"]["code"],
+        "INSECURE_PATH"
+    );
+}
+
+#[test]
+fn config_inspection_and_doctor_agree_on_invalid_sources() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    cli_json(&repo, &state, &["init"], 0);
+    let personal = personal_file(&repo, &state);
+    fs::write(&personal, "configMode: override\nservices: {}").unwrap();
+    let explicit = repo.join("invalid.yaml");
+    fs::write(&explicit, "broken: [").unwrap();
+    for (flags, path, source) in [
+        (
+            vec!["--config", explicit.to_str().unwrap()],
+            &explicit,
+            "explicit",
+        ),
+        (vec![], &personal, "personal"),
+    ] {
+        let doctor = cli_json(&repo, &state, &[&flags[..], &["doctor"]].concat(), 1);
+        let config = &doctor["checks"]["config"];
+        assert_eq!(config["path"], serde_json::json!(path));
+        assert_eq!(
+            config["sources"]["activeSources"],
+            serde_json::json!([source])
+        );
+        let output = state_command(&state)
+            .current_dir(&repo)
+            .args(&flags)
+            .args(["doctor", "--text"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            text.matches(config["error"].as_str().unwrap()).count(),
+            1,
+            "{text}"
+        );
+        for args in [
+            ["inspect", "config", "--paths", "--compact"],
+            ["inspect", "--compact", "config", "--paths"],
+        ] {
+            let output = state_command(&state)
+                .current_dir(&repo)
+                .args(&flags)
+                .args(args)
+                .arg("--json")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["compact"], true);
+            assert_eq!(report["diagnostic"], config["diagnostic"]);
+            assert_eq!(report["activeSources"], config["sources"]["activeSources"]);
+        }
+    }
+}
+
+#[test]
+fn explicit_config_excludes_personal_presets_and_legacy_settings() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+    run(&["init"], 0);
+    let yaml = fs::read_to_string(repo.join("runtree.yaml")).unwrap();
+    let personal = personal_file(&repo, &state);
+    let presets = personal.parent().unwrap().join("presets");
+    fs::create_dir(&presets).unwrap();
+    fs::write(presets.join("mine.json"), r#"{"app":"local"}"#).unwrap();
+    let hash =
+        runtree_core::worktree_state::fnv1a64_hex(&repo.canonicalize().unwrap().to_string_lossy());
+    let old = state.join("projects").join(hash);
+    fs::create_dir(&old).unwrap();
+    fs::write(
+        old.join("config.yaml"),
+        "runtime: {allowExternalReuse: false}",
+    )
+    .unwrap();
+    fs::write(state.join("config.yml"), "broken: [").unwrap();
+    fs::write(repo.join("runtree.local.yaml"), "broken: [").unwrap();
+    let automatic = run(&["inspect", "config"], 0);
+    assert_eq!(automatic["config"]["presets"]["mine"]["app"], "local");
+    let warnings = automatic["userConfigWarnings"].to_string();
+    for name in [
+        "config.yml",
+        "config.yaml",
+        "runtree.local.yaml",
+        "allowExternalReuse",
+    ] {
+        assert!(warnings.contains(name), "{warnings}");
+    }
+    assert_eq!(
+        run(&["inspect", "config", "--paths"], 0)["userConfigWarnings"],
+        automatic["userConfigWarnings"]
+    );
+    fs::write(&personal, format!("configMode: merge\n{yaml}")).unwrap();
+    for file in ["runtree.yaml", personal.to_str().unwrap()] {
+        let explicit = run(&["inspect", "config", "--config", file], 0);
+        assert!(explicit["config"]["presets"]["mine"].is_null());
+        assert!(explicit.get("userConfigWarnings").is_none());
+    }
+    for mode in ["typo", "{merge: null}"] {
+        fs::write(&personal, format!("configMode: {mode}\n{yaml}")).unwrap();
+        let error = run(
+            &["inspect", "config", "--config", personal.to_str().unwrap()],
+            2,
+        );
+        assert_eq!(error["error"]["details"]["field"], "configMode");
+    }
+    run(&["inspect", "config", "--config", "runtree.yaml"], 0);
+}
+
+#[test]
 fn personal_config_copies_never_elevate_repo_grants_or_follow_symlinks() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -444,6 +702,18 @@ fn personal_config_copies_never_elevate_repo_grants_or_follow_symlinks() {
         let err = cli_json(&repo, inside, &["init", "--personal"], 2);
         assert_eq!(err["error"]["code"], "INSECURE_PATH");
         assert!(!inside.join("projects").exists());
+    }
+    let unresolved = tmp.path().join("missing/../repo/state");
+    for args in [
+        vec!["init", "--personal", "--dry-run"],
+        vec!["init", "--personal"],
+    ] {
+        assert_eq!(
+            cli_json(&repo, &unresolved, &args, 2)["error"]["code"],
+            "INSECURE_PATH"
+        );
+        assert!(!tmp.path().join("missing").exists());
+        assert!(!repo.join("state").exists());
     }
     let yaml = "version: 1\nproject: test\nopen: { trustedSchemes: [custom] }\nservices: {app: {environments: {local: {command: run}}}}\n";
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
@@ -540,11 +810,8 @@ fn personal_file(repo: &Path, state: &Path) -> std::path::PathBuf {
 }
 
 fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
-    let output = Command::new(runtree_bin())
-        .env_remove("RUNTREE_DAEMON_SOCKET")
+    let output = state_command(state)
         .current_dir(repo)
-        .arg("--state-dir")
-        .arg(state)
         .arg("--json")
         .args(args)
         .output()
@@ -11589,12 +11856,10 @@ fn init_dry_run_infers_repo_name_from_main_worktree_layout_and_includes_starter_
     assert_eq!(existing["project"], "existing");
     assert!(!main_repo.join(".agents").exists());
     assert_eq!(out["editableTemplate"], true);
-    assert!(
-        out["note"]
-            .as_str()
-            .unwrap_or("")
-            .contains("runtree prompt setup")
-    );
+    assert!(out["note"].as_str().unwrap_or("").contains(&format!(
+        "runtree --state-dir {} prompt setup",
+        runtree_core::command::shell_arg(&state.to_string_lossy())
+    )));
 }
 
 #[test]

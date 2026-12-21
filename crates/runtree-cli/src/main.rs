@@ -178,7 +178,7 @@ struct Cli {
     #[arg(short = 'q', long, global = true)]
     quiet: bool,
 
-    /// Use only this YAML file (.yaml or .yml)
+    /// Use only this YAML file (.yaml or .yml), excluding saved personal presets
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -1762,6 +1762,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
     let wt = resolve_worktree(&ctx, g_wt)?;
     let wt_path = PathBuf::from(&wt.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
+    let commands = || {
+        CommandContext::new(
+            &cwd,
+            g_wt.map(|_| wt_path.as_path()),
+            cli.state_dir.as_deref(),
+            g_cfg,
+        )
+    };
 
     match cli.command {
         None => {
@@ -1781,7 +1789,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             // Zero-config bare `runtree` in a TTY: offer interactive `init` wizard if no config exists yet!
             if g_cfg.is_none()
-                && !runtree_core::paths::personal_config_path(&repo_root)?.is_file()
+                && !ConfigPaths::discover(&wt_path, &repo_root)?
+                    .personal
+                    .is_file()
                 && !ctx
                     .worktrees
                     .iter()
@@ -1792,7 +1802,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 let mut ctx = ctx;
                 ctx.current_worktree_path = wt.path.clone();
                 ctx.current_worktree = wt;
-                return init::run(&ctx, None, &init::InitArgs::default(), false).await;
+                return init::run(&ctx, &commands(), &init::InitArgs::default(), false).await;
             }
 
             run_tui(
@@ -1811,7 +1821,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let mut ctx = ctx;
             ctx.current_worktree_path = wt.path.clone();
             ctx.current_worktree = wt;
-            init::run(&ctx, g_cfg, &args, g_json).await
+            init::run(&ctx, &commands(), &args, g_json).await
         }
         Some(Commands::Prompt {
             kind,
@@ -1820,7 +1830,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         }) => {
             handle_prompt_cmd(
                 &ctx,
-                g_cfg,
+                &commands(),
                 &kind,
                 service.as_deref(),
                 &wt,
@@ -2027,8 +2037,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             Ok(ExitCode::Ok)
         }
         Some(Commands::Inspect { action, compact }) => {
-            if matches!(action, Some(InspectAction::Config { paths: true, .. })) {
-                return init::inspect_paths(&wt_path, &repo_root, g_cfg, g_json, g_quiet);
+            if let Some(InspectAction::Config {
+                paths: true,
+                compact: sub_compact,
+                ..
+            }) = &action
+            {
+                return init::inspect_paths(
+                    &wt_path,
+                    &repo_root,
+                    g_cfg,
+                    g_json,
+                    g_quiet,
+                    compact || *sub_compact,
+                );
             }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             match action {
@@ -2058,6 +2080,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if compact {
                             payload["compact"] = json!(true);
                         }
+                        if !loaded.user_config_warnings.is_empty() {
+                            payload["userConfigWarnings"] = json!(loaded.user_config_warnings);
+                        }
                         if let Some(svc) = &service {
                             payload["service"] = json!(svc);
                         }
@@ -2066,6 +2091,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                         print_json_ok(payload, &[]);
                     } else if !g_quiet {
+                        for warning in &loaded.user_config_warnings {
+                            eprintln!("Warning: {warning}");
+                        }
                         output::writeln_stdout(&format!(
                             "# Effective configuration (layers: {})",
                             layers.join(" -> ")
@@ -2391,7 +2419,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             };
             let env = plan.key();
 
-            let selection = format!("{} {}", env.replace(',', " "), worktree_arg(&wt.path));
+            let prefix =
+                CommandContext::new(&cwd, Some(&wt_path), cli.state_dir.as_deref(), g_cfg).prefix;
+            let selection = env.replace(',', " ");
             // Confirm before setup can change files.
             let env_requires_confirm = !plan.protected.is_empty();
             if !dry_run && env_requires_confirm && !yes {
@@ -2402,7 +2432,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )
                 .with_detail("protected", json!(plan.protected))
                 .with_hint(format!(
-                    "If authorized, run `runtree start {selection} --yes`."
+                    "If authorized, run `{prefix} start {selection} --yes`."
                 )));
             }
 
@@ -2542,7 +2572,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                         if !preview.unverified.is_empty() {
                             err = err.with_hint(format!(
-                                "Setup is pending; its outputs cannot be verified in a dry run. Run `runtree wt setup {selection}` and retry, or preview with `--dry-run --allow-missing-env`."
+                                "Setup is pending; its outputs cannot be verified in a dry run. Run `{prefix} wt setup {selection}` and retry, or preview with `--dry-run --allow-missing-env`."
                             ));
                         }
                     }
@@ -2909,8 +2939,24 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     }
                     payload["validation"] = dry_validation;
-                    let confirm = if resolved.confirm { " --yes" } else { "" };
-                    let next_start = format!("runtree start {selection}{confirm}");
+                    let mut next_start = format!("{prefix} start {selection}");
+                    for (enabled, flag) in [
+                        (resolved.confirm, " --yes"),
+                        (no_reuse, " --no-external-reuse"),
+                        (no_setup, " --no-setup"),
+                        (no_tasks, " --no-tasks"),
+                        (no_wait, " --no-wait"),
+                        (no_verify, " --no-verify"),
+                        (proxy, " --proxy"),
+                        (refresh_env, " --refresh-env"),
+                    ] {
+                        if enabled {
+                            next_start.push_str(flag);
+                        }
+                    }
+                    for key in env_passthrough.iter().filter(|key| is_valid_env_key(key)) {
+                        next_start.push_str(&format!(" --env-passthrough {}", shell_arg(key)));
+                    }
                     print_json_ok(payload, &[next_start]);
                 } else if !g_quiet {
                     output::writeln_stdout(&format!(
@@ -3037,7 +3083,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .map(|(dst, tpl)| format!("{dst} (found {tpl})"))
                             .collect();
                         outln!(
-                            "  tip: initialize missing env files via `runtree wt setup --from-example {selection}`: {}",
+                            "  tip: initialize missing env files via `{prefix} wt setup --from-example {selection}`: {}",
                             pairs.join(", ")
                         );
                     }
@@ -3274,6 +3320,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 return Ok(ExitCode::Ok);
             }
 
+            if !should_emit_json(g_json) && !g_quiet {
+                for warning in &loaded.user_config_warnings {
+                    eprintln!("Warning: {warning}");
+                }
+            }
             let res = match start_deployment(
                 &ctx,
                 &loaded.config,
@@ -3308,7 +3359,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .is_empty()
                     {
                         let extra = format!(
-                            "Review missing environment templates with `runtree wt setup --from-example {selection} --dry-run` before retrying."
+                            "Review missing environment templates with `{prefix} wt setup --from-example {selection} --dry-run` before retrying."
                         );
                         err.hint = Some(match err.hint {
                             Some(existing) => format!("{existing}\n{extra}"),
@@ -3334,12 +3385,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
 
             let mut next_actions: Vec<String> = vec![
-                "runtree".to_string(),
-                format!("runtree status --id {} --compact --json", res.deployment_id),
+                prefix.clone(),
+                format!(
+                    "{prefix} status --id {} --compact --json",
+                    res.deployment_id
+                ),
             ];
             for link in res.links.iter().take(3) {
                 next_actions.push(format!(
-                    "runtree open {} --id {}",
+                    "{prefix} open {} --id {}",
                     link.id, res.deployment_id
                 ));
             }
@@ -3347,6 +3401,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if should_emit_json(g_json) {
                 let mut val =
                     lifecycle_json(&res, wt_setup_result.as_ref(), &loaded.config, compact);
+                if !loaded.user_config_warnings.is_empty() {
+                    val["userConfigWarnings"] = json!(loaded.user_config_warnings);
+                }
                 if !compact || plan.preset.is_some() {
                     val["preset"] = json!(plan.preset);
                 }
@@ -5239,14 +5296,51 @@ async fn find_target_pane_id(
     Ok(pane.pane_id.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Preserve the caller's targets when a command is copied into another shell.
+struct CommandContext {
+    prefix: String,
+    explicit: Option<PathBuf>,
+}
+
+impl CommandContext {
+    fn new(
+        cwd: &Path,
+        worktree: Option<&Path>,
+        state: Option<&Path>,
+        config: Option<&Path>,
+    ) -> Self {
+        let mut prefix = String::from("runtree");
+        if let Some(path) = worktree {
+            prefix.push(' ');
+            prefix.push_str(&worktree_arg(&path.to_string_lossy()));
+        }
+        if let Some(path) = state {
+            prefix.push_str(&format!(
+                " --state-dir {}",
+                shell_arg(&cwd.join(path).to_string_lossy())
+            ));
+        }
+        let explicit = config.map(|path| cwd.join(path));
+        if let Some(path) = &explicit {
+            prefix.push_str(&format!(" --config {}", shell_arg(&path.to_string_lossy())));
+        }
+        Self { prefix, explicit }
+    }
+
+    fn prompt(&self, body: String) -> String {
+        if self.prefix == "runtree" {
+            body
+        } else {
+            format!(
+                "Use `{}` as the command prefix for every runtree command below.\n\n{body}",
+                self.prefix
+            )
+        }
+    }
+}
+
 fn with_config_context(loaded: &runtree_core::config::LoadedConfig, mut prompt: String) -> String {
-    if let Some(file) = &loaded.selection.explicit {
-        prompt.push_str(&format!(
-            "\nUse `--config {}` for all configuration commands.",
-            file.display()
-        ));
-    } else if loaded.selection.merged() {
+    if loaded.selection.merged() {
         prompt.push_str(&format!(
             "\nPersonal changes from `{}` are merged over the repository config.",
             loaded.selection.paths.personal.display()
@@ -5292,7 +5386,7 @@ async fn build_onboard_prompt(
 #[allow(clippy::too_many_arguments)]
 async fn handle_prompt_cmd(
     ctx: &RepoContext,
-    explicit_cfg: Option<&Path>,
+    commands: &CommandContext,
     kind: &str,
     service: Option<&str>,
     wt: &WorktreeInfo,
@@ -5302,11 +5396,12 @@ async fn handle_prompt_cmd(
 ) -> RuntreeResult<ExitCode> {
     let repo_root = PathBuf::from(&ctx.repo_root);
     let wt_path = PathBuf::from(&wt.path);
+    let explicit_cfg = commands.explicit.as_deref();
 
     let mut configuration = None;
     let prompt_text = match kind.to_ascii_lowercase().as_str() {
         "setup" => {
-            let report = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?;
+            let report = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?.report;
             let prompt = init::setup_prompt(&wt_path, &ctx.repo_name, &report);
             configuration = Some(report);
             prompt
@@ -5397,6 +5492,7 @@ async fn handle_prompt_cmd(
         }
     };
 
+    let prompt_text = commands.prompt(prompt_text);
     let copied_via = if copy {
         copy_to_clipboard(&prompt_text).ok()
     } else {
@@ -5411,13 +5507,14 @@ async fn handle_prompt_cmd(
             "prompt": prompt_text,
         });
         if let Some(report) = configuration {
-            payload["configuration"] = report;
+            payload["configuration"] = json!(report);
             if explicit_cfg.is_none() {
+                let prefix = &commands.prefix;
                 payload["commands"] = json!({
-                    "repository": "runtree init --json",
-                    "personal": "runtree init --personal --json",
-                    "override": "runtree init --personal --mode override --json",
-                    "copy": "runtree init --personal --from-repo --json",
+                    "repository": format!("{prefix} init --json"),
+                    "personal": format!("{prefix} init --personal --json"),
+                    "override": format!("{prefix} init --personal --mode override --json"),
+                    "copy": format!("{prefix} init --personal --from-repo --json"),
                 });
             }
         }
@@ -5645,7 +5742,13 @@ async fn handle_doctor_cmd(
             DaemonConnectProbe::PermissionDenied(msg) => (None, Some(msg), None, vec![]),
         };
 
-    let cfg_check = load_config(&wt_path, &repo_root, explicit_cfg);
+    let inspection = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?;
+    let sources = inspection.report.sources;
+    let user_config_warnings = inspection.report.user_config_warnings;
+    let config_path_str = inspection
+        .primary_path
+        .map(|p| p.to_string_lossy().into_owned());
+    let cfg_check = inspection.loaded;
     let preset_count = cfg_check
         .as_ref()
         .map_or(0, |loaded| loaded.config.presets.len());
@@ -5667,15 +5770,12 @@ async fn handle_doctor_cmd(
     let mut tls_status = None;
     let (
         config_ok,
-        config_path_str,
-        sources,
         config_err,
         link_warnings,
         env_warnings,
         detect_warnings,
         config_warnings,
         portability_warnings,
-        user_config_warnings,
         missing_env_files_by_env,
         missing_env_templates,
         env_errors_by_env,
@@ -6055,15 +6155,12 @@ async fn handle_doctor_cmd(
 
             (
                 true,
-                Some(loaded.config_path.to_string_lossy().to_string()),
-                loaded.selection.paths.report(Some(&loaded.selection)),
                 None,
                 link_warns,
                 env_warns,
                 detect_warns,
                 config_warns,
                 loaded.portability_warnings,
-                loaded.user_config_warnings,
                 missing_by_env,
                 target_missing_templates,
                 errors_by_env,
@@ -6099,12 +6196,7 @@ async fn handle_doctor_cmd(
         }
         Err(e) => (
             false,
-            find_config_file(&wt_path)
-                .or_else(|| find_config_file(&repo_root))
-                .map(|p| p.to_string_lossy().to_string()),
-            ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?,
             Some(e),
-            vec![],
             vec![],
             vec![],
             vec![],

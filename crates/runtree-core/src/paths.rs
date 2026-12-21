@@ -210,6 +210,13 @@ pub fn check_personal_destination(
     worktrees: &[runtree_protocol::WorktreeInfo],
 ) -> RuntreeResult<()> {
     check_personal_path(path)?;
+    check_outside_checkouts(path, worktrees.iter().map(|wt| Path::new(&wt.path)))
+}
+
+pub(crate) fn check_outside_checkouts<'a>(
+    path: &Path,
+    roots: impl IntoIterator<Item = &'a Path>,
+) -> RuntreeResult<()> {
     let absolute = std::path::absolute(path).map_err(|e| map_state_dir_io_error(path, e))?;
     for ancestor in absolute.ancestors() {
         let existing = match ancestor.canonicalize() {
@@ -217,10 +224,34 @@ pub fn check_personal_destination(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(map_state_dir_io_error(ancestor, e)),
         };
-        if worktrees.iter().any(|wt| {
-            let root = Path::new(&wt.path);
-            existing.starts_with(root.canonicalize().as_deref().unwrap_or(root))
-        }) {
+        let suffix = absolute.strip_prefix(ancestor).unwrap();
+        // Creating a missing component before `..` can change which symlinks
+        // and checkout roots are traversed. Require an unambiguous prefix.
+        if suffix
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(RuntreeError::new(
+                "INSECURE_PATH",
+                format!(
+                    "Unresolved parent directory in personal config path: {}",
+                    path.display()
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint("Use a --state-dir without `..` after a missing directory."));
+        }
+        let destination = existing.join(suffix);
+        // A linked checkout has a .git file. Check ancestors too, so passive
+        // loads can reject grants in siblings without running Git.
+        if roots
+            .into_iter()
+            .any(|root| destination.starts_with(root.canonicalize().as_deref().unwrap_or(root)))
+            || destination
+                .ancestors()
+                .skip(1)
+                .any(|dir| dir.join(".git").try_exists().unwrap_or(true))
+        {
             return Err(RuntreeError::new(
                 "INSECURE_PATH",
                 format!(
@@ -231,9 +262,13 @@ pub fn check_personal_destination(
             )
             .with_hint("Choose a --state-dir outside the repository and its worktrees."));
         }
-        break;
+        return Ok(());
     }
-    Ok(())
+    Err(RuntreeError::new(
+        "INSECURE_PATH",
+        format!("Cannot resolve personal config path: {}", path.display()),
+        ExitCode::InvalidArgs,
+    ))
 }
 
 /// Check the file, project directory, projects directory and state root without
