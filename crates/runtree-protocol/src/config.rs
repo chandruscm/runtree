@@ -2653,36 +2653,109 @@ pub fn build_runtree_json_schema() -> Value {
     document
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum ConfigMode {
+    #[default]
+    Fallback,
+    Merge,
+    Override,
+}
+
+impl ConfigMode {
+    pub const ALL: [Self; 3] = [Self::Fallback, Self::Merge, Self::Override];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fallback => "fallback",
+            Self::Merge => "merge",
+            Self::Override => "override",
+        }
+    }
+}
+
+// Require a scalar even for unit variants: e.g. `{merge: null}` is not a mode.
+impl TryFrom<String> for ConfigMode {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name() == value)
+            .ok_or_else(|| format!("Choose one of: {}.", Self::ALL.map(Self::name).join(", ")))
+    }
+}
+
+/// Collect the required keys along mergeable map paths. Array items are
+/// replaced wholesale, so their definitions must stay strict in every mode.
+fn standalone_requirements(
+    schema: &Value,
+    defs: &Value,
+    partial: &mut std::collections::BTreeSet<String>,
+) -> Option<Value> {
+    if let Some(name) = schema["$ref"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("#/$defs/"))
+    {
+        if defs[name]["required"].is_array() {
+            partial.insert(name.to_owned());
+        }
+        return standalone_requirements(&defs[name], defs, partial);
+    }
+    // As in config diagnostics, untagged alternatives have disjoint shapes.
+    // Only the object alternative can impose required keys.
+    if let Some(variants) = schema["anyOf"].as_array() {
+        return variants
+            .iter()
+            .find_map(|v| standalone_requirements(v, defs, partial));
+    }
+    let mut result = serde_json::Map::new();
+    if schema["required"].is_array() {
+        result.insert("required".into(), schema["required"].clone());
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        for (key, child) in properties {
+            if let Some(required) = standalone_requirements(child, defs, partial) {
+                result
+                    .entry("properties")
+                    .or_insert_with(|| serde_json::json!({}))[key] = required;
+            }
+        }
+    }
+    if schema["additionalProperties"].is_object()
+        && let Some(required) =
+            standalone_requirements(&schema["additionalProperties"], defs, partial)
+    {
+        result.insert("additionalProperties".into(), required);
+    }
+    (!result.is_empty()).then_some(Value::Object(result))
+}
+
 /// A merge overlay may supply a single property inside a nested definition.
 /// The complete result is always checked against the repository model.
 pub fn build_personal_json_schema() -> Value {
-    fn optional(schema: &mut Value) {
-        match schema {
-            Value::Object(map) => {
-                if map.get("required").is_some_and(Value::is_array) {
-                    map.remove("required");
-                }
-                for child in map.values_mut() {
-                    optional(child);
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(optional),
-            _ => {}
-        }
-    }
     let mut schema = build_runtree_json_schema();
-    optional(&mut schema);
+    let mut partial = std::collections::BTreeSet::new();
+    let required = standalone_requirements(&schema, &schema["$defs"], &mut partial)
+        .expect("repository configuration has required keys");
+    schema.as_object_mut().unwrap().remove("required");
+    for name in partial {
+        schema["$defs"][name]
+            .as_object_mut()
+            .unwrap()
+            .remove("required");
+    }
     schema["title"] = serde_json::json!("Personal runtree configuration");
     schema["properties"]["configMode"] = serde_json::json!({
-        "type":"string", "enum":["fallback","merge","override"], "default":"fallback",
+        "type":"string", "enum":ConfigMode::ALL, "default":ConfigMode::default(),
         "description":"Use when the repo config is absent, merge over it, or replace it."
     });
     schema["properties"]["runtime"] = serde_json::json!({
         "type":"object", "additionalProperties":false,
         "properties":{"allowExternalReuse":{"type":"boolean"}},"required":["allowExternalReuse"]
     });
-    schema["if"] = serde_json::json!({"properties":{"configMode":{"const":"merge"}},"required":["configMode"]});
-    schema["else"] = serde_json::json!({"required":["project","version","services"]});
+    schema["if"] = serde_json::json!({"properties":{"configMode":{"const":ConfigMode::Merge}},"required":["configMode"]});
+    schema["else"] = required;
     schema.sort_all_objects();
     schema
 }

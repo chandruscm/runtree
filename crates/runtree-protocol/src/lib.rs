@@ -170,6 +170,33 @@ mod tests {
     }
 
     #[test]
+    fn personal_schema_relaxes_only_mergeable_maps() {
+        let schema = build_personal_json_schema();
+        let strict = build_runtree_json_schema();
+        assert_eq!(schema["if"]["required"], serde_json::json!(["configMode"]));
+        assert_eq!(schema["if"]["properties"]["configMode"]["const"], "merge");
+        assert_eq!(schema["else"]["required"], strict["required"]);
+        let service = &schema["else"]["properties"]["services"]["additionalProperties"];
+        assert_eq!(service["required"], serde_json::json!(["environments"]));
+        assert!(schema["$defs"]["ServiceConfig"].get("required").is_none());
+        let env = &service["properties"]["environments"]["additionalProperties"]["properties"];
+        assert_eq!(
+            env["envCommand"]["required"],
+            serde_json::json!(["command"])
+        );
+        assert_eq!(
+            env["links"]["additionalProperties"]["required"],
+            serde_json::json!(["url"])
+        );
+        let task = &schema["else"]["properties"]["tasks"]["additionalProperties"]["properties"];
+        assert_eq!(task["check"]["required"], serde_json::json!(["command"]));
+        assert_eq!(task["watch"]["required"], serde_json::json!(["paths"]));
+        for definition in ["EnvFileObject", "SplitConfig"] {
+            assert_eq!(schema["$defs"][definition], strict["$defs"][definition]);
+        }
+    }
+
+    #[test]
     fn validates_direct_mode_routes_env_json_and_prerequisites() {
         // Valid direct mode config with custom host, path, envJson, envJsonPatch, and prerequisites
         let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({

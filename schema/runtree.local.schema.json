@@ -206,6 +206,9 @@
           }
         }
       },
+      "required": [
+        "path"
+      ],
       "type": "object"
     },
     "EnvironmentConfig": {
@@ -1817,6 +1820,9 @@
           }
         }
       },
+      "required": [
+        "name"
+      ],
       "type": "object"
     },
     "SplitLayout": {
@@ -2465,9 +2471,54 @@
   "additionalProperties": false,
   "description": "Root configuration for `runtree` (`runtree.yaml` or `runtree.yml`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,\n`{{ contexts.<id>.name }}`, `{{ contexts.<id>.values.<key> }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
   "else": {
+    "properties": {
+      "services": {
+        "additionalProperties": {
+          "properties": {
+            "environments": {
+              "additionalProperties": {
+                "properties": {
+                  "envCommand": {
+                    "required": [
+                      "command"
+                    ]
+                  },
+                  "links": {
+                    "additionalProperties": {
+                      "required": [
+                        "url"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "required": [
+            "environments"
+          ]
+        }
+      },
+      "tasks": {
+        "additionalProperties": {
+          "properties": {
+            "check": {
+              "required": [
+                "command"
+              ]
+            },
+            "watch": {
+              "required": [
+                "paths"
+              ]
+            }
+          }
+        }
+      }
+    },
     "required": [
-      "project",
       "version",
+      "project",
       "services"
     ]
   },
