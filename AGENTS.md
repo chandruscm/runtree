@@ -41,6 +41,9 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 
 ## Design principles
 
+- Before adding, changing or reviewing user-facing text, follow
+  [runtree-writing](.agents/skills/runtree-writing/SKILL.md). Check the affected CLI,
+  TUI, documentation, prompts and generated guides for consistent wording.
 - Always spell `runtree` in lowercase in user-facing text, including headings and sentence starts. Preserve technical identifiers.
 
 - Keep application, framework, package manager and provider decisions in project YAML.
