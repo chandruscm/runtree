@@ -38,7 +38,8 @@ The [Mosquitto fixture](reports/2026-12-20_mosquitto_codex-cli-gpt-6-1-terra-mq0
 has a [successful replay](reports/2026-12-20_mosquitto_replay-mq02.md).
 The [Memos](reports/2026-12-20_memos_codex-cli-gpt-6-1-terra-mm01.md) and
 [Langfuse](reports/2026-12-20_langfuse_codex-cli-gpt-6-1-terra-lf01.md)
-pilots failed Gate 2. The other 13 pins still need live validation.
+pilots failed Gate 2. See the [report index](reports/README.md#completed-evaluations-index)
+for current coverage and [reviews](reviews/README.md) for replay decisions.
 
 | Project | Pinned commit |
 |---|---|
