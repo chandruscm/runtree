@@ -1,4 +1,5 @@
 mod attach_raw;
+mod init;
 mod output;
 mod prompts;
 mod target;
@@ -10,7 +11,6 @@ use clap_complete::{Shell, generate};
 use runtree_protocol::strip_ansi_escapes;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::{TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -20,12 +20,12 @@ use runtree_core::clipboard::copy_to_clipboard;
 use runtree_core::command::{
     ServicePreflightResult, inspect_service_executable, runner_command, shell_arg, worktree_arg,
 };
-use runtree_core::config::{find_config_file, load_config};
+use runtree_core::config::{ConfigPaths, find_config_file, load_config};
 use runtree_core::cow::disk_usage_bytes;
 use runtree_core::detector::{RuntimeSnapshot, StatusSnapshotFilter, build_workspace_snapshot};
 use runtree_core::docs::{list_doc_sections, render_built_in_docs, render_doc_section};
 use runtree_core::opener::{OpenOutcome, format_clickable_url, open_link_with_preferences};
-use runtree_core::paths::{expand_tilde_path, project_user_config_path_hint};
+use runtree_core::paths::expand_tilde_path;
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::prompt::{
     build_debug_prompt, build_onboard_prompt_with_runtime, build_operate_prompt, build_setup_prompt,
@@ -35,7 +35,7 @@ use runtree_core::resolver::{
     get_default_env_name, resolve_deployment, resolve_exec_target, resolve_task_with_overrides,
 };
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
-use runtree_core::scaffolder::{ensure_gitignore_entries, render_starter_yaml, starter_config};
+
 use runtree_core::skill::{
     FileDiffSummary, agents_md_path, check_skill_sync, skill_file_path, write_agent_docs,
 };
@@ -77,14 +77,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ROOT_HELP_TEXT: &str = "\
 Agent-first, application-agnostic development orchestration across Git worktrees.
-Configure once in runtree.yaml; compose and run services from the CLI or TUI.
+Configure once in the repo or under ~/.runtree; compose and run services from the CLI or TUI.
 Offline reference & JSON Schema: `runtree docs` (`--section list` | `--schema list`).
 
 Usage: runtree [OPTIONS] [COMMAND]
 
 Getting Started:
-  runtree prompt setup --copy    Configure this repository with an AI coding agent
-  runtree init                   Guided onboarding or an editable starter
+  runtree init                   Create a repository or personal config
+  runtree prompt setup --json    Agent setup instructions and configuration paths
+  runtree prompt setup --copy    Copy the setup prompt
+  runtree inspect config --paths Show configuration paths and active sources
   runtree init --dry-run --json  Preview the editable starter and planned files
   runtree prompt onboard         Prepare this machine for a configured project
   runtree prompt operate         Get project-specific operating instructions
@@ -112,7 +114,7 @@ Interactive & Inspection:
   inspect [design|config|diff] Review design, expanded config, or selection diffs offline
 
 Setup & Worktrees:
-  init                   Interactive setup / onboarding wizard (writes only runtree.yaml by default)
+  init                   Guided setup for a repository or personal config
   wt                     Manage git worktrees: list, setup, new, rm, gc [alias: worktree]
   doctor                 Check configuration, prerequisites and binaries (--services, --compact)
 
@@ -130,7 +132,7 @@ Global Options:
       --json             Emit machine-readable JSON output
       --text             Emit concise human-readable text output even when piped
   -q, --quiet            Suppress non-essential human output
-      --config <PATH>    Explicit YAML configuration path (.yaml or .yml)
+      --config <PATH>    Use only this YAML file (.yaml or .yml)
       --state-dir <DIR>  Override state/socket directory (equivalent to RUNTREE_HOME)
   -h, --help             Print help (use `runtree <cmd> --help` for subcommand flags)
   -V, --version          Print version
@@ -176,7 +178,7 @@ struct Cli {
     #[arg(short = 'q', long, global = true)]
     quiet: bool,
 
-    /// Explicit YAML configuration path (.yaml or .yml)
+    /// Use only this YAML file (.yaml or .yml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -387,7 +389,7 @@ enum Commands {
         pane: Option<String>,
     },
 
-    /// Execute a one-shot lifecycle task defined under `tasks:` in runtree.yaml
+    /// Execute a one-shot lifecycle task defined under `tasks:`
     Run {
         /// Task ID defined under `tasks:` (omit in a TTY to choose interactively)
         task: Option<String>,
@@ -499,33 +501,8 @@ enum Commands {
         refresh_env: bool,
     },
 
-    /// Scaffold runtree config in the repo root and optionally add coding-agent skill & AGENTS.md snippet
-    Init {
-        /// Overwrite existing config file
-        #[arg(short = 'f', long)]
-        force: bool,
-        /// Accept defaults non-interactively
-        #[arg(short = 'y', long)]
-        yes: bool,
-        /// Also generate .agents/skills/runtree/SKILL.md and AGENTS.md snippet
-        #[arg(long, conflicts_with = "no_agents")]
-        agents: bool,
-        /// Skip generating coding-agent skill files
-        #[arg(long, conflicts_with = "agents")]
-        no_agents: bool,
-        /// Only generate/update coding-agent skill files from existing config
-        #[arg(long)]
-        agents_only: bool,
-        /// Also append `runtree.local.*` patterns to `.gitignore` (opt-in; personal overrides work out-of-tree under `~/.runtree/projects/` with zero `.gitignore` changes)
-        #[arg(long)]
-        gitignore: bool,
-        /// Preview files that would be created without writing (exit 0)
-        #[arg(long)]
-        dry_run: bool,
-        /// Copy AI setup prompt to clipboard instead of scaffolding
-        #[arg(long)]
-        copy_prompt: bool,
-    },
+    /// Create a repository or personal config, or onboard an existing checkout
+    Init(init::InitArgs),
 
     /// Manage git worktrees (list, hydrate with setup, create, remove, clean up with gc)
     #[command(alias = "worktree")]
@@ -583,7 +560,7 @@ enum Commands {
         /// Extract a single field from the definition (with only that field's referenced `$defs`)
         #[arg(long, value_name = "FIELD")]
         field: Option<String>,
-        /// Optional schema definition name (e.g. `EnvironmentConfig`, `ServiceRouteObject`) or `list`
+        /// Definition name (e.g. `EnvironmentConfig`), `personal` for personal YAML, or `list`
         #[arg(value_name = "DEF")]
         def: Option<String>,
     },
@@ -675,6 +652,9 @@ enum InspectAction {
     },
     /// Show the anchor-expanded, layer-merged effective configuration (redacted)
     Config {
+        /// Show config paths, precedence and errors, even before setup
+        #[arg(long, conflicts_with_all=["service", "env"])]
+        paths: bool,
         /// Limit output to one service
         #[arg(long, value_name = "SERVICE")]
         service: Option<String>,
@@ -1172,8 +1152,12 @@ fn render_schema_output(
     fields_only: bool,
     as_json: bool,
 ) -> RuntreeResult<String> {
-    let schema = build_runtree_json_schema();
-    let val = serde_json::to_value(&schema).unwrap_or_else(|_| json!({}));
+    let personal = def.is_some_and(|s| s.eq_ignore_ascii_case("personal"));
+    let val = if personal {
+        runtree_protocol::build_personal_json_schema()
+    } else {
+        build_runtree_json_schema()
+    };
     let empty_map = serde_json::Map::new();
     let defs_map = val
         .get("$defs")
@@ -1183,6 +1167,7 @@ fn render_schema_output(
     names.sort_unstable();
 
     let effective_def = match def {
+        _ if personal && !fields_only && !props_only && field.is_none() => None,
         Some(d) => Some(d),
         None if fields_only || props_only || field.is_some() => Some("RuntreeConfig"),
         None => None,
@@ -1196,6 +1181,7 @@ fn render_schema_output(
             if lookup_name.eq_ignore_ascii_case("list") {
                 json!({
                     "root": "RuntreeConfig",
+                    "personal": "runtree docs --schema personal",
                     "definitions": names,
                     "hint": "Run `runtree docs --schema <Name> --fields-only` for types and defaults, `--props --compact` for descriptions, or `--field <prop> --compact` for a single property."
                 })
@@ -1203,11 +1189,17 @@ fn render_schema_output(
                 let (resolved_name, target_schema): (String, serde_json::Value) = if lookup_name
                     .eq_ignore_ascii_case("root")
                     || lookup_name.eq_ignore_ascii_case("RuntreeConfig")
+                    || personal
                 {
                     let mut root_obj = val.as_object().cloned().unwrap_or_default();
                     root_obj.remove("$defs");
                     (
-                        "RuntreeConfig".to_string(),
+                        if personal {
+                            "personal"
+                        } else {
+                            "RuntreeConfig"
+                        }
+                        .to_string(),
                         serde_json::Value::Object(root_obj),
                     )
                 } else if let Some((matched_key, matched_val)) = defs_map
@@ -1765,7 +1757,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
     }
 
     let ctx = discover_repo_context(&cwd)?;
-    // Resolve the target before loading either the base file or runtree.local.*.
+    // Resolve the target before discovering configuration sources.
     // Keep ctx.current_worktree as the actual caller (e.g. for wt rm/gc guards).
     let wt = resolve_worktree(&ctx, g_wt)?;
     let wt_path = PathBuf::from(&wt.path);
@@ -1789,6 +1781,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
             // Zero-config bare `runtree` in a TTY: offer interactive `init` wizard if no config exists yet!
             if g_cfg.is_none()
+                && !runtree_core::paths::personal_config_path(&repo_root)?.is_file()
                 && !ctx
                     .worktrees
                     .iter()
@@ -1799,10 +1792,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 let mut ctx = ctx;
                 ctx.current_worktree_path = wt.path.clone();
                 ctx.current_worktree = wt;
-                return handle_init_cmd(
-                    &ctx, None, false, false, false, false, false, false, false, false, false,
-                )
-                .await;
+                return init::run(&ctx, None, &init::InitArgs::default(), false).await;
             }
 
             run_tui(
@@ -1817,33 +1807,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             .await?;
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Init {
-            force,
-            yes,
-            agents,
-            no_agents,
-            agents_only,
-            gitignore,
-            dry_run,
-            copy_prompt,
-        }) => {
+        Some(Commands::Init(args)) => {
             let mut ctx = ctx;
             ctx.current_worktree_path = wt.path.clone();
             ctx.current_worktree = wt;
-            handle_init_cmd(
-                &ctx,
-                g_cfg,
-                force,
-                yes,
-                agents,
-                no_agents,
-                agents_only,
-                gitignore,
-                dry_run,
-                copy_prompt,
-                g_json,
-            )
-            .await
+            init::run(&ctx, g_cfg, &args, g_json).await
         }
         Some(Commands::Prompt {
             kind,
@@ -2059,9 +2027,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             Ok(ExitCode::Ok)
         }
         Some(Commands::Inspect { action, compact }) => {
+            if matches!(action, Some(InspectAction::Config { paths: true, .. })) {
+                return init::inspect_paths(&wt_path, &repo_root, g_cfg, g_json, g_quiet);
+            }
             let loaded = load_config(&wt_path, &repo_root, g_cfg)?;
             match action {
                 Some(InspectAction::Config {
+                    paths: _,
                     service,
                     env,
                     compact: sub_compact,
@@ -2080,6 +2052,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             "mode": "config",
                             "scope": scope,
                             "layers": layers,
+                            "sources": loaded.selection.paths.report(Some(&loaded.selection)),
                             "config": effective,
                         });
                         if compact {
@@ -3823,7 +3796,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     if loaded.config.tasks.is_empty() {
                         return Err(RuntreeError::new(
                             "NO_TASKS_CONFIGURED",
-                            "No tasks are defined under `tasks:` in runtree.yaml",
+                            "No tasks are defined under `tasks:` in the active configuration",
                             ExitCode::NotFound,
                         ));
                     }
@@ -4250,7 +4223,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             format_clickable_url(&link.url)
                         );
                         outln!(
-                            "  Tip: set a preferred client or \"none\" under `open.schemes` in `~/.runtree/config.yaml`."
+                            "  Tip: set a preferred client or \"none\" under `open.schemes` in your personal config (`runtree inspect config --paths`)."
                         );
                     }
                 }
@@ -5267,13 +5240,28 @@ async fn find_target_pane_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn with_config_context(loaded: &runtree_core::config::LoadedConfig, mut prompt: String) -> String {
+    if let Some(file) = &loaded.selection.explicit {
+        prompt.push_str(&format!(
+            "\nUse `--config {}` for all configuration commands.",
+            file.display()
+        ));
+    } else if loaded.selection.merged() {
+        prompt.push_str(&format!(
+            "\nPersonal changes from `{}` are merged over the repository config.",
+            loaded.selection.paths.personal.display()
+        ));
+    }
+    prompt
+}
+
 async fn build_onboard_prompt(
     root: &Path,
     path: &Path,
     wt: &WorktreeInfo,
-    cfg: &RuntreeConfig,
-    cfg_path: &Path,
+    loaded: &runtree_core::config::LoadedConfig,
 ) -> String {
+    let cfg = &loaded.config;
     let runtime = match DaemonClient::try_connect_probe().await {
         Ok(DaemonConnectProbe::Connected(mut c)) => c
             .list_panes()
@@ -5288,595 +5276,17 @@ async fn build_onboard_prompt(
         )),
         _ => None,
     };
-    build_onboard_prompt_with_runtime(root, path, wt, cfg, cfg_path, runtime.as_ref())
-}
-
-async fn handle_init_cmd(
-    ctx: &RepoContext,
-    explicit_cfg: Option<&Path>,
-    force: bool,
-    yes: bool,
-    agents_flag: bool,
-    no_agents_flag: bool,
-    mut agents_only: bool,
-    gitignore_flag: bool,
-    dry_run: bool,
-    copy_prompt: bool,
-    json_flag: bool,
-) -> RuntreeResult<ExitCode> {
-    let repo_root = PathBuf::from(&ctx.repo_root);
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
-    let json_mode = should_emit_json(json_flag);
-    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal() && !json_mode && !yes;
-
-    let existing_any_cfg = explicit_cfg
-        .filter(|p| p.is_file())
-        .map(Path::to_path_buf)
-        .or_else(|| find_config_file(&wt_path))
-        .or_else(|| find_config_file(&repo_root));
-
-    if let Some(path) = explicit_cfg.or(existing_any_cfg.as_deref()) {
-        runtree_core::config::require_yaml(path)?;
-    }
-    if copy_prompt {
-        let (prompt_kind, prompt) = if existing_any_cfg.is_some() {
-            if let Ok(loaded) = load_config(&wt_path, &repo_root, explicit_cfg) {
-                (
-                    "onboard",
-                    build_onboard_prompt(
-                        &repo_root,
-                        &wt_path,
-                        &ctx.current_worktree,
-                        &loaded.config,
-                        &loaded.config_path,
-                    )
-                    .await,
-                )
-            } else {
-                ("setup", build_setup_prompt(&wt_path, &ctx.repo_name))
-            }
-        } else {
-            ("setup", build_setup_prompt(&wt_path, &ctx.repo_name))
-        };
-        let copied_via = copy_to_clipboard(&prompt).ok();
-        if json_mode {
-            print_json_ok(
-                json!({
-                    "promptKind": prompt_kind,
-                    "copied": copied_via.is_some(),
-                    "clipboardTool": copied_via,
-                    "prompt": prompt,
-                }),
-                &[],
-            );
-        } else {
-            match copied_via {
-                Some(tool) => {
-                    let label = if prompt_kind == "onboard" {
-                        "machine-onboarding"
-                    } else {
-                        "repo-aware setup"
-                    };
-                    outln!(
-                        "✓ Copied {label} prompt to clipboard via {tool} ({} chars).\nPaste it into your coding agent.",
-                        prompt.len()
-                    );
-                }
-                None => outln!("{prompt}"),
-            }
-        }
-        return Ok(ExitCode::Ok);
-    }
-
-    let mut starter_cfg = starter_config(&ctx.repo_name);
-
-    if interactive && !agents_only && !dry_run {
-        if existing_any_cfg.is_some() {
-            if let Ok(loaded) = load_config(&wt_path, &repo_root, explicit_cfg) {
-                let default_env = loaded.config.default_preset.as_deref().unwrap_or("none");
-                let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
-                outln!(
-                    "Found existing config at {} for \"{}\" ({} service(s), default preset: {default_env}).",
-                    loaded.config_path.display(),
-                    loaded.config.project,
-                    loaded.config.services.len()
-                );
-                if !missing_tpls.is_empty() {
-                    let pairs: Vec<String> = missing_tpls
-                        .iter()
-                        .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
-                        .collect();
-                    outln!(
-                        "  • Missing local env files (templates found): {}",
-                        pairs.join(", ")
-                    );
-                }
-                outln!();
-
-                let choice = prompts::select(
-                    "This repository already has runtree configured. How would you like to proceed?",
-                    &[
-                        prompts::SelectOption {
-                            value: "onboard_prompt",
-                            label: "Copy AI onboarding prompt to clipboard",
-                            hint: Some("Recommended — onboards this machine without editing committed runtree.yaml"),
-                        },
-                        prompts::SelectOption {
-                            value: "bootstrap",
-                            label: "Bootstrap this machine now",
-                            hint: Some("Initializes missing env files from examples, and checks doctor"),
-                        },
-                        prompts::SelectOption {
-                            value: "author_prompt",
-                            label: "Copy AI config-authoring prompt",
-                            hint: Some("For updating or extending the committed runtree.yaml"),
-                        },
-                        prompts::SelectOption {
-                            value: "sync_agents",
-                            label: "Sync coding-agent docs (SKILL.md & AGENTS.md)",
-                            hint: Some("Refreshes agent docs from the existing runtree.yaml"),
-                        },
-                        prompts::SelectOption {
-                            value: "rescaffold",
-                            label: "Re-scaffold / overwrite runtree.yaml",
-                            hint: Some("Replaces the existing config with a starter template"),
-                        },
-                    ],
-                )
-                .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?;
-
-                let Some(mode) = choice else {
-                    return Ok(ExitCode::Ok);
-                };
-                match mode.as_str() {
-                    "onboard_prompt" => {
-                        let prompt = build_onboard_prompt(
-                            &repo_root,
-                            &wt_path,
-                            &ctx.current_worktree,
-                            &loaded.config,
-                            &loaded.config_path,
-                        )
-                        .await;
-                        match copy_to_clipboard(&prompt) {
-                            Ok(tool) => outln!(
-                                "✓ Copied onboarding prompt via {tool} ({} chars).\nGive it to your coding agent to prepare this machine.",
-                                prompt.len()
-                            ),
-                            Err(_) => outln!("{prompt}"),
-                        }
-                        return Ok(ExitCode::Ok);
-                    }
-                    "bootstrap" => {
-                        let init_from_example = if !missing_tpls.is_empty() {
-                            let pairs: Vec<String> = missing_tpls
-                                .iter()
-                                .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
-                                .collect();
-                            match prompts::confirm(
-                                &format!(
-                                    "Initialize missing local env file(s) from template(s)? ({})",
-                                    pairs.join(", ")
-                                ),
-                                true,
-                            )
-                            .map_err(|e| {
-                                RuntreeError::new(
-                                    "PROMPT_ERROR",
-                                    e.to_string(),
-                                    ExitCode::GeneralError,
-                                )
-                            })? {
-                                Some(ans) => ans,
-                                None => return Ok(ExitCode::Ok),
-                            }
-                        } else {
-                            false
-                        };
-
-                        let res = hydrate_worktree(
-                            ctx,
-                            &loaded.config,
-                            Some(&loaded.config_path),
-                            &ctx.current_worktree,
-                            &HydrateOptions {
-                                force: false,
-                                only: None,
-                                dry_run: false,
-                                show_progress: true,
-                                allow_main: true,
-                                from_example: init_from_example,
-                            },
-                        )?;
-                        if !res.initialized_from_example.is_empty() {
-                            outln!(
-                                "✓ Initialized from templates: {}",
-                                res.initialized_from_example.join(", ")
-                            );
-                        }
-                        outln!();
-                        let _ = handle_doctor_cmd(
-                            ctx,
-                            explicit_cfg,
-                            &ctx.current_worktree,
-                            None,
-                            loaded.config.default_preset.is_some(),
-                            true,
-                            false,
-                        )
-                        .await;
-                        outln!(
-                            "\nNext: review initialized values, then choose services with `runtree start -i`."
-                        );
-                        return Ok(ExitCode::Ok);
-                    }
-                    "author_prompt" => {
-                        let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
-                        match copy_to_clipboard(&prompt) {
-                            Ok(tool) => outln!(
-                                "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to update runtree.yaml.",
-                                prompt.len()
-                            ),
-                            Err(_) => outln!("{prompt}"),
-                        }
-                        return Ok(ExitCode::Ok);
-                    }
-                    "sync_agents" => {
-                        agents_only = true;
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            let prompt_hint = "Recommended for one-time setup — paste into your coding agent";
-            let choice = prompts::select(
-                "How would you like to set up runtree?",
-                &[
-                    prompts::SelectOption {
-                        value: "prompt",
-                        label: "Set up with an AI coding agent (runtree prompt setup --copy)",
-                        hint: Some(prompt_hint),
-                    },
-                    prompts::SelectOption {
-                        value: "scaffold",
-                        label: "Scaffold starter runtree.yaml",
-                        hint: Some("Creates a starter config you can edit directly"),
-                    },
-                    prompts::SelectOption {
-                        value: "docs",
-                        label: "View configuration documentation",
-                        hint: Some("Read the offline reference without creating files"),
-                    },
-                ],
-            )
-            .map_err(|e| {
-                RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
-            })?;
-
-            let Some(mode) = choice else {
-                return Ok(ExitCode::Ok);
-            };
-            if mode == "docs" {
-                outln!("{}", render_built_in_docs());
-                return Ok(ExitCode::Ok);
-            }
-            if mode == "prompt" {
-                let prompt = build_setup_prompt(&wt_path, &ctx.repo_name);
-                match copy_to_clipboard(&prompt) {
-                    Ok(tool) => outln!(
-                        "✓ Copied setup prompt via {tool} ({} chars).\nGive it to your coding agent to configure this repository.",
-                        prompt.len()
-                    ),
-                    Err(_) => outln!("{prompt}"),
-                }
-                return Ok(ExitCode::Ok);
-            }
-        }
-    }
-
-    let include_agents = if agents_only || agents_flag {
-        true
-    } else if no_agents_flag {
-        false
-    } else if interactive {
-        let answer = prompts::confirm(
-            "Also add optional coding-agent files (.agents/skills/runtree/SKILL.md and AGENTS.md)? (skip for single-file runtree.yaml)",
-            false,
-        )
-        .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?;
-        let Some(confirmed) = answer else {
-            return Ok(ExitCode::Ok);
-        };
-        confirmed
-    } else {
-        false
-    };
-
-    let existing_cfg_path = find_config_file(&wt_path);
-    let mut config_path_to_write: Option<PathBuf> = None;
-    let mut serialized_content: Option<String> = None;
-
-    if agents_only {
-        let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-        starter_cfg = loaded.agent_config().into_owned();
-    } else {
-        let content = render_starter_yaml(&ctx.repo_name);
-        let candidate_path = existing_cfg_path
-            .clone()
-            .unwrap_or_else(|| wt_path.join("runtree.yaml"));
-        runtree_core::config::require_yaml(&candidate_path)?;
-        let mut write_cfg = true;
-
-        if let Some(ref existing) = existing_cfg_path {
-            if !force {
-                if interactive {
-                    let basename = existing
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("runtree.yaml");
-                    let overwrite = prompts::confirm(
-                        &format!("{basename} already exists. Overwrite it?"),
-                        false,
-                    )
-                    .map_err(|e| {
-                        RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
-                    })?;
-                    match overwrite {
-                        None => return Ok(ExitCode::Ok),
-                        Some(false) => {
-                            if !include_agents {
-                                return Ok(ExitCode::Ok);
-                            }
-                            let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-                            starter_cfg = loaded.agent_config().into_owned();
-                            write_cfg = false;
-                        }
-                        Some(true) => {}
-                    }
-                } else {
-                    return Err(RuntreeError::new(
-                        "CONFIG_ALREADY_EXISTS",
-                        format!("Config file already exists at {}.", existing.display()),
-                        ExitCode::Conflict,
-                    )
-                    .with_detail("existingConfig", json!(existing))
-                    .with_detail("repoRoot", json!(ctx.repo_root))
-                    .with_detail("worktreePath", json!(ctx.current_worktree_path))
-                    .with_hint("Use `runtree prompt onboard` to prepare this machine, `--agents-only` to generate guides or `--force` to replace the configuration."));
-                }
-            }
-        }
-
-        if write_cfg {
-            config_path_to_write = Some(candidate_path);
-            serialized_content = Some(content);
-        }
-    }
-
-    let mut planned_files: Vec<String> = Vec::new();
-    if let Some(ref p) = config_path_to_write {
-        planned_files.push(p.to_string_lossy().to_string());
-        if gitignore_flag {
-            planned_files.push(wt_path.join(".gitignore").to_string_lossy().to_string());
-        }
-    }
-    if include_agents {
-        planned_files.push(skill_file_path(&wt_path).to_string_lossy().to_string());
-        planned_files.push(agents_md_path(&wt_path).to_string_lossy().to_string());
-    }
-
-    let template = config_path_to_write.is_some();
-    let service_ids: Vec<String> = starter_cfg.services.keys().cloned().collect();
-    let presets: Vec<_> = starter_cfg.presets.keys().collect();
-
-    const STARTER_NOTE: &str = "Setup is usually a one-time investment. Give the output of `runtree prompt setup` to a coding agent to investigate this repository, or edit the generic starter yourself. runtree does not infer commands from manifests.";
-    if dry_run {
-        let project_source = if template {
-            ctx.repo_name_source
-        } else {
-            "configuration"
-        };
-        let next_cmd = format!(
-            "runtree init{}{}{} --yes",
-            if agents_only {
-                " --agents-only"
-            } else if include_agents {
-                " --agents"
-            } else {
-                ""
-            },
-            if force && template { " --force" } else { "" },
-            if gitignore_flag && template {
-                " --gitignore"
-            } else {
-                ""
-            },
-        );
-        if json_mode {
-            let mut payload = json!({
-                "dryRun": true,
-                "repoRoot": ctx.repo_root,
-                "worktreePath": ctx.current_worktree_path,
-                "existingConfig": existing_any_cfg,
-                "projectSource": project_source,
-                "format": "yaml",
-                "includeAgents": include_agents,
-                "plannedFiles": planned_files,
-                "services": service_ids,
-                "editableTemplate": template,
-                "presets": presets,
-                "defaultPreset": starter_cfg.default_preset,
-                "project": starter_cfg.project,
-            });
-            if template {
-                payload["note"] = json!(STARTER_NOTE);
-            }
-            let prompt = if existing_any_cfg.is_some() {
-                "onboard"
-            } else {
-                "setup"
-            };
-            print_json_ok(
-                payload,
-                &[format!("runtree prompt {prompt} --copy"), next_cmd],
-            );
-        } else {
-            outln!("Project: {} ({project_source})", starter_cfg.project);
-            outln!(
-                "Repository: {}\nCheckout: {}",
-                ctx.repo_root,
-                ctx.current_worktree_path
-            );
-            if let Some(path) = existing_any_cfg {
-                outln!("Existing configuration: {}", path.display());
-            }
-            outln!("Dry run — files that would be created/updated:");
-            for f in &planned_files {
-                outln!("  • {f}");
-            }
-            if template {
-                outln!(
-                    "Editable template: replace services.app.environments.local.command before starting."
-                );
-                outln!("Note: {STARTER_NOTE}");
-            } else {
-                outln!("Configured services: {}", service_ids.join(", "));
-            }
-        }
-        return Ok(ExitCode::Ok);
-    }
-
-    let mut written_files: Vec<String> = Vec::new();
-    if let (Some(target_cfg), Some(content)) = (config_path_to_write, serialized_content) {
-        fs::write(&target_cfg, content).map_err(|e| {
-            RuntreeError::new(
-                "IO_ERROR",
-                format!("Failed writing {}: {e}", target_cfg.display()),
-                ExitCode::GeneralError,
-            )
-        })?;
-        written_files.push(target_cfg.to_string_lossy().to_string());
-
-        if gitignore_flag {
-            let (gi_updated, _) =
-                ensure_gitignore_entries(&wt_path, &["runtree.local.yaml", "runtree.local.yml"]);
-            if gi_updated {
-                written_files.push(wt_path.join(".gitignore").to_string_lossy().to_string());
-            }
-        }
-    }
-
-    let mut agent_changes: Vec<FileDiffSummary> = Vec::new();
-    if include_agents {
-        let docs = write_agent_docs(&wt_path, &starter_cfg)?;
-        if docs.updated_skill {
-            written_files.push(docs.skill_path.to_string_lossy().to_string());
-        }
-        if docs.updated_agents_md {
-            written_files.push(docs.agents_md_path.to_string_lossy().to_string());
-        }
-        agent_changes = docs.changes;
-    }
-
-    let next_actions = if template {
-        vec!["runtree prompt setup".to_string()]
-    } else {
-        vec![
-            starter_cfg
-                .default_preset
-                .as_ref()
-                .map(|name| format!("runtree start -p {name}"))
-                .unwrap_or_else(|| "runtree start -i".to_string()),
-            "runtree status".to_string(),
-            "runtree doctor".to_string(),
-        ]
-    };
-
-    if json_mode {
-        let mut payload = json!({
-            "repoRoot": ctx.repo_root,
-            "worktreePath": ctx.current_worktree_path,
-            "writtenFiles": written_files,
-            "changes": agent_changes,
-            "services": service_ids,
-            "editableTemplate": template,
-            "presets": presets,
-            "defaultPreset": starter_cfg.default_preset,
-            "includeAgents": include_agents,
-            "project": starter_cfg.project,
-        });
-        if template {
-            payload["note"] = json!(STARTER_NOTE);
-        }
-        print_json_ok(payload, &next_actions);
-    } else {
-        if agents_only {
-            outln!("Synced runtree agent docs:");
-            for ch in &agent_changes {
-                match ch.status.as_str() {
-                    "created" => outln!("  + {} (created, +{} lines)", ch.path, ch.added_lines),
-                    "updated" => {
-                        outln!(
-                            "  ~ {} (updated, +{} / -{} lines)",
-                            ch.path,
-                            ch.added_lines,
-                            ch.removed_lines
-                        );
-                        for line in &ch.preview {
-                            outln!("      {line}");
-                        }
-                    }
-                    _ => outln!("  = {} (unchanged)", ch.path),
-                }
-            }
-        } else {
-            outln!("Initialized runtree:");
-            if template {
-                outln!("{STARTER_NOTE}");
-                outln!(
-                    "Editable template: replace services.app.environments.local.command before starting."
-                );
-            }
-            for f in &written_files {
-                outln!("  ✓ {f}");
-            }
-            for ch in &agent_changes {
-                if ch.status == "updated" && !ch.preview.is_empty() {
-                    outln!(
-                        "  ~ {} (+{} / -{} lines):",
-                        ch.path,
-                        ch.added_lines,
-                        ch.removed_lines
-                    );
-                    for line in &ch.preview {
-                        outln!("      {line}");
-                    }
-                }
-            }
-            let proj_override_hint = project_user_config_path_hint(&repo_root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "~/.runtree/projects/<hash>/config.yaml".to_string());
-            outln!("\nVersion control:");
-            if include_agents {
-                outln!(
-                    "  Commit:             runtree.yaml, AGENTS.md, .agents/skills/runtree/SKILL.md"
-                );
-            } else {
-                outln!("  Commit:             runtree.yaml (only repository file created)");
-            }
-            outln!(
-                "  Personal overrides: ~/.runtree/config.yaml or {proj_override_hint} (no .gitignore changes needed)"
-            );
-            if template {
-                outln!("\nNext: edit the example command, then run `runtree start app=local`.");
-            } else {
-                outln!(
-                    "\nNext: choose services with `runtree start -i` or open the TUI with `runtree`."
-                );
-            }
-        }
-    }
-    Ok(ExitCode::Ok)
+    with_config_context(
+        loaded,
+        build_onboard_prompt_with_runtime(
+            root,
+            path,
+            wt,
+            cfg,
+            &loaded.config_path,
+            runtime.as_ref(),
+        ),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5893,22 +5303,24 @@ async fn handle_prompt_cmd(
     let repo_root = PathBuf::from(&ctx.repo_root);
     let wt_path = PathBuf::from(&wt.path);
 
+    let mut configuration = None;
     let prompt_text = match kind.to_ascii_lowercase().as_str() {
-        "setup" => build_setup_prompt(&wt_path, &ctx.repo_name),
+        "setup" => {
+            let report = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?;
+            let prompt = init::setup_prompt(&wt_path, &ctx.repo_name, &report);
+            configuration = Some(report);
+            prompt
+        }
         "onboard" | "onboarding" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            build_onboard_prompt(
-                &repo_root,
-                &wt_path,
-                wt,
-                &loaded.config,
-                &loaded.config_path,
-            )
-            .await
+            build_onboard_prompt(&repo_root, &wt_path, wt, &loaded).await
         }
         "operate" | "instructions" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            build_operate_prompt(&loaded.config, &loaded.config_path)
+            with_config_context(
+                &loaded,
+                build_operate_prompt(&loaded.config, &loaded.config_path),
+            )
         }
         "debug" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
@@ -5992,15 +5404,24 @@ async fn handle_prompt_cmd(
     };
 
     if should_emit_json(json_flag) {
-        print_json_ok(
-            json!({
-                "kind": kind,
-                "copied": copied_via.is_some(),
-                "clipboardTool": copied_via,
-                "prompt": prompt_text,
-            }),
-            &[],
-        );
+        let mut payload = json!({
+            "kind": kind,
+            "copied": copied_via.is_some(),
+            "clipboardTool": copied_via,
+            "prompt": prompt_text,
+        });
+        if let Some(report) = configuration {
+            payload["configuration"] = report;
+            if explicit_cfg.is_none() {
+                payload["commands"] = json!({
+                    "repository": "runtree init --json",
+                    "personal": "runtree init --personal --json",
+                    "override": "runtree init --personal --mode override --json",
+                    "copy": "runtree init --personal --from-repo --json",
+                });
+            }
+        }
+        print_json_ok(payload, &[]);
     } else if copy {
         match copied_via {
             Some(tool) => outln!("✓ Copied `{kind}` prompt to clipboard via {tool}."),
@@ -6247,9 +5668,7 @@ async fn handle_doctor_cmd(
     let (
         config_ok,
         config_path_str,
-        user_config_path_str,
-        project_override_path_str,
-        local_override_path_str,
+        sources,
         config_err,
         link_warnings,
         env_warnings,
@@ -6454,8 +5873,15 @@ async fn handle_doctor_cmd(
                 None
             };
 
-            let skill_base = loaded.config_path.parent().unwrap_or(&wt_path);
-            let skill_st = check_skill_sync(skill_base, &loaded.agent_config());
+            let skill_st = if loaded.selection.merged() {
+                init::repo_config(&wt_path, &repo_root, &loaded.selection.paths)
+                    .ok()
+                    .map(|cfg| check_skill_sync(&wt_path, &cfg))
+            } else if loaded.selection.repository_active {
+                Some(check_skill_sync(&wt_path, &loaded.agent_config()))
+            } else {
+                None
+            };
             let rt_env = detect_runtime_environment(&loaded.config.routing);
             let target = target_resolved.as_ref();
             let port = target
@@ -6630,15 +6056,7 @@ async fn handle_doctor_cmd(
             (
                 true,
                 Some(loaded.config_path.to_string_lossy().to_string()),
-                loaded
-                    .user_config_path
-                    .map(|p| p.to_string_lossy().to_string()),
-                loaded
-                    .project_override_path
-                    .map(|p| p.to_string_lossy().to_string()),
-                loaded
-                    .local_override_path
-                    .map(|p| p.to_string_lossy().to_string()),
+                loaded.selection.paths.report(Some(&loaded.selection)),
                 None,
                 link_warns,
                 env_warns,
@@ -6651,7 +6069,7 @@ async fn handle_doctor_cmd(
                 errors_by_env,
                 unconfigured_by_env,
                 target_ok,
-                Some(skill_st),
+                skill_st,
                 rt_env,
                 json!({
                     "enabled": uses_proxy_mode,
@@ -6684,9 +6102,7 @@ async fn handle_doctor_cmd(
             find_config_file(&wt_path)
                 .or_else(|| find_config_file(&repo_root))
                 .map(|p| p.to_string_lossy().to_string()),
-            None,
-            None,
-            None,
+            ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?,
             Some(e),
             vec![],
             vec![],
@@ -6897,9 +6313,7 @@ async fn handle_doctor_cmd(
             "config": {
                 "ok": config_ok,
                 "path": config_path_str,
-                "userConfigPath": user_config_path_str,
-                "projectOverridePath": project_override_path_str,
-                "localOverridePath": local_override_path_str,
+                "sources": sources,
                 "error": config_err.as_ref().map(|e| &e.message),
                 "validPresets": preset_count,
             },
@@ -7013,7 +6427,7 @@ async fn handle_doctor_cmd(
                 );
             } else {
                 outln!(
-                    "  ✖ routing proxy port is already in use by another process — configure a different `routing.port` in runtree.yaml"
+                    "  ✖ routing proxy port is already in use by another process — configure a different `routing.port`"
                 );
             }
         } else if proxy_permission_denied {
@@ -7043,15 +6457,7 @@ async fn handle_doctor_cmd(
         } else if let Some(hint) = config_err.as_ref().and_then(|e| e.hint.as_deref()) {
             outln!("    → {hint}");
         }
-        if let Some(ref uc) = user_config_path_str {
-            outln!("  ✓ user config: {uc}");
-        }
-        if let Some(ref po) = project_override_path_str {
-            outln!("  ✓ project override: {po}");
-        }
-        if let Some(ref lc) = local_override_path_str {
-            outln!("  ✓ local override: {lc}");
-        }
+        init::print_paths(&sources);
         if let Some(ref note) = wildcard_dns_note {
             outln!("  i dns: {note}");
         }

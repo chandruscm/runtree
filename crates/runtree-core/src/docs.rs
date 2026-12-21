@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 const HEADER_SECTION: &str = r#"# runtree — offline reference
 
-Configure a repository once in `runtree.yaml`. Compose services from the CLI or TUI.
+Run `runtree init` to configure the repo or just this machine. Compose services from the CLI or TUI.
 Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepare a machine,
 `prompt operate` for project-specific commands and `prompt debug --id ID` to investigate a run.
 
@@ -19,6 +19,12 @@ Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepar
 - Use `runtree <command> --help` for flags."#;
 
 const AUTHORING_SECTION: &str = r#"## Authoring runtree.yaml (`authoring`)
+
+Use `runtree inspect config --paths` to see which files exist and participate, even before setup.
+`runtree init --json` creates repository YAML. `runtree init --personal --json` keeps the file
+outside the repo. Both return the destination and an authoring prompt. Preserve the role header.
+Read `runtree docs --section worktrees` for precedence and `runtree docs --schema personal`
+for the personal editor schema. Generate shared agent guides only from repository YAML.
 
 Start with the repository's development instructions and the commands people actually use.
 Before picking primitives, answer three questions from repository evidence:
@@ -294,7 +300,7 @@ all rows, and unselected providers that can bind a missing context highlight as 
 Inspect color-coded options and relationships on each service. Editing a preset makes a custom copy.
 
 Save a complete personal selection with `s` or `runtree start client=local api=hosted --save-preset mine`.
-Personal selections live in `~/.runtree/projects/<hash>/presets/` outside the checkout.
+Personal selections live in `~/.runtree/projects/<name>-<hash>/presets/` outside the checkout.
 Use `runtree start -p mine` to repeat it or `runtree start -i -p mine` to edit a copy.
 
 For a requested shared workflow, `presets: {ui: {client: local, api: hosted}}` names the same choices.
@@ -432,14 +438,13 @@ interpreter, format, TTL and caller environment. Use `--refresh-env` with `start
 
 ### Personal preferences
 
-Layers from lowest to highest priority: shared YAML, `~/.runtree/config.yaml` (personal `routing`,
-`proxy`, `runtime`, `open`), `~/.runtree/projects/<hash>/config.yaml`, then checkout-local
-`runtree.local.yaml`. A personal external reuse prohibition remains in effect across layers.
+Set `runtime.allowExternalReuse: false` in an active personal config to prohibit external reuse.
+Inactive files supply no settings or trust grants. `--no-external-reuse` always applies.
 Use `--state-dir DIR` or `RUNTREE_HOME` to isolate state, socket and personal settings.
 
 HTTP and HTTPS links work by default. Allow additional native schemes in personal `open.trustedSchemes`.
-The project list replaces the global list. App mappings, committed configuration and checkout-local
-overrides cannot grant permission. File and script schemes remain blocked. Choose clients via
+Only the recognized personal path outside the checkout can grant permission.
+File and script schemes remain blocked. Choose clients via
 `open.schemes` or `open.apps`; use `"none"` to print a URI. `proxy.caCert`, `routing.cert` and
 `routing.key` expand leading `~/`. Forward `{{ env.RUNTREE_PROXY_CA_CERT }}` or
 `{{ env.RUNTREE_ROUTING_CA_CERT }}` explicitly when the process needs a configured CA."#;
@@ -594,8 +599,34 @@ work already performed may have changed files. For `TASK_CONFIG_CHANGED`, inspec
 const WORKTREES_SECTION: &str = r#"## Worktree setup and cleanup (`worktrees`)
 
 `-w` selects a checkout by path, slug or branch. Use an exact path to disambiguate.
-`--config` takes priority, followed by the selected checkout's configuration, then the main checkout's.
-Local overrides also prefer the selected checkout. You can operate from an unconfigured main checkout:
+`--config FILE` loads only that file and requires a complete config. Otherwise the selected
+checkout's `runtree.yaml` wins over the main checkout's. Both accept `.yml`.
+One personal file, `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`, covers all linked
+worktrees of this clone. Run `runtree inspect config --paths` to locate it after moving a repo.
+The directory uses the main checkout's name and a short hash of its canonical path.
+
+Personal `configMode` controls discovery:
+
+- `fallback` (default): use the personal file only if no repo file exists. A broken repo file
+  reports an error. When repo YAML appears it takes precedence on the next load.
+- `merge`: merge personal maps by key over repo YAML. Lists and scalars replace existing values.
+  Supply a complete config when no repo file exists. Validate the combined result with
+  `runtree inspect config`. To change providers, consider adding a separate personal environment.
+- `override`: use only the complete personal config. Repo changes have no effect.
+
+`runtree init --personal --json` creates a fallback starter or, alongside repo YAML, a merge stub.
+Use `--mode override` for a fresh independent starter or `--from-repo` for a one-time copy.
+Edit `configMode` to switch. Relative paths and commands still use the selected checkout.
+Personal setup creates no repository files; project tasks and services can still write files.
+Keep the state directory outside all checkouts. Personal files and their directories must
+belong to you, without symlinks or group/other write access.
+
+Migration: `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only
+project directories are ignored. Move applicable settings, especially external reuse restrictions,
+to each clone's personal file. Use `merge` for overlays. Copy saved `presets/` to the new
+project directory. After moving a clone, move its personal directory to the new path.
+
+You can operate from an unconfigured main checkout:
 `runtree start -w feature -i`. In the TUI press `e` to switch runs in a checkout.
 
 `wt new BRANCH` creates a linked checkout. `start` normally seeds missing paths before loading service
@@ -941,8 +972,8 @@ const COMMANDS_SECTION: &str = r#"## Operate and investigate a run (`commands`)
 
 Use `runtree` for the workspace or `runtree start -i` to compose a selection (`composition`).
 `init --dry-run --json` previews planned files, checkout paths, `existingConfig` and `projectSource`.
-`init` offers an editable starter; replace its placeholder command. `--agents` and `--gitignore`
-are opt-in. `init --agents-only --dry-run` previews guide generation for an existing configuration.
+`init` offers an editable starter; replace its placeholder command. `--agents` is opt-in.
+`init --agents-only --dry-run` previews guide generation from repository YAML alone.
 
 ### Whole-config review and output modes
 

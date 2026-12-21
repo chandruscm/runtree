@@ -11,7 +11,7 @@ root. You don't need a `runtree.yaml` to work on runtree.
 runtree is agent-first. runtree understands infrastructure. Coding agents
 understand applications. Users define workflows.
 
-- Authoring `runtree.yaml` is usually a one-time investment, revisited when
+- Authoring a repository or personal config is usually a one-time investment, revisited when
   infrastructure changes. Optimize setup for coding agents and everyday CLI
   and TUI operation for both people and agents. Keep YAML easy to inspect,
   review and edit without an agent.
@@ -43,7 +43,7 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 
 - Always spell `runtree` in lowercase in user-facing text, including headings and sentence starts. Preserve technical identifiers.
 
-- Keep application, framework, package manager and provider decisions in `runtree.yaml`.
+- Keep application, framework, package manager and provider decisions in project YAML.
   Never infer behavior from tool names, manifests or repository layout, or rewrite commands for a particular stack.
   Keep documentation, examples, prompts, help and diagnostics technology-agnostic.
   Use generic executables to demonstrate runtree behavior. Leave application-specific instructions to the application.
@@ -55,6 +55,8 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 - One config file should normally suffice. Pass values through process environments without rewriting application sources or `.env` files.
   Support inline commands, checks and multiline scripts; reuse existing scripts without requiring runtree-specific files.
   Keep runtime state and personal presets outside the checkout. Ship one native binary with no external runtime dependencies.
+- Use `ConfigPaths` for repository and personal discovery. A personal config belongs to a local clone, including its linked worktrees.
+  Keep personal settings out of repository guides. Preserve `--config` as an exclusive selection.
 - **Stateless between runs.** Observe the current filesystem, live processes and explicitly configured checks.
   Never persist input fingerprints, task completion records or historical timestamps to decide whether preparation is needed.
   Active orchestration and cleanup may require bookkeeping. Clearing caches after stopping all runs must not affect startup correctness.
@@ -88,11 +90,13 @@ cargo clippy --locked --offline --workspace --all-targets
 cargo test --locked --offline --workspace
 cargo build --locked --offline --release --bin runtree
 ./target/release/runtree docs --schema | cmp - schema/runtree.schema.json
+./target/release/runtree docs --schema personal | cmp - schema/runtree.local.schema.json
 ```
 
 After editing `crates/runtree-protocol/src/config.rs`, rebuild the release binary,
 then regenerate the schema with `./target/release/runtree docs --schema > schema/runtree.schema.json`.
-Review and commit the generated diff with the configuration change.
+Also regenerate `./target/release/runtree docs --schema personal > schema/runtree.local.schema.json`.
+Review and commit both generated diffs with the configuration change.
 
 ## Implementation conventions
 

@@ -6,10 +6,6 @@ use std::sync::LazyLock;
 static SCHEMA: LazyLock<Value> = LazyLock::new(runtree_protocol::build_runtree_json_schema);
 const MAX_ERRORS: usize = 16;
 
-pub(super) fn project_section(key: &str) -> bool {
-    SCHEMA["properties"].get(key).is_some()
-}
-
 fn parse_annotated_path(lookup: &str) -> Vec<PathSegment> {
     let mut path = Vec::new();
     let mut rest = lookup;
@@ -461,15 +457,6 @@ impl Diagnostics<'_> {
         let Some(map) = value.as_object() else { return };
         let before = self.issues.len();
         for (key, child) in map {
-            if !self.complete
-                && self.path.is_empty()
-                && self.sources.last().is_some_and(|s| s.global)
-                && !super::ALLOWED_USER_CONFIG_KEYS.contains(&key.as_str())
-                && project_section(key)
-            {
-                // Known project sections here are ignored with a warning.
-                continue;
-            }
             self.path.push(PathSegment::Key(key.clone()));
             if let Some(property) = schema["properties"].get(key) {
                 // Derive literal enforcement from schema `x-runtree.templates == "no"`.

@@ -323,12 +323,12 @@ impl ProxyManager {
         let tcp_listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
             let hint = if req.port < 1024 {
                 format!(
-                    "Binding privileged port {} failed ({e}). Set `routing.port: 1443` in runtree.yaml or run with port-binding privileges.",
+                    "Binding privileged port {} failed ({e}). Set `routing.port: 1443` or run with port-binding privileges.",
                     req.port
                 )
             } else {
                 format!(
-                    "Port {} is already in use ({e}). Set a different `routing.port` in runtree.yaml or stop the process using port {}.",
+                    "Port {} is already in use ({e}). Set a different `routing.port` or stop the process using port {}.",
                     req.port, req.port
                 )
             };
@@ -796,7 +796,7 @@ async fn handle_proxy_request(
         let host_label = extract_request_host(&req).unwrap_or_else(|| "<unknown>".into());
         let body = format!(
             "508 Loop Detected by runtree reverse proxy for host `{host_label}` (hops={hops}).\n\n\
-             Zero-change fixes in runtree.yaml (no app code changes needed):\n\
+             Configuration options:\n\
              1. Mount backend paths on the same hostname using `route: {{ paths: [\"/api\", \"/ws\"] }}` so runtree routes them directly.\n\
              2. Or point your dev proxy target env var at `{{{{ services.<backend>.internalUrl }}}}` (direct `http://127.0.0.1:<port>`).\n\
              3. If forwarding through a runtree hostname, send the destination Host header for HTTP and WebSocket traffic.\n"

@@ -141,8 +141,407 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
+#[test]
+fn personal_config_wizard_uses_real_tty_and_matches_scripted_choices() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("sample");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let script = r#"
+import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess
+from pathlib import Path
+binary, state, root, personal = sys.argv[1:]
+os.environ.pop('RUNTREE_DAEMON_SOCKET', None)
+personal = Path(personal)
+repo = Path(root) / 'runtree.yaml'
+def run(*args):
+    return json.loads(subprocess.check_output([binary,'--state-dir',state,'--json',*args],cwd=root))
+def drive(args, steps):
+    pid, fd=pty.fork()
+    if pid==0:
+        os.chdir(root)
+        os.execv(binary, [binary,'--state-dir',state]+args)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',40,48 if args==['init'] else 120,0,0))
+    buf=b''
+    deadline=time.monotonic()+12
+    try:
+        while True:
+            if not select.select([fd],[],[],max(0,deadline-time.monotonic()))[0]:
+                raise AssertionError((steps,buf[:180],buf[-160:]))
+            try: chunk=os.read(fd,4096)
+            except OSError: break
+            if not chunk: break
+            buf+=chunk
+            if steps and steps[0][0] in buf:
+                marker, keys=steps.pop(0)
+                buf=b''
+                os.write(fd,keys)
+        assert not steps,(steps,buf)
+    finally:
+        os.close(fd)
+        _,status=os.waitpid(pid,0)
+    assert status==0,buf
+    return buf
+choose=b'Esc cancel'
+done=b'Enter confirm'
+drive(['init'],[(choose,b'\x1b')])
+assert not personal.exists() and not repo.exists()
+drive(['init'],[(choose,b'j\r'),(done,b'n')])
+assert not repo.exists() and 'configMode: fallback' in personal.read_text()
+drive([],[(b'Enter continue',b'\x1b'),(b'Personal',b'q')])
+before=personal.read_bytes()
+drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(done,b'n')])
+assert personal.read_bytes()==before
+personal.unlink()
+drive(['init'],[(choose,b'\r'),(done,b'\x1b')])
+assert 'Primary runtree' in repo.read_text()
+repo.write_text(repo.read_text().replace('./replace-with-your-command','./custom'))
+drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'\r'),(done,b'n')])
+assert 'configMode: merge' in personal.read_text() and 'services:' not in personal.read_text()
+drive([],[(b'Enter continue',b'\x1b'),(b'Merged',b'q')])
+personal.unlink()
+drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter',b'\r'),(done,b'n')])
+assert 'configMode: override' in personal.read_text() and './custom' in personal.read_text()
+personal.unlink()
+drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter',b'j\r'),(done,b'n')])
+assert 'configMode: override' in personal.read_text() and './custom' not in personal.read_text()
+personal.write_text(personal.read_text().replace('./replace-with-your-command','sleep 60'))
+expected=run('start','app=local','--dry-run')['id']
+preview=drive(['start','-i','--json','--dry-run'],[(b'Enter continue',b'j \r')])
+assert expected.encode() in preview,preview[-500:]
+try:
+    drive([],[(b'Enter continue',b'j \r'),(expected.encode(),b'q')])
+    assert [d['id'] for d in run('status','--active','--compact')['deployments']]==[expected]
+finally:
+    run('stop','--all')
+"#;
+    let info = cli_json(&repo, &state, &["init", "--personal", "--dry-run"], 0);
+    let output = Command::new("python3")
+        .args(["-c", script, runtree_bin()])
+        .arg(&state)
+        .arg(&repo)
+        .arg(info["path"].as_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn personal_config_resolution_and_agent_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("Sample App");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
+    let inspect = ["inspect", "config", "--paths"];
+    let initial = run(&inspect, 0);
+    assert_eq!(initial["activeSources"], serde_json::json!([]));
+    let path = Path::new(initial["personal"]["path"].as_str().unwrap());
+    assert!(
+        path.parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("sample-app-")
+    );
+    let setup = run(&["prompt", "setup"], 0);
+    assert_eq!(setup["configuration"]["personal"], initial["personal"]);
+    assert_eq!(
+        setup["commands"]["personal"],
+        "runtree init --personal --json"
+    );
+    let field = run(
+        &["docs", "--schema", "personal", "--field", "configMode"],
+        0,
+    );
+    assert_eq!(
+        field["schema"]["enum"],
+        serde_json::json!(["fallback", "merge", "override"])
+    );
+    let schema = run(&["docs", "--schema", "personal"], 0);
+    assert!(schema["$defs"]["TaskCheck"].get("required").is_none());
+    let strict = run(&["docs", "--schema"], 0);
+    assert!(strict["properties"].get("configMode").is_none());
+    assert_eq!(
+        strict["$defs"]["TaskCheck"]["required"],
+        serde_json::json!(["command"])
+    );
+    let preview = run(&["init", "--personal", "--dry-run"], 0);
+    assert_eq!(preview["plannedFiles"], serde_json::json!([path]));
+    assert!(!state.exists());
+    let init = run(&["init", "--personal"], 0);
+    assert_eq!(init["writtenFiles"], preview["plannedFiles"]);
+    assert_eq!(init["configMode"], "fallback");
+    assert!(
+        init["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(path.to_str().unwrap())
+    );
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        path.parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
+    let starter = fs::read_to_string(path).unwrap();
+    assert!(starter.contains("# Secondary runtree configuration"));
+    assert!(starter.contains("runtree.local.schema.json"));
+    assert!(starter.contains(repo.canonicalize().unwrap().to_str().unwrap()));
+    assert_eq!(
+        run(&["init", "--personal"], 5)["error"]["code"],
+        "CONFIG_ALREADY_EXISTS"
+    );
+    assert_eq!(
+        run(&inspect, 0)["activeSources"],
+        serde_json::json!(["personal"])
+    );
+    let file = repo.join("runtree.yaml");
+    run(&["init"], 0);
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("# Primary runtree configuration")
+    );
+    assert_eq!(
+        run(&inspect, 0)["activeSources"],
+        serde_json::json!(["repository"])
+    );
+    let repo_yaml = "version: 1\nproject: original\nnotes: [one, two]\nservices:\n  app:\n    environments:\n      dev: &provider\n        command: run\n        env: { A: base, B: keep }\n      other: *provider\n";
+    fs::write(&file, repo_yaml).unwrap();
+    fs::write(path, "configMode: fallback\nunknown: ignored").unwrap();
+    assert_eq!(
+        run(&["inspect", "config"], 0)["config"]["project"],
+        "original"
+    );
+    let merge = run(&["init", "--personal", "--force"], 0);
+    assert_eq!(merge["configMode"], "merge");
+    let stub = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        stub.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>(),
+        ["configMode: merge"]
+    );
+    fs::write(path,format!("{stub}notes: [private-note]\nservices: {{app: {{environments: {{dev: {{env: {{A: personal}}}}}}}}}}\n")).unwrap();
+    let merged = run(&["inspect", "config"], 0);
+    assert_eq!(
+        merged["config"]["notes"],
+        serde_json::json!(["private-note"])
+    );
+    assert_eq!(
+        merged["config"]["services"]["app"]["environments"]["dev"]["env"],
+        serde_json::json!({"A":"personal","B":"keep"})
+    );
+    assert_eq!(merged["layers"].as_array().unwrap().len(), 2);
+    for kind in ["onboard", "operate"] {
+        let response = run(&["prompt", kind], 0);
+        assert!(
+            response["prompt"]
+                .as_str()
+                .unwrap()
+                .contains(path.to_str().unwrap())
+        );
+    }
+    run(&["init", "--agents-only"], 0);
+    assert!(
+        !fs::read_to_string(repo.join(".agents/skills/runtree/SKILL.md"))
+            .unwrap()
+            .contains("private-note")
+    );
+    let explicit = run(&["inspect", "config", "--config", "runtree.yaml"], 0);
+    assert_eq!(
+        explicit["config"]["notes"],
+        serde_json::json!(["one", "two"])
+    );
+    assert_eq!(explicit["layers"].as_array().unwrap().len(), 1);
+    run(
+        &["inspect", "config", "--config", path.to_str().unwrap()],
+        2,
+    );
+    run(&["init", "--personal", "--force", "--from-repo"], 0);
+    let copied = fs::read_to_string(path).unwrap();
+    assert!(copied.contains("&provider") && copied.contains("configMode: override"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), repo_yaml);
+    fs::write(&file, "broken: [").unwrap();
+    assert_eq!(
+        run(&["inspect", "config"], 0)["config"]["project"],
+        "original"
+    );
+    run(&["init", "--personal", "--force", "--from-repo"], 2);
+    assert_eq!(fs::read_to_string(path).unwrap(), copied);
+    fs::write(path, "configMode: merge\n").unwrap();
+    assert_eq!(
+        run(&["inspect", "config"], 2)["error"]["code"],
+        "CONFIG_PARSE_ERROR"
+    );
+    fs::write(path, &starter).unwrap();
+    assert_eq!(
+        run(&["inspect", "config"], 2)["error"]["code"],
+        "CONFIG_PARSE_ERROR"
+    );
+    assert_eq!(run(&inspect, 0)["diagnostic"]["code"], "CONFIG_PARSE_ERROR");
+    assert_eq!(
+        run(
+            &["inspect", "config", "--config", path.to_str().unwrap()],
+            0
+        )["config"]["project"],
+        "sample-app"
+    );
+    fs::write(path, "configMode: unexpected").unwrap();
+    fs::write(&file, repo_yaml).unwrap();
+    assert_eq!(
+        run(&inspect, 0)["diagnostic"]["details"]["field"],
+        "configMode"
+    );
+    fs::write(path, "broken: [").unwrap();
+    assert_eq!(
+        run(&["inspect", "config"], 2)["error"]["code"],
+        "CONFIG_PARSE_ERROR"
+    );
+    run(&["inspect", "config", "--config", "runtree.yaml"], 0);
+    fs::write(&file, format!("configMode: merge\n{repo_yaml}")).unwrap();
+    assert_eq!(
+        run(&["inspect", "config", "--config", "runtree.yaml"], 2)["error"]["details"]["field"],
+        "configMode"
+    );
+    fs::remove_file(&file).unwrap();
+    fs::write(path, "configMode: merge\n").unwrap();
+    run(&["inspect", "config"], 2);
+    fs::write(path, format!("configMode: merge\n{repo_yaml}")).unwrap();
+    run(&["inspect", "config"], 0);
+    fs::rename(path, path.with_extension("yml")).unwrap();
+    assert_eq!(
+        run(&inspect, 0)["personal"]["path"],
+        serde_json::json!(path.with_extension("yml"))
+    );
+}
+
+#[test]
+fn personal_config_copies_never_elevate_repo_grants_or_follow_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let state = tmp.path().join("state");
+    let run = |args: &[&str], exit| cli_json(&repo, &state, args, exit);
+    for inside in [&repo, &repo.join("state")] {
+        let err = cli_json(&repo, inside, &["init", "--personal"], 2);
+        assert_eq!(err["error"]["code"], "INSECURE_PATH");
+        assert!(!inside.join("projects").exists());
+    }
+    let yaml = "version: 1\nproject: test\nopen: { trustedSchemes: [custom] }\nservices: {app: {environments: {local: {command: run}}}}\n";
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    let result = run(&["init", "--personal", "--from-repo"], 0);
+    let file = Path::new(result["path"].as_str().unwrap());
+    assert!(!fs::read_to_string(file).unwrap().contains("trustedSchemes"));
+    assert!(
+        result["warning"]
+            .as_str()
+            .unwrap()
+            .contains("trustedSchemes")
+    );
+    fs::remove_file(file).unwrap();
+    std::os::unix::fs::symlink(repo.join("runtree.yaml"), file).unwrap();
+    assert_eq!(
+        run(&["init", "--personal", "--force"], 2)["error"]["code"],
+        "INSECURE_PATH"
+    );
+    assert_eq!(
+        run(&["inspect", "config"], 2)["error"]["code"],
+        "INSECURE_PATH"
+    );
+    run(&["inspect", "config", "--config", "runtree.yaml"], 0);
+    assert_eq!(fs::read_to_string(repo.join("runtree.yaml")).unwrap(), yaml);
+}
+
+#[test]
+fn personal_config_is_shared_between_linked_worktrees_but_runs_in_each_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("sample/main");
+    let other = tmp.path().join("another/sample/main");
+    let linked = tmp.path().join("sample/feature");
+    for path in [&repo, &other] {
+        fs::create_dir_all(path).unwrap();
+        run_git(path, &["init", "-b", "main"]);
+    }
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "fixture"]);
+    run_git(&repo, &["worktree", "add", "-b", "feature", "../feature"]);
+    let inspect = ["inspect", "config", "--paths"];
+    let start = cli_json(&linked, &state, &["init", "--personal"], 0);
+    let path = Path::new(start["path"].as_str().unwrap());
+    assert_eq!(
+        cli_json(&repo, &state, &inspect, 0)["personal"]["path"],
+        start["path"]
+    );
+    assert_ne!(
+        cli_json(&other, &state, &inspect, 0)["personal"]["path"],
+        start["path"]
+    );
+    let yaml = "version: 1\nproject: personal\nservices:\n  app:\n    environments:\n      local:\n        command: sleep 60\n        envFiles: [.env]\n        ready: {command: 'test -f .env'}\n        verify: {cwd: {command: 'test \"$WHERE\" = \"$(cat location)\"'}}\n";
+    fs::write(path, yaml).unwrap();
+    let mut ids = vec![];
+    for (checkout, label) in [(&repo, "first"), (&linked, "second")] {
+        fs::write(checkout.join(".env"), format!("WHERE={label}\n")).unwrap();
+        fs::write(checkout.join("location"), label).unwrap();
+        fs::create_dir(checkout.join("nested")).unwrap();
+        let run = |args: &[&str]| cli_json(&checkout.join("nested"), &state, args, 0);
+        let preview = run(&["start", "app=local", "--dry-run"]);
+        assert_eq!(preview["services"]["app"]["env"]["WHERE"], label);
+        let live = run(&["start", "app=local"]);
+        assert_eq!(live["id"], preview["id"]);
+        let id = live["id"].as_str().unwrap();
+        run(&["verify", "--id", id]);
+        ids.push(id.to_string());
+        assert!(!checkout.join("runtree.yaml").exists());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+    assert_eq!(status["deployments"].as_array().unwrap().len(), 2);
+    for id in ids {
+        cli_json(&repo, &state, &["stop", "--id", &id], 0);
+    }
+    fs::write(repo.join("runtree.yaml"), yaml.replace("personal", "repo")).unwrap();
+    let inherited = cli_json(&linked, &state, &inspect, 0);
+    assert_eq!(inherited["repository"]["inherited"], true);
+    assert_eq!(inherited["personal"]["active"], false);
+    cli_json(&linked, &state, &["init", "--from-repo"], 0);
+    assert!(linked.join("runtree.yaml").is_file());
+    assert_eq!(
+        cli_json(&linked, &state, &inspect, 0)["repository"]["inherited"],
+        false
+    );
+}
+
+fn personal_file(repo: &Path, state: &Path) -> std::path::PathBuf {
+    let report = cli_json(repo, state, &["inspect", "config", "--paths"], 0);
+    let path = std::path::PathBuf::from(report["personal"]["path"].as_str().unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
 fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
     let output = Command::new(runtree_bin())
+        .env_remove("RUNTREE_DAEMON_SOCKET")
         .current_dir(repo)
         .arg("--state-dir")
         .arg(state)
@@ -477,7 +876,7 @@ tasks:
   build: {command: touch prepared}
 "#;
     fs::write(&file, base).unwrap();
-    let overlay = root.join("runtree.local.yaml");
+    let overlay = personal_file(root, &state);
     fs::write(
         &overlay,
         r#"routing:
@@ -495,6 +894,7 @@ services:
 tasks:
   build:
     check: {command: probe, shell: [canary]}
+configMode: merge
 "#,
     )
     .unwrap();
@@ -548,7 +948,11 @@ tasks:
     for name in ["prepared", "fetched", "launched"] {
         assert!(!root.join(name).exists());
     }
-    fs::write(&overlay, "tasks:\n  build:\n    check: {skipOn: [0]}\n").unwrap();
+    fs::write(
+        &overlay,
+        "tasks:\n  build:\n    check: {skipOn: [0]}\nconfigMode: merge\n",
+    )
+    .unwrap();
     let err = cli_json(root, &state, &["explain", "app=local"], 2);
     assert_eq!(
         err["error"]["details"]["path"], "tasks.build.check.command",
@@ -1033,8 +1437,7 @@ fn legacy_configuration_reports_migration_without_writing() {
         r#"{"runtime":{"allowExternalReuse":false}}"#,
     )
     .unwrap();
-    let err = cli_json(root, &state, &["explain", "app=local"], 2);
-    assert_eq!(err["error"]["code"], "UNSUPPORTED_CONFIG_FORMAT");
+    cli_json(root, &state, &["explain", "app=local"], 0);
 }
 
 #[test]
@@ -2750,8 +3153,8 @@ defaultPreset: local
         "--no-external-reuse",
     ]);
     fs::write(
-        state.join("config.yaml"),
-        "runtime: {allowExternalReuse: false}",
+        personal_file(repo.path(), &state),
+        "configMode: merge\nruntime: {allowExternalReuse: false}",
     )
     .unwrap();
     let personal = run(&["start", "upstream=local", "--dry-run"]);
@@ -3367,15 +3770,12 @@ presets:
     api: dev
 defaultPreset: dev
 "#;
-    fs::write(app.join("runtree.yaml"), config).unwrap();
     fs::write(
-        app.join("runtree.local.yaml"),
-        "services: { api: { environments: { dev: { env: { SOURCE: linked } } } } }",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("runtree.local.yaml"),
-        "services: { api: { environments: { dev: { env: { SOURCE: main } } } } }",
+        app.join("runtree.yaml"),
+        config.replace(
+            "        prepare:",
+            "        env: { SOURCE: linked }\n        prepare:",
+        ),
     )
     .unwrap();
     let run = |args: &[&str], code| cli_json(&repo, &state, args, code);
@@ -3475,6 +3875,7 @@ services:
     environments:
       {env}:
         command: "sleep 60"
+        links: {{ app: 'https://{branch}.example.test' }}
 presets:
   {env}:
     {svc}: {env}
@@ -3483,9 +3884,6 @@ defaultPreset: {env}
             ),
         )
         .unwrap();
-        fs::write(path.join("runtree.local.yaml"), format!(
-            "services:\n  {svc}:\n    environments:\n      {env}:\n        links: {{ app: 'https://{branch}.example.test' }}\n"
-        )).unwrap();
     }
     let cold = run(&[], 0);
     let groups = cold["worktrees"].as_array().unwrap();
@@ -4579,16 +4977,9 @@ defaultPreset: local
         "default init must NOT create AGENTS.md without --agents"
     );
 
-    // 8b. Explicit `--gitignore --agents --force` creates .gitignore, SKILL.md, and AGENTS.md
+    // 8b. Explicit `--agents --force` creates SKILL.md and AGENTS.md
     let init_real = Command::new(runtree_bin())
-        .args([
-            "init",
-            "--yes",
-            "--gitignore",
-            "--agents",
-            "--force",
-            "--json",
-        ])
+        .args(["init", "--yes", "--agents", "--force", "--json"])
         .current_dir(&fresh)
         .output()
         .unwrap();
@@ -4596,8 +4987,7 @@ defaultPreset: local
     assert!(fresh.join("runtree.yaml").is_file());
     assert!(fresh.join(".agents/skills/runtree/SKILL.md").is_file());
     assert!(fresh.join("AGENTS.md").is_file());
-    let gi = fs::read_to_string(fresh.join(".gitignore")).unwrap();
-    assert!(gi.contains("runtree.local.yaml"));
+    assert!(!fresh.join(".gitignore").exists());
 
     // 9. init --agents-only --yes succeeds without overwriting runtree.yaml
     let agents_only = Command::new(runtree_bin())
@@ -8369,7 +8759,7 @@ defaultPreset: local
 }
 
 #[test]
-fn global_user_config_merges_under_local_override_and_filters_disallowed_keys() {
+fn personal_merge_applies_proxy_and_link_preferences_and_ignores_legacy_files() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
@@ -8407,11 +8797,10 @@ defaultPreset: local
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    // Global `~/.runtree/config.yaml` (inside `--state-dir`) sets personal `open` & `proxy`
-    // plus an unsupported `services` key that must be filtered out with a warning.
+    fs::write(state_dir.join("config.yaml"), "broken: [").unwrap();
     fs::write(
-        state_dir.join("config.yaml"),
-        r#"
+        personal_file(&repo, &state_dir),
+        r#"configMode: merge
 proxy:
   enabled: true
   url: "http://127.0.0.1:9090"
@@ -8420,15 +8809,9 @@ open:
   trustedSchemes: [postgresql]
   apps:
     TablePlus: none
-services:
-  rogue:
-    command: "echo rogue"
 "#,
     )
     .unwrap();
-
-    // 1. `doctor --json` sees userConfigPath, emits userConfigWarnings (for `services`),
-    //    and emits ZERO portabilityWarnings (because personal settings live in global config, not committed yaml!).
     let doc_out = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -8445,27 +8828,14 @@ services:
         String::from_utf8_lossy(&doc_out.stdout)
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
-    assert!(
-        doc_json["checks"]["config"]["userConfigPath"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("config.yaml"),
-        "expected userConfigPath in doctor: {doc_json}"
+    assert_eq!(
+        doc_json["checks"]["config"]["sources"]["personal"]["mode"],
+        "merge"
     );
     assert_eq!(
         doc_json["checks"]["portabilityWarnings"],
         serde_json::json!([])
     );
-    assert!(
-        doc_json["checks"]["userConfigWarnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("services")),
-        "expected disallowed key warning: {doc_json}"
-    );
-
-    // 2. `start --dry-run --json` applies global proxy (with expanded tilde!) and does NOT inject `rogue` service
     let dry1 = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -8509,7 +8879,7 @@ services:
     assert_eq!(open_json["printOnly"], true);
     assert_eq!(open_json["launched"], false);
 
-    // 4. Repo-local `runtree.local.yaml` overrides global `~/.runtree/config.yaml`!
+    // Removed checkout-local config never overrides personal settings.
     fs::write(
         repo.join("runtree.local.yaml"),
         "proxy:\n  enabled: false\n",
@@ -8529,8 +8899,8 @@ services:
     assert!(dry2.status.success());
     let dry2_json: Value = serde_json::from_slice(&dry2.stdout).unwrap();
     assert!(
-        dry2_json["services"]["api"]["env"]["HTTP_PROXY"].is_null(),
-        "runtree.local.yaml must override global proxy.enabled: {dry2_json}"
+        dry2_json["services"]["api"]["env"]["RUNTREE_PROXY_CA_CERT"].is_string(),
+        "personal proxy settings must still apply: {dry2_json}"
     );
 }
 
@@ -9176,22 +9546,10 @@ defaultPreset: staging
         &["worktree", "add", "-b", "feat-b", wt_b.to_str().unwrap()],
     );
 
-    // 3. Configure out-of-tree personal project override (`~/.runtree/projects/<hash>/config.yaml`,
-    //    using `state_dir` because `--state-dir` sets `RUNTREE_HOME`) WITHOUT touching `.gitignore` or `runtree.yaml`!
-    let canon_repo = fs::canonicalize(&repo).unwrap();
-    let hash_hex = {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in canon_repo.to_string_lossy().as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        format!("{h:016x}")
-    };
-    let project_override_dir = state_dir.join("projects").join(&hash_hex);
-    fs::create_dir_all(&project_override_dir).unwrap();
+    let personal = personal_file(&repo, &state_dir);
     fs::write(
-        project_override_dir.join("config.yaml"),
-        "open:\n  schemes: { https: \"none\" }\n",
+        &personal,
+        "configMode: merge\nopen:\n  schemes: { https: \"none\" }\n",
     )
     .unwrap();
 
@@ -9215,10 +9573,10 @@ defaultPreset: staging
     let doc_fail_v: Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
     assert_eq!(doc_fail_v["ok"], false);
     assert!(
-        doc_fail_v["checks"]["config"]["projectOverridePath"]
+        doc_fail_v["checks"]["config"]["sources"]["personal"]["path"]
             .as_str()
             .unwrap_or("")
-            .contains(&hash_hex),
+            .ends_with(personal.to_str().unwrap()),
         "expected out-of-tree project override path in doctor: {doc_fail_v}"
     );
     let prereqs_fail = doc_fail_v["checks"]["prerequisites"].as_array().unwrap();
@@ -11450,8 +11808,8 @@ services:
     )
     .unwrap();
     fs::write(
-        repo.join("runtree.local.yaml"),
-        "services:\n  api:\n    environments:\n      local:\n        env:\n          LOCAL_OVERRIDE: yes\n",
+        personal_file(&repo,&state),
+        "configMode: merge\nservices:\n  api:\n    environments:\n      local:\n        env:\n          LOCAL_OVERRIDE: yes\n",
     )
     .unwrap();
 

@@ -95,6 +95,7 @@ mod tests {
             proxy_listening: true,
             proxy_url: Some("http://127.0.0.1:1356".into()),
             worktrees: vec![WorktreeStatusGroup {
+                config_sources: vec!["repository".into()],
                 worktree: wt,
                 config_path: Some("/tmp/demo/runtree.yaml".into()),
                 config_error: None,

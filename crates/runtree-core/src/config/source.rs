@@ -13,23 +13,10 @@ pub(super) enum PathSegment {
 pub(super) struct Source {
     pub file: PathBuf,
     pub text: String,
-    pub global: bool,
 }
 
 impl Source {
     pub fn location(&self, path: &[PathSegment]) -> Option<Option<(usize, usize)>> {
-        if self.global
-            && path.first().is_some_and(|p| match p {
-                PathSegment::Key(key) => {
-                    key != "runtime"
-                        && !super::ALLOWED_USER_CONFIG_KEYS.contains(&key.as_str())
-                        && super::diagnostics::project_section(key)
-                }
-                PathSegment::Index(_) => false,
-            })
-        {
-            return None;
-        }
         let doc = serde_yaml_ng::from_str(&self.text).ok()?;
         let mut steps = Vec::new();
         trace(&doc, path, &mut steps)?;

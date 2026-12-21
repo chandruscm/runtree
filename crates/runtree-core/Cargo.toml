@@ -16,13 +16,11 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 url.workspace = true
 
 [build-dependencies]
 cc = "1"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [[example]]
 name = "check_evals"

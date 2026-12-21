@@ -370,6 +370,16 @@ fn render_sidebar(
                 origin_badge(wg.worktree.origin),
                 Style::default().fg(Color::Magenta),
             ),
+            Span::styled(
+                if wg.config_sources.len() > 1 {
+                    " Merged"
+                } else if wg.config_sources.first().is_some_and(|s| s == "personal") {
+                    " Personal"
+                } else {
+                    ""
+                },
+                Style::default().fg(Color::Cyan),
+            ),
             Span::styled(summary, Style::default().fg(Color::DarkGray)),
         ]);
 
@@ -863,9 +873,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             let popup = centered_rect(55, (view.task_ids.len() as u16 + 5).max(8), area);
             frame.render_widget(Clear, popup);
             let items: Vec<ListItem> = if view.task_ids.is_empty() {
-                vec![ListItem::new(
-                    "No tasks configured under `tasks:` in runtree.yaml",
-                )]
+                vec![ListItem::new("No tasks configured under `tasks:`")]
             } else {
                 view.task_ids
                     .iter()
@@ -982,7 +990,7 @@ Navigation Mode (NAV):
   d             Inspect selected service logs, exit status and failed tasks
   Enter / i     Enter Terminal Input Mode on focused PTY pane (or click pane)
   s / x / r     Start / Stop / Restart run or service
-  t             Run one-shot task (`tasks:` in runtree.yaml)
+  t             Run one-shot task (`tasks:`)
   o             Open browser URL or native app link
   + / w         Add interactive $SHELL split pane / Close extra split pane
   z             Zoom focused PTY pane full-width (toggle)

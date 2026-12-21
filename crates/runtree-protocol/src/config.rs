@@ -1144,11 +1144,11 @@ pub struct ProxyConfig {
     pub no_proxy: String,
 }
 
-/// Optional personal link-opening preferences (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).
+/// Optional personal link-opening preferences (see `runtree inspect config --paths`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenPreferencesConfig {
-    /// Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.
+    /// Additional URI schemes trusted for native links. Only honored in the active personal `runtree.local.yaml` outside the checkout. Use scheme names without `:`. Repository settings cannot authorize schemes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_schemes: Vec<String>,
     /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
@@ -1360,10 +1360,10 @@ pub struct RuntreeConfig {
     /// Global routing settings (built-in reverse proxy or direct HTTP/HTTPS).
     #[serde(default)]
     pub routing: RoutingGlobalConfig,
-    /// Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).
+    /// Optional HTTP/HTTPS intercepting proxy configuration (see `runtree inspect config --paths`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
-    /// Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).
+    /// Optional personal link-opening app/scheme overrides (see `runtree inspect config --paths`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<OpenPreferencesConfig>,
     /// Worktree creation/removal automation hooks.
@@ -2651,6 +2651,40 @@ pub fn build_runtree_json_schema() -> Value {
     // Schema output is canonical, independent of application data ordering.
     document.sort_all_objects();
     document
+}
+
+/// A merge overlay may supply a single property inside a nested definition.
+/// The complete result is always checked against the repository model.
+pub fn build_personal_json_schema() -> Value {
+    fn optional(schema: &mut Value) {
+        match schema {
+            Value::Object(map) => {
+                if map.get("required").is_some_and(Value::is_array) {
+                    map.remove("required");
+                }
+                for child in map.values_mut() {
+                    optional(child);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(optional),
+            _ => {}
+        }
+    }
+    let mut schema = build_runtree_json_schema();
+    optional(&mut schema);
+    schema["title"] = serde_json::json!("Personal runtree configuration");
+    schema["properties"]["configMode"] = serde_json::json!({
+        "type":"string", "enum":["fallback","merge","override"], "default":"fallback",
+        "description":"Use when the repo config is absent, merge over it, or replace it."
+    });
+    schema["properties"]["runtime"] = serde_json::json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{"allowExternalReuse":{"type":"boolean"}},"required":["allowExternalReuse"]
+    });
+    schema["if"] = serde_json::json!({"properties":{"configMode":{"const":"merge"}},"required":["configMode"]});
+    schema["else"] = serde_json::json!({"required":["project","version","services"]});
+    schema.sort_all_objects();
+    schema
 }
 
 fn template_metadata(definition: &str, field: &str) -> Value {

@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
 
-use crate::paths::{find_project_user_config_file, find_user_config_file};
+mod discovery;
+pub use discovery::{ConfigMode, ConfigPaths, ConfigSelection};
 mod diagnostics;
 mod source;
 pub use diagnostics::{edit_distance, suggest_fields};
@@ -21,18 +22,6 @@ const CONFIG_FILENAMES: &[&str] = &[
     "runtree.json",
 ];
 
-const LOCAL_OVERRIDE_FILENAMES: &[&str] = &[
-    "runtree.local.yaml",
-    "runtree.local.yml",
-    "runtree.local.jsonc",
-    "runtree.local.json",
-];
-
-/// Top-level keys permitted inside the machine-wide user preferences file (`~/.runtree/config.yaml`).
-/// Strictly restricted to personal developer preferences so a global config can never inject
-/// services, environments, or tasks into unrelated repositories.
-const ALLOWED_USER_CONFIG_KEYS: &[&str] = &["routing", "proxy", "open"];
-
 static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:^|[\s=:"'(,;])(/Users/[^/\s"'`]+|/home/[^/\s"'`]+|/opt/homebrew(?:/[^\s"'`]*)?|~/Library(?:/[^\s"'`]*)?)"#)
         .expect("valid host path regex")
@@ -43,9 +32,7 @@ pub struct LoadedConfig {
     pub config: RuntreeConfig,
     personal_presets: Vec<String>,
     pub config_path: PathBuf,
-    pub user_config_path: Option<PathBuf>,
-    pub project_override_path: Option<PathBuf>,
-    pub local_override_path: Option<PathBuf>,
+    pub selection: ConfigSelection,
     pub portability_warnings: Vec<String>,
     pub user_config_warnings: Vec<String>,
 }
@@ -62,18 +49,11 @@ impl LoadedConfig {
 
     /// Contributing configuration layers in merge order (lowest to highest precedence).
     pub fn layer_paths(&self) -> Vec<String> {
-        let mut layers = vec![self.config_path.to_string_lossy().into_owned()];
-        for path in [
-            self.user_config_path.as_ref(),
-            self.project_override_path.as_ref(),
-            self.local_override_path.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            layers.push(path.to_string_lossy().into_owned());
+        let mut paths = vec![self.config_path.display().to_string()];
+        if self.selection.merged() {
+            paths.push(self.selection.paths.personal.display().to_string());
         }
-        layers
+        paths
     }
 
     /// Returns the anchor-expanded, layer-merged configuration (or a scoped service/environment slice)
@@ -239,17 +219,7 @@ pub fn find_config_file(search_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_local_override(search_dir: &Path) -> Option<PathBuf> {
-    for name in LOCAL_OVERRIDE_FILENAMES {
-        let p = search_dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
+pub(crate) fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
     use serde_yaml_ng::Value as Yaml;
 
     // Expand children first so
@@ -304,8 +274,7 @@ fn parse_yaml(content: &str) -> Result<Value, serde_yaml_ng::Error> {
     serde_yaml_ng::from_value(document)
 }
 
-// Discovery also recognizes former filenames so a checkout or personal
-// restriction cannot silently fall through to a different configuration.
+// Recognize former repository filenames so discovery can explain how to migrate.
 pub fn require_yaml(path: &Path) -> RuntreeResult<()> {
     if path
         .extension()
@@ -326,11 +295,7 @@ pub fn require_yaml(path: &Path) -> RuntreeResult<()> {
     )))
 }
 
-fn parse_config_value(
-    path: &Path,
-    sources: &mut Vec<Source>,
-    global: bool,
-) -> RuntreeResult<Value> {
+fn parse_config_value(path: &Path) -> RuntreeResult<(Value, Source)> {
     require_yaml(path)?;
     let content = fs::read_to_string(path).map_err(|e| {
         RuntreeError::new(
@@ -341,12 +306,13 @@ fn parse_config_value(
     })?;
 
     let raw = parse_yaml(&content).map_err(|e| yaml_error(path, e))?;
-    sources.push(Source {
-        file: path.to_owned(),
-        text: content,
-        global,
-    });
-    Ok(raw)
+    Ok((
+        raw,
+        Source {
+            file: path.to_owned(),
+            text: content,
+        },
+    ))
 }
 
 fn yaml_error(path: &Path, error: serde_yaml_ng::Error) -> RuntreeError {
@@ -433,32 +399,6 @@ fn deep_merge(base: &mut Value, overlay: Value) {
     }
 }
 
-fn filter_user_config_value(raw: Value, path: &Path) -> (Value, Vec<String>) {
-    let mut warnings = Vec::new();
-    let Value::Object(map) = raw else {
-        return (Value::Object(serde_json::Map::new()), warnings);
-    };
-    let mut filtered = serde_json::Map::new();
-    let mut ignored_keys = Vec::new();
-    for (k, v) in map {
-        if ALLOWED_USER_CONFIG_KEYS.contains(&k.as_str()) {
-            filtered.insert(k, v);
-        } else {
-            ignored_keys.push(k);
-        }
-    }
-    if !ignored_keys.is_empty() {
-        ignored_keys.sort();
-        warnings.push(format!(
-            "Global user config {} ignored unsupported key(s) [{}] — only personal preference sections ({}) are merged globally.",
-            path.display(),
-            ignored_keys.join(", "),
-            ALLOWED_USER_CONFIG_KEYS.join(", ")
-        ));
-    }
-    (Value::Object(filtered), warnings)
-}
-
 fn scan_value_for_host_paths(
     val: &Value,
     dotted_path: &str,
@@ -472,7 +412,7 @@ fn scan_value_for_host_paths(
                 let key = format!("{dotted_path}:{matched}");
                 if seen.insert(key) {
                     warnings.push(format!(
-                        "Committed config `{dotted_path}` contains machine-specific path \"{matched}\" — use repo-relative paths, `{{{{ worktree.path }}}}`, or move personal machine paths to `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`."
+                        "Committed config `{dotted_path}` contains machine-specific path \"{matched}\" — use repo-relative paths, `{{{{ worktree.path }}}}`, or move personal machine paths to your personal config (`runtree inspect config --paths`)."
                     ));
                 }
             }
@@ -502,9 +442,7 @@ fn scan_value_for_host_paths(
     }
 }
 
-/// Lints the raw committed `runtree.yaml` (before applying `~/.runtree/config.yaml` or
-/// gitignored `runtree.local.yaml`) for machine-specific settings that won't port cleanly
-/// to teammates cloning the repository on macOS, Linux, or WSL2.
+/// Warn about machine-specific settings in the repository file before merging.
 pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut seen_paths = BTreeSet::new();
@@ -523,7 +461,7 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
                 .unwrap_or(false);
             if enabled || has_ca {
                 warnings.push(
-                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to `~/.runtree/config.yaml` (machine-wide) or `~/.runtree/projects/<hash>/config.yaml` (per-repo, no `.gitignore` needed) so teammates without an intercepting proxy aren't affected."
+                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to your personal config (`runtree inspect config --paths`) so teammates without an intercepting proxy aren't affected."
                         .to_string(),
                 );
             }
@@ -544,7 +482,7 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
                 let trimmed = tld.trim().to_ascii_lowercase();
                 if !trimmed.is_empty() && trimmed != "localhost" {
                     warnings.push(format!(
-                        "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`."
+                        "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in your personal config (`runtree inspect config --paths`)."
                     ));
                 }
             }
@@ -553,7 +491,7 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
         // 3. Personal `open:` overrides committed to repo
         if obj.get("open").and_then(Value::as_object).is_some() {
             warnings.push(
-                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml` so every developer keeps their own preferred apps."
+                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in your personal config (`runtree inspect config --paths`) so every developer keeps their own preferred apps."
                     .to_string(),
             );
         }
@@ -575,26 +513,30 @@ struct Layers {
 }
 
 impl Layers {
-    fn read(
+    fn process(
         &mut self,
-        path: &Path,
+        (mut raw, source): (Value, Source),
         personal_roots: Option<[&Path; 2]>,
-        global: bool,
-        allow_empty: bool,
     ) -> RuntreeResult<Value> {
-        let mut raw = parse_config_value(path, &mut self.sources, global)?;
-        let source = self.sources.last().unwrap();
-        if raw.is_null() && allow_empty {
-            return Ok(serde_json::json!({}));
+        let current = std::slice::from_ref(&source);
+        let path = &source.file;
+        if raw.get("configMode").is_some() {
+            let err = RuntreeError::new(
+                "CONFIG_INVALID",
+                "configMode is only allowed in a personal config",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "configMode".into())
+            .with_hint("Remove configMode from the repository file. Run `runtree inspect config --paths` for the personal path.");
+            return Err(diagnostics::annotate(err, current));
         }
         if personal_roots.is_some()
             && let Some(runtime) = raw.as_object_mut().and_then(|obj| obj.remove("runtime"))
         {
-            diagnostics::check_runtime(&runtime, source)?;
+            diagnostics::check_runtime(&runtime, &source)?;
             // A personal prohibition is a ceiling, independent of layer order.
             self.deny_external |= runtime["allowExternalReuse"] == false;
         }
-        let current = std::slice::from_ref(source);
         diagnostics::check(&raw, current, false)?;
         if let Some(value) = raw
             .get_mut("open")
@@ -628,74 +570,45 @@ impl Layers {
                 ));
             }
         }
-        if global {
-            let (filtered, warnings) = filter_user_config_value(raw, path);
-            self.warnings.extend(warnings);
-            return Ok(filtered);
-        }
+        self.sources.push(source);
         Ok(raw)
     }
 }
 
-/// Loads YAML from `worktree_dir` (falling back to `repo_root`),
-/// lints committed config portability, merges optional global `~/.runtree/config.*` (restricted
-/// to `routing`/`proxy`/`open`) and optional repo-local `runtree.local.*`, and validates the result.
+/// Select sources before validating application settings. In particular an
+/// override must work even when the repository file cannot be parsed.
 pub fn load_config(
     worktree_dir: &Path,
     repo_root: &Path,
     explicit_path: Option<&Path>,
 ) -> RuntreeResult<LoadedConfig> {
-    let config_path = if let Some(explicit) = explicit_path {
-        if !explicit.is_file() {
-            return Err(RuntreeError::new(
-                "CONFIG_NOT_FOUND",
-                format!("Config file not found: {}", explicit.display()),
-                ExitCode::NotFound,
-            ));
-        }
-        explicit.to_path_buf()
-    } else if let Some(p) = find_config_file(worktree_dir) {
-        p
-    } else if let Some(p) = find_config_file(repo_root) {
-        p
-    } else {
-        let searched = if worktree_dir == repo_root {
-            worktree_dir.display().to_string()
-        } else {
-            format!("{} or {}", worktree_dir.display(), repo_root.display())
-        };
-        return Err(RuntreeError::new(
-            "CONFIG_NOT_FOUND",
-            format!("No runtree.yaml or runtree.yml found in {searched}"),
-            ExitCode::NotFound,
-        )
-        .with_hint("Run `runtree init` to scaffold a configuration file, or `runtree prompt setup --copy` to have an AI coding agent generate one."));
-    };
+    let paths = ConfigPaths::discover(worktree_dir, repo_root)?;
+    let (selection, personal) = paths.resolve(explicit_path)?;
+    load_selected(worktree_dir, repo_root, selection, personal)
+}
 
+fn load_selected(
+    worktree_dir: &Path,
+    repo_root: &Path,
+    selection: ConfigSelection,
+    personal: Option<(Value, Source)>,
+) -> RuntreeResult<LoadedConfig> {
+    let config_path = selection.primary_path()?.to_path_buf();
     let mut layers = Layers::default();
-    let roots = Some([repo_root, worktree_dir]);
-    let mut raw = layers.read(&config_path, None, false, false)?;
-    let portability_warnings = lint_committed_config_portability(&raw);
-
-    // Layer 2: optional machine-wide user config (`~/.runtree/config.yaml`, respecting RUNTREE_HOME)
-    let user_config_path = find_user_config_file();
-    if let Some(ref user_path) = user_config_path {
-        deep_merge(&mut raw, layers.read(user_path, roots, true, true)?);
+    let mut raw = serde_json::json!({});
+    let mut portability_warnings = vec![];
+    if !selection.personal_active || selection.merged() {
+        let base = parse_config_value(&config_path)?;
+        portability_warnings = lint_committed_config_portability(&base.0);
+        raw = layers.process(base, None)?;
     }
-
-    // Layer 3: optional out-of-tree per-repository personal override (`~/.runtree/projects/<hash>/config.*`)
-    // Keeps personal repo-specific overrides completely outside git with zero `.gitignore` modifications.
-    let project_override_path = find_project_user_config_file(repo_root);
-    if let Some(ref proj_ov_path) = project_override_path {
-        deep_merge(&mut raw, layers.read(proj_ov_path, roots, false, true)?);
-    }
-
-    // Layer 4: optional repo-local gitignored override (`runtree.local.*` wins if present)
-    let local_override_path =
-        find_local_override(worktree_dir).or_else(|| find_local_override(repo_root));
-
-    if let Some(ref ov_path) = local_override_path {
-        deep_merge(&mut raw, layers.read(ov_path, None, false, true)?);
+    if let Some(document) = personal {
+        let overlay = layers.process(document, Some([repo_root, worktree_dir]))?;
+        if selection.merged() {
+            deep_merge(&mut raw, overlay);
+        } else {
+            raw = overlay;
+        }
     }
 
     let Layers {
@@ -811,9 +724,7 @@ pub fn load_config(
         config,
         personal_presets,
         config_path,
-        user_config_path,
-        project_override_path,
-        local_override_path,
+        selection,
         portability_warnings,
         user_config_warnings,
     })
@@ -1081,7 +992,8 @@ mod tests {
                     .replace("timout", "timeout"),
             )
             .unwrap();
-            let prefs = home.path().join("config.yaml");
+            let prefs = crate::paths::personal_config_path(dir.path()).unwrap();
+            fs::create_dir_all(prefs.parent().unwrap()).unwrap();
             for (yaml, path) in [
                 (
                     "runtime: {allowExternalReus: false}",
@@ -1090,7 +1002,7 @@ mod tests {
                 ("routing: {htps: true}", "routing.htps"),
                 ("routng: {}", "routng"),
             ] {
-                fs::write(&prefs, yaml).unwrap();
+                fs::write(&prefs, format!("configMode: merge\n{yaml}")).unwrap();
                 let err = load().unwrap_err();
                 assert_eq!(err.code, "CONFIG_UNKNOWN_FIELD");
                 let details = err.details.unwrap();
@@ -1276,8 +1188,7 @@ services:
     }
 
     #[test]
-    fn empty_local_override_loads_without_personal_privileges_and_annotates_presets_and_dotted_ids()
-    {
+    fn ignores_checkout_local_files_and_annotates_presets_and_dotted_ids() {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let main_file = dir.path().join("runtree.yaml");
@@ -1292,11 +1203,8 @@ services:
             let loaded = load_config(dir.path(), dir.path(), None).unwrap();
             assert!(loaded.config.open.is_none());
 
-            // `runtree.local.yaml` must not gain personal `runtime` privileges.
-            fs::write(&local_file, "runtime:\n  allowExternalReuse: false\n").unwrap();
-            let err = load_config(dir.path(), dir.path(), None).unwrap_err();
-            assert_eq!(err.code, "CONFIG_UNKNOWN_FIELD");
-            fs::write(&local_file, "# empty comment-only local override\n").unwrap();
+            fs::write(&local_file, "invalid: [").unwrap();
+            load_config(dir.path(), dir.path(), None).unwrap();
 
             // Dotted service ID validation error resolves to line/column in source.rs.
             fs::write(

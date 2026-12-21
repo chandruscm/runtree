@@ -8,7 +8,7 @@ Agent-first, application-agnostic development environment orchestrator across Gi
 
 Running multiple configurations or Git worktrees side by side usually breaks local development: ports collide, fresh worktrees lack untracked files, shared infrastructure gets started twice or torn down under active consumers, and coding agents end up babysitting fragile background shells.
 
-With `runtree`, you describe your application's capabilities and providers once in `runtree.yaml` — leaving application sources and `.env` files intact — and compose isolated or shared environments predictably from the CLI or TUI.
+With `runtree`, you describe your application's capabilities and providers once in a repository or personal YAML file, then compose isolated or shared environments from the CLI or TUI.
 
 ## Highlights
 
@@ -21,11 +21,11 @@ With `runtree`, you describe your application's capabilities and providers once 
 
 ## Built for People and AI Coding Agents
 
-Authoring `runtree.yaml` is usually a one-time investment; everyday CLI and TUI workflows serve both developers and coding agents:
+Configuration is usually a one-time investment. The CLI and TUI serve both developers and coding agents:
 
-- **Self-describing offline setup:** `runtree prompt setup` guides a coding agent through inspecting your repository, authoring `runtree.yaml`, auditing combinations with `runtree inspect` / `inspect diff`, and verifying live runs using embedded docs (`runtree docs --section list`) and field-level schema lookup (`runtree docs --schema EnvironmentConfig --fields-only`).
+- **Offline setup:** `runtree prompt setup` guides a coding agent through inspecting your repository, editing the selected config, auditing combinations with `runtree inspect` / `inspect diff`, and verifying live runs using embedded docs (`runtree docs --section list`) and field-level schema lookup (`runtree docs --schema EnvironmentConfig --fields-only`).
 - **Consistent machine and human output:** Every command supports `--json` (with `--compact` for concise single-line JSON), global `--text` for concise human-readable output in pipes, semantic exit codes (`0`–`7`), stable `UPPER_SNAKE_CASE` error codes and concrete recovery hints.
-- **Zero extra repo files required:** `runtree init` writes only `runtree.yaml` by default; `runtree prompt operate` and `runtree prompt onboard` generate config-driven instructions dynamically, while `runtree init --agents` optionally writes `.agents/skills/runtree/SKILL.md` and an `AGENTS.md` block.
+- **Personal setup:** Choose Personal in `runtree init` to try runtree without adding `runtree.yaml` to your repo. Optional `--agents` guides use only repository YAML.
 - **Shared CLI and TUI visibility:** Start, inspect or verify runs from the CLI (`runtree start -i`, `runtree status --active --compact --json`, `runtree logs`, `runtree verify`), or open `runtree` to watch live PTY panes, open links and run commands in service shells.
 
 ## Install
@@ -53,7 +53,7 @@ Supported on macOS (Apple Silicon & Intel) and Linux (`x86_64` & `aarch64`, incl
 
 **1. Configure a repository (one-time):**
 ```bash
-runtree prompt setup --copy           # Copy the agent setup prompt (or run `runtree init` for a starter file)
+runtree init                         # Choose Repository or Personal, then edit or copy the setup prompt
 runtree inspect --text                # Audit contexts, coupling, protection and valid combinations
 runtree start client=local api=hosted --dry-run --text   # Preview resolved endpoints and inputs
 ```
@@ -182,7 +182,7 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree url [TARGET]` | Print a live resolved service or link URL (bare stdout for scripts, or `--json`) |
 | `runtree open [LINK]` | Open a configured URL or native link (`--list`) |
 | `runtree env [SERVICE]` | Inspect redacted environment variables or trace one key (`--explain KEY`, `--configured`, `--format`, `--reveal`, `--refresh-env`) |
-| `runtree init` | Guided onboarding or editable starter (`--dry-run`, `--agents`, `--agents-only`, `--gitignore`, `--copy-prompt`) |
+| `runtree init` | Guided onboarding or editable starter (`--personal`, `--mode`, `--from-repo`, `--dry-run`, `--agents`, `--agents-only`, `--copy-prompt`) |
 | `runtree wt list \| setup \| new \| rm \| gc` | Manage Git worktrees, hydrate missing files (`--from-example`, `--dry-run`), check CoW disk usage (`--disk`), or prune stale worktrees |
 | `runtree doctor [--services]` | Check configuration, machine prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
 | `runtree daemon status \| stop \| routes \| tls` | Inspect or stop the background daemon, view active proxy routes, or manage the local HTTPS Root CA |
@@ -192,13 +192,24 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 
 Global flags: `-w, --worktree <wt>`, `-p, --preset <name>`, `--id <id>`, `--select <svc=env>` (repeatable), `--json`, `--text`, `-q, --quiet`, `--config <path>`, `--state-dir <dir>`.
 
-## Personal Machine Preferences
+## Repository and personal configs
 
-Keep committed `runtree.yaml` portable for the team. Store personal preferences in `~/.runtree/config.yaml` (global), `~/.runtree/projects/<repo-hash>/config.yaml` (per-repository, outside the checkout), or an optional gitignored `runtree.local.yaml`:
+Run `runtree init` and choose **Repository** for a `runtree.yaml` intended for Git, or **Personal** for `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`. Both support the full configuration format. The selected worktree uses its own repo file when present, then the main checkout’s. A clone and its linked worktrees use one personal file.
+
+Use `runtree inspect config --paths` to find the files and see which are active. An explicit `--config FILE` selects that file alone. Personal YAML accepts `configMode`:
+
+| Mode | With repo YAML | Without repo YAML |
+| --- | --- | --- |
+| `fallback` (default) | Use the repo | Use personal |
+| `merge` | Merge personal changes into the repo config | Use personal if complete |
+| `override` | Use personal | Use personal |
+
+Merge combines nested maps by key and replaces lists and scalars. For example, to change local settings while retaining the repo's services:
 
 ```yaml
+configMode: merge
 runtime:
-  allowExternalReuse: true
+  allowExternalReuse: false
 proxy:
   enabled: false
   url: http://127.0.0.1:9090
@@ -210,7 +221,11 @@ open:
     custom-db: none   # print URI instead of launching an external client
 ```
 
-Native URI schemes beyond `http`/`https` can only be trusted from personal `~/.runtree/` configuration — repository files and `runtree.local.yaml` cannot grant native scheme permissions or override a personal `allowExternalReuse: false`.
+Only an active personal file outside the checkout can authorize native link schemes. Inactive files contribute no permissions or restrictions. Application commands and setup tasks still run relative to the selected checkout and may create files there.
+
+**For agents:** `runtree prompt setup --json` returns instructions, source paths and initialization commands without writing files. `runtree init --json` creates repo YAML. `runtree init --personal --json` creates a fallback starter or a merge stub if repo YAML exists. Add `--mode override` for a fresh independent config or `--from-repo` for a one-time copy. Preview with `--dry-run`.
+
+**Migration:** Machine-wide `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only project directories are ignored. No files are moved or deleted. Use `runtree inspect config --paths` to find the new destination. Move applicable settings, including any external reuse restrictions, to the personal file for each clone. Use `configMode: merge` for existing overlays. Copy saved `presets/` into the new project directory. Moving a clone changes its path hash; move the personal directory to the new calculated location.
 
 ## License
 

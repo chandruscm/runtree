@@ -41,3 +41,5 @@ jobs:
         run: |
           cargo run --locked --bin runtree -- docs --schema > /tmp/runtree.schema.json
           diff -u schema/runtree.schema.json /tmp/runtree.schema.json
+          cargo run --locked --bin runtree -- docs --schema personal > /tmp/runtree.local.schema.json
+          diff -u schema/runtree.local.schema.json /tmp/runtree.local.schema.json

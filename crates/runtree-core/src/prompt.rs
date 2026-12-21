@@ -4,26 +4,31 @@ use runtree_protocol::{RouteMode, RuntreeConfig, WorktreeInfo};
 
 use crate::command::inspect_service_executable;
 use crate::detector::RuntimeSnapshot;
-use crate::paths::{
-    find_project_user_config_file, find_user_config_file, project_user_config_path_hint,
-};
 use crate::resolver::{ResolveOptions, get_default_env_name, resolve_deployment};
 use crate::skill::{clone_guidance, render_operating_instructions};
 use crate::worktrees::find_missing_env_template_pairs;
 
 /// Agents discover the application. Setup must not assume a user's workflows.
 pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
+    build_authoring_prompt(
+        repo_root,
+        repo_name,
+        "Resolve the destination with the user if unspecified. Create new configs with `runtree init --json` (repo, recommended) or `runtree init --personal --json` (private).",
+    )
+}
+
+pub fn build_authoring_prompt(repo_root: &Path, repo_name: &str, destination: &str) -> String {
     format!(
         r#"Set up runtree for `{repo_name}` in `{}`. Use the supplied runtree binary for all commands.
 
 **Stage 1 — First runnable loop (start here):**
-1. Inspect the repository's real commands, inputs and observable checks. Read `runtree docs --section authoring`.
-2. Write only `runtree.yaml` (version 1) for one safe explicit `service=environment` selection. Leave application sources and `.env` files intact; keep secrets out of YAML.
-3. Preview with `runtree start PAIRS --dry-run --text` (pending hydration & resolved inputs), launch with `runtree start PAIRS --compact --json`, and verify behavior. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
+1. Inspect commands, inputs and checks. Read `runtree docs --section authoring`.
+2. Check `runtree inspect config --paths`. {destination} Preserve other files, sources and `.env`. Keep secrets out of YAML. Start with one safe `service=environment` selection.
+3. Preview with `runtree start PAIRS --dry-run --text`, launch with `runtree start PAIRS --compact --json`, and verify behavior. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
 If this repository only has 1–2 standalone services, skip straight to Stage 3.
 
 **Stage 2 — Expand combinations & checkout setup (only if needed):**
-4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Read `--section walkthrough`, `composition`, `worktrees`, `tasks`, `patterns`, `model`, or `--schema EnvironmentConfig --fields-only` only as needed. Use `requires` for selection-only rules and `dependsOn` only for startup order. Use stateless repository checks for `prepare`.
+4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Consult `runtree docs --section list` as needed. Use `requires` for selection-only rules and `dependsOn` only for startup order. Use stateless repository checks for `prepare`.
 5. Audit with `runtree inspect --text` and `runtree wt setup --dry-run --text` (keep `git status` clean). Compare representative selections with `runtree inspect diff A --vs B --text` to review env-file defaults and overrides. Verify representative combinations live where safe.
 
 **Stage 3 — Handoff ledger:**
@@ -158,23 +163,6 @@ pub fn build_onboard_prompt_with_runtime(
         context.push(note);
     }
     context.extend(config.notes.iter().cloned());
-    let personal_cfg_status = match (
-        find_user_config_file(),
-        find_project_user_config_file(repo_root),
-    ) {
-        (Some(u), Some(p)) => format!("Global `{}`, per-repo `{}`", u.display(), p.display()),
-        (Some(u), None) => format!("Global `{}`", u.display()),
-        (None, Some(p)) => format!("Per-repo `{}`", p.display()),
-        (None, None) => {
-            let proj_hint = project_user_config_path_hint(repo_root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "~/.runtree/projects/<hash>/config.yaml".into());
-            format!(
-                "None yet (optional — `~/.runtree/config.yaml` for global prefs or `{proj_hint}` for per-repo overrides)"
-            )
-        }
-    };
-
     let selection = if let Some(name) = &config.default_preset {
         format!("Default preset: `{name}`.")
     } else {
@@ -184,7 +172,7 @@ pub fn build_onboard_prompt_with_runtime(
         r#"Prepare this machine ({platform}) in `{}` using `{}`. Do NOT rewrite `runtree.yaml`.
 
 {selection} Available choices: {available}
-Personal preferences: {personal_cfg_status}
+Check active sources with `runtree inspect config --paths`. Leave both config files intact.
 {env_template_line}
 {}
 

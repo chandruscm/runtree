@@ -214,6 +214,7 @@ pub fn build_workspace_snapshot(
         }
         let mut group = WorktreeStatusGroup {
             worktree: wt.clone(),
+            config_sources: Vec::new(),
             config_path: None,
             config_error: None,
             project: None,
@@ -228,6 +229,12 @@ pub fn build_workspace_snapshot(
             explicit_config,
         ) {
             Ok(loaded) => {
+                group.config_sources = loaded
+                    .selection
+                    .active_sources()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
                 group.config_path = Some(loaded.config_path.to_string_lossy().into_owned());
                 group.project = Some(loaded.config.project.clone());
                 group.default_preset = loaded.config.default_preset.clone();

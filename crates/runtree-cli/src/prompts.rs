@@ -33,13 +33,48 @@ impl Drop for InlinePromptGuard {
 /// Renders an inline `@clack/prompts`-style interactive single-select menu using `crossterm`.
 /// Returns `Ok(Some(value))` on selection or `Ok(None)` when cancelled with `Esc` / `Ctrl+C`.
 pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<String>> {
+    select_layout(message, options, false)
+}
+
+/// Keep setup alternatives visible together, with long hints on their own lines.
+pub fn select_setup(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<String>> {
+    select_layout(message, options, true)
+}
+
+// Setup labels and hints use single-column characters. Count physical rows
+// so redrawing the menu also clears wrapped hints on narrow terminals.
+fn prompt_rows() -> impl Fn(usize, &str) -> u16 {
+    let columns = crossterm::terminal::size()
+        .map(|(cols, _)| cols as usize)
+        .ok()
+        .filter(|&cols| cols > 0)
+        .unwrap_or(80);
+    move |prefix, text| (prefix + text.chars().count()).div_ceil(columns) as u16
+}
+
+fn select_layout(
+    message: &str,
+    options: &[SelectOption<'_>],
+    detailed: bool,
+) -> io::Result<Option<String>> {
     if options.is_empty() {
         return Ok(None);
     }
     let _guard = InlinePromptGuard::enter()?;
     let mut out = io::stdout();
     let mut selected: usize = 0;
-    let total_lines = (options.len() + 2) as u16; // header + options + hint line
+    let footer = "  ↑/↓ move · Enter select · Esc cancel";
+    let rows = prompt_rows();
+    let total_lines = if detailed {
+        rows(3, message)
+            + rows(0, footer)
+            + options
+                .iter()
+                .map(|opt| rows(4, opt.label) + rows(4, opt.hint.unwrap_or_default()))
+                .sum::<u16>()
+    } else {
+        options.len() as u16 + 2
+    };
     let mut first_render = true;
 
     loop {
@@ -74,7 +109,7 @@ pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<
                     Print(opt.label),
                     SetAttribute(Attribute::Reset),
                 )?;
-                if let Some(hint) = opt.hint {
+                if !detailed && let Some(hint) = opt.hint {
                     execute!(
                         out,
                         SetForegroundColor(Color::DarkGrey),
@@ -92,6 +127,17 @@ pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<
                 )?;
             }
             execute!(out, Print("\r\n"))?;
+            if detailed {
+                execute!(
+                    out,
+                    Clear(ClearType::CurrentLine),
+                    SetForegroundColor(Color::DarkGrey),
+                    Print("    "),
+                    Print(opt.hint.unwrap_or_default()),
+                    ResetColor,
+                    Print("\r\n")
+                )?;
+            }
         }
 
         // Subtle footer hint
@@ -99,7 +145,7 @@ pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<
             out,
             Clear(ClearType::CurrentLine),
             SetForegroundColor(Color::DarkGrey),
-            Print("  ↑/↓ move · Enter select · Esc cancel"),
+            Print(footer),
             ResetColor,
             Print("\r\n"),
         )?;
@@ -145,7 +191,9 @@ pub fn confirm(message: &str, default_yes: bool) -> io::Result<Option<bool>> {
     let _guard = InlinePromptGuard::enter()?;
     let mut out = io::stdout();
     let mut yes = default_yes;
-    let total_lines: u16 = 2;
+    let hint = "   (←/→ or y/n · Enter confirm)";
+    let rows = prompt_rows();
+    let total_lines = rows(3, message) + rows("  ● Yes  /  ○ No".chars().count(), hint);
     let mut first_render = true;
 
     loop {
@@ -191,7 +239,7 @@ pub fn confirm(message: &str, default_yes: bool) -> io::Result<Option<bool>> {
         execute!(
             out,
             SetForegroundColor(Color::DarkGrey),
-            Print("   (←/→ or y/n · Enter confirm)"),
+            Print(hint),
             ResetColor,
             Print("\r\n"),
         )?;

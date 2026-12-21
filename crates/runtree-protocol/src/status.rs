@@ -732,6 +732,8 @@ pub struct DeploymentStatus {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeStatusGroup {
     pub worktree: WorktreeInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

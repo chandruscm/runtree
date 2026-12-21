@@ -34,9 +34,8 @@ class Runtree < Formula
   def caveats
     <<~EOS
       Quick start:
-        • In a repo that already has runtree.yaml: run `runtree init` (teammate onboarding) or `runtree wt setup --from-example && runtree start`
-        • In a new repo: run `runtree init` to copy the AI setup prompt or scaffold runtree.yaml
-        • Personal machine preferences (Proxyman, preferred DB client like TablePlus/DBeaver): ~/.runtree/config.yaml
+        • Run `runtree init` to choose a repository or personal config
+        • Check active configuration files with `runtree inspect config --paths`
         • Optional local HTTPS trust: run `runtree daemon tls trust`
     EOS
   end

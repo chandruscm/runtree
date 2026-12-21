@@ -14,8 +14,7 @@ pub enum OpenOutcome {
     },
 }
 
-/// Applies optional personal `open.schemes` / `open.apps` overrides (from `~/.runtree/config.yaml`
-/// or gitignored `runtree.local.yaml`) to a link's configured native `app`.
+/// Applies optional personal `open.schemes` / `open.apps` overrides to a link's configured native `app`.
 /// Precedence: `open.schemes.<scheme>` > `open.apps.<app>` > repo `links.<id>.app`.
 /// A value of `"none"` suppresses launching an external app and prints/copies the URI instead.
 pub fn resolve_preferred_app(
@@ -95,7 +94,7 @@ fn validate_with_preferences(
             "UNSAFE_LINK_URI",
             "Link URI is empty or uses an untrusted scheme",
             ExitCode::InvalidArgs,
-        ).with_hint("Check the link and, for a trusted native app, set open.trustedSchemes in ~/.runtree/config.yaml."));
+        ).with_hint("Check the link and, for a trusted native app, set open.trustedSchemes in the personal config (`runtree inspect config --paths`)."));
     }
     Ok(())
 }

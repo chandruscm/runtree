@@ -355,56 +355,35 @@ defaultPreset: local
             };
             assert!(check("committed://target").is_err());
             assert!(check("local://target").is_err());
+            let project = paths::personal_config_path(repo.path()).unwrap();
+            fs::create_dir_all(project.parent().unwrap()).unwrap();
             fs::write(
-                home.path().join("config.yaml"),
-                "open: { trustedSchemes: [my-editor] }",
+                &project,
+                "configMode: merge\nopen: { trustedSchemes: [my+tool] }",
             )
             .unwrap();
-            assert_eq!(
-                check("My-Editor://target").unwrap(),
-                opener::OpenOutcome::PrintOnly
-            );
-            assert!(check("my-editor://bad target").is_err());
-            let project = paths::project_user_config_path_hint(repo.path()).unwrap();
-            fs::create_dir_all(project.parent().unwrap()).unwrap();
-            fs::write(&project, "open: { trustedSchemes: [my+tool] }").unwrap();
             assert!(check("my+tool://target").is_ok());
-            assert!(check("my-editor://target").is_err());
-            fs::write(project, "open: { trustedSchemes: [File] }").unwrap();
+            assert!(check("my+tool://bad target").is_err());
+            fs::write(
+                &project,
+                "configMode: merge\nopen: { trustedSchemes: [File] }",
+            )
+            .unwrap();
             assert_eq!(load().unwrap_err().code, "CONFIG_INVALID");
+            fs::write(&project, "open: { trustedSchemes: [my+tool] }").unwrap();
+            assert!(check("my+tool://target").is_err());
         });
-        fs::remove_file(repo.path().join("runtree.local.yaml")).unwrap();
         let inside = repo.path().join("state");
-        fs::create_dir(&inside).unwrap();
-        fs::write(
-            inside.join("config.yaml"),
-            "open: { trustedSchemes: [editor] }",
-        )
-        .unwrap();
         paths::with_test_home(&inside, || {
-            let load = || config::load_config(repo.path(), repo.path(), None);
-            assert!(
-                load()
-                    .unwrap()
-                    .config
-                    .open
-                    .unwrap()
-                    .trusted_schemes
-                    .is_empty()
-            );
-            for ext in ["yaml", "yml", "json", "jsonc"] {
-                let local = repo.path().join(format!("runtree.local.{ext}"));
-                fs::write(&local, r#"{"open":[["editor"],{},{}]}"#).unwrap();
-                assert_eq!(
-                    load().unwrap_err().code,
-                    if ext.starts_with('y') {
-                        "CONFIG_INVALID"
-                    } else {
-                        "UNSUPPORTED_CONFIG_FORMAT"
-                    }
-                );
-                fs::remove_file(local).unwrap();
-            }
+            let project = paths::personal_config_path(repo.path()).unwrap();
+            fs::create_dir_all(project.parent().unwrap()).unwrap();
+            fs::write(
+                project,
+                "configMode: merge\nopen: { trustedSchemes: [editor] }",
+            )
+            .unwrap();
+            let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
+            assert!(loaded.config.open.unwrap().trusted_schemes.is_empty());
         });
     }
 
@@ -440,19 +419,6 @@ defaultPreset: local
 
         let c_yaml = scaffolder::render_starter_yaml(&cfg.project);
         assert!(c_yaml.contains("yaml-language-server"));
-
-        let (upd1, added1) = scaffolder::ensure_gitignore_entries(
-            dir.path(),
-            &["runtree.local.yaml", "runtree.local.yml"],
-        );
-        assert!(upd1);
-        assert_eq!(added1.len(), 2);
-        let (upd2, added2) = scaffolder::ensure_gitignore_entries(
-            dir.path(),
-            &["runtree.local.yaml", "runtree.local.yml"],
-        );
-        assert!(!upd2);
-        assert!(added2.is_empty());
 
         fs::write(
             dir.path().join("AGENTS.md"),
@@ -1281,7 +1247,7 @@ services:
             "Stage 1",
             "Stage 2",
             "Stage 3",
-            "only `runtree.yaml`",
+            "runtree init --personal",
             "--section authoring",
             "skip straight to Stage 3",
             "what can run together",
@@ -2589,7 +2555,7 @@ defaultPreset: local
         });
         assert!(onboard.contains("Do NOT rewrite `runtree.yaml`"));
         assert!(onboard.contains(".env.example"));
-        assert!(onboard.contains("~/.runtree/config.yaml"));
+        assert!(onboard.contains("runtree inspect config --paths"));
         assert!(onboard.contains("runtree wt setup"));
         assert!(onboard.contains("runtree doctor --services --json"));
 

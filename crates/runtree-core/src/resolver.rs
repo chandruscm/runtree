@@ -3109,7 +3109,7 @@ fn resolve_task_context(
             ExitCode::NotFound,
         )
         .with_hint(if available.is_empty() {
-            "No tasks are defined under `tasks:` in runtree.yaml.".to_string()
+            "No tasks are defined under `tasks:` in the active configuration.".to_string()
         } else {
             format!("Available tasks: {}", available.join(", "))
         })

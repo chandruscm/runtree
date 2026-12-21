@@ -404,7 +404,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> RuntreeResult<String> {
 fn find_config_root_upward(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {
-        if find_config_file(&cur).is_some() {
+        if find_config_file(&cur).is_some()
+            || crate::paths::personal_config_path(&cur).is_ok_and(|path| path.is_file())
+        {
             return Some(cur);
         }
         if !cur.pop() {
@@ -1088,9 +1090,7 @@ fn run_shell_hook_with_timeout(
         .with_detail("command", serde_json::json!(scrub_text(cmd_str)))
         .with_detail("timeoutMs", serde_json::json!(timeout_ms))
         .with_detail("output", serde_json::json!(clean_out))
-        .with_hint(
-            "Increase `worktree.setupTimeout` in runtree.yaml if cold installs need more time.",
-        )),
+        .with_hint("Increase `worktree.setupTimeout` if cold installs need more time.")),
     }
 }
 

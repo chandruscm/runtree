@@ -730,7 +730,7 @@
     },
     "OpenPreferencesConfig": {
       "additionalProperties": false,
-      "description": "Optional personal link-opening preferences (recommended in `~/.runtree/config.yaml` or gitignored `runtree.local.yaml`).",
+      "description": "Optional personal link-opening preferences (see `runtree inspect config --paths`).",
       "properties": {
         "apps": {
           "additionalProperties": {
@@ -755,7 +755,7 @@
           }
         },
         "trustedSchemes": {
-          "description": "Additional URI schemes trusted for native links. Only honored in personal `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`. Use scheme names without `:`. Repository and `runtree.local.*` settings cannot authorize schemes.",
+          "description": "Additional URI schemes trusted for native links. Only honored in the active personal `runtree.local.yaml` outside the checkout. Use scheme names without `:`. Repository settings cannot authorize schemes.",
           "items": {
             "type": "string"
           },
@@ -2531,7 +2531,7 @@
           "type": "null"
         }
       ],
-      "description": "Optional personal link-opening app/scheme overrides (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).",
+      "description": "Optional personal link-opening app/scheme overrides (see `runtree inspect config --paths`).",
       "x-runtree": {
         "phase": "config",
         "templates": "no"
@@ -2580,7 +2580,7 @@
           "type": "null"
         }
       ],
-      "description": "Optional HTTP/HTTPS intercepting proxy configuration (recommended in `~/.runtree/config.yaml` or `~/.runtree/projects/<hash>/config.yaml`).",
+      "description": "Optional HTTP/HTTPS intercepting proxy configuration (see `runtree inspect config --paths`).",
       "x-runtree": {
         "phase": "config",
         "templates": "no"

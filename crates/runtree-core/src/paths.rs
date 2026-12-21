@@ -179,54 +179,91 @@ pub fn ca_key_path() -> RuntreeResult<PathBuf> {
     Ok(tls_dir_path()?.join("ca-key.pem"))
 }
 
-const USER_CONFIG_FILENAMES: &[&str] =
-    &["config.yaml", "config.yml", "config.jsonc", "config.json"];
-
-/// Returns the path to the optional global user preferences file (`~/.runtree/config.yaml`,
-/// or `.yml`, respecting `RUNTREE_HOME` / `--state-dir`). Legacy files trigger a migration diagnostic.
-pub fn find_user_config_file() -> Option<PathBuf> {
-    let home = runtree_home_dir().ok()?;
-    for name in USER_CONFIG_FILENAMES {
-        let p = home.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Directory storing out-of-tree per-repository personal override configs (`~/.runtree/projects/`).
-pub fn projects_config_dir() -> RuntreeResult<PathBuf> {
-    Ok(runtree_home_dir()?.join("projects"))
-}
-
-/// Returns the deterministic out-of-tree per-repository config directory (`~/.runtree/projects/<hash>`).
+/// A stable readable prefix plus the canonical main checkout's identity. Never
+/// consult a remote or the YAML (either may change while this clone stays put).
 pub fn project_config_dir_for_repo(repo_root: &Path) -> RuntreeResult<PathBuf> {
     let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let hash = crate::worktree_state::fnv1a64_hex(&canon.to_string_lossy());
-    Ok(projects_config_dir()?.join(hash))
+    let (name, _) = crate::worktrees::infer_repo_name(&canon, None);
+    let slug = crate::worktrees::slugify(&name);
+    Ok(runtree_home_dir()?
+        .join("projects")
+        .join(format!("{slug}-{}", &hash[..8])))
 }
 
-/// Returns the preferred path (`~/.runtree/projects/<hash>/config.yaml`) for out-of-tree per-repo overrides.
-pub fn project_user_config_path_hint(repo_root: &Path) -> Option<PathBuf> {
-    Some(
-        project_config_dir_for_repo(repo_root)
-            .ok()?
-            .join("config.yaml"),
-    )
+/// The same filename inside the checkout has no special meaning.
+pub fn personal_config_path(repo_root: &Path) -> RuntreeResult<PathBuf> {
+    let dir = project_config_dir_for_repo(repo_root)?;
+    let yaml = dir.join("runtree.local.yaml");
+    let yml = dir.join("runtree.local.yml");
+    if !yaml.exists() && !yaml.is_symlink() && (yml.exists() || yml.is_symlink()) {
+        Ok(yml)
+    } else {
+        Ok(yaml)
+    }
 }
 
-/// Finds an existing out-of-tree per-repository personal override file
-/// (`~/.runtree/projects/<hash>/config.{yaml,yml}`), avoiding any `.gitignore` edits.
-pub fn find_project_user_config_file(repo_root: &Path) -> Option<PathBuf> {
-    let dir = project_config_dir_for_repo(repo_root).ok()?;
-    for name in USER_CONFIG_FILENAMES {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
+/// Resolve the existing prefix, including symlinks above the state directory.
+/// A custom state root must not turn personal setup into a checkout edit.
+pub fn check_personal_destination(
+    path: &Path,
+    worktrees: &[runtree_protocol::WorktreeInfo],
+) -> RuntreeResult<()> {
+    check_personal_path(path)?;
+    let absolute = std::path::absolute(path).map_err(|e| map_state_dir_io_error(path, e))?;
+    for ancestor in absolute.ancestors() {
+        let existing = match ancestor.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(map_state_dir_io_error(ancestor, e)),
+        };
+        if worktrees.iter().any(|wt| {
+            let root = Path::new(&wt.path);
+            existing.starts_with(root.canonicalize().as_deref().unwrap_or(root))
+        }) {
+            return Err(RuntreeError::new(
+                "INSECURE_PATH",
+                format!(
+                    "Personal config would be inside a checkout: {}",
+                    path.display()
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint("Choose a --state-dir outside the repository and its worktrees."));
+        }
+        break;
+    }
+    Ok(())
+}
+
+/// Check the file, project directory, projects directory and state root without
+/// creating anything or changing permissions during passive discovery.
+pub(crate) fn check_personal_path(path: &Path) -> RuntreeResult<()> {
+    for candidate in path.ancestors().take(4) {
+        let meta = match fs::symlink_metadata(candidate) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(map_state_dir_io_error(candidate, e)),
+        };
+        if meta.uid() != nix::unistd::geteuid().as_raw()
+            || meta.mode() & 0o022 != 0
+            || if candidate == path {
+                !meta.is_file() || meta.nlink() != 1
+            } else {
+                !meta.is_dir()
+            }
+        {
+            return Err(RuntreeError::new(
+                "INSECURE_PATH",
+                format!("Unsafe personal config path: {}", candidate.display()),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Use a private directory you own, without links or group/other write permissions.",
+            ));
         }
     }
-    None
+    Ok(())
 }
 
 /// Expands a leading `~` or `~/...` against the current user's home directory.

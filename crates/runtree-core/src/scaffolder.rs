@@ -1,11 +1,12 @@
+use crate::config::ConfigMode;
 use runtree_protocol::RuntreeConfig;
+use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::worktrees::slugify;
 
-const HOSTED_SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json";
+const SCHEMA_BASE: &str = "https://raw.githubusercontent.com/chandruscm/runtree/main/schema";
 
 /// Keep the starter as a minimal document rather than serializing runtime defaults.
 fn starter_document(project: &str) -> serde_json::Value {
@@ -22,46 +23,156 @@ pub fn starter_config(project: &str) -> RuntreeConfig {
     serde_json::from_value(starter_document(project)).expect("valid starter configuration")
 }
 
-/// Renders a cleanly commented `runtree.yaml` with a YAML Language Server `$schema` header.
+const REPO_HEADER: &str = "# Primary runtree configuration for this repository.\n# This file is intended to be committed to Git.\n";
+
 pub fn render_starter_yaml(project: &str) -> String {
-    let body = serde_yaml_ng::to_string(&starter_document(project)).unwrap_or_default();
+    let body = serde_yaml_ng::to_string(&starter_document(project)).unwrap();
     format!(
-        "# yaml-language-server: $schema={HOSTED_SCHEMA_URL}\n\
-         # Replace the example command, then run `runtree start app=local` or `runtree start -i`.\n\
-         # See `runtree docs --section authoring` for configuration and `--section walkthrough` for a connected example.\n\
-         {body}"
+        "# yaml-language-server: $schema={SCHEMA_BASE}/runtree.schema.json\n{REPO_HEADER}\n{body}"
     )
 }
 
-/// Idempotently appends missing local-override ignore patterns to `<repo_root>/.gitignore`.
-pub fn ensure_gitignore_entries(repo_root: &Path, entries: &[&str]) -> (bool, Vec<String>) {
-    let gitignore_path = repo_root.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore_path).unwrap_or_default();
-    let existing_lines: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
-    let missing: Vec<String> = entries
-        .iter()
-        .filter(|e| !existing_lines.contains(**e))
-        .map(|s| (*s).to_string())
-        .collect();
-    if missing.is_empty() {
-        return (false, vec![]);
+pub enum Template<'a> {
+    Starter(&'a str),
+    Copy(&'a Path),
+    Overlay,
+}
+
+pub struct InitPlan {
+    pub path: PathBuf,
+    pub mode: Option<ConfigMode>,
+    pub content: String,
+    pub removed_grant: bool,
+}
+
+impl InitPlan {
+    pub fn new(
+        path: PathBuf,
+        root: &Path,
+        mode: Option<ConfigMode>,
+        template: Template<'_>,
+    ) -> RuntreeResult<Self> {
+        let body = match template {
+            Template::Copy(source) => {
+                fs::read_to_string(source).map_err(|e| io_error(source, e))?
+            }
+            Template::Starter(name) => render_starter_yaml(name),
+            Template::Overlay => String::new(),
+        };
+        let mut removed_grant = false;
+        let content = if let Some(mode) = mode {
+            let description = match mode {
+                ConfigMode::Fallback => "Used only when the repository has no runtree.yaml.",
+                ConfigMode::Merge => "Merged with runtree.yaml. Personal settings take precedence.",
+                ConfigMode::Override => "Used instead of the repository's runtree.yaml.",
+            };
+            let location = root.to_string_lossy().replace(['\n', '\r'], " ");
+            let header = format!(
+                "# yaml-language-server: $schema={SCHEMA_BASE}/runtree.local.schema.json\n# Secondary runtree configuration for personal use.\n# Repository: {location}\n# {description}\n\n"
+            );
+            let raw = body
+                .strip_prefix("# yaml-language-server:")
+                .and_then(|s| s.split_once('\n'))
+                .map_or(body.as_str(), |(_, s)| s);
+            let raw = raw
+                .strip_prefix(REPO_HEADER)
+                .unwrap_or(raw)
+                .trim_start_matches('\n');
+            let mut document = format!("configMode: {}\n{raw}", mode.name());
+            if !body.is_empty() {
+                // Preserve comments and anchors in block mappings. Flow mappings
+                // and explicit document markers may need reserialization.
+                let mut expected = crate::config::parse_yaml(&body).map_err(|_| {
+                    RuntreeError::new(
+                        "CONFIG_INVALID",
+                        "Cannot copy invalid repository YAML",
+                        ExitCode::InvalidArgs,
+                    )
+                })?;
+                let object = expected.as_object_mut().ok_or_else(|| {
+                    RuntreeError::new(
+                        "CONFIG_INVALID",
+                        "Expected a repository mapping",
+                        ExitCode::InvalidArgs,
+                    )
+                })?;
+                object.insert("configMode".into(), mode.name().into());
+                // A repository cannot authorize native links, even indirectly
+                // through a copy into the user's trusted config directory.
+                removed_grant = object
+                    .get_mut("open")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|open| open.remove("trustedSchemes"))
+                    .is_some();
+                if crate::config::parse_yaml(&document).ok().as_ref() != Some(&expected) {
+                    document = serde_yaml_ng::to_string(&expected).map_err(|_| {
+                        RuntreeError::new(
+                            "CONFIG_INVALID",
+                            "Cannot copy repository configuration",
+                            ExitCode::InvalidArgs,
+                        )
+                    })?;
+                }
+            }
+            header + &document
+        } else if body.contains(REPO_HEADER) {
+            body
+        } else {
+            let raw = body
+                .strip_prefix("# yaml-language-server:")
+                .and_then(|s| s.split_once('\n'))
+                .map_or(body.as_str(), |(_, s)| s);
+            format!(
+                "# yaml-language-server: $schema={SCHEMA_BASE}/runtree.schema.json\n{REPO_HEADER}\n{raw}"
+            )
+        };
+        Ok(Self {
+            path,
+            mode,
+            content,
+            removed_grant,
+        })
     }
 
-    let mut block = String::new();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        block.push('\n');
+    pub fn write(&self, replace: bool) -> RuntreeResult<()> {
+        use std::io::Write;
+        let parent = self.path.parent().unwrap();
+        if self.mode.is_some() {
+            use std::os::unix::fs::DirBuilderExt;
+            crate::paths::check_personal_path(&self.path)?;
+            // Create new directories privately without chmod'ing an existing
+            // user-supplied state directory.
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| io_error(parent, e))?;
+            crate::paths::check_personal_path(&self.path)?;
+        }
+        if self.path.is_symlink() {
+            return Err(RuntreeError::new(
+                "INSECURE_PATH",
+                format!("Refusing to overwrite symlink: {}", self.path.display()),
+                ExitCode::InvalidArgs,
+            ));
+        }
+        let map = |err| io_error(&self.path, err);
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(map)?;
+        file.write_all(self.content.as_bytes()).map_err(map)?;
+        if replace {
+            file.persist(&self.path)
+        } else {
+            file.persist_noclobber(&self.path)
+        }
+        .map_err(|e| map(e.error))?;
+        Ok(())
     }
-    block.push_str("# runtree local overrides\n");
-    for item in &missing {
-        block.push_str(item);
-        block.push('\n');
-    }
+}
 
-    let mut updated = existing;
-    updated.push_str(&block);
-    if fs::write(&gitignore_path, updated).is_ok() {
-        (true, missing)
-    } else {
-        (false, vec![])
-    }
+fn io_error(path: &Path, e: std::io::Error) -> RuntreeError {
+    RuntreeError::new(
+        "IO_ERROR",
+        format!("{}: {e}", path.display()),
+        ExitCode::GeneralError,
+    )
 }
