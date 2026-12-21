@@ -1,7 +1,7 @@
 use super::*;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use prompts::SelectOption;
-use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources};
+use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources, LoadedConfig};
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
 
 fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
@@ -10,16 +10,16 @@ fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
 
 #[derive(Args, Debug, Default)]
 pub(super) struct InitArgs {
-    /// Create a personal config under ~/.runtree/projects/
+    /// Keep your personal runtree.local.yaml outside the repo
     #[arg(long, conflicts_with_all=["agents","agents_only"])]
     personal: bool,
-    /// Personal config mode (default: merge with an existing repo, fallback otherwise)
+    /// How personal settings apply (default: merge if the project has settings, fallback otherwise)
     #[arg(long, requires = "personal", value_parser = mode_parser())]
     mode: Option<ConfigMode>,
-    /// Copy the repo config into a personal override or an inheriting worktree
+    /// Copy the project's runtree.yaml into your personal file or this linked worktree
     #[arg(long, conflicts_with = "agents_only")]
     from_repo: bool,
-    /// Overwrite the selected config
+    /// Overwrite the selected file
     #[arg(short, long)]
     force: bool,
     /// Accept defaults without prompting
@@ -37,7 +37,7 @@ pub(super) struct InitArgs {
     /// Preview planned files without writing
     #[arg(long)]
     dry_run: bool,
-    /// Copy the setup or onboarding prompt without writing files
+    /// Copy a prompt to set up or run this project without writing files
     #[arg(long, conflicts_with_all=["dry_run","agents_only","agents","from_repo","personal"])]
     copy_prompt: bool,
 }
@@ -201,6 +201,67 @@ fn display_path(path: &Path) -> String {
     .replace(char::is_control, "�")
 }
 
+fn filename(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("runtree.yaml")
+}
+
+fn project_file(paths: &ConfigPaths) -> String {
+    let owner = if paths.inherited {
+        "the main checkout's"
+    } else {
+        "this project's"
+    };
+    format!("{owner} {}", filename(&paths.repository))
+}
+
+fn agent_prompt(ctx: &RepoContext, target: &Path) -> String {
+    format!(
+        "Help me run this project locally or update its runtree settings. Work in `{}`. \
+         Check `runtree inspect config --paths` first. If my goal is unclear, ask what I want to do.\n\n\
+         To run the project, follow `runtree prompt onboard` using the active settings. \
+         Leave the configuration files intact. Ask before starting services or creating missing environment files.\n\n\
+         If I explicitly request changes, edit only `{}`. Preserve its header, personal mode if present, \
+         and unrelated settings. Consult `runtree docs --section authoring`. Keep secrets out of YAML and leave .env files intact. \
+         Validate with `runtree inspect config`; check merged settings together and use `--config` to check an inactive file separately. \
+         Report changes and distinguish checks from live runs.",
+        ctx.current_worktree_path,
+        target.display()
+    )
+}
+
+fn setup_hint(ctx: &RepoContext, loaded: &LoadedConfig) -> String {
+    let wt = &ctx.current_worktree;
+    if !wt.is_main {
+        let preview = hydrate_worktree(
+            ctx,
+            &loaded.config,
+            Some(&loaded.config_path),
+            wt,
+            &HydrateOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        match preview {
+            Ok(plan) if !plan.would_copy.is_empty() || !plan.would_clone.is_empty() || !plan.would_symlink.is_empty() =>
+                return "Bring over required files from the main checkout and check whether the project is ready to run.".into(),
+            Err(_) => return "Check this worktree for setup issues.".into(),
+            _ => {}
+        }
+    }
+    let pairs = find_missing_env_template_pairs(&loaded.config, Path::new(&wt.path));
+    match pairs.len() {
+        0 => "Check this project for setup issues.".into(),
+        1 => format!(
+            "Create {} from an example and check for setup issues.",
+            pairs.keys().next().unwrap()
+        ),
+        _ => "Create missing environment files from examples and check for setup issues.".into(),
+    }
+}
+
 fn short_path(path: &Path, cwd: Option<&Path>, home: Option<&Path>) -> String {
     for (base, prefix) in [(cwd, "."), (home, "~")] {
         if let Some(base) = base
@@ -285,6 +346,7 @@ fn personal_choice(
     valid_repo: bool,
 ) -> RuntreeResult<Option<(ConfigMode, bool)>> {
     let has_repo = paths.repository.is_file();
+    let project = project_file(paths);
     let mode = match args.mode {
         Some(mode) => mode,
         _ if args.from_repo => ConfigMode::Override,
@@ -292,8 +354,8 @@ fn personal_choice(
         _ if interactive && !valid_repo => {
             if prompts::confirm(
                 io::stdout(),
-                "Repo config is invalid. Create a fresh personal override?",
-                "Fresh personal override",
+                &format!("Can't load {project}. Use a new personal runtree.local.yaml instead?"),
+                "Use personal settings",
                 &[display_path(&paths.personal)],
                 false,
             )
@@ -306,18 +368,19 @@ fn personal_choice(
         }
         _ if interactive => {
             match choose(
-                "Which configuration should runtree use?",
-                "Configuration mode",
+                "How should runtree use your personal settings?",
+                "Personal settings",
                 &[
                     SelectOption::new(
                         "merge",
                         "Merge (recommended)",
-                        "Use the repo config with your personal changes applied.",
+                        format!("Keep using {project} with your personal changes applied.")
+                            .as_str(),
                     ),
                     SelectOption::new(
                         "override",
                         "Override",
-                        "Use only your personal config and ignore the repo config.",
+                        "Use only your personal runtree.local.yaml.",
                     ),
                 ],
             )?
@@ -336,15 +399,15 @@ fn personal_choice(
     let from_repo = if interactive && valid_repo && mode == ConfigMode::Override && !args.from_repo
     {
         match choose(
-            "Start your personal config from:",
+            "What would you like to start with?",
             "Starting point",
             &[
                 SelectOption::new(
                     "copy",
-                    "Copy of the repo config",
-                    "Future repository changes won't sync.",
-                ),
-                SelectOption::new("starter", "Blank starter", "Define your own services."),
+                    &format!("Copy of {project}"),
+                    "Start with the project's current runtree configuration. Future changes won't affect your copy.",
+                ).detail(display_path(&paths.repository)),
+                SelectOption::new("starter", "Blank starter", "Define your own services from scratch."),
             ],
         )? {
             Some(choice) => choice == "copy",
@@ -358,6 +421,7 @@ fn personal_choice(
 
 enum InitAction {
     Done,
+    Agent(PathBuf),
     Onboard,
     Bootstrap,
     Write(Destination),
@@ -403,7 +467,6 @@ impl Destination {
 
 fn select_destination(
     ctx: &RepoContext,
-    commands: &CommandContext,
     args: &InitArgs,
     paths: &ConfigPaths,
     interactive: bool,
@@ -411,6 +474,8 @@ fn select_destination(
     let wt = Path::new(&ctx.current_worktree_path);
     let root = Path::new(&ctx.repo_root);
     let has_repo = paths.repository.is_file();
+    let project = project_file(paths);
+    let has_personal = paths.personal.is_file();
     let mut personal = args.personal;
     let mut from_repo = args.from_repo;
     let mut agents_only = args.agents_only;
@@ -425,15 +490,20 @@ fn select_destination(
             };
             format!("{}{status}", display_path(path))
         };
+        let repo_hint = format!("Use {project}.");
         let answer = choose(
-            "Where should runtree create the config?",
+            if has_repo || has_personal {
+                "Which file would you like to manage?"
+            } else {
+                "Where should runtree save your settings?"
+            },
             "Configuration",
             &[
                 SelectOption::new(
                     "repo",
                     "Repository (recommended)",
                     if has_repo {
-                        "Use the existing repo config."
+                        repo_hint.as_str()
                     } else {
                         "Create runtree.yaml in your repo for version control."
                     },
@@ -442,7 +512,9 @@ fn select_destination(
                 SelectOption::new(
                     "personal",
                     "Personal",
-                    if has_repo {
+                    if has_personal {
+                        "Use your personal runtree.local.yaml."
+                    } else if has_repo {
                         "Keep your settings outside the repo."
                     } else {
                         "Use runtree without adding runtree.yaml to your repo."
@@ -469,19 +541,19 @@ fn select_destination(
     }
     if !personal && paths.inherited && interactive && !from_repo {
         match choose(
-            "This checkout inherits the main config.",
-            "Repository config",
+            &format!("This worktree uses {project}."),
+            "Repository file",
             &[
                 SelectOption::new(
                     "use",
-                    "Use inherited config",
-                    "Leave the main checkout unchanged.",
+                    "Keep using the main checkout's file",
+                    "Copy a prompt to help you run this project locally.",
                 )
                 .detail(display_path(&paths.repository)),
                 SelectOption::new(
                     "copy",
-                    "Create a branch-local copy",
-                    "Copy into this checkout.",
+                    "Create a copy in this worktree",
+                    "Customize this worktree's runtree.yaml without changing the main checkout.",
                 )
                 .detail(display_path(&target)),
             ],
@@ -504,72 +576,72 @@ fn select_destination(
         if !interactive {
             return Err(RuntreeError::new(
                 "CONFIG_ALREADY_EXISTS",
-                format!("Config already exists at {}.", target.display()),
+                format!("{} already exists.", target.display()),
                 ExitCode::Conflict,
             )
             .with_detail("existingConfig", json!(target))
             .with_hint("Use `runtree prompt onboard`, or --force to replace this file."));
         }
-        let selected = paths.select(None);
-        let mut context = Vec::new();
-        if let Ok(selection) = &selected {
-            if personal && let Some(mode) = selection.mode {
-                context.push(format!(
-                    "Mode: {}. Edit configMode in this file to change it.",
-                    mode.name()
-                ));
-            }
-            if personal && !selection.personal_active || !personal && !selection.repository_active {
-                context.push("This file is inactive. Onboarding uses the active config.".into());
+        let name = filename(&target);
+        let file = if personal {
+            format!("your personal {name}")
+        } else if !ctx.current_worktree.is_main {
+            format!("this worktree's {name}")
+        } else {
+            project.clone()
+        };
+        let inspection = ConfigPaths::inspect(wt, root, None)?;
+        let agent_hint = if inspection.loaded.is_ok() {
+            format!("Copy a prompt to help you run this project locally or update {file}.")
+        } else {
+            format!("Copy a prompt to check for setup issues or update {file}.")
+        };
+        let mut agent = SelectOption::new("agent", "Use a coding agent", agent_hint.as_str())
+            .detail(display_path(&target));
+        if let Ok(loaded) = &inspection.loaded {
+            if personal && !loaded.selection.personal_active {
+                agent = agent.detail(format!("This project currently uses only {project}."));
+            } else if !personal && !loaded.selection.repository_active {
+                agent = agent.detail(
+                    "This project currently uses only your personal runtree.local.yaml.".into(),
+                );
             }
         }
-        let mut onboard = SelectOption::new(
-            "onboard",
-            "Set up this machine",
-            "Copy an onboarding prompt.",
-        );
-        if !context.is_empty() {
-            onboard = onboard.detail(context.join(" "));
-        }
-        let mut actions = vec![
-            onboard,
-            SelectOption::new(
-                "edit",
-                "Update with a coding agent",
-                "Copy a prompt for this file.",
-            )
-            .detail(display_path(&target)),
-            SelectOption::new(
-                "bootstrap",
-                "Bootstrap now",
-                "Prepare this checkout and run doctor.",
-            ),
-        ];
-        if !personal && !args.no_agents {
+        let mut actions = vec![agent];
+        let hint;
+        if let Ok(loaded) = &inspection.loaded {
+            hint = setup_hint(ctx, loaded);
             actions.push(SelectOption::new(
-                "agents",
-                "Sync agent guides",
-                "Use repository YAML only.",
+                "bootstrap",
+                "Set up this worktree",
+                hint.as_str(),
             ));
         }
-        actions.push(SelectOption::new(
-            "replace",
-            "Replace configuration",
-            "Start over.",
-        ));
-        match choose("Choose an action:", "Action", &actions)?.as_deref() {
-            Some("onboard") => return Ok(InitAction::Onboard),
+        if !personal && !args.no_agents && repo_config(wt, root, paths).is_ok() {
+            actions.push(SelectOption::new(
+                "agents",
+                "Update agent guides",
+                "Teach coding agents how to use runtree in this project.",
+            ));
+        }
+        let label = format!("Replace {name}");
+        let replace_hint = if personal && has_repo {
+            format!("Overwrite the existing {name} with new personal settings.")
+        } else {
+            format!("Overwrite the existing {name} with a starter template.")
+        };
+        actions.push(
+            SelectOption::new("replace", &label, replace_hint.as_str())
+                .detail(display_path(&target)),
+        );
+        match choose("What would you like to do?", "Action", &actions)?.as_deref() {
+            Some("agent") => return Ok(InitAction::Agent(target)),
             Some("bootstrap") => return Ok(InitAction::Bootstrap),
             Some("agents") => agents_only = true,
-            Some("edit") => {
-                let mode = if personal { selected?.mode } else { None };
-                copy(&commands.prompt(author_prompt(wt, &ctx.repo_name, &target, mode, paths)));
-                return Ok(InitAction::Done);
-            }
             Some("replace") => {
                 replace = prompts::confirm(
                     io::stdout(),
-                    "Overwrite this file?",
+                    &format!("Overwrite {file}?"),
                     "Overwrite",
                     &[display_path(&target)],
                     false,
@@ -609,7 +681,7 @@ struct Setup {
     plan: Option<InitPlan>,
     template: bool,
     active: bool,
-    warning: Option<&'static str>,
+    warning: Option<String>,
     planned: Vec<PathBuf>,
 }
 
@@ -651,12 +723,13 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
             .is_ok_and(|s| s.mode != Some(ConfigMode::Override))
     };
     let warning = if !active && !dest.agents_only {
-        Some(
-            "This file will be inactive. Check `runtree inspect config --paths` and edit the personal configMode.",
-        )
+        Some(format!(
+            "runtree won't use {} with your current settings. Run `runtree inspect config --paths` to see which files it uses.",
+            filename(&dest.target)
+        ))
     } else if plan.as_ref().is_some_and(|p| p.removed_grant) {
         Some(
-            "Skipped open.trustedSchemes. Authorize trusted schemes yourself in the personal file.",
+            "Skipped open.trustedSchemes. Add any schemes you trust to your personal runtree.local.yaml.".into(),
         )
     } else {
         None
@@ -715,14 +788,18 @@ pub(super) async fn run(
     let interactive =
         is_tty_interactive(json_flag) && !args.yes && !args.dry_run && !args.agents_only;
     let paths = ConfigPaths::discover(wt, root)?;
-    let dest = match select_destination(ctx, commands, args, &paths, interactive)? {
+    let dest = match select_destination(ctx, args, &paths, interactive)? {
         InitAction::Done => return Ok(ExitCode::Ok),
+        InitAction::Agent(target) => {
+            copy(&commands.prompt(agent_prompt(ctx, &target)));
+            return Ok(ExitCode::Ok);
+        }
         InitAction::Onboard => return copy_existing(ctx, commands, json_mode).await,
         InitAction::Bootstrap => return bootstrap(ctx, None).await,
         InitAction::Write(dest) => dest,
     };
     let setup = plan_setup(ctx, &paths, &dest)?;
-    if !json_mode && let Some(message) = setup.warning {
+    if !json_mode && let Some(message) = &setup.warning {
         outln!("Warning: {message}");
     }
     let (written, changes) = if args.dry_run {
@@ -798,7 +875,7 @@ pub(super) async fn run(
         if interactive && !dest.agents_only {
             match prompts::confirm(
                 io::stdout(),
-                "Copy setup prompt for your coding agent?",
+                "Copy a prompt to help your coding agent finish setup?",
                 "Copy setup prompt",
                 &[],
                 true,
@@ -806,7 +883,15 @@ pub(super) async fn run(
             .map_err(prompt_error)?
             {
                 Some(true) => copy(&prompt()),
-                Some(false) => outln!("Edit the config, then run `{} start -i`.", commands.prefix),
+                Some(false) if setup.active => outln!(
+                    "Edit {}, then run `{} start -i`.",
+                    filename(&dest.target),
+                    commands.prefix
+                ),
+                Some(false) => outln!(
+                    "Check which files runtree uses with `{} inspect config --paths`.",
+                    commands.prefix
+                ),
                 None => {}
             }
         }
@@ -823,11 +908,17 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
             .iter()
             .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
             .collect();
+        let question =
+            if let Some((dst, tpl)) = missing_tpls.first_key_value().filter(|_| pairs.len() == 1) {
+                format!("Create {dst} from {tpl}?")
+            } else {
+                "Create these missing environment files from examples?".into()
+            };
         match prompts::confirm(
             io::stdout(),
-            "Initialize missing local env file(s) from template(s)?",
-            "Initialize local env files",
-            &pairs,
+            &question,
+            "Create environment files",
+            if pairs.len() == 1 { &[] } else { &pairs },
             true,
         )
         .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?
@@ -855,12 +946,12 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
     )?;
     if !res.initialized_from_example.is_empty() {
         outln!(
-            "✓ Initialized from templates: {}",
+            "✓ Created from examples: {}",
             res.initialized_from_example.join(", ")
         );
     }
     outln!();
-    let _ = handle_doctor_cmd(
+    let result = handle_doctor_cmd(
         ctx,
         explicit_cfg,
         &ctx.current_worktree,
@@ -869,7 +960,14 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
         true,
         false,
     )
-    .await;
-    outln!("\nNext: review initialized values, then choose services with `runtree start -i`.");
+    .await?;
+    if !res.initialized_from_example.is_empty() {
+        outln!("Review the values in the new environment files before starting services.");
+    }
+    if result == ExitCode::Ok {
+        outln!("Choose services with `runtree start -i`.");
+    } else {
+        outln!("Resolve the issues above, then run `runtree doctor` again.");
+    }
     Ok(ExitCode::Ok)
 }

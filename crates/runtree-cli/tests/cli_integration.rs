@@ -187,7 +187,7 @@ def drive(args, steps, width=120, height=40):
     assert status==0,buf
     return re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', transcript)
 choose=b'Esc cancel'
-done=b'Copy setup prompt for'
+done=b'Copy a prompt to help your coding agent'
 for width in [40,60,80,120,160]:
     screen=drive([],[(choose,b'\x1b')],width).decode()
     assert screen.startswith('◆  Where should runtree'),screen
@@ -195,30 +195,35 @@ for width in [40,60,80,120,160]:
     assert 'runtree.local.yaml' in ''.join(screen.split()),screen
 drive(['init'],[(choose,40),(choose,120),(choose,b'\x03')])
 assert not personal.exists() and not repo.exists()
-screen=drive(['init'],[(choose,b'\x1b[B\r'),(b'Copy setup prompt for',b'\x1b[B\r')],48).decode()
+screen=drive(['init'],[(choose,b'\x1b[B\r'),(done,b'\x1b[B\r')],48).decode()
 assert 'Configuration › Personal' in screen and 'Copy setup prompt › No' in screen,screen
 assert '● Yes\r\n   ○ No' in screen and '○ Yes\r\n   ● No' in screen,screen
 assert not repo.exists() and 'configMode: fallback' in personal.read_text()
 drive([],[(choose,b'\x1b'),(b'Personal',b'q')])
 before=personal.read_bytes()
-drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(b'Overwrite this file?',b'\r')])
+screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yaml',b'k\r'),(b'Overwrite your personal runtree.local.yaml?',b'\r')])
+assert b'Use a coding agent' in screen and b'Check this project for setup issues.' in screen
+assert b'Update agent guides' not in screen and b'Set up this machine' not in screen
 assert personal.read_bytes()==before
 personal.unlink()
 repo.write_text('broken: [')
-drive(['init'],[(choose,b'j\r'),(b'Repo config is invalid',b'\r')])
+drive(['init'],[(choose,b'j\r'),(b'Use a new personal runtree.local.yaml instead?',b'\r')])
 assert not personal.exists() and repo.read_text()=='broken: ['
 repo.unlink()
 drive(['init'],[(choose,b'\r'),(done,b'\x1b')])
 assert 'Primary runtree' in repo.read_text()
 repo.write_text(repo.read_text().replace('./replace-with-your-command','./custom'))
-drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'\r'),(done,b'n')])
+mode=b'How should runtree use your personal settings?'
+screen=drive(['init'],[(choose,b'j\r'),(mode,b'\r'),(done,b'n')])
+assert b"Keep using this project's runtree.yaml" in screen and b'Use only your personal runtree.local.yaml' in screen
 assert 'configMode: merge' in personal.read_text() and 'services:' not in personal.read_text()
 drive([],[(choose,b'\x1b'),(b'Merged',b'q')])
 personal.unlink()
-drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter',b'\r'),(done,b'n')])
+screen=drive(['init'],[(choose,b'j\r'),(mode,b'j\r'),(b'Blank starter',b'\r'),(done,b'n')])
+assert b"project's current runtree configuration" in screen
 assert 'configMode: override' in personal.read_text() and './custom' in personal.read_text()
 personal.unlink()
-drive(['init'],[(choose,b'j\r'),(b'Which configuration',b'j\r'),(b'Blank starter',b'j\r'),(done,b'n')])
+drive(['init'],[(choose,b'j\r'),(mode,b'j\r'),(b'Blank starter',b'j\r'),(done,b'n')])
 assert 'configMode: override' in personal.read_text() and './custom' not in personal.read_text()
 personal.write_text(personal.read_text().replace('./replace-with-your-command','sleep 60'))
 expected=run('start','app=local','--dry-run')['id']

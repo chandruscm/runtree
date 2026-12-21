@@ -6,7 +6,7 @@ pub struct SelectOption<'a> {
     pub value: &'a str,
     label: &'a str,
     hint: Option<&'a str>,
-    detail: Option<String>,
+    details: Vec<String>,
 }
 
 impl<'a> SelectOption<'a> {
@@ -15,12 +15,12 @@ impl<'a> SelectOption<'a> {
             value,
             label,
             hint: hint.into(),
-            detail: None,
+            details: vec![],
         }
     }
 
     pub fn detail(mut self, text: String) -> Self {
-        self.detail = Some(text);
+        self.details.push(text);
         self
     }
 }
@@ -61,7 +61,7 @@ fn select_layout(
             {
                 menu.hint(hint);
             }
-            if let Some(detail) = &option.detail {
+            for detail in &option.details {
                 menu.detail(detail);
             }
         }
