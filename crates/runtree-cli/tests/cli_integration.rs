@@ -182,14 +182,14 @@ def drive(args, steps):
     assert status==0,buf
     return buf
 choose=b'Esc cancel'
-done=b'Enter confirm'
+done=b'Esc cancel'
 drive(['init'],[(choose,b'\x1b')])
 assert not personal.exists() and not repo.exists()
-drive(['init'],[(choose,b'j\r'),(done,b'n')])
+drive(['init'],[(choose,b'\x1b[B\r'),(done,b'\x1b[B\r')])
 assert not repo.exists() and 'configMode: fallback' in personal.read_text()
 drive([],[(b'Enter continue',b'\x1b'),(b'Personal',b'q')])
 before=personal.read_bytes()
-drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(done,b'n')])
+drive(['init'],[(choose,b'j\r'),(b'Replace configuration',b'k\r'),(done,b'\r')])
 assert personal.read_bytes()==before
 personal.unlink()
 drive(['init'],[(choose,b'\r'),(done,b'\x1b')])

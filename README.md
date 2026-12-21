@@ -25,7 +25,7 @@ Configuration is usually a one-time investment. The CLI and TUI serve both devel
 
 - **Offline setup:** `runtree prompt setup` guides a coding agent through inspecting your repository, editing the selected config, auditing combinations with `runtree inspect` / `inspect diff`, and verifying live runs using embedded docs (`runtree docs --section list`) and field-level schema lookup (`runtree docs --schema EnvironmentConfig --fields-only`).
 - **Consistent machine and human output:** Every command supports `--json` (with `--compact` for concise single-line JSON), global `--text` for concise human-readable output in pipes, semantic exit codes (`0`–`7`), stable `UPPER_SNAKE_CASE` error codes and concrete recovery hints.
-- **Personal setup:** Choose Personal in `runtree init` to try runtree without adding `runtree.yaml` to your repo. Optional `--agents` guides use only repository YAML.
+- **Personal setup:** Choose Personal in `runtree init` to use runtree without adding `runtree.yaml` to your repo. Optional `--agents` guides use only repository YAML.
 - **Shared CLI and TUI visibility:** Start, inspect or verify runs from the CLI (`runtree start -i`, `runtree status --active --compact --json`, `runtree logs`, `runtree verify`), or open `runtree` to watch live PTY panes, open links and run commands in service shells.
 
 ## Install

@@ -1798,7 +1798,6 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .any(|w| find_config_file(Path::new(&w.path)).is_some())
                 && io::stdin().is_terminal()
             {
-                outln!("No runtree configuration found in this repository.");
                 let mut ctx = ctx;
                 ctx.current_worktree_path = wt.path.clone();
                 ctx.current_worktree = wt;

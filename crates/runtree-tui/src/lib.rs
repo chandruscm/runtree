@@ -1,6 +1,7 @@
 pub mod app;
 pub mod composer;
 pub mod input;
+pub mod menu;
 pub mod pane_view;
 pub mod ui;
 

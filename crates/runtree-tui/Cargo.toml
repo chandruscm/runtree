@@ -14,4 +14,6 @@ runtree-daemon.workspace = true
 runtree-protocol.workspace = true
 tokio.workspace = true
 tui-term.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 vt100.workspace = true

@@ -2213,6 +2213,8 @@ dependencies = [
  "runtree-protocol",
  "tokio",
  "tui-term",
+ "unicode-segmentation",
+ "unicode-width",
  "vt100",
 ]
 

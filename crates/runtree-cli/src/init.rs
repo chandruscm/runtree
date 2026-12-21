@@ -192,7 +192,49 @@ fn prompt_error(e: io::Error) -> RuntreeError {
     RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
 }
 
-fn choose(title: &str, choices: &[(&str, &str, &str)]) -> RuntreeResult<Option<String>> {
+fn display_path(path: &Path) -> String {
+    short_path(
+        path,
+        std::env::current_dir().ok().as_deref(),
+        std::env::home_dir().as_deref(),
+    )
+    .replace(char::is_control, "�")
+}
+
+fn short_path(path: &Path, cwd: Option<&Path>, home: Option<&Path>) -> String {
+    for (base, prefix) in [(cwd, "."), (home, "~")] {
+        if let Some(base) = base
+            && let Ok(rest) = path.strip_prefix(base)
+        {
+            return format!("{prefix}/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
+#[test]
+fn display_paths_use_the_callers_directory_and_home() {
+    let display = |path: &str| {
+        short_path(
+            Path::new(path),
+            Some(Path::new("/home/dev/repo")),
+            Some(Path::new("/home/dev")),
+        )
+    };
+    assert_eq!(display("/home/dev/repo/runtree.yaml"), "./runtree.yaml");
+    assert_eq!(
+        display("/home/dev/repo-feature/runtree.yaml"),
+        "~/repo-feature/runtree.yaml"
+    );
+    assert_eq!(display("/other/runtree.yaml"), "/other/runtree.yaml");
+}
+
+fn choose(
+    title: &str,
+    summary: &str,
+    choices: &[(&str, &str, &str)],
+    paths: &[String],
+) -> RuntreeResult<Option<String>> {
     let options: Vec<_> = choices
         .iter()
         .map(|&(value, label, hint)| SelectOption {
@@ -201,7 +243,7 @@ fn choose(title: &str, choices: &[(&str, &str, &str)]) -> RuntreeResult<Option<S
             hint: Some(hint),
         })
         .collect();
-    prompts::select_setup(title, &options).map_err(prompt_error)
+    prompts::select_setup(title, summary, &options, paths).map_err(prompt_error)
 }
 
 fn copy(prompt: &str) {
@@ -258,7 +300,10 @@ fn personal_choice(
         _ if !has_repo => ConfigMode::Fallback,
         _ if interactive && !valid_repo => {
             if prompts::confirm(
+                io::stdout(),
                 "Repo config is invalid. Create a fresh personal override?",
+                "Fresh personal override",
+                &[display_path(&paths.personal)],
                 false,
             )
             .map_err(prompt_error)?
@@ -269,12 +314,9 @@ fn personal_choice(
             ConfigMode::Override
         }
         _ if interactive => {
-            outln!(
-                "This repo already has {}.",
-                paths.repository.file_name().unwrap().to_string_lossy()
-            );
             match choose(
                 "Which configuration should runtree use?",
+                "Configuration mode",
                 &[
                     (
                         "merge",
@@ -287,6 +329,7 @@ fn personal_choice(
                         "Use only your personal config and ignore the repo config.",
                     ),
                 ],
+                &[],
             )?
             .as_deref()
             {
@@ -304,6 +347,7 @@ fn personal_choice(
     {
         match choose(
             "Start your personal config from:",
+            "Starting point",
             &[
                 (
                     "copy",
@@ -312,6 +356,7 @@ fn personal_choice(
                 ),
                 ("starter", "Blank starter", "Define your own services."),
             ],
+            &[],
         )? {
             Some(choice) => choice == "copy",
             None => return Ok(None),
@@ -381,28 +426,19 @@ fn select_destination(
     let mut from_repo = args.from_repo;
     let mut agents_only = args.agents_only;
     if interactive && !personal && !args.agents && !args.from_repo {
-        outln!(
-            "Repository: {}{}",
-            paths.repository.display(),
-            if paths.inherited {
+        let destination = |path: &Path, inherited: bool| {
+            let status = if inherited {
                 " (inherited)"
-            } else if has_repo {
+            } else if path.is_file() {
                 " (exists)"
             } else {
                 ""
-            }
-        );
-        outln!(
-            "Personal:   {}{}",
-            paths.personal.display(),
-            if paths.personal.exists() {
-                " (exists)"
-            } else {
-                ""
-            }
-        );
+            };
+            format!("{}{status}", display_path(path))
+        };
         let answer = choose(
             "Where should runtree create the config?",
+            "Configuration",
             &[
                 (
                     "repo",
@@ -419,9 +455,13 @@ fn select_destination(
                     if has_repo {
                         "Keep your settings outside the repo."
                     } else {
-                        "Try runtree without adding runtree.yaml to your repo."
+                        "Use runtree without adding runtree.yaml to your repo."
                     },
                 ),
+            ],
+            &[
+                destination(&paths.repository, paths.inherited),
+                destination(&paths.personal, false),
             ],
         )?;
         let Some(answer) = answer else {
@@ -443,6 +483,7 @@ fn select_destination(
     if !personal && paths.inherited && interactive && !from_repo {
         match choose(
             "This checkout inherits the main config.",
+            "Repository config",
             &[
                 (
                     "use",
@@ -455,6 +496,7 @@ fn select_destination(
                     "Copy into this checkout.",
                 ),
             ],
+            &[display_path(&paths.repository), display_path(&target)],
         )?
         .as_deref()
         {
@@ -480,7 +522,7 @@ fn select_destination(
             .with_detail("existingConfig", json!(target))
             .with_hint("Use `runtree prompt onboard`, or --force to replace this file."));
         }
-        outln!("Found {}", target.display());
+        outln!("   {}", display_path(&target));
         let selected = paths.select(None);
         if let Ok(selection) = &selected {
             if personal && let Some(mode) = selection.mode {
@@ -514,7 +556,7 @@ fn select_destination(
             actions.push(("agents", "Sync agent guides", "Use repository YAML only."));
         }
         actions.push(("replace", "Replace configuration", "Start over."));
-        match choose("Choose an action:", &actions)?.as_deref() {
+        match choose("Choose an action:", "Action", &actions, &[])?.as_deref() {
             Some("onboard") => return Ok(InitAction::Onboard),
             Some("bootstrap") => return Ok(InitAction::Bootstrap),
             Some("agents") => agents_only = true,
@@ -524,7 +566,14 @@ fn select_destination(
                 return Ok(InitAction::Done);
             }
             Some("replace") => {
-                replace = prompts::confirm("Overwrite this file?", false).map_err(prompt_error)?
+                replace = prompts::confirm(
+                    io::stdout(),
+                    "Overwrite this file?",
+                    "Overwrite",
+                    &[display_path(&target)],
+                    false,
+                )
+                .map_err(prompt_error)?
                     == Some(true);
                 if !replace {
                     return Ok(InitAction::Done);
@@ -729,7 +778,13 @@ pub(super) async fn run(
             outln!("Would write {}", path.display());
         }
     } else {
-        if !dest.agents_only {
+        if interactive && !dest.agents_only {
+            outln!(
+                "✓  {} {}",
+                if dest.existing { "Replaced" } else { "Created" },
+                display_path(&dest.target)
+            );
+        } else if !dest.agents_only {
             outln!(
                 "✓ {} {}",
                 if dest.existing { "Replaced" } else { "Created" },
@@ -740,8 +795,14 @@ pub(super) async fn run(
             outln!("{} ({})", change.path, change.status);
         }
         if interactive && !dest.agents_only {
-            match prompts::confirm("Copy setup prompt for your coding agent?", true)
-                .map_err(prompt_error)?
+            match prompts::confirm(
+                io::stdout(),
+                "Copy setup prompt for your coding agent?",
+                "Copy setup prompt",
+                &[],
+                true,
+            )
+            .map_err(prompt_error)?
             {
                 Some(true) => copy(&prompt()),
                 Some(false) => outln!("Edit the config, then run `{} start -i`.", commands.prefix),
@@ -762,10 +823,10 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
             .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
             .collect();
         match prompts::confirm(
-            &format!(
-                "Initialize missing local env file(s) from template(s)? ({})",
-                pairs.join(", ")
-            ),
+            io::stdout(),
+            "Initialize missing local env file(s) from template(s)?",
+            "Initialize local env files",
+            &pairs,
             true,
         )
         .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?
