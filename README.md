@@ -194,9 +194,15 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 
 Global flags: `-w, --worktree <wt>`, `-p, --preset <name>`, `--id <id>`, `--select <svc=env>` (repeatable), `--json`, `--text`, `-q, --quiet`, `--config <path>`, `--state-dir <dir>`.
 
-## Repository and personal configs
+## Project and personal settings
 
 Run `runtree init` and choose **Repository** for a `runtree.yaml` intended for Git, or **Personal** for `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`. Both support the full configuration format. The selected worktree uses its own repo file when present, then the main checkout’s. A clone and its linked worktrees use one personal file.
+
+If the file already exists, **Use a coding agent** copies a prompt to help you run the project locally or edit the selected file on request. **Set up this worktree** uses the active settings to prepare missing files and check for setup issues without starting services. **Replace** asks before overwriting your file.
+
+**Update agent guides** uses only this project's `runtree.yaml` or `runtree.yml`. Preview the paths with `runtree init --agents-only --dry-run`, then run `runtree init --agents-only` to write the guides. Add `--agents` when creating a starter to include guides in the same step. runtree keeps existing instructions outside its marked sections.
+
+runtree updates an existing `runtree/SKILL.md` first. Otherwise it looks for a project skills directory, then project instructions or an agent directory. The wizard asks when several locations match. With no existing convention, it uses `.agents/skills/runtree/SKILL.md` and `AGENTS.md`. See `runtree docs --section commands` for supported locations and `--agent-dir`.
 
 Use `runtree inspect config --paths` to find the files and see which are active. An explicit `--config FILE` selects that file alone and excludes saved personal presets. The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
 

@@ -213,6 +213,20 @@ repo.unlink()
 drive(['init'],[(choose,b'\r'),(done,b'\x1b')])
 assert 'Primary runtree' in repo.read_text()
 repo.write_text(repo.read_text().replace('./replace-with-your-command','./custom'))
+screen=drive(['init'],[(choose,b'\r'),(b'Replace runtree.yaml',b'k\r'),(b"Overwrite this project's runtree.yaml?",b'\r')])
+for part in [b'Use a coding agent', b'Set up this worktree', b'Update agent guides', b'./AGENTS.md', b'./.agents/skills/runtree/SKILL.md']:
+    assert part in screen,screen
+assert './custom' in repo.read_text()
+for directory in ['.claude','.cursor']:
+    (Path(root)/directory/'skills').mkdir(parents=True)
+guides=[(choose,b'\r'),(b'Update agent guides',b'jj\r')]
+drive(['init'],guides+[(b'Where should runtree save the agent guides?',b'\x1b')])
+assert not (Path(root)/'CLAUDE.md').exists()
+drive(['init'],guides+[(b'Where should runtree save the agent guides?',b'j\r')])
+assert (Path(root)/'.cursor/skills/runtree/SKILL.md').exists()
+assert not (Path(root)/'.claude/skills/runtree').exists()
+screen=drive(['init'],[(choose,b'\r'),(b'.cursor/skills/runtree/SKILL.md',b'\x1b')])
+assert b'./AGENTS.md' in screen
 mode=b'How should runtree use your personal settings?'
 screen=drive(['init'],[(choose,b'j\r'),(mode,b'\r'),(done,b'n')])
 assert b"Keep using this project's runtree.yaml" in screen and b'Use only your personal runtree.local.yaml' in screen
@@ -290,6 +304,56 @@ finally:
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn agent_guide_preview_update_and_doctor_follow_the_existing_skill() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().canonicalize().unwrap().join("例");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("runtree.yml"), "version: 1\nproject: sample\nservices:\n  app:\n    environments:\n      local: {command: sleep 60}\n").unwrap();
+    fs::create_dir_all(repo.join(".opencode/skills")).unwrap();
+    fs::create_dir_all(repo.join(".claude/skills")).unwrap();
+    let skill = repo.join(".claude/skills/runtree/SKILL.md");
+    let instructions = repo.join("CLAUDE.md");
+    let run = |args: &[&str]| cli_json(&repo, &state, args, 0);
+    let preview = run(&[
+        "init",
+        "--agents-only",
+        "--agent-dir",
+        ".claude",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        preview["plannedFiles"],
+        serde_json::json!([skill, instructions])
+    );
+    assert!(!skill.exists() && !instructions.exists());
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "---\nname: runtree\n---\n\nMy notes").unwrap();
+    fs::write(&instructions, "Team instructions").unwrap();
+    let updated = run(&["init", "--agents-only"]);
+    assert_eq!(updated["writtenFiles"], preview["plannedFiles"]);
+    for (path, note) in [(&skill, "My notes"), (&instructions, "Team instructions")] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains(note));
+        assert_eq!(text.matches("<!-- runtree:start -->").count(), 1);
+    }
+    assert_eq!(
+        run(&["init", "--agents-only"])["writtenFiles"],
+        serde_json::json!([])
+    );
+    let doctor = run(&["doctor"]);
+    assert_eq!(
+        doctor["checks"]["agentSkill"]["path"],
+        serde_json::json!(skill)
+    );
+    assert_eq!(doctor["checks"]["agentSkill"]["inSync"], true);
+    assert!(!repo.join("AGENTS.md").exists());
+    assert!(!repo.join(".agents").exists());
 }
 
 #[test]

@@ -3,6 +3,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use prompts::SelectOption;
 use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources, LoadedConfig};
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
+use runtree_core::skill::{FileDiffSummary, GuidePaths, GuidePlan, guide_choices, plan_agent_docs};
 
 fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
     PossibleValuesParser::new(ConfigMode::ALL.map(ConfigMode::name)).try_map(ConfigMode::try_from)
@@ -34,6 +35,9 @@ pub(super) struct InitArgs {
     /// Generate repository guides from repository YAML only
     #[arg(long)]
     agents_only: bool,
+    /// Choose between detected guide locations (for example, .claude or .agents)
+    #[arg(long, conflicts_with_all=["no_agents","personal","copy_prompt"])]
+    agent_dir: Option<String>,
     /// Preview planned files without writing
     #[arg(long)]
     dry_run: bool,
@@ -434,7 +438,7 @@ struct Destination {
     existing: bool,
     replace: bool,
     agents_only: bool,
-    include_agents: bool,
+    guides: Option<GuidePaths>,
 }
 
 impl Destination {
@@ -458,8 +462,11 @@ impl Destination {
         }
         if self.agents_only {
             cmd.push_str(" --agents-only");
-        } else if self.include_agents {
+        } else if self.guides.is_some() {
             cmd.push_str(" --agents");
+        }
+        if let Some(paths) = &self.guides {
+            cmd.push_str(&format!(" --agent-dir {}", paths.directory));
         }
         format!("{cmd} --json")
     }
@@ -470,6 +477,8 @@ fn select_destination(
     args: &InitArgs,
     paths: &ConfigPaths,
     interactive: bool,
+    guide_options: &[GuidePaths],
+    ask_guides: bool,
 ) -> RuntreeResult<InitAction> {
     let wt = Path::new(&ctx.current_worktree_path);
     let root = Path::new(&ctx.repo_root);
@@ -618,11 +627,19 @@ fn select_destination(
             ));
         }
         if !personal && !args.no_agents && repo_config(wt, root, paths).is_ok() {
-            actions.push(SelectOption::new(
+            let mut action = SelectOption::new(
                 "agents",
                 "Update agent guides",
                 "Teach coding agents how to use runtree in this project.",
-            ));
+            );
+            if let [paths] = guide_options {
+                action = action
+                    .detail(display_path(&paths.instructions))
+                    .detail(display_path(&paths.skill));
+            } else {
+                action = action.detail("Choose where to save the guides next.".into());
+            }
+            actions.push(action);
         }
         let label = format!("Replace {name}");
         let replace_hint = if personal && has_repo {
@@ -665,6 +682,57 @@ fn select_destination(
     } else {
         None
     };
+    let guides = if agents_only || args.agents {
+        let directory = if ask_guides && guide_options.len() > 1 && args.agent_dir.is_none() {
+            let options = guide_options
+                .iter()
+                .map(|paths| {
+                    SelectOption::new(paths.directory, paths.directory, None)
+                        .detail(display_path(&paths.instructions))
+                        .detail(display_path(&paths.skill))
+                })
+                .collect::<Vec<_>>();
+            let Some(answer) = choose(
+                "Where should runtree save the agent guides?",
+                "Agent guides",
+                &options,
+            )?
+            else {
+                return Ok(InitAction::Done);
+            };
+            answer
+        } else {
+            args.agent_dir
+                .clone()
+                .unwrap_or_else(|| guide_options[0].directory.into())
+        };
+        let paths = guide_options
+            .iter()
+            .find(|paths| paths.directory == directory)
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "Choose a detected --agent-dir: {}.",
+                    guide_options
+                        .iter()
+                        .map(|p| p.directory)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+        if ask_guides
+            && (args.agents_only || args.agents)
+            && (guide_options.len() == 1 || args.agent_dir.is_some())
+        {
+            outln!(
+                "Agent guides:\n  {}\n  {}",
+                display_path(&paths.instructions),
+                display_path(&paths.skill)
+            );
+        }
+        Some(paths.clone())
+    } else {
+        None
+    };
     Ok(InitAction::Write(Destination {
         target,
         mode,
@@ -672,13 +740,14 @@ fn select_destination(
         existing,
         replace,
         agents_only,
-        include_agents: agents_only || args.agents,
+        guides,
     }))
 }
 
 struct Setup {
     config: RuntreeConfig,
     plan: Option<InitPlan>,
+    guides: Option<GuidePlan>,
     template: bool,
     active: bool,
     warning: Option<String>,
@@ -712,9 +781,12 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
     if plan.is_some() {
         planned.push(dest.target.clone());
     }
-    if dest.include_agents {
-        planned.extend([skill_file_path(wt), agents_md_path(wt)]);
-    }
+    let guides = if let Some(paths) = &dest.guides {
+        planned.extend([paths.skill.clone(), paths.instructions.clone()]);
+        Some(plan_agent_docs(wt, paths, &cfg)?)
+    } else {
+        None
+    };
     let active = if let Some(mode) = dest.mode {
         mode != ConfigMode::Fallback || !has_repo
     } else {
@@ -737,6 +809,7 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
     Ok(Setup {
         config: cfg,
         plan,
+        guides,
         template,
         active,
         warning,
@@ -747,7 +820,7 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
 fn write_files(
     ctx: &RepoContext,
     dest: &Destination,
-    setup: &Setup,
+    setup: &mut Setup,
 ) -> RuntreeResult<(Vec<PathBuf>, Vec<FileDiffSummary>)> {
     let mut written = vec![];
     let mut changes = vec![];
@@ -755,8 +828,8 @@ fn write_files(
         plan.write(dest.replace, &ctx.worktrees)?;
         written.push(plan.path.clone());
     }
-    if dest.include_agents {
-        let docs = write_agent_docs(Path::new(&ctx.current_worktree_path), &setup.config)?;
+    if let Some(guides) = setup.guides.take() {
+        let docs = guides.write()?;
         if docs.updated_skill {
             written.push(docs.skill_path);
         }
@@ -785,10 +858,14 @@ pub(super) async fn run(
             "Use `runtree init` without --config to create project files.",
         ));
     }
-    let interactive =
-        is_tty_interactive(json_flag) && !args.yes && !args.dry_run && !args.agents_only;
+    if args.agent_dir.is_some() && !(args.agents || args.agents_only) {
+        return Err(invalid("Use --agent-dir with --agents or --agents-only."));
+    }
+    let ask_guides = is_tty_interactive(json_flag) && !args.yes && !args.dry_run;
+    let interactive = ask_guides && !args.agents_only;
     let paths = ConfigPaths::discover(wt, root)?;
-    let dest = match select_destination(ctx, args, &paths, interactive)? {
+    let options = guide_choices(wt);
+    let dest = match select_destination(ctx, args, &paths, interactive, &options, ask_guides)? {
         InitAction::Done => return Ok(ExitCode::Ok),
         InitAction::Agent(target) => {
             copy(&commands.prompt(agent_prompt(ctx, &target)));
@@ -798,14 +875,14 @@ pub(super) async fn run(
         InitAction::Bootstrap => return bootstrap(ctx, None).await,
         InitAction::Write(dest) => dest,
     };
-    let setup = plan_setup(ctx, &paths, &dest)?;
+    let mut setup = plan_setup(ctx, &paths, &dest)?;
     if !json_mode && let Some(message) = &setup.warning {
         outln!("Warning: {message}");
     }
     let (written, changes) = if args.dry_run {
         (vec![], vec![])
     } else {
-        write_files(ctx, &dest, &setup)?
+        write_files(ctx, &dest, &mut setup)?
     };
     let prompt = || {
         commands.prompt(author_prompt(
@@ -827,7 +904,7 @@ pub(super) async fn run(
             "role": if dest.mode.is_some() { "personal" } else { "repository" },
             "configMode": dest.mode,
             "format": "yaml",
-            "includeAgents": dest.include_agents,
+            "includeAgents": dest.guides.is_some(),
             "project": cfg.project,
             "projectSource": if setup.template { ctx.repo_name_source } else { "configuration" },
             "existingConfig": dest.existing.then_some(&dest.target),

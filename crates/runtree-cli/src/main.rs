@@ -36,9 +36,7 @@ use runtree_core::resolver::{
 };
 use runtree_core::runtime::{default_interactive_shell, detect_runtime_environment};
 
-use runtree_core::skill::{
-    FileDiffSummary, agents_md_path, check_skill_sync, skill_file_path, write_agent_docs,
-};
+use runtree_core::skill::check_skill_sync;
 use runtree_core::state::{
     list_worktree_slots_for_repo, release_all_shared_owners_for_worktree, release_worktree_slot,
 };
@@ -6362,8 +6360,8 @@ async fn handle_doctor_cmd(
             summary.issue(
                 false,
                 "STALE_GUIDE",
-                "Agent guide is out of sync",
-                Some("Run `runtree init --agents-only --force --yes`."),
+                "The runtree guide needs an update.",
+                Some("Run `runtree init --agents-only`."),
             );
         }
         summary.print(
@@ -6677,10 +6675,7 @@ async fn handle_doctor_cmd(
         }
         if let Some(sk) = skill_sync {
             if sk.exists && !sk.in_sync {
-                outln!(
-                    "  ! agent skill out of sync (missing envs: {}) — run `runtree init --agents-only --force --yes`",
-                    sk.missing_envs.join(", ")
-                );
+                outln!("  ! Update {} with `runtree init --agents-only`.", sk.path);
             }
         }
     }

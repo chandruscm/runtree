@@ -976,10 +976,27 @@ How these choices compose:
 
 const COMMANDS_SECTION: &str = r#"## Operate and investigate a run (`commands`)
 
-Use `runtree` for the workspace or `runtree start -i` to compose a selection (`composition`).
+Use `runtree` for the workspace or `runtree start -i` to choose services (`composition`).
 `init --dry-run --json` previews planned files, checkout paths, `existingConfig` and `projectSource`.
-`init` offers an editable starter; replace its placeholder command. `--agents` is opt-in.
-`init --agents-only --dry-run` previews guide generation from repository YAML alone.
+`init` offers an editable starter; replace its placeholder command. For existing files, use a
+coding agent to run the project or request edits. **Set up this worktree** prepares missing files
+and runs setup checks without starting services. Replacement requires confirmation in the wizard.
+
+### Agent guides
+
+`runtree init --agents-only --dry-run` shows where the guides go. Omit `--dry-run` to
+update them. Use `--agents` to include guides when creating a starter. Guides use only the
+project's YAML. Keep your instructions outside `<!-- runtree:start -->` and `<!-- runtree:end -->`.
+
+runtree looks for an existing skill first, then a `skills/` directory, then an agent directory
+or instructions. The wizard asks when several locations match. Unattended commands and `doctor`
+use the first match in this order: `.agents`, `.claude`, `.cursor`, `.opencode`. An existing
+`skills/runtree/SKILL.md` also counts as an installed skill. To choose between matching locations,
+use `--agent-dir`, for example `runtree init --agents-only --agent-dir .cursor`.
+
+The default is `.agents/skills/runtree/SKILL.md` and `AGENTS.md`. For `.claude`, runtree looks
+for `CLAUDE.md`, `.claude/CLAUDE.md` or `AGENTS.md`, preferring an existing runtree section.
+If none exists, it creates `CLAUDE.md`.
 
 ### Whole-config review and output modes
 

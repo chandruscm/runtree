@@ -13,16 +13,73 @@ const AGENTS_SECTION_END: &str = "<!-- runtree:end -->";
 const FINGERPRINT_PREFIX: &str = "<!-- runtree:fingerprint=";
 const FINGERPRINT_SUFFIX: &str = " -->";
 
-pub fn skill_file_path(repo_root: &Path) -> PathBuf {
-    repo_root
-        .join(".agents")
-        .join("skills")
-        .join("runtree")
-        .join("SKILL.md")
+#[derive(Debug, Clone)]
+pub struct GuidePaths {
+    pub directory: &'static str,
+    pub skill: PathBuf,
+    pub instructions: PathBuf,
 }
 
-pub fn agents_md_path(repo_root: &Path) -> PathBuf {
-    repo_root.join("AGENTS.md")
+/// Prefer an installed skill, then a skills directory, then project instructions.
+/// The order within a tier is also the default for unattended commands.
+pub fn guide_choices(root: &Path) -> Vec<GuidePaths> {
+    let agents = root.join("AGENTS.md");
+    let claude = [root.join("CLAUDE.md"), root.join(".claude/CLAUDE.md")];
+    let mut choices = Vec::new();
+    let mut best = 0;
+    for directory in [".agents", ".claude", ".cursor", ".opencode", "skills"] {
+        let base = root.join(directory);
+        let legacy = directory == "skills";
+        let skills = if legacy {
+            base.clone()
+        } else {
+            base.join("skills")
+        };
+        let skill = skills.join("runtree/SKILL.md");
+        let rank = if skill.is_file() {
+            4
+        } else if legacy {
+            continue;
+        } else if skills.is_dir() {
+            3
+        } else if base.is_dir()
+            || (directory == ".claude" && claude[0].is_file())
+            || (directory == ".agents" && agents.is_file())
+        {
+            2
+        } else if directory == ".agents" {
+            1
+        } else {
+            continue;
+        };
+        if rank < best {
+            continue;
+        }
+        if rank > best {
+            choices.clear();
+            best = rank;
+        }
+        let instructions = if directory == ".claude" {
+            let candidates = [&claude[0], &claude[1], &agents];
+            candidates
+                .into_iter()
+                .find(|p| {
+                    p.is_file()
+                        && check_guide_path(root, p).is_ok()
+                        && fs::read_to_string(p).is_ok_and(|s| s.contains(AGENTS_SECTION_START))
+                })
+                .or_else(|| candidates.into_iter().find(|p| p.is_file()))
+                .unwrap_or(&claude[0])
+        } else {
+            &agents
+        };
+        choices.push(GuidePaths {
+            directory,
+            skill,
+            instructions: instructions.clone(),
+        });
+    }
+    choices
 }
 
 fn effective_service_route_mode(
@@ -435,128 +492,136 @@ fn compute_file_diff(path: &Path, before: Option<&str>, after: &str) -> FileDiff
     }
 }
 
-/// Writes `.agents/skills/runtree/SKILL.md` and idempotently inserts or updates
-/// the `<!-- runtree:start --> ... <!-- runtree:end -->` snippet in `AGENTS.md`,
-/// returning exact per-file diff summaries.
+/// Update only the marked sections. Validate both destinations before writing either.
 pub fn write_agent_docs(
     repo_root: &Path,
     config: &RuntreeConfig,
 ) -> RuntreeResult<WrittenAgentDocs> {
-    let mut changes = Vec::new();
+    plan_agent_docs(repo_root, &guide_choices(repo_root)[0], config)?.write()
+}
 
-    let skill_path = skill_file_path(repo_root);
-    let skill_before = if skill_path.is_file() {
-        fs::read_to_string(&skill_path).ok()
-    } else {
-        None
-    };
-    let fresh_skill = render_agent_skill(config);
-    let skill_after = match skill_before.as_deref() {
-        Some(existing) => {
-            if let (Some(ex_start), Some(ex_end), Some(fr_start), Some(fr_end)) = (
-                existing.find(AGENTS_SECTION_START),
-                existing.find(AGENTS_SECTION_END),
-                fresh_skill.find(AGENTS_SECTION_START),
-                fresh_skill.find(AGENTS_SECTION_END),
-            ) {
-                if ex_end > ex_start && fr_end > fr_start {
-                    format!(
-                        "{}{}{}",
-                        &existing[..ex_start],
-                        &fresh_skill[fr_start..fr_end + AGENTS_SECTION_END.len()],
-                        &existing[ex_end + AGENTS_SECTION_END.len()..]
-                    )
-                } else {
-                    fresh_skill
-                }
-            } else {
-                fresh_skill
-            }
-        }
-        None => fresh_skill,
-    };
-    let skill_diff = compute_file_diff(&skill_path, skill_before.as_deref(), &skill_after);
-    let updated_skill = skill_diff.status != "unchanged";
-    if updated_skill {
-        if let Some(parent) = skill_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                RuntreeError::new(
-                    "IO_ERROR",
-                    format!("Failed to create {}: {e}", parent.display()),
-                    ExitCode::GeneralError,
-                )
-            })?;
-        }
-        fs::write(&skill_path, &skill_after).map_err(|e| {
-            RuntreeError::new(
-                "IO_ERROR",
-                format!("Failed to write {}: {e}", skill_path.display()),
-                ExitCode::GeneralError,
-            )
-        })?;
+pub struct GuidePlan {
+    paths: GuidePaths,
+    files: [(FileDiffSummary, String); 2],
+}
+
+fn guide_io(path: &Path, e: std::io::Error) -> RuntreeError {
+    RuntreeError::new(
+        "IO_ERROR",
+        format!("Can't update {}: {e}", path.display()),
+        ExitCode::GeneralError,
+    )
+}
+
+fn check_guide_path(root: &Path, path: &Path) -> RuntreeResult<()> {
+    if !path.strip_prefix(root).is_ok_and(|rel| {
+        rel.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    }) {
+        return Err(RuntreeError::new(
+            "PATH_ESCAPE",
+            "Agent guides must stay inside the worktree.",
+            ExitCode::InvalidArgs,
+        ));
     }
-    changes.push(skill_diff);
-
-    let agents_path = agents_md_path(repo_root);
-    let snippet = build_agents_md_snippet(config);
-    let agents_before = if agents_path.is_file() {
-        fs::read_to_string(&agents_path).ok()
-    } else {
-        None
-    };
-    let agents_after = match agents_before.as_deref() {
-        Some(existing) => {
-            if let (Some(start_idx), Some(end_idx)) = (
-                existing.find(AGENTS_SECTION_START),
-                existing.find(AGENTS_SECTION_END),
-            ) {
-                if end_idx > start_idx {
-                    format!(
-                        "{}{}{}",
-                        &existing[..start_idx],
-                        snippet,
-                        &existing[end_idx + AGENTS_SECTION_END.len()..]
-                    )
-                } else {
-                    let sep = if existing.ends_with('\n') {
-                        "\n"
-                    } else {
-                        "\n\n"
-                    };
-                    format!("{existing}{sep}{snippet}\n")
-                }
-            } else {
-                let sep = if existing.ends_with('\n') {
-                    "\n"
-                } else {
-                    "\n\n"
-                };
-                format!("{existing}{sep}{snippet}\n")
-            }
-        }
-        None => format!("# Agent Instructions\n\n{snippet}\n"),
-    };
-
-    let agents_diff = compute_file_diff(&agents_path, agents_before.as_deref(), &agents_after);
-    let updated_agents_md = agents_diff.status != "unchanged";
-    if updated_agents_md {
-        fs::write(&agents_path, &agents_after).map_err(|e| {
-            RuntreeError::new(
-                "IO_ERROR",
-                format!("Failed to write {}: {e}", agents_path.display()),
-                ExitCode::GeneralError,
+    for part in path.ancestors().take_while(|p| *p != root) {
+        if part.is_symlink() {
+            return Err(RuntreeError::new(
+                "PATH_ESCAPE",
+                format!("{} is a symbolic link.", part.display()),
+                ExitCode::InvalidArgs,
             )
-        })?;
+            .with_hint(
+                "Use a regular file and directories inside this worktree for agent guides.",
+            ));
+        }
     }
-    changes.push(agents_diff);
+    if path.exists() && !path.is_file() {
+        return Err(RuntreeError::new(
+            "IO_ERROR",
+            format!("{} isn't a regular file.", path.display()),
+            ExitCode::GeneralError,
+        ));
+    }
+    Ok(())
+}
 
-    Ok(WrittenAgentDocs {
-        skill_path,
-        agents_md_path: agents_path,
-        updated_skill,
-        updated_agents_md,
-        changes,
+fn plan_guide(root: &Path, path: &Path, fresh: String) -> RuntreeResult<(FileDiffSummary, String)> {
+    check_guide_path(root, path)?;
+    let before = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((compute_file_diff(path, None, &fresh), fresh));
+        }
+        Err(e) => return Err(guide_io(path, e)),
+    };
+    let section = fresh[fresh.find(AGENTS_SECTION_START).unwrap()..].trim_end();
+    let after = match (
+        before.split_once(AGENTS_SECTION_START),
+        before.split_once(AGENTS_SECTION_END),
+    ) {
+        (None, None) if before.is_empty() => fresh,
+        (None, None) => {
+            let sep = if before.ends_with('\n') { "\n" } else { "\n\n" };
+            format!("{before}{sep}{section}\n")
+        }
+        (Some((prefix, rest)), Some((_, suffix)))
+            if !prefix.contains(AGENTS_SECTION_END)
+                && !rest.contains(AGENTS_SECTION_START)
+                && !suffix.contains(AGENTS_SECTION_END) =>
+        {
+            format!("{prefix}{section}{suffix}")
+        }
+        _ => return Err(RuntreeError::new(
+            "INVALID_GUIDE_MARKERS",
+            format!("Can't identify the runtree section in {}.", path.display()),
+            ExitCode::Conflict,
+        )
+        .with_hint(format!(
+            "Keep one pair of markers in order: {AGENTS_SECTION_START} and {AGENTS_SECTION_END}."
+        ))),
+    };
+    Ok((compute_file_diff(path, Some(&before), &after), after))
+}
+
+pub fn plan_agent_docs(
+    root: &Path,
+    paths: &GuidePaths,
+    config: &RuntreeConfig,
+) -> RuntreeResult<GuidePlan> {
+    let instructions = format!(
+        "# Agent Instructions\n\n{}\n",
+        build_agents_md_snippet(config)
+    );
+    Ok(GuidePlan {
+        paths: paths.clone(),
+        files: [
+            plan_guide(root, &paths.skill, render_agent_skill(config))?,
+            plan_guide(root, &paths.instructions, instructions)?,
+        ],
     })
+}
+
+impl GuidePlan {
+    pub fn write(self) -> RuntreeResult<WrittenAgentDocs> {
+        for (path, (change, text)) in [&self.paths.skill, &self.paths.instructions]
+            .into_iter()
+            .zip(&self.files)
+        {
+            if change.status != "unchanged" {
+                fs::create_dir_all(path.parent().unwrap()).map_err(|e| guide_io(path, e))?;
+                fs::write(path, text).map_err(|e| guide_io(path, e))?;
+            }
+        }
+        let changes = self.files.map(|(change, _)| change);
+        Ok(WrittenAgentDocs {
+            skill_path: self.paths.skill,
+            agents_md_path: self.paths.instructions,
+            updated_skill: changes[0].status != "unchanged",
+            updated_agents_md: changes[1].status != "unchanged",
+            changes: changes.into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -568,21 +633,14 @@ pub struct SkillSyncStatus {
     pub missing_envs: Vec<String>,
 }
 
-/// Checks whether `.agents/skills/runtree/SKILL.md` (or fallback `skills/runtree/SKILL.md`)
-/// exists and mentions all environments from `runtree.yaml`.
+/// Check the same skill that an unattended guide update would select.
 pub fn check_skill_sync(repo_root: &Path, config: &RuntreeConfig) -> SkillSyncStatus {
-    let primary = skill_file_path(repo_root);
-    let fallback = repo_root.join("skills").join("runtree").join("SKILL.md");
-    let path = if primary.is_file() {
-        primary
-    } else if fallback.is_file() {
-        fallback
-    } else {
-        primary
-    };
+    let path = &guide_choices(repo_root)[0].skill;
 
     let path_str = path.to_string_lossy().to_string();
-    let Ok(content) = fs::read_to_string(&path) else {
+    let Ok(content) = check_guide_path(repo_root, path)
+        .and_then(|_| fs::read_to_string(path).map_err(|e| guide_io(path, e)))
+    else {
         return SkillSyncStatus {
             exists: false,
             path: path_str,
@@ -613,5 +671,52 @@ pub fn check_skill_sync(repo_root: &Path, config: &RuntreeConfig) -> SkillSyncSt
         path: path_str,
         in_sync,
         missing_envs: missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_skills_take_priority_and_invalid_instructions_stop_both_writes() {
+        for dir in [
+            ".agents/skills",
+            ".opencode/skills",
+            ".cursor/skills",
+            "skills",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let cfg = crate::scaffolder::starter_config("sample");
+            let skill = root.join(dir).join("runtree/SKILL.md");
+            fs::create_dir_all(root.join(".claude/skills")).unwrap();
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(&skill, "Team notes").unwrap();
+            fs::write(root.join("AGENTS.md"), AGENTS_SECTION_END).unwrap();
+            assert_eq!(
+                write_agent_docs(root, &cfg).unwrap_err().code,
+                "INVALID_GUIDE_MARKERS"
+            );
+            assert_eq!(fs::read_to_string(&skill).unwrap(), "Team notes");
+            fs::write(root.join("AGENTS.md"), "Keep this").unwrap();
+            assert_eq!(write_agent_docs(root, &cfg).unwrap().skill_path, skill);
+            assert!(check_skill_sync(root, &cfg).in_sync);
+        }
+    }
+
+    #[test]
+    fn guide_writes_do_not_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join(".cursor")).unwrap();
+        let cfg = crate::scaffolder::starter_config("sample");
+        assert_eq!(
+            write_agent_docs(&root, &cfg).unwrap_err().code,
+            "PATH_ESCAPE"
+        );
+        assert!(!tmp.path().join("skills").exists());
+        assert!(!root.join("AGENTS.md").exists());
     }
 }
