@@ -241,7 +241,7 @@ fn render_toolbar(frame: &mut Frame<'_>, area: Rect, hits: &mut HitRegions) {
         ("[+] Split", ToolbarAction::AddSplit, Color::Cyan),
         ("[z] Zoom", ToolbarAction::Zoom, Color::Gray),
         ("[v] Compare", ToolbarAction::Compare, Color::Gray),
-        ("[n] New Wt", ToolbarAction::NewWorktree, Color::Gray),
+        ("[n] New worktree", ToolbarAction::NewWorktree, Color::Gray),
         ("[X] Stop All", ToolbarAction::StopAll, Color::Red),
     ];
 
@@ -418,7 +418,7 @@ fn render_sidebar(
             if !d.missing_required_env_files.is_empty()
                 || !d.missing_required_env_vars.is_empty() =>
         {
-            " Services · env incomplete ".to_string()
+            " Services · Missing environment settings ".to_string()
         }
         Some(d) => format!(" Services · {} ", d.deployment_id),
         None => " Services ".to_string(),
@@ -585,7 +585,11 @@ fn render_right_workspace(
         return;
     };
     let Some(svc) = dep.services.get(view.selected_svc_idx) else {
-        render_empty_viewport(frame, viewport, "No service configured");
+        render_empty_viewport(
+            frame,
+            viewport,
+            "No services to show. Press [s] to choose services.",
+        );
         return;
     };
 
@@ -633,7 +637,7 @@ fn render_right_workspace(
                 .as_deref()
                 .unwrap_or("Provides configuration values");
             format!(
-                "{}={} · {}\n{detail}\n\nPress [s] to compose services or [e] to switch runs.",
+                "{}={} · {}\n{detail}\n\nPress [s] to choose services or [e] to switch runs.",
                 svc.id, svc.environment, svc.ownership
             )
         } else if svc.state == ServiceState::External {
@@ -866,9 +870,9 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 );
         }
         ActiveModal::TaskPicker { selected } => {
-            let mut menu = crate::menu::Menu::new("Select task to run:");
+            let mut menu = crate::menu::Menu::new("Which task would you like to run?");
             if view.task_ids.is_empty() {
-                menu.note("No tasks configured under `tasks:`");
+                menu.note("No tasks available. Add a task under `tasks` to run it here.");
             }
             for (i, (id, desc)) in view.task_ids.iter().enumerate() {
                 menu.option(id, i == *selected);
@@ -892,9 +896,9 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 .and_then(|wg| wg.deployments.get(view.selected_dep_idx))
                 .map(|d| d.links.as_slice())
                 .unwrap_or(&[]);
-            let mut menu = crate::menu::Menu::new("Select link to open:");
+            let mut menu = crate::menu::Menu::new("Which link would you like to open?");
             if cur_links.is_empty() {
-                menu.note("No links configured for this run");
+                menu.note("This run has no links to open.");
             }
             for (i, link) in cur_links.iter().enumerate() {
                 let tag = link
@@ -924,7 +928,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Green))
-                    .title(" Create New Git Worktree "),
+                    .title(" Create a Git worktree "),
             );
             frame.render_widget(p, popup);
         }
@@ -939,7 +943,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Filter Worktrees "),
+                    .title(" Filter worktrees "),
             );
             frame.render_widget(p, popup);
         }
@@ -947,32 +951,29 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             let popup = centered_rect(70, 20, area);
             frame.render_widget(Clear, popup);
             let help_text = "\
-Navigation Mode (NAV):
-  ↑/↓ or j/k    Move selection in Worktrees / Services
-  ←/→           Switch service tab (or between split panes)
-  Tab           Cycle focus: Worktrees → Services → Active Pane
-  e             Cycle runs in the selected worktree
-  d             Inspect selected service logs, exit status and failed tasks
-  Enter / i     Enter Terminal Input Mode on focused PTY pane (or click pane)
-  s / x / r     Start / Stop / Restart run or service
-  t             Run one-shot task (`tasks:`)
-  o             Open browser URL or native app link
-  + / w         Add interactive $SHELL split pane / Close extra split pane
-  z             Zoom focused PTY pane full-width (toggle)
-  v / ]         Compare 2 services side-by-side / Cycle right compare service
-  n / / / X     New git worktree / Filter worktrees / Stop ALL runs
-  m             Toggle mouse capture (turn OFF for native terminal text copy)
-  q             Detach & quit TUI (services keep running in background daemon!)
-
-Terminal Input Mode (INPUT):
-  All keystrokes go directly to the program in the focused PTY.
-  Ctrl+\\        Return to Navigation Mode (or click sidebar/toolbar/tabs)
-  Mouse wheel   Scroll 2,000-line VT100 scrollback locally";
+  ↑/↓ or j/k    Choose a worktree or service
+  ←/→           Switch tabs or panes
+  Tab           Move between worktrees, services and the active pane
+  e             Switch runs in this worktree
+  d             View logs, exit status and failed tasks
+  s / x / r     Start, stop or restart
+  t / o         Run a task or open a link
+  n             Create a worktree
+  /             Filter worktrees
+  X             Stop all runs
+  q             Quit and leave services running
+  Enter or i    Type in the selected terminal
+  Ctrl+\\        Return to workspace controls
+  + / w         Open or close a shell pane
+  z             Expand or restore the selected pane
+  v / ]         Compare services or change the service on the right
+  m             Toggle mouse controls (turn off to select text)
+  Mouse wheel   Scroll through terminal output";
             let p = Paragraph::new(help_text).wrap(Wrap { trim: false }).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan))
-                    .title(" runtree Keyboard & Mouse Reference (Esc or ? to close) "),
+                    .title(" Workspace controls · Esc or ? to close "),
             );
             frame.render_widget(p, popup);
         }

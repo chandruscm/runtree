@@ -62,13 +62,17 @@ impl InitPlan {
         let mut removed_grant = false;
         let content = if let Some(mode) = mode {
             let description = match mode {
-                ConfigMode::Fallback => "Used only when the repository has no runtree.yaml.",
-                ConfigMode::Merge => "Merged with runtree.yaml. Personal settings take precedence.",
-                ConfigMode::Override => "Used instead of the repository's runtree.yaml.",
+                ConfigMode::Fallback => {
+                    "Used only when the project has no runtree.yaml or runtree.yml."
+                }
+                ConfigMode::Merge => {
+                    "Your personal changes take precedence over the project's settings."
+                }
+                ConfigMode::Override => "Only your personal settings apply to this project.",
             };
             let location = root.to_string_lossy().replace(['\n', '\r'], " ");
             let header = format!(
-                "# yaml-language-server: $schema={SCHEMA_BASE}/runtree.local.schema.json\n# Secondary runtree configuration for personal use.\n# Repository: {location}\n# {description}\n\n"
+                "# yaml-language-server: $schema={SCHEMA_BASE}/runtree.local.schema.json\n# Your personal runtree settings for this clone and its worktrees.\n# Repository: {location}\n# {description}\n\n"
             );
             let raw = body
                 .strip_prefix("# yaml-language-server:")

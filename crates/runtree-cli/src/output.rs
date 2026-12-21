@@ -176,7 +176,7 @@ impl DoctorSummary {
             } else {
                 target
             };
-            outln!("{worktree} · {target} · {presets} valid preset(s) · {status}");
+            outln!("{worktree} · {target} · Valid presets: {presets} · {status}");
             for (icon, issues) in [("✖", &self.failures), ("!", &self.warnings)] {
                 for issue in issues {
                     outln!("  {icon} {}", issue.message);
@@ -327,14 +327,14 @@ pub fn print_explanation(
         line.push_str(&row[5]);
         outln!("{line}");
     }
-    outln!("\nLaunch waves:  {}", plan.format_launch_waves());
+    outln!("\nStartup order: {}", plan.format_launch_waves());
     let non_proc = plan.non_process_services();
     if !non_proc.is_empty() {
         let items: Vec<String> = non_proc
             .into_iter()
             .map(|(id, kind)| format!("{id} ({kind})"))
             .collect();
-        outln!("Non-process:   {}", items.join(", "));
+        outln!("No process to start: {}", items.join(", "));
     }
     if plan.services.values().any(|s| !s.export_inputs.is_empty()) {
         outln!("Value order:   {}", plan.value_order.join(" → "));
@@ -480,14 +480,14 @@ pub fn print_explanation(
                 pair.clone()
             })
             .collect();
-        outln!("Confirmation required: {}", labels.join(", "));
+        outln!("Requires confirmation: {}", labels.join(", "));
     }
 }
 
 pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection) {
     let process_split = if report.coverage.process_free_compositions > 0 {
         format!(
-            "; {} launch processes, {} config/remote-only",
+            "; start processes: {}, use only settings or existing services: {}",
             report.coverage.process_running_compositions, report.coverage.process_free_compositions
         )
     } else {
@@ -495,7 +495,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
     };
     let completeness = if report.coverage.exhaustive {
         format!(
-            "{} valid compositions ({} protected{process_split})",
+            "{} valid selections (requires confirmation: {}{process_split})",
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     } else {
@@ -505,12 +505,12 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             .map(|n| format!("; selection space {n}"))
             .unwrap_or_default();
         format!(
-            "at least {} valid, at least {} protected (lower bounds from bounded search{space}{process_split})",
+            "at least {} valid selections (requires confirmation: at least {}; partial search{space}{process_split})",
             report.coverage.valid_compositions, report.coverage.protected_compositions
         )
     };
     outln!(
-        "{} · {} service(s) · {} environment(s) · {} preset(s) · {completeness}",
+        "{} · Services: {} · Environments: {} · Presets: {} · {completeness}",
         report.project,
         report.coverage.service_count,
         report.coverage.environment_count,
@@ -530,8 +530,8 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                     rec.bound_by.join(", ")
                 };
                 let flags = match (rec.confirm, rec.mixed_protection) {
-                    (true, _) => " [confirm]",
-                    (false, true) => " [mixed protection]",
+                    (true, _) => " [Requires confirmation]",
+                    (false, true) => " [Some choices require confirmation]",
                     _ => "",
                 };
                 outln!("      {rec_name}: {binders}{flags}");
@@ -574,9 +574,9 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
                     tags.push(format!("optional {}", e.optional_reads.join(", ")));
                 }
                 if e.protected {
-                    tags.push("protected".into());
+                    tags.push("Requires confirmation".into());
                 } else if e.transitively_protected {
-                    tags.push("transitively protected".into());
+                    tags.push("Every valid selection requires confirmation".into());
                 }
                 if !e.reachable {
                     tags.push("unreachable".into());
@@ -626,7 +626,7 @@ pub fn print_design_inspection(report: &runtree_core::inspect::DesignInspection)
             let prot = if rep.protected.is_empty() {
                 ""
             } else {
-                "  [protected]"
+                "  [Requires confirmation]"
             };
             outln!("  {}{prot}", rep.command);
         }
@@ -655,12 +655,12 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
     let left_prot = if diff.left.protected.is_empty() {
         ""
     } else {
-        " [protected]"
+        " [Requires confirmation]"
     };
     let right_prot = if diff.right.protected.is_empty() {
         ""
     } else {
-        " [protected]"
+        " [Requires confirmation]"
     };
     let mode_tag = if diff.configured {
         " · configured (pre-override)"
@@ -677,12 +677,12 @@ pub fn print_selection_diff(diff: &runtree_core::diff::SelectionDiff, include_al
             let l = ctx.left.as_deref().unwrap_or("—");
             let r = ctx.right.as_deref().unwrap_or("—");
             let lp = if ctx.left_protected {
-                " [protected]"
+                " [Requires confirmation]"
             } else {
                 ""
             };
             let rp = if ctx.right_protected {
-                " [protected]"
+                " [Requires confirmation]"
             } else {
                 ""
             };

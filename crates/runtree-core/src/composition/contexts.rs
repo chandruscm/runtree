@@ -115,7 +115,7 @@ impl Catalog<'_> {
         if missing.is_empty() {
             return Ok(());
         }
-        let mut message = "Missing context bindings:".to_owned();
+        let mut message = "Missing shared settings:".to_owned();
         let mut details = BTreeMap::new();
         let mut sites = BTreeSet::new();
         for (id, Missing { fields, properties }) in missing {
@@ -145,7 +145,7 @@ impl Catalog<'_> {
                         let pair = format!("{svc}={name}");
                         if self.protected(env) {
                             protected.push(pair.clone());
-                            labels.push(format!("{pair} (protected)"));
+                            labels.push(format!("{pair} (Requires confirmation)"));
                         } else {
                             labels.push(pair.clone());
                         }
@@ -154,7 +154,7 @@ impl Catalog<'_> {
                 }
             }
             let choices = if labels.is_empty() {
-                "no matching provider".to_owned()
+                "no selected or available environment can provide this setting with your current choices".to_owned()
             } else {
                 labels.join(", ")
             };
@@ -171,7 +171,7 @@ impl Catalog<'_> {
             .with_detail("field", serde_json::json!(sites.first()))
             .with_detail("fields", serde_json::json!(sites))
             .with_detail("missingContexts", serde_json::json!(details))
-            .with_hint("Select an environment that binds each missing context, or declare its binding under services."))
+            .with_hint("Choose an environment that provides each missing setting, or add `bind` to an environment under `services`."))
     }
 
     /// Collect all sources, including redundant agreements. A disagreement has

@@ -187,7 +187,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                         "managed"
                     };
                     let protected = if catalog.protected(env) {
-                        ", protected"
+                        ", Requires confirmation"
                     } else {
                         ""
                     };
@@ -262,13 +262,19 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
     }
     sections.push(format!(r#"## Run
 
-Replace PAIRS with every required `service=environment` pair. Combine explicit choices or use a complete preset. Review the whole setup with `runtree inspect --text` and compare resolved inputs across selections with `runtree inspect diff A --vs B --text` (flags differing redacted env secrets via `env.changed[].redactedDifference`). Inspect one selection with `runtree explain PAIRS --text` (or `--compact --json`; exposes `launchWaves`, plus `prerequisitesCount`, `verifyCount` and `services.<id>.optionalReads` when nonzero/nonempty in `--compact`/`--text` — always present in full JSON along with `services.<id>.requirements` — and `error.details.missing`). Pass `--text` on any command for readable text in non-TTY shells. Use `runtree start -i <service>=<environment>` to complete a selection (↑/↓ and Enter choose a service and environment; Tab cycles compatible options). Save a personal copy with `--save-preset NAME` on start.
+Replace PAIRS with every required `service=environment` pair. Use explicit choices or a complete preset.
 
-Check `runtree status --active --compact --json` first (read `deployments[].lastVerify`, `deployments[].services.<id>.startupReadiness` — named `readiness` in `start --json` — and `services.<id>.url`, plus `services.<id>.originUrl` when it differs from `url` or always in full `status --json` under `worktrees[].deployments[]`). Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Use `runtree start {start_target} --compact --json` when authorized. Protected choices require confirmation. Leave application `.env` files intact. Inspect state, readiness and verification separately; confirm application behavior.
+1. Check `runtree status --active --compact --json` for existing runs. Read `deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness` (`readiness` in `start --json`) separately. Look for `services.<id>.url` and, when different, `services.<id>.originUrl`. Full `status --json` includes both under `worktrees[].deployments[]`.
+2. Review the project with `runtree inspect --text`. Compare inputs with `runtree inspect diff A --vs B --text`. `env.changed[].redactedDifference` flags changes to hidden values.
+3. Check one selection with `runtree explain PAIRS --text`. JSON shows startup order in `launchWaves` and missing services in `error.details.missing`. Full JSON includes `services.<id>.requirements`, `prerequisitesCount`, `verifyCount` and `services.<id>.optionalReads`. Compact output may omit empty values. Use `--text` for readable output in pipes.
+4. Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Leave application `.env` files intact.
+5. When authorized, run `runtree start {start_target} --compact --json`. Ask before using `--yes`. Verify application behavior.
+
+In a terminal, use `runtree start -i <service>=<environment>` to complete a selection. Use ↑/↓ and Enter to choose services and environments. Tab cycles through compatible choices. Save a personal copy with `--save-preset NAME` on start.
 
 Target the returned ID: `runtree status --id ID --compact --logs 25 --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
 
-For machine setup use `runtree prompt onboard`. For investigation use `runtree prompt debug --id ID`."#));
+For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {
         sections.push("On `VERIFY_FAILED` (run retained; failing checks appear first in `error.details.checks[]`), retry one check with `runtree verify --id ID --check CHECK --compact --json`.".into());
     }
@@ -325,7 +331,7 @@ For machine setup use `runtree prompt onboard`. For investigation use `runtree p
                     .unwrap_or_default();
                 let mut labels = vec![format!("{:?}", t.scope).to_lowercase()];
                 if t.confirm == Some(true) {
-                    labels.push("protected".into());
+                    labels.push("Requires confirmation".into());
                 }
                 if t.check.is_some() {
                     labels.push("checked".into());
@@ -357,7 +363,7 @@ pub fn render_agent_skill(config: &RuntreeConfig) -> String {
     format!(
         "---\n\
          name: runtree\n\
-         description: Operate and onboard the `{project}` local stack across git worktrees and environments using the `runtree` CLI. Use whenever setting up a fresh clone, onboarding a new developer machine, starting, stopping, restarting, inspecting logs, running lifecycle tasks, preparing fresh worktrees, or debugging services in this repository.\n\
+         description: Use runtree to set up `{project}` locally, prepare Git worktrees, start or stop services, run tasks, read logs and investigate failures.\n\
          ---\n\n\
          {AGENTS_SECTION_START}\n\
          {FINGERPRINT_PREFIX}{fp}{FINGERPRINT_SUFFIX}\n\
@@ -378,9 +384,9 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
         r#"{AGENTS_SECTION_START}
 ## runtree
 
-Use `runtree prompt operate` for project choices and `runtree prompt onboard` for machine setup.{clone}
+Use `runtree prompt operate` for project commands and `runtree prompt onboard` for help running the project locally.{clone}
 Inspect `runtree status --active --compact --json`. Use explicit selections or `runtree start -i`.
-Respect protected choices, keep secrets private and target existing runs by `--id`.
+Ask before using `--yes`, keep secrets private and target existing runs by `--id`.
 {AGENTS_SECTION_END}"#
     )
 }

@@ -281,7 +281,7 @@ impl OptionCompatibility {
     pub fn label(&self) -> String {
         let mut label = self.environment.clone();
         if self.protected {
-            label.push_str(" (protected)");
+            label.push_str(" (Requires confirmation)");
         }
         if !self.additionally_requires.is_empty() {
             label.push_str(&format!(
@@ -740,7 +740,7 @@ impl Composition {
     pub fn format_launch_waves(&self) -> String {
         let waves = self.launch_waves();
         if waves.is_empty() {
-            return "(none — no managed processes)".into();
+            return "No processes to start".into();
         }
         if waves.len() == 1 {
             let joined = waves[0].join(", ");
@@ -1907,7 +1907,7 @@ impl Catalog<'_> {
                 message.push_str("\n    No compatible environment with current selections.");
             } else {
                 message.push_str(&format!(
-                    "\n    Compatible with selected peers: {}",
+                    "\n    Works with your selection: {}",
                     choices.join(" or ")
                 ));
             }
@@ -2488,10 +2488,7 @@ services:
         // Process-free selection has zero launch waves.
         let no_proc = cat.resolve("currency=eur,gateway=hosted").unwrap();
         assert!(no_proc.launch_waves().is_empty());
-        assert_eq!(
-            no_proc.format_launch_waves(),
-            "(none — no managed processes)"
-        );
+        assert_eq!(no_proc.format_launch_waves(), "No processes to start");
     }
 
     #[test]

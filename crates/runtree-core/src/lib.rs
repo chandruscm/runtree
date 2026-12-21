@@ -1217,7 +1217,7 @@ services:
         for expected in [
             "app=local",
             "peer=hosted",
-            "protected",
+            "Requires confirmation",
             "runtree run seed --id ID",
             "runtree start PAIRS",
             "runtree inspect diff A --vs B --text",
@@ -1231,7 +1231,7 @@ services:
         assert!(skill::check_skill_sync(dir.path(), &cfg).in_sync);
         cfg.tasks.get_mut("seed").unwrap().confirm = None;
         assert!(!skill::check_skill_sync(dir.path(), &cfg).in_sync);
-        assert!(!skill::render_agent_skill(&cfg).contains(", protected"));
+        assert!(!skill::render_agent_skill(&cfg).contains(", Requires confirmation"));
     }
 
     #[test]
@@ -2553,7 +2553,7 @@ defaultPreset: local
         let onboard = paths::with_test_home(home.path(), || {
             prompt::build_onboard_prompt(dir.path(), dir.path(), &wt, &cfg, &cfg_path)
         });
-        assert!(onboard.contains("Do NOT rewrite `runtree.yaml`"));
+        assert!(onboard.contains("Leave all runtree configuration files intact."));
         assert!(onboard.contains(".env.example"));
         assert!(onboard.contains("runtree inspect config --paths"));
         assert!(onboard.contains("runtree wt setup"));

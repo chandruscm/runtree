@@ -21,7 +21,7 @@ pub const NAV: &str = "↑/↓ move · Enter select · Esc cancel";
 pub const BACK: &str = "↑/↓ move · Enter select · Esc back";
 
 pub fn confirmation_targets(targets: &[String]) -> Vec<String> {
-    let mut lines = vec!["The following selections require confirmation:".into()];
+    let mut lines = vec!["Requires confirmation:".into()];
     lines.extend_from_slice(targets);
     lines
 }

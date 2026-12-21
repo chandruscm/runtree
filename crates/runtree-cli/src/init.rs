@@ -141,7 +141,7 @@ pub(super) fn setup_prompt(wt: &Path, name: &str, report: &ConfigReport) -> Stri
     let status = if report.diagnostic.is_some() {
         "Check `runtree inspect config --paths` for the configuration error before editing.".into()
     } else if sources.active_sources.is_empty() {
-        "No config exists yet.".into()
+        "No runtree configuration files exist yet.".into()
     } else {
         format!(
             "Active sources: {}. Personal mode: {}.",
@@ -248,11 +248,14 @@ fn setup_hint(ctx: &RepoContext, loaded: &LoadedConfig) -> String {
                 ..Default::default()
             },
         );
-        match preview {
-            Ok(plan) if !plan.would_copy.is_empty() || !plan.would_clone.is_empty() || !plan.would_symlink.is_empty() =>
-                return "Bring over required files from the main checkout and check whether the project is ready to run.".into(),
-            Err(_) => return "Check this worktree for setup issues.".into(),
-            _ => {}
+        let Ok(plan) = preview else {
+            return "Check this worktree for setup issues.".into();
+        };
+        if !plan.would_copy.is_empty()
+            || !plan.would_clone.is_empty()
+            || !plan.would_symlink.is_empty()
+        {
+            return "Bring over required files from the main checkout and check whether the project is ready to run.".into();
         }
     }
     let pairs = find_missing_env_template_pairs(&loaded.config, Path::new(&wt.path));
@@ -351,6 +354,7 @@ fn personal_choice(
 ) -> RuntreeResult<Option<(ConfigMode, bool)>> {
     let has_repo = paths.repository.is_file();
     let project = project_file(paths);
+    let personal = filename(&paths.personal);
     let mode = match args.mode {
         Some(mode) => mode,
         _ if args.from_repo => ConfigMode::Override,
@@ -358,7 +362,7 @@ fn personal_choice(
         _ if interactive && !valid_repo => {
             if prompts::confirm(
                 io::stdout(),
-                &format!("Can't load {project}. Use a new personal runtree.local.yaml instead?"),
+                &format!("Can't load {project}. Use a new personal {personal} instead?"),
                 "Use personal settings",
                 &[display_path(&paths.personal)],
                 false,
@@ -384,7 +388,7 @@ fn personal_choice(
                     SelectOption::new(
                         "override",
                         "Override",
-                        "Use only your personal runtree.local.yaml.",
+                        format!("Use only your personal {personal}.").as_str(),
                     ),
                 ],
             )?
@@ -499,7 +503,8 @@ fn select_destination(
             };
             format!("{}{status}", display_path(path))
         };
-        let repo_hint = format!("Use {project}.");
+        let repo_hint = format!("Manage {project}.");
+        let personal_hint = format!("Manage your personal {}.", filename(&paths.personal));
         let answer = choose(
             if has_repo || has_personal {
                 "Which file would you like to manage?"
@@ -522,7 +527,7 @@ fn select_destination(
                     "personal",
                     "Personal",
                     if has_personal {
-                        "Use your personal runtree.local.yaml."
+                        personal_hint.as_str()
                     } else if has_repo {
                         "Keep your settings outside the repo."
                     } else {
@@ -549,16 +554,33 @@ fn select_destination(
         runtree_core::paths::check_personal_destination(&target, &ctx.worktrees)?;
     }
     if !personal && paths.inherited && interactive && !from_repo {
+        let inactive = paths.select(None).is_ok_and(|s| !s.repository_active);
+        let title = if inactive {
+            format!(
+                "Your personal {} overrides {project}.",
+                filename(&paths.personal)
+            )
+        } else {
+            format!("This worktree uses {project}.")
+        };
         match choose(
-            &format!("This worktree uses {project}."),
+            &title,
             "Repository file",
             &[
                 SelectOption::new(
                     "use",
-                    "Keep using the main checkout's file",
+                    if inactive {
+                        "Keep using your personal settings"
+                    } else {
+                        "Keep using the main checkout's file"
+                    },
                     "Copy a prompt to help you run this project locally.",
                 )
-                .detail(display_path(&paths.repository)),
+                .detail(display_path(if inactive {
+                    &paths.personal
+                } else {
+                    &paths.repository
+                })),
                 SelectOption::new(
                     "copy",
                     "Create a copy in this worktree",
@@ -589,7 +611,10 @@ fn select_destination(
                 ExitCode::Conflict,
             )
             .with_detail("existingConfig", json!(target))
-            .with_hint("Use `runtree prompt onboard`, or --force to replace this file."));
+            .with_hint(format!(
+                "Use `runtree prompt onboard` to run the project, or --force to replace {}.",
+                filename(&target)
+            )));
         }
         let name = filename(&target);
         let file = if personal {
@@ -611,9 +636,10 @@ fn select_destination(
             if personal && !loaded.selection.personal_active {
                 agent = agent.detail(format!("This project currently uses only {project}."));
             } else if !personal && !loaded.selection.repository_active {
-                agent = agent.detail(
-                    "This project currently uses only your personal runtree.local.yaml.".into(),
-                );
+                agent = agent.detail(format!(
+                    "This project currently uses only your personal {}.",
+                    filename(&paths.personal)
+                ));
             }
         }
         let mut actions = vec![agent];
@@ -800,9 +826,10 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
             filename(&dest.target)
         ))
     } else if plan.as_ref().is_some_and(|p| p.removed_grant) {
-        Some(
-            "Skipped open.trustedSchemes. Add any schemes you trust to your personal runtree.local.yaml.".into(),
-        )
+        Some(format!(
+            "Skipped open.trustedSchemes. Add any schemes you trust to your personal {}.",
+            filename(&paths.personal)
+        ))
     } else {
         None
     };
@@ -872,7 +899,7 @@ pub(super) async fn run(
             return Ok(ExitCode::Ok);
         }
         InitAction::Onboard => return copy_existing(ctx, commands, json_mode).await,
-        InitAction::Bootstrap => return bootstrap(ctx, None).await,
+        InitAction::Bootstrap => return bootstrap(ctx, &commands.prefix).await,
         InitAction::Write(dest) => dest,
     };
     let mut setup = plan_setup(ctx, &paths, &dest)?;
@@ -976,9 +1003,9 @@ pub(super) async fn run(
     Ok(ExitCode::Ok)
 }
 
-async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeResult<ExitCode> {
+async fn bootstrap(ctx: &RepoContext, prefix: &str) -> RuntreeResult<ExitCode> {
     let wt_path = PathBuf::from(&ctx.current_worktree_path);
-    let loaded = load_config(&wt_path, Path::new(&ctx.repo_root), explicit_cfg)?;
+    let loaded = load_config(&wt_path, Path::new(&ctx.repo_root), None)?;
     let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
     let init_from_example = if !missing_tpls.is_empty() {
         let pairs: Vec<String> = missing_tpls
@@ -1021,6 +1048,15 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
             from_example: init_from_example,
         },
     )?;
+    for warning in &res.warnings {
+        outln!("Warning: {warning}");
+    }
+    if !res.missing_sources.is_empty() {
+        outln!(
+            "Missing in the main checkout: {}",
+            res.missing_sources.join(", ")
+        );
+    }
     if !res.initialized_from_example.is_empty() {
         outln!(
             "✓ Created from examples: {}",
@@ -1030,7 +1066,7 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
     outln!();
     let result = handle_doctor_cmd(
         ctx,
-        explicit_cfg,
+        None,
         &ctx.current_worktree,
         None,
         loaded.config.default_preset.is_some(),
@@ -1042,9 +1078,14 @@ async fn bootstrap(ctx: &RepoContext, explicit_cfg: Option<&Path>) -> RuntreeRes
         outln!("Review the values in the new environment files before starting services.");
     }
     if result == ExitCode::Ok {
-        outln!("Choose services with `runtree start -i`.");
+        outln!("Choose services with `{prefix} start -i`.");
     } else {
-        outln!("Resolve the issues above, then run `runtree doctor` again.");
+        let services = if loaded.config.default_preset.is_some() {
+            " --services"
+        } else {
+            ""
+        };
+        outln!("Resolve the issues above, then run `{prefix} doctor{services}` again.");
     }
     Ok(ExitCode::Ok)
 }

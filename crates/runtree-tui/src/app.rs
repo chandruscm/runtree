@@ -1311,7 +1311,8 @@ async fn trigger_toolbar_action(
             if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
                 if let Some(svc_st) = dep.services.get(selected_svc_idx) {
                     if svc_st.origin != runtree_protocol::ServiceOrigin::Runtree {
-                        *status_message = "Select a managed service to add a shell split".into();
+                        *status_message =
+                            "Choose a service started by runtree to open a shell".into();
                         return;
                     }
                     launch_action(
@@ -1579,7 +1580,7 @@ async fn handle_key_event(
     if *input_mode {
         if is_exit_input_mode(&key) {
             *input_mode = false;
-            *status_message = "Exited Terminal Input Mode".into();
+            *status_message = "Back to workspace controls".into();
             return false;
         }
         // Allow Shift+PageUp / Shift+PageDown for local scrollback even while typing
@@ -1772,7 +1773,8 @@ async fn handle_key_event(
             if focused_pane_id.is_some() {
                 *focus = FocusArea::Pane;
                 *input_mode = true;
-                *status_message = "Terminal Input Mode — press Ctrl+\\ to exit".into();
+                *status_message =
+                    "Typing in the terminal · Ctrl+\\ returns to the workspace".into();
             }
         }
         KeyCode::Char('e') => {
@@ -1825,9 +1827,9 @@ async fn handle_key_event(
             *mouse_enabled = !*mouse_enabled;
             term_guard.set_mouse(*mouse_enabled);
             *status_message = if *mouse_enabled {
-                "Mouse capture ON (click pills/panes & scroll)".into()
+                "Mouse controls on · Click a pane to type or scroll".into()
             } else {
-                "Mouse capture OFF (native terminal text selection enabled)".into()
+                "Mouse controls off · Select text to copy it".into()
             };
         }
         KeyCode::Char('/') => {
@@ -2465,7 +2467,8 @@ async fn handle_mouse_event(
                     *focused_pane_id = Some(pane_id.clone());
                     *input_mode = true;
                     *status_message =
-                        "Terminal Input Mode — press Ctrl+\\ or click sidebar to exit".into();
+                        "Typing in the terminal · Press Ctrl+\\ or click the sidebar to return"
+                            .into();
                     return;
                 }
             }

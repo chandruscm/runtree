@@ -726,7 +726,7 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     kind: "mixedProtection",
                     subject: format!("contexts.{ctx_id}.{rec_name}"),
                     message: format!(
-                        "Context `{ctx_id}={rec_name}` has mixed protection: protected [{}], unprotected [{}].",
+                        "For `{ctx_id}={rec_name}`, [{}] require confirmation. [{}] have no direct confirmation requirement.",
                         protected_binders.join(", "),
                         unprotected_binders.join(", "),
                     ),

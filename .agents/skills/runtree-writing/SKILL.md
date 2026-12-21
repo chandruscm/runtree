@@ -31,6 +31,25 @@ and skips, including when a file already exists or a check fails.
   actions. Include a useful next step. For errors, name the affected item,
   explain what went wrong and give a specific way to recover.
 
+## Example: replacing a project file
+
+```text
+   ○ Replace runtree.yaml
+     Overwrite the existing runtree.yaml with a starter template.
+     ./runtree.yaml
+
+◆  Overwrite this project's runtree.yaml?
+   ./runtree.yaml
+
+   ○ Yes
+   ● No
+```
+
+Use the shared vertical menu and confirmation controls. Keep the question,
+file paths and keyboard hints readable when text wraps. Use **No** by default
+for overwrites and actions that require permission. Keep the filename in the
+completed action, for example `Action › Replace runtree.yaml`.
+
 ## Choose familiar words
 
 | Instead of | Write |

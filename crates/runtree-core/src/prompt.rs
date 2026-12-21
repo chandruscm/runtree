@@ -83,15 +83,14 @@ pub fn build_onboard_prompt_with_runtime(
 
     let missing_templates = find_missing_env_template_pairs(config, wt_path);
     let env_template_line = if missing_templates.is_empty() {
-        "No missing destinations with matching `.env.example` or sample templates found."
-            .to_string()
+        "No missing environment files have matching examples.".to_string()
     } else {
         let pairs: Vec<String> = missing_templates
             .iter()
             .map(|(dst, tpl)| format!("`{dst}` ← `{tpl}`"))
             .collect();
         format!(
-            "Missing gitignored env files with templates: {}",
+            "Missing environment files and their examples: {}",
             pairs.join(", ")
         )
     };
@@ -169,16 +168,16 @@ pub fn build_onboard_prompt_with_runtime(
         "Agree on a complete selection. Replace PAIRS with explicit choices and repeat `--select` for each pair in doctor.".into()
     };
     format!(
-        r#"Prepare this machine ({platform}) in `{}` using `{}`. Do NOT rewrite `runtree.yaml`.
+        r#"Help me run this project locally on {platform}. Work in `{}` using `{}`.
 
 {selection} Available choices: {available}
-Check active sources with `runtree inspect config --paths`. Leave both config files intact.
+Check which files runtree uses with `runtree inspect config --paths`. Leave all runtree configuration files intact.
 {env_template_line}
 {}
 
-- Check `{doctor} --json` for machine prerequisites. Preparation may supply missing executables. Ask before installing system-wide tools. Keep credentials private.
+- Run `{doctor} --json` to check local requirements. Preparation tasks may supply missing executables. Ask before installing system-wide tools. Keep credentials private.
 - Review required inputs. In Git, preview `runtree wt setup {start_target} --dry-run --json` for file steps and preparation. Use `--from-example` only for requested missing templates. Preserve existing files.
-- When authorized, `runtree start {start_target} --compact --json` applies automatic setup and launches the selection. Respect protected choices. Verify application behavior and report remaining manual steps."#,
+- When authorized, `runtree start {start_target} --compact --json` prepares files and starts the chosen services. Ask before using `--yes`. Verify application behavior and report remaining manual steps."#,
         wt_path.display(),
         config_path.display(),
         context.join("\n")

@@ -74,19 +74,19 @@ use crate::output::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ROOT_HELP_TEXT: &str = "\
-Agent-first, application-agnostic development orchestration across Git worktrees.
-Configure once in the repo or under ~/.runtree; compose and run services from the CLI or TUI.
+Run development services across Git worktrees.
+Choose services from the command line or interactive workspace.
 Offline reference & JSON Schema: `runtree docs` (`--section list` | `--schema list`).
 
 Usage: runtree [OPTIONS] [COMMAND]
 
 Getting Started:
-  runtree init                   Create a repository or personal config
+  runtree init                   Set up this project or manage your personal settings
   runtree prompt setup --json    Agent setup instructions and configuration paths
   runtree prompt setup --copy    Copy the setup prompt
-  runtree inspect config --paths Show configuration paths and active sources
+  runtree inspect config --paths See which files runtree uses
   runtree init --dry-run --json  Preview the editable starter and planned files
-  runtree prompt onboard         Prepare this machine for a configured project
+  runtree prompt onboard         Get a prompt to help you run this project locally
   runtree prompt operate         Get project-specific operating instructions
   runtree prompt debug --id ID   Investigate a particular run
   runtree                        Open the interactive workspace across Git worktrees
@@ -94,8 +94,8 @@ Getting Started:
 Core Workflow:
   explain [SVC=ENV...]   Inspect a preset or explicit selection and its dependencies offline
   start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
-  stop [SERVICES...]     Stop stack, service(s), or --all (--compact)  [alias: down]
-  restart [SERVICES...]  Restart stack or service(s) (--compact)        [alias: rs]
+  stop [SERVICES...]     Stop services, a run or all runs (--all)       [alias: down]
+  restart [SERVICES...]  Restart services or a run (--compact)          [alias: rs]
   verify [--check ID]    Run smoke checks or retry one exact check (--compact)
   status                 Inspect runs (--compact, --active, --routes, --logs N) [aliases: ps, ls]
   logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
@@ -103,16 +103,16 @@ Core Workflow:
   exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
 
 Interactive & Inspection:
-  (no command)           Launch full-screen 60fps interactive split-pane TUI
-  attach [SERVICE]       Focus service in TUI or direct raw PTY attach (--raw)
-  shell [SERVICE]        Open interactive $SHELL in service dir        [alias: sh]
+  (no command)           Open the interactive workspace
+  attach [SERVICE]       View a service or connect directly to its terminal (--raw)
+  shell [SERVICE]        Open a shell in the service directory        [alias: sh]
   open [LINK]            Open configured URL or native app link (interactive picker in TTY)
   url [TARGET]           Print live resolved URL for a service/link (or list all)
   env [SERVICE]          Inspect redacted variables or trace one with --explain KEY
   inspect [design|config|diff] Review design, expanded config, or selection diffs offline
 
 Setup & Worktrees:
-  init                   Guided setup for a repository or personal config
+  init                   Set up the project or your personal settings
   wt                     Manage git worktrees: list, setup, new, rm, gc [alias: worktree]
   doctor                 Check configuration, prerequisites and binaries (--services, --compact)
 
@@ -136,9 +136,9 @@ Global Options:
   -V, --version          Print version
 
 Examples:
-  runtree                               Open the full-screen 60fps TUI (or run init if unconfigured)
+  runtree                               Open the workspace or start setup
   runtree start                         Start a default preset if configured
-  runtree start -i                      Compose a run interactively
+  runtree start -i                      Choose services and environments
   runtree start -i web=local            Complete a partial selection interactively
   runtree start -p ui                   Start a complete preset
   runtree start api=local db=testing    Start a custom combination
@@ -154,7 +154,7 @@ Examples:
     name = "runtree",
     version = VERSION,
     override_help = ROOT_HELP_TEXT,
-    about = "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI"
+    about = "Run development services across Git worktrees"
 )]
 struct Cli {
     /// Target worktree slug, branch, path, or "current" (default: current worktree)
@@ -228,7 +228,7 @@ impl Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Explain provider requirements, context bindings, field references and startup order offline
+    /// Show which services need each other, the settings they share and their startup order
     Explain {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
@@ -275,7 +275,7 @@ enum Commands {
         /// Ignore reuseExternal rules; compatible managed services are always reused
         #[arg(long = "no-external-reuse")]
         no_reuse: bool,
-        /// Confirm protected environments, bound context records, and attached tasks
+        /// Approve environments, shared settings and tasks that require confirmation
         #[arg(short = 'y', long)]
         yes: bool,
         /// Skip readiness, verification and the final process check
@@ -284,7 +284,7 @@ enum Commands {
         /// Skip prepare, beforeStart, afterReady and new task subscriptions
         #[arg(long)]
         no_tasks: bool,
-        /// Skip automatic worktree hydration (copy, CoW clone, symlink)
+        /// Skip automatic file setup in this worktree (copy, clone, symlink)
         #[arg(long)]
         no_setup: bool,
         /// Skip post-start `verify:` smoke checks
@@ -331,7 +331,7 @@ enum Commands {
         /// Do not wait for `ready` probes
         #[arg(long)]
         no_wait: bool,
-        /// Confirm protected environments, bound context records, and attached tasks
+        /// Approve environments, shared settings and tasks that require confirmation
         #[arg(short = 'y', long)]
         yes: bool,
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
@@ -394,7 +394,7 @@ enum Commands {
         /// Preview resolved command & env without running (exit 0)
         #[arg(long)]
         dry_run: bool,
-        /// Confirm protected tasks, environments, or bound context records
+        /// Approve tasks, environments and shared settings that require confirmation
         #[arg(short = 'y', long)]
         yes: bool,
         /// Override or add environment variable(s) for this task run (`KEY=VAL`, repeatable)
@@ -432,7 +432,7 @@ enum Commands {
         /// Preview resolved directory, command and redacted env without running the command
         #[arg(long)]
         dry_run: bool,
-        /// Confirm execution against protected environments or bound context records (`confirm: true`)
+        /// Approve execution when an environment or shared setting has `confirm: true`
         #[arg(short = 'y', long)]
         yes: bool,
         /// Command and arguments to execute (place after `--` when passing flags to the command)
@@ -499,17 +499,17 @@ enum Commands {
         refresh_env: bool,
     },
 
-    /// Create a repository or personal config, or onboard an existing checkout
+    /// Set up a project, manage personal settings or update agent guides
     Init(init::InitArgs),
 
-    /// Manage git worktrees (list, hydrate with setup, create, remove, clean up with gc)
+    /// List, set up, create, remove or clean up Git worktrees
     #[command(alias = "worktree")]
     Wt {
         #[command(subcommand)]
         action: WtCommands,
     },
 
-    /// Inspect repository and machine configuration. Use -p PRESET or repeat --select SERVICE=ENV to check a selection.
+    /// Check for setup issues. Use -p PRESET or repeat --select SERVICE=ENV to check specific services.
     Doctor {
         /// Inspect current executables and run configured prerequisite checks. Preparation is skipped.
         #[arg(long)]
@@ -583,12 +583,12 @@ enum WtCommands {
         #[arg(long)]
         disk: bool,
     },
-    /// Seed files. Include explicit pairs or a preset to evaluate preparation without launching.
+    /// Prepare missing files. Include service=environment pairs or a preset to run preparation tasks without starting services.
     Setup {
         /// Prepare selected service=environment pairs without starting services
         #[arg(value_name = "SERVICE=ENVIRONMENT")]
         services: Vec<String>,
-        /// Confirm protected environments, bound context records, and preparation tasks
+        /// Approve environments, shared settings and preparation tasks that require confirmation
         #[arg(long)]
         yes: bool,
         /// Replace existing filesystem destinations
@@ -2464,7 +2464,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if !dry_run && env_requires_confirm && !yes {
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
-                    format!("Selection \"{env}\" includes a protected environment or task."),
+                    format!("Selection \"{env}\" requires confirmation."),
                     ExitCode::ConfirmationRequired,
                 )
                 .with_detail("protected", json!(plan.protected))
@@ -2987,7 +2987,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     ));
                     output::print_contexts(&plan);
                     output::writeln_stdout(&format!(
-                        "  Launch waves: {}",
+                        "  Startup order: {}",
                         plan.format_launch_waves()
                     ));
                     let non_proc = plan.non_process_services();
@@ -2996,16 +2996,17 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .into_iter()
                             .map(|(id, kind)| format!("{id} ({kind})"))
                             .collect();
-                        output::writeln_stdout(&format!("  Non-process:  {}", items.join(", ")));
+                        output::writeln_stdout(&format!(
+                            "  No process to start: {}",
+                            items.join(", ")
+                        ));
                     }
                     if let Some(ref setup) = wt_setup_result
                         && (!setup.would_copy.is_empty()
                             || !setup.would_clone.is_empty()
                             || !setup.would_symlink.is_empty())
                     {
-                        output::writeln_stdout(
-                            "  Pending worktree hydration (applied before launch):",
-                        );
+                        output::writeln_stdout("  Worktree files to prepare before startup:");
                         if !setup.would_copy.is_empty() {
                             output::writeln_stdout(&format!(
                                 "    copy:    {}",
@@ -3025,7 +3026,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             ));
                         }
                         output::writeln_stdout(
-                            "    Note: materializing these files before launch can change runtime behavior (such as local TLS, certificates or env loading) relative to the current checkout.",
+                            "    These files can change which certificates or environment settings services use at startup.",
                         );
                     }
                     output::writeln_stdout(&format!("  Validation coverage ({val_status}):"));
@@ -3105,7 +3106,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .map(|(dst, tpl)| format!("{dst} (found {tpl})"))
                             .collect();
                         outln!(
-                            "  tip: initialize missing env files via `{prefix} wt setup --from-example {selection}`: {}",
+                            "  Create missing environment files with `{prefix} wt setup --from-example {selection}`: {}",
                             pairs.join(", ")
                         );
                     }
@@ -3432,7 +3433,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 print_json_ok(val, &next_actions);
             } else if !g_quiet {
                 outln!(
-                    "Started {} ({}) — {} service(s) [id: {}]",
+                    "Started {} ({}) · Services: {} [id: {}]",
                     res.worktree_slug,
                     res.env_name,
                     res.services.len(),
@@ -3441,7 +3442,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
                         let clone_note = if !setup.cloned.is_empty() {
-                            format!(", {} CoW-cloned", setup.cloned.len())
+                            format!(", {} cloned", setup.cloned.len())
                         } else {
                             String::new()
                         };
@@ -3591,7 +3592,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .collect::<String>();
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
-                    format!("Selection \"{env}\" includes a protected environment or task."),
+                    format!("Selection \"{env}\" requires confirmation."),
                     ExitCode::ConfirmationRequired,
                 )
                 .with_detail("protected", json!(plan.protected))
@@ -3643,7 +3644,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 if let Some(ref setup) = wt_setup_result {
                     if setup.status == "hydrated" {
                         let clone_note = if !setup.cloned.is_empty() {
-                            format!(", {} CoW-cloned", setup.cloned.len())
+                            format!(", {} cloned", setup.cloned.len())
                         } else {
                             String::new()
                         };
@@ -3898,14 +3899,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             .iter()
                             .map(|(id, desc)| prompts::SelectOption::new(id, id, desc.as_deref()))
                             .collect();
-                        let Some(chosen) =
-                            prompts::select("Select task to run:", &opts).map_err(|e| {
-                                RuntreeError::new(
-                                    "PROMPT_ERROR",
-                                    e.to_string(),
-                                    ExitCode::GeneralError,
-                                )
-                            })?
+                        let Some(chosen) = prompts::select(
+                            "Which task would you like to run?",
+                            &opts,
+                        )
+                        .map_err(|e| {
+                            RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
+                        })?
                         else {
                             return Ok(ExitCode::Ok);
                         };
@@ -4040,7 +4040,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
             let Some(svc_id) = pick_observed_service(
                 &run,
-                "Select service to view logs:",
+                "Which service's logs would you like to view?",
                 service.as_deref(),
                 g_json,
             )?
@@ -4063,7 +4063,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
             let Some(svc_id) = pick_observed_service(
                 &run,
-                "Select service to attach:",
+                "Which service would you like to connect to?",
                 service.as_deref(),
                 g_json,
             )?
@@ -4106,7 +4106,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             .await?;
             let Some(svc_id) = pick_service_interactively(
                 &resolved,
-                "Select service for interactive shell:",
+                "Which service would you like to open a shell in?",
                 service.as_deref(),
                 g_json,
             )?
@@ -4194,8 +4194,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .zip(hints.iter())
                         .map(|(l, h)| prompts::SelectOption::new(&l.id, &l.id, h.as_str()))
                         .collect();
-                    let Some(chosen) =
-                        prompts::select("Select link to open:", &opts).map_err(|e| {
+                    let Some(chosen) = prompts::select("Which link would you like to open?", &opts)
+                        .map_err(|e| {
                             RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
                         })?
                     else {
@@ -5341,8 +5341,9 @@ impl CommandContext {
 fn with_config_context(loaded: &runtree_core::config::LoadedConfig, mut prompt: String) -> String {
     if loaded.selection.merged() {
         prompt.push_str(&format!(
-            "\nPersonal changes from `{}` are merged over the repository config.",
-            loaded.selection.paths.personal.display()
+            "\nPersonal changes from `{}` take precedence over the project's settings in `{}`.",
+            loaded.selection.paths.personal.display(),
+            loaded.selection.paths.repository.display()
         ));
     }
     prompt
@@ -6145,7 +6146,7 @@ async fn handle_doctor_cmd(
                     format!(" {}", selector_arg(&target_env))
                 };
                 Some(format!(
-                    "Review missing templates with `runtree wt setup --from-example {}{selection} --dry-run`. Remove --dry-run to apply.",
+                    "Preview missing environment files with `runtree wt setup --from-example {}{selection} --dry-run`. Omit --dry-run to apply the setup steps.",
                     worktree_arg(&target_wt.path)
                 ))
             } else {
@@ -6346,13 +6347,18 @@ async fn handle_doctor_cmd(
             }
         }
         if let Some(files) = missing_env_files_by_env.get(target) {
-            summary.issue(false, "OPTIONAL_ENV_FILES_MISSING", &files.join(", "), None);
+            summary.issue(
+                false,
+                "OPTIONAL_ENV_FILES_MISSING",
+                &format!("Missing optional environment files: {}", files.join(", ")),
+                None,
+            );
         }
         if let Some(hint) = fresh_clone_hint {
             summary.issue(
                 false,
                 "SETUP_PENDING",
-                "Checkout setup pending",
+                "Some missing environment files have examples.",
                 Some(&hint),
             );
         }
@@ -6544,7 +6550,7 @@ async fn handle_doctor_cmd(
                 .unwrap_or("not found")
         );
         if config_ok {
-            outln!("  ✓ {preset_count} valid preset(s)");
+            outln!("  ✓ Valid presets: {preset_count}");
         } else if let Some(hint) = config_err.as_ref().and_then(|e| e.hint.as_deref()) {
             outln!("    → {hint}");
         }
@@ -6557,7 +6563,7 @@ async fn handle_doctor_cmd(
         }
         if let Some(ref svc_list) = service_checks {
             outln!(
-                "  services preflight ({}):",
+                "  Service setup checks ({}):",
                 service_check_env.as_deref().unwrap_or("default")
             );
             for s in svc_list {
@@ -6641,12 +6647,12 @@ async fn handle_doctor_cmd(
         }
         for (dst, tpl) in &missing_env_templates {
             outln!(
-                "  i env template: missing `{dst}` (found `{tpl}` — run `cp {tpl} {dst}` or `runtree wt setup --from-example`)"
+                "  i `{dst}` is missing. Use `runtree wt setup --from-example` to create it from `{tpl}`."
             );
         }
         for (env_k, files) in &missing_env_files_by_env {
             outln!(
-                "  i envFiles missing ({env_k}): {} (optional; use `{{ path, required: true }}` to fail fast)",
+                "  i Missing optional environment files ({env_k}): {}",
                 files.join(", ")
             );
         }
@@ -6659,7 +6665,7 @@ async fn handle_doctor_cmd(
             } else {
                 "i"
             };
-            outln!("  {icon} env error ({env_k}): {err_msg}");
+            outln!("  {icon} Environment error ({env_k}): {err_msg}");
             if let Some(hint) = env_error_details.get(env_k).and_then(|e| e.hint.as_deref()) {
                 outln!("    → {hint}");
             }
@@ -6668,15 +6674,14 @@ async fn handle_doctor_cmd(
             let msg = info
                 .get("message")
                 .and_then(|v| v.as_str())
-                .unwrap_or("missing required remote env");
-            outln!(
-                "  i unconfigured env ({env_k}): {msg} (expected locally; check with `runtree doctor -p {env_k}`)"
-            );
+                .unwrap_or("missing environment settings");
+            outln!("  i {env_k}: {msg}. Check this preset with `runtree doctor -p {env_k}`.");
         }
-        if let Some(sk) = skill_sync {
-            if sk.exists && !sk.in_sync {
-                outln!("  ! Update {} with `runtree init --agents-only`.", sk.path);
-            }
+        if let Some(sk) = skill_sync
+            && sk.exists
+            && !sk.in_sync
+        {
+            outln!("  ! Update {} with `runtree init --agents-only`.", sk.path);
         }
     }
 
@@ -6855,7 +6860,7 @@ async fn handle_wt_cmd(
                 let choices = p.key().replace(',', " ");
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
-                    "Protected setup requires --yes",
+                    "This setup requires confirmation. Pass --yes to continue.",
                     ExitCode::ConfirmationRequired,
                 )
                 .with_detail("protected", json!(p.protected))
@@ -6940,30 +6945,31 @@ async fn handle_wt_cmd(
                 match res.status.as_str() {
                     "skipped-main" => {
                         outln!(
-                            "Worktree `{}` is the main worktree — no hydration needed.",
+                            "`{}` is the main checkout. There are no files to bring over.",
                             res.worktree_slug
                         );
                     }
                     "not-configured" => {
                         outln!(
-                            "No file setup steps apply. Pass explicit selections for preparation tasks or --from-example for missing env templates."
+                            "No files to prepare. Use --from-example to create missing environment files from examples."
                         );
                     }
                     "already-hydrated" => {
-                        outln!(
-                            "✓ Worktree `{}` is already hydrated (pass `--force` to re-run).",
-                            res.worktree_slug
-                        );
+                        outln!("No files changed in worktree `{}`.", res.worktree_slug);
                     }
                     "dry-run" => {
                         outln!(
-                            "Dry run — worktree `{}` (hydrated={}):",
+                            "File setup preview for `{}`: {}",
                             res.worktree_slug,
-                            res.hydrated
+                            if res.hydrated {
+                                "no file changes planned"
+                            } else {
+                                "changes planned"
+                            }
                         );
                         if !res.would_init_from_example.is_empty() {
                             outln!(
-                                "  would initialize from templates: {}",
+                                "  would create from examples: {}",
                                 res.would_init_from_example.join(", ")
                             );
                         }
@@ -6975,11 +6981,11 @@ async fn handle_wt_cmd(
                             );
                         }
                         if !res.would_clone.is_empty() {
-                            outln!("  would CoW-clone: {}", res.would_clone.join(", "));
+                            outln!("  would clone: {}", res.would_clone.join(", "));
                         }
                         if !res.clone_skipped_unsupported.is_empty() {
                             outln!(
-                                "  would skip clone (non-CoW FS): {}",
+                                "  can't clone on this filesystem: {}",
                                 res.clone_skipped_unsupported.join(", ")
                             );
                         }
@@ -7000,7 +7006,10 @@ async fn handle_wt_cmd(
                             outln!("  would skip existing: {}", res.skipped_existing.join(", "));
                         }
                         if !res.missing_sources.is_empty() {
-                            outln!("  missing in main: {}", res.missing_sources.join(", "));
+                            outln!(
+                                "  missing in the main checkout: {}",
+                                res.missing_sources.join(", ")
+                            );
                         }
                         for w in &res.warnings {
                             outln!("  ⚠ warning: {w}");
@@ -7008,13 +7017,13 @@ async fn handle_wt_cmd(
                     }
                     _ => {
                         outln!(
-                            "✓ Hydrated worktree `{}` ({}ms):",
+                            "File setup for worktree `{}` ({}ms):",
                             res.worktree_slug,
                             res.duration_ms
                         );
                         if !res.initialized_from_example.is_empty() {
                             outln!(
-                                "  initialized from templates: {}",
+                                "  created from examples: {}",
                                 res.initialized_from_example.join(", ")
                             );
                         }
@@ -7022,11 +7031,11 @@ async fn handle_wt_cmd(
                             outln!("  copied ({}): {}", res.copy_source, res.copied.join(", "));
                         }
                         if !res.cloned.is_empty() {
-                            outln!("  CoW-cloned: {}", res.cloned.join(", "));
+                            outln!("  cloned: {}", res.cloned.join(", "));
                         }
                         if !res.clone_skipped_unsupported.is_empty() {
                             outln!(
-                                "  clone skipped (non-CoW FS): {}",
+                                "  skipped because this filesystem can't clone: {}",
                                 res.clone_skipped_unsupported.join(", ")
                             );
                         }
@@ -7037,7 +7046,10 @@ async fn handle_wt_cmd(
                             outln!("  skipped existing: {}", res.skipped_existing.join(", "));
                         }
                         if !res.missing_sources.is_empty() {
-                            outln!("  missing in main: {}", res.missing_sources.join(", "));
+                            outln!(
+                                "  missing in the main checkout: {}",
+                                res.missing_sources.join(", ")
+                            );
                         }
                         for w in &res.warnings {
                             outln!("  ⚠ warning: {w}");

@@ -736,14 +736,14 @@ pub fn save_personal_preset(
     if !runtree_protocol::is_valid_identifier(name) {
         return Err(RuntreeError::new(
             "INVALID_PRESET",
-            "Enter a valid preset name",
+            "Use 1–64 letters, digits, dots, hyphens or underscores. Start with a letter or digit.",
             ExitCode::InvalidArgs,
         ));
     }
     let conflict = || {
         RuntreeError::new(
             "PRESET_EXISTS",
-            format!("Preset `{name}` already exists"),
+            format!("Preset `{name}` already exists. Choose another name."),
             ExitCode::Conflict,
         )
     };

@@ -300,8 +300,23 @@ impl Composer {
                 {
                     err.message.clone()
                 } else {
-                    let mut summary =
-                        "Missing required services: choose the highlighted rows.".to_owned();
+                    let mut summary = err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("missing")?.as_object())
+                        .and_then(|missing| {
+                            let (id, info) = missing.iter().next()?;
+                            let source = info.get("requiredBy")?.as_array()?.first()?.as_str()?;
+                            if info.get("compatible")?.as_array()?.is_empty() {
+                                return Some(format!("{source} needs {id}. Change your selection to make a compatible environment available."));
+                            }
+                            Some(format!(
+                                "{source} needs {id}. Choose an environment for {id}."
+                            ))
+                        })
+                        .unwrap_or_else(|| {
+                            "Choose an environment for each highlighted service.".into()
+                        });
                     if let Some(conflict) = active_conflicts.first() {
                         summary.push_str(&format!("\nIncompatible: {}", conflict.describe()));
                     }
@@ -313,7 +328,7 @@ impl Composer {
         self.rows.clear();
         self.launch_waves = result.as_ref().map_or_else(
             |_| String::new(),
-            |plan| format!("Launch waves: {}", plan.format_launch_waves()),
+            |plan| format!("Startup order: {}", plan.format_launch_waves()),
         );
         let missing = result
             .as_ref()
@@ -324,7 +339,7 @@ impl Composer {
             .err()
             .and_then(|e| e.details.as_ref()?.get("missingContexts")?.as_object());
         // Compute unbound active contexts directly from selected services so missing contexts
-        // and `Can bind <ctx>` highlights remain visible even while peers are missing or conflicting.
+        // and available providers remain visible even while peers are missing or conflicting.
         let mut needed_contexts: BTreeSet<String> = BTreeSet::new();
         for (svc_id, env_name) in active_choices {
             if let Some(env_cfg) = config
@@ -441,7 +456,7 @@ impl Composer {
                 });
             } else if needed_contexts.contains(ctx_id) {
                 self.context_bar.push(ContextBarEntry {
-                    label: format!("{ctx_id}: missing (select provider)"),
+                    label: format!("{ctx_id}: missing. Choose a service that provides it."),
                     state: ContextBarState::Missing,
                 });
             } else {
@@ -477,7 +492,7 @@ impl Composer {
                         Some(ctxs) if !ctxs.is_empty() => {
                             row_state = RowState::Missing;
                             format!(
-                                "Not selected · Can bind {}",
+                                "Not selected · Can provide {}",
                                 ctxs.iter().cloned().collect::<Vec<_>>().join(", ")
                             )
                         }
@@ -487,7 +502,7 @@ impl Composer {
                 Some((name, env)) => {
                     for (context, record) in &env.bind {
                         if let Some(record) = record {
-                            relationships.push(format!("Binds {context}: {record}"));
+                            relationships.push(format!("Provides {context}: {record}"));
                         }
                     }
                     let partial;
@@ -511,7 +526,7 @@ impl Composer {
                                 binding.bound_by.join(", ")
                             ));
                         } else {
-                            relationships.push(format!("Needs context: {context}"));
+                            relationships.push(format!("Needs setting: {context}"));
                         }
                     }
                     for (label, ids) in [
@@ -534,7 +549,8 @@ impl Composer {
                         relationships.push(format!("Prepare: {}", env.prepare.join(", ")));
                     }
                     if service.reuse_external_declared {
-                        relationships.push("External reuse declared".into());
+                        relationships
+                            .push("Can use a service already running outside runtree".into());
                     }
                     let protected = if cat.protected(env) {
                         " · Requires confirmation"
@@ -568,16 +584,15 @@ impl Composer {
                     .collect();
                 let env = &service.environments[&opt.environment];
                 let mut description = if env.url.is_some() {
-                    "Existing endpoint".to_string()
+                    "Use an existing service at its URL".to_string()
                 } else if env.command.is_empty() {
-                    "Configuration only".into()
-                } else if env.scope != runtree_protocol::ServiceScope::Run {
-                    format!(
-                        "Shared process ({})",
-                        format!("{:?}", env.scope).to_lowercase()
-                    )
+                    "Provide settings without starting a service".into()
+                } else if env.scope == runtree_protocol::ServiceScope::Worktree {
+                    "Share this service across runs in this worktree".into()
+                } else if env.scope == runtree_protocol::ServiceScope::Repository {
+                    "Share this service across worktrees in this repository".into()
                 } else {
-                    "Managed process".into()
+                    "runtree starts this service".into()
                 };
                 if !opt.additionally_requires.is_empty() {
                     description.push_str(&format!(
@@ -821,7 +836,8 @@ impl Composer {
 
     fn menu(&self) -> Menu {
         if let Some(name) = &self.save_name {
-            let mut menu = Menu::new("Save as personal preset");
+            let mut menu = Menu::new("What would you like to name this personal preset?");
+            menu.hint("Reuse these choices across this project's worktrees.");
             menu.note(&format!("Name: {name}▏"));
             menu.footer("Enter save · Esc back");
             return menu;
@@ -835,7 +851,7 @@ impl Composer {
                     menu.space();
                 }
                 menu.option("Custom", self.preset_cursor == Some(self.presets.len()));
-                menu.hint("Choose an environment for each service.");
+                menu.hint("Choose which services to run and how to run them.");
                 menu
             }
             Screen::Environments {
@@ -1118,7 +1134,7 @@ mod tests {
         );
         let mut editor = Composer::new(&cfg, "main", Request::explicit(["app=local"]).unwrap());
         assert_eq!(editor.rows.len(), 3);
-        assert!(editor.preview.contains("Missing context bindings"));
+        assert!(editor.preview.contains("Missing shared settings"));
         let press = |editor: &mut Composer, key| {
             editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
         };
@@ -1188,6 +1204,11 @@ mod tests {
         }
         assert!(matches!(editor.request, Request::Explicit(_)));
         assert!(editor.rows[1].selection.contains("Required by app=test"));
+        assert!(
+            editor
+                .preview
+                .contains("app=test needs db. Choose an environment for db.")
+        );
         assert_eq!(
             editor.rows[0].relationships,
             "Waits for: db · Reads from: db"
@@ -1208,7 +1229,7 @@ mod tests {
         press(&mut editor, KeyCode::Up);
         press(&mut editor, KeyCode::Enter);
         press(&mut editor, KeyCode::Enter);
-        assert_eq!(editor.launch_waves, "Launch waves: db → app");
+        assert_eq!(editor.launch_waves, "Startup order: db → app");
         assert_eq!(editor.scroll, 0);
         assert!(
             !editor.rows[0].options[1]
@@ -1554,9 +1575,9 @@ mod tests {
         assert_eq!(editor.context_bar[0].state, ContextBarState::Missing);
         assert!(editor.context_bar[0].label.contains("tier: missing"));
         assert_eq!(editor.rows[0].state, RowState::Missing);
-        assert!(editor.rows[0].selection.contains("Can bind tier"));
+        assert!(editor.rows[0].selection.contains("Can provide tier"));
         assert_eq!(editor.rows[2].state, RowState::Missing);
-        assert!(editor.rows[2].selection.contains("Can bind tier"));
+        assert!(editor.rows[2].selection.contains("Can provide tier"));
 
         // Render with TestBackend while cursor is on app (row 2) -> Context bar still visible
         press(&mut editor, KeyCode::Down);
@@ -1571,7 +1592,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(rendered.contains("tier: missing"));
-        assert!(rendered.contains("Can bind tier"));
+        assert!(rendered.contains("Can provide tier"));
 
         // Move to db (row 3) and press Tab -> selects first compatible option (production)
         press(&mut editor, KeyCode::Down);
@@ -1849,6 +1870,10 @@ mod tests {
             editor_missing.context_bar[0].state,
             ContextBarState::Missing
         );
-        assert!(editor_missing.rows[1].selection.contains("Can bind tier"));
+        assert!(
+            editor_missing.rows[1]
+                .selection
+                .contains("Can provide tier")
+        );
     }
 }

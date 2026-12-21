@@ -1563,7 +1563,7 @@ pub fn hydrate_worktree(
                 } else {
                     clone_skipped_unsupported.push(rel.clone());
                     warnings.push(format!(
-                        "worktree.clone `{rel}` cannot be CoW-cloned across filesystems; seed will be skipped."
+                        "Skipping worktree.clone for `{rel}`. Cloning across filesystems isn't supported."
                     ));
                 }
             }
@@ -1648,7 +1648,7 @@ pub fn hydrate_worktree(
                         continue;
                     }
                     if opts.show_progress {
-                        eprintln!("  copying {rel} from main worktree...");
+                        eprintln!("  Copying {rel} from the main checkout...");
                     }
                     copy_recursive(main_repo_root, wt_dir, &src, &dst).map_err(|e| {
                         RuntreeError::new(
@@ -1693,12 +1693,12 @@ pub fn hydrate_worktree(
                 continue;
             }
             if opts.show_progress {
-                eprintln!("  initializing {target_rel} from {tpl_rel}...");
+                eprintln!("  Creating {target_rel} from {tpl_rel}...");
             }
             copy_recursive(wt_dir, wt_dir, &src, &dst).map_err(|e| {
                 RuntreeError::new(
                     "HOOK_COPY_ERROR",
-                    format!("Failed initializing {target_rel} from {tpl_rel}: {e}"),
+                    format!("Couldn't create {target_rel} from {tpl_rel}: {e}"),
                     ExitCode::GeneralError,
                 )
             })?;
@@ -1728,7 +1728,7 @@ pub fn hydrate_worktree(
                         }
                     }
                     if opts.show_progress {
-                        eprintln!("  CoW-cloning {rel} from main worktree...");
+                        eprintln!("  Cloning {rel} from the main checkout...");
                     }
                     match cow_clone_tree_strict(&src, &dst) {
                         Ok(CowOutcome::Cloned) => {
@@ -1816,7 +1816,7 @@ pub fn hydrate_worktree(
                         RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
                     })?;
                     if opts.show_progress {
-                        eprintln!("  symlinking {rel} from main worktree...");
+                        eprintln!("  Linking {rel} to the main checkout...");
                     }
                     std::os::unix::fs::symlink(&src, &dst).map_err(|e| {
                         RuntreeError::new(

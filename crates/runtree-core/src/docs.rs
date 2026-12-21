@@ -2,8 +2,8 @@ use std::sync::LazyLock;
 
 const HEADER_SECTION: &str = r#"# runtree — offline reference
 
-Run `runtree init` to configure the repo or just this machine. Compose services from the CLI or TUI.
-Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepare a machine,
+Run `runtree init` to set up this project or your personal settings. Choose services with `runtree start -i`.
+Use `runtree prompt setup` to write the configuration, `prompt onboard` to run the project locally,
 `prompt operate` for project-specific commands and `prompt debug --id ID` to investigate a run.
 
 - `runtree docs --section list` lists topics. Read one with `runtree docs --section authoring`,
@@ -20,7 +20,7 @@ Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepar
 
 const AUTHORING_SECTION: &str = r#"## Authoring runtree.yaml (`authoring`)
 
-Use `runtree inspect config --paths` to see which files exist and participate, even before setup.
+Use `runtree inspect config --paths` to see which files exist and which ones runtree uses.
 `runtree init --json` creates repository YAML. `runtree init --personal --json` keeps the file
 outside the repo. Both return the destination and an authoring prompt. Preserve the role header.
 Read `runtree docs --section worktrees` for precedence and `runtree docs --schema personal`
@@ -40,8 +40,8 @@ Before picking primitives, answer three questions from repository evidence:
 
 ### Simple setup fast path
 
-For a 1–2 service repository without multiple tiers, shared infrastructure or fresh-worktree
-hydration, this section and `walkthrough` are usually enough. Replace the example command and
+For a project with one or two services and no shared infrastructure, multiple tiers or worktree
+setup steps, start here and read `walkthrough`. Replace the example command and
 checks with the real executable and observable behavior:
 
 ```yaml
@@ -176,7 +176,7 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | 2. Compatibility | Offline | Check `compatibleWith` rules in both directions among selected peers. |
 | 3. Context agreement | Offline | Collect explicit `bind:` declarations; require agreement per context and verify every read context is bound. |
 | 4. Static exports & URLs | Offline | Resolve static `exports`/`exportsPatch` and declared `url` templates. Export cycles fail independently of `dependsOn`. |
-| 5. Hydration & preparation | Setup / launch | Seed missing `worktree.{copy,clone,symlink}` paths, then evaluate `prepare` tasks before service inputs resolve (checkout and context templates only). |
+| 5. Worktree setup | Setup / launch | Prepare missing `worktree.{copy,clone,symlink}` paths, then evaluate `prepare` tasks before service inputs resolve (checkout and context templates only). |
 | 6. Endpoint & port allocation | Preview / launch | Resolve `proxy`/`direct` routes, named TCP `ports` and symbolic preview ports (`<svc-port>`). Because addresses resolve before launch, mutual endpoint references are valid. |
 | 7. Process inputs | Preview / launch | Apply `envFiles` → `envCommand` → `env` → `envJson` → `envJsonPatch`, then plan launch-time route overrides (`PORT`/`HOST` or custom `portVar`/`hostVar`). |
 | 8. Startup & readiness | Launch | Start `dependsOn` waves in topological order: `beforeStart` → launch managed runner → wait for `ready` → `afterReady` before dependents start. |
@@ -223,7 +223,7 @@ waits are separate errors. Restrict peers only where the application requires it
 in both directions; declaring a restriction on one side suffices.
 
 `runtree explain client=local api=hosted --text` prints a readable summary of contexts, providers,
-endpoints, parallel `Launch waves` (managed processes only) and `Non-process` providers. Use
+endpoints, `Startup order` (including parallel starts) and services with `No process to start`. Use
 `--compact --json` for a concise single-line object or `--json` for full details (full `--json`
 always includes `launchWaves`, `prerequisitesCount`, `verifyCount` and per-service `optionalReads`;
 `--compact --json` and `--text` omit `prerequisitesCount`, `verifyCount` and `optionalReads` when
@@ -273,7 +273,7 @@ services:
 
 `runtree explain preview=local cutter=compact` reports `paper: small`. Adding `printer=desk`
 also works. `printer=studio` conflicts with `cutter=compact`. With `preview=local` alone,
-`error.details.missingContexts` lists fields, possible providers and protected choices.
+`error.details.missingContexts` lists fields, possible providers and choices that require confirmation.
 Check the full selection for other requirements. `explain --json` shows each record's `name`
 and `boundBy` under `contexts`. The interactive editor shows bindings below the service list.
 
@@ -309,8 +309,8 @@ Use `runtree start -p mine` to repeat it or `runtree start -i -p mine` to edit a
 
 For a requested shared workflow, `presets: {ui: {client: local, api: hosted}}` names the same choices.
 Only set `defaultPreset: ui` if requested. Bare `start` and `explain` require a default preset.
-Review protected choices in a preview. `confirm: true` on an environment or attached task protects
-the selection. Confirm interactively or supply `--yes` with authorization."#;
+Review choices marked **Requires confirmation** in a preview. An environment or attached task
+with `confirm: true` requires approval for the selection. Confirm interactively or supply `--yes` with authorization."#;
 
 const CONCEPTS_SECTION: &str = r#"## Isolation and ownership (`concepts`)
 
@@ -528,7 +528,7 @@ checkout-relative paths), `host` with optional `expectLoopback`, or `command` wi
 and `timeout`. Provide a recovery `hint`. `environments` matches selected environment names.
 `skipIfReused: <service-id>` takes a **service ID string** (for example `skipIfReused: relay`), not
 a boolean, and skips the check when that service is reused externally. Required failures exit 1;
-`required: false` produces a warning. A successful preflight establishes only the conditions checked."#;
+`required: false` produces a warning. Passing setup checks only confirms the conditions they test."#;
 
 const TASKS_SECTION: &str = r#"## Tasks and active triggers (`tasks`)
 
@@ -559,7 +559,7 @@ services:
 - Full and targeted restarts evaluate preparation. A named managed restart keeps live ports and
   skips launch hooks and verification. A full restart runs the lifecycle again.
 - `runtree run sync --id ID --dry-run --json` previews a manual task. Omit `--dry-run` to run it.
-  Repeat `--set KEY=VALUE` for temporary overrides. Protected selections and tasks require confirmation.
+  Repeat `--set KEY=VALUE` for temporary overrides. Choices and tasks with `confirm: true` require confirmation.
 
 Give the interpreter and arguments as one string, e.g. `shell: /bin/sh -c` (the inline default).
 Source is appended as one argument. Use `command: |` for multiline source. A `file` runs directly
@@ -961,7 +961,7 @@ services:
               api: "{{ services.api.exports.urls }}"
 ```
 
-How these choices compose:
+How these choices work together:
 
 - **Hosted**: `runtree start client=local api=beta worker=beta` — `api=beta` and `worker=beta`
   agree on `tier: beta`; no `relay` process starts.
@@ -1024,8 +1024,8 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
 
 ### Preview and launch
 
-`runtree start client=local api=hosted --dry-run --text` renders pending worktree hydration files,
-parallel `Launch waves`, `Validation coverage`, per-service endpoints (`services.<id>.url` and
+`runtree start client=local api=hosted --dry-run --text` shows which worktree files need preparation,
+`Startup order`, `Validation coverage`, per-service endpoints (`services.<id>.url` and
 `services.<id>.originUrl`), redacted `exports`, `launchOverrides`, loaded `envFiles`, provenance-tagged
 non-`RUNTREE_*` `env` entries and a runtime boundary note (add `--compact` to omit per-service env
 listings). In JSON, `start --dry-run --compact --json` shows selected providers, endpoints

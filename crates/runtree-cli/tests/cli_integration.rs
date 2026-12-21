@@ -147,7 +147,7 @@ fn personal_config_wizard_uses_real_tty_and_matches_scripted_choices() {
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
     let script = r#"
-import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess, re
+import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess, re, base64
 from pathlib import Path
 binary, state, root, personal = sys.argv[1:]
 os.environ.pop('RUNTREE_DAEMON_SOCKET', None)
@@ -159,6 +159,8 @@ def drive(args, steps, width=120, height=40):
     pid, fd=pty.fork()
     if pid==0:
         os.chdir(root)
+        # Capture OSC 52 in this PTY so the test never touches the user's clipboard.
+        os.environ['SSH_TTY']='test'
         os.execv(binary, [binary,'--state-dir',state]+args)
     def resize(cols):
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',height,cols,0,0))
@@ -205,6 +207,11 @@ screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yaml',b'k\r'),(b
 assert b'Use a coding agent' in screen and b'Check this project for setup issues.' in screen
 assert b'Update agent guides' not in screen and b'Set up this machine' not in screen
 assert personal.read_bytes()==before
+other=personal.with_suffix('.yml')
+personal.rename(other)
+screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yml',b'\x1b')])
+assert b'Manage your personal runtree.local.yml.' in screen and b'runtree.local.yaml' not in screen
+other.rename(personal)
 personal.unlink()
 repo.write_text('broken: [')
 drive(['init'],[(choose,b'j\r'),(b'Use a new personal runtree.local.yaml instead?',b'\r')])
@@ -239,6 +246,12 @@ assert 'configMode: override' in personal.read_text() and './custom' in personal
 personal.unlink()
 drive(['init'],[(choose,b'j\r'),(mode,b'j\r'),(b'Blank starter',b'j\r'),(done,b'n')])
 assert 'configMode: override' in personal.read_text() and './custom' not in personal.read_text()
+screen=drive(['init'],[(choose,b'\r'),(b'Use a coding agent',b'\r')])
+assert b'currently uses only your personal runtree.local.yaml' in screen
+prompt=base64.b64decode(screen.split(b'\x1b]52;c;')[1].split(b'\x07')[0])
+assert b'runtree prompt onboard' in prompt and b'using the active settings' in prompt
+assert b'explicitly request changes, edit only' in prompt and b'/runtree.yaml`' in prompt
+assert b'--state-dir' in prompt and b'./custom' in repo.read_bytes()
 personal.write_text(personal.read_text().replace('./replace-with-your-command','sleep 60'))
 expected=run('start','app=local','--dry-run')['id']
 preview=drive(['start','-i','--json','--dry-run'],[(choose,b'\r\rj\r')])
@@ -290,6 +303,47 @@ try:
     assert [d['id'].encode() for d in run('status','--active','--compact')['deployments']]==[review]
 finally:
     run('stop','--all')
+
+# Exercise setup in a main checkout and a linked worktree with an inherited .yml file.
+personal.unlink()
+repo.unlink()
+repo=Path(root)/'runtree.yml'
+repo.write_text('''version: 1
+project: sample
+worktree: {copy: [local.txt]}
+services:
+  app:
+    environments:
+      local: {command: sleep 60, envFiles: [.env]}
+''')
+env=Path(root)/'.env'
+(Path(root)/'.env.example').write_text('NAME=sample\n')
+setup=[(choose,b'\r'),(b'Set up this worktree',b'j\r')]
+screen=drive(['init'],setup+[(b'Create .env from .env.example?',b'n')])
+assert b'Replace runtree.yml' in screen and b'Create .env from an example' in screen
+assert not env.exists() and b'Review the values' not in screen
+screen=drive(['init'],setup+[(b'Create .env from .env.example?',b'y')])
+assert env.read_text()=='NAME=sample\n' and b'Review the values' in screen
+assert not run('status','--active','--compact')['deployments']
+def git(*args):
+    subprocess.check_call(['git','-c','user.name=Test','-c','user.email=test@example.org',*args],cwd=root)
+git('commit','--allow-empty','-m','Initial')
+linked=Path(root).parent/'branch-例'
+git('worktree','add','-b','feature',str(linked))
+(Path(root)/'local.txt').write_text('example')
+init=['-w',str(linked),'init']
+screen=drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'\x1b')])
+assert b"main checkout's runtree.yml" in screen
+assert not (linked/'runtree.yaml').exists()
+drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'j\r'),(done,b'n')])
+assert (linked/'runtree.yaml').exists()
+screen=drive(init,[(choose,b'\r'),(b'Bring over required files',b'\x1b')])
+assert not (linked/'local.txt').exists()
+screen=drive(init,setup.copy())
+assert (linked/'local.txt').read_text()=='example'
+assert b'Review the values' not in screen
+screen=drive(init,[(choose,b'\r'),(b'Check this project for setup issues.',b'\x1b')])
+assert b'Bring over required files' not in screen
 "#;
     let info = cli_json(&repo, &state, &["init", "--personal", "--dry-run"], 0);
     let output = Command::new("python3")
@@ -428,7 +482,7 @@ fn personal_config_resolution_and_agent_handoff() {
     );
     assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
     let starter = fs::read_to_string(path).unwrap();
-    assert!(starter.contains("# Secondary runtree configuration"));
+    assert!(starter.contains("# Your personal runtree settings"));
     assert!(starter.contains("runtree.local.schema.json"));
     assert!(starter.contains(repo.canonicalize().unwrap().to_str().unwrap()));
     assert_eq!(
@@ -1041,7 +1095,7 @@ services:
             err["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("template=guarded (protected)")
+                .contains("template=guarded (Requires confirmation)")
         );
         assert!(
             err["error"]["details"]["fields"]
@@ -9378,7 +9432,7 @@ defaultPreset: local
     let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(after_json["promptKind"], "onboard");
     let onboard_txt = after_json["prompt"].as_str().unwrap_or("");
-    assert!(onboard_txt.contains("Do NOT rewrite `runtree.yaml`"));
+    assert!(onboard_txt.contains("Leave all runtree configuration files intact."));
     assert!(onboard_txt.contains(".env.example"));
 
     let prompt_cmd = Command::new(runtree_bin())
@@ -12074,7 +12128,7 @@ services:
     assert!(stdout.contains("direct :auto"));
     assert!(stdout.contains("web reads context: tier"));
     assert!(stdout.contains("api exports urls (patched) → read by web"));
-    assert!(stdout.contains("Confirmation required: db=production (context:tier=production)"));
+    assert!(stdout.contains("Requires confirmation: db=production (context:tier=production)"));
     // Non-verbose text omits exhaustive YAML field paths
     assert!(!stdout.contains("services.web.environments.local.env.API_URLS"));
 
@@ -12254,7 +12308,7 @@ services:
     assert!(text.contains("Contexts"));
     assert!(text.contains("Establishes tier:"));
     assert!(text.contains("binds tier=staging"));
-    assert!(text.contains("[mixed protection]"));
+    assert!(text.contains("[Some choices require confirmation]"));
     assert!(text.contains("Representative valid commands"));
 
     // 4. `runtree inspect config --service api --env local` expands anchors, merges local override & redacts secrets
@@ -13338,7 +13392,7 @@ services:
         serde_json::json!(["editor"])
     );
 
-    // Text explain renders parallel Launch waves and Non-process separately.
+    // Show startup order separately from services that need no process.
     let text = Command::new(runtree_bin())
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
@@ -13356,11 +13410,11 @@ services:
     assert!(text.status.success());
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(
-        stdout.contains("Launch waves:  cutter, editor (parallel)"),
+        stdout.contains("Startup order: cutter, editor (parallel)"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("Non-process:   currency (configuration)"),
+        stdout.contains("No process to start: currency (configuration)"),
         "{stdout}"
     );
     assert!(
@@ -13445,7 +13499,7 @@ services:
     );
     let stdout = String::from_utf8_lossy(&txt.stdout);
     assert!(
-        stdout.contains("Pending worktree hydration (applied before launch):"),
+        stdout.contains("Worktree files to prepare before startup:"),
         "{stdout}"
     );
     assert!(stdout.contains("copy:    .env.staging"), "{stdout}");
