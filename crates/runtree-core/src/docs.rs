@@ -275,7 +275,7 @@ services:
 also works. `printer=studio` conflicts with `cutter=compact`. With `preview=local` alone,
 `error.details.missingContexts` lists fields, possible providers and protected choices.
 Check the full selection for other requirements. `explain --json` shows each record's `name`
-and `boundBy` under `contexts`. The interactive editor shows bindings on the preset row.
+and `boundBy` under `contexts`. The interactive editor shows bindings below the service list.
 
 - Only explicit environment bindings establish a record. Each context needs agreement among
   its binders. An environment can bind several contexts or read one without binding it.
@@ -293,13 +293,17 @@ and `boundBy` under `contexts`. The interactive editor shows bindings on the pre
 
 ### Interactive choices and presets
 
-`runtree start -i client=local` and Start in the TUI use the same editor. Use ↑↓ to select a row,
-←→ to cycle all options, `Tab`/`Shift+Tab` to cycle only compatible options, Enter to accept and
-Esc to cancel. A persistent top context bar displays agreed, missing or conflicting bindings across
-all rows, and unselected providers that can bind a missing context highlight as `Can bind <context>`.
-Inspect color-coded options and relationships on each service. Editing a preset makes a custom copy.
+`runtree start -i` and Start in the TUI offer presets and Custom. With no presets, or with
+`runtree start -i client=local` or `runtree start -i -p mine`, you go straight to the service list.
+Use ↑/↓ or j/k to move and Enter to choose a service, then its environment. Choose Not selected
+to remove it. Esc goes back or cancels; Ctrl+C cancels the interaction. Editing a preset makes
+a custom copy. Tab/Shift+Tab cycle compatible choices on a service. Use PgUp/PgDn for details.
 
-Save a complete personal selection with `s` or `runtree start client=local api=hosted --save-preset mine`.
+Review missing requirements, conflicting choices and context bindings. `Can bind <context>` marks
+providers of a missing context. Resolve any issues, then choose Start services (Preview services
+with `--dry-run`). Choices marked Requires confirmation ask for approval before launch.
+
+Save a complete personal selection with Save as personal preset (`s`) or `runtree start client=local api=hosted --save-preset mine`.
 Personal selections live in `~/.runtree/projects/<name>-<hash>/presets/` outside the checkout.
 Use `runtree start -p mine` to repeat it or `runtree start -i -p mine` to edit a copy.
 

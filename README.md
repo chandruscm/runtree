@@ -66,6 +66,8 @@ runtree start -i                                          # Compose interactivel
 runtree                                                   # Open the interactive split-pane TUI
 ```
 
+In `runtree start -i` or **Start** in the TUI, choose a preset or **Custom**. With no presets, the service list opens directly. Use ↑/↓ and Enter to choose each service’s environment, then select **Start services**. Editing a preset makes a custom copy. Esc goes back or cancels.
+
 **3. Inspect, verify and stop:**
 ```bash
 runtree status --active --compact --json
