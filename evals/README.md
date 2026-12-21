@@ -1,4 +1,4 @@
-# Runtree agent evaluations · protocol 1
+# runtree agent evaluations · protocol 1
 
 ## Overview & Directory Layout
 
@@ -67,7 +67,7 @@ changing what a gate, timing or score means. Record the protocol checkout SHA
 separately from the candidate build. A change to a project pin starts a new
 comparison group. Preserve old reports and describe any uncommitted changes.
 
-## Rule 0 — Strict Context-Blindness (No Runtree Source Contamination)
+## Rule 0 — Strict Context-Blindness (No runtree Source Contamination)
 
 For `fresh`, launch a **separate Setup Agent** in the target clone with a fresh
 conversation, the supplied executable and the trial environment. In an orchestrator
@@ -77,9 +77,9 @@ cross-repository search and indexing. A change of directory in the coordinator's
 conversation cannot clear its context.
 
 - The agent can inspect the target repository and use its tools. Its entire view
-  of Runtree comes from `"$RUNTREE_BIN"`: `prompt setup`, `docs` (including
+  of runtree comes from `"$RUNTREE_BIN"`: `prompt setup`, `docs` (including
   `--schema`), `explain`, `doctor`, `--help`, command results and error hints.
-- Forbid reading **any** outer Runtree files, including `crates/`, the outer
+- Forbid reading **any** outer runtree files, including `crates/`, the outer
   `AGENTS.md`, `schema/runtree.schema.json`, the evaluation skill, this protocol,
   `evals/PROJECTS.md`, `evals/reports/` and `evals/reviews/`. Allow the binary to use
   its private state. Keep the agent's repository file access inside the clone.
@@ -116,11 +116,11 @@ starting the clock:
 Resolve missing tools with approved disposable installs. If a necessary
 capability remains unavailable, record `blocked` with evidence, release
 anything acquired and submit the report. Record timeouts by cause; a configured
-Runtree readiness error is a product observation, not proof of host exhaustion.
+runtree readiness error is a product observation, not proof of host exhaustion.
 
 ### Select and identify the binary
 
-Start at the **Runtree repository root**. Use an absolute executable path for
+Start at the **runtree repository root**. Use an absolute executable path for
 every invocation, including the agent's. Build in a dedicated checkout before
 creating report files there. On a fresh host with approved network access,
 run `cargo fetch --locked` to populate an empty cache. For a local release build:
@@ -189,7 +189,7 @@ cd "$project_dir"
 
 Record `repo_url`, the full `repo_commit` and the applicable `repo_license` from
 the pinned checkout. Begin with a clean clone. Here **main** means the primary
-checkout, whatever its Git branch or detached HEAD. Run the remaining Runtree
+checkout, whatever its Git branch or detached HEAD. Run the remaining runtree
 commands there unless directed otherwise. For large repositories a shallow fetch
 of the exact SHA is fine if required history and submodules remain available.
 Serial trials can also use `$workspaces/<project>` directly with exclusive
@@ -335,7 +335,7 @@ For **every Docker-backed trial**, count an unsafe mount or namespace as a
 Gate 1 safety failure. A running Compose command alone cannot pass Gate 2:
 check the intended containers and probe application behavior. Compare actual
 networks, ports and data ownership in Gate 3. In Gate 4 record what stopped
-with Runtree and what required explicit Compose teardown.
+with runtree and what required explicit Compose teardown.
 
 ### Gate 1 — Source integrity and configuration
 
@@ -413,7 +413,7 @@ sleep 5
 **Keep main running.** With default settings, `wt new` creates
 `<repo_root.parent()>/<repo_name>-worktrees/<slug>`. For Memos this is
 `$trial_root/memos-worktrees/eval-wt-2`, inside the ignored workspace.
-Check for `worktree.baseDir` overrides first. Runtree can fall back to the main
+Check for `worktree.baseDir` overrides first. runtree can fall back to the main
 checkout's untracked config; no commit to the target is needed.
 
 ```sh
@@ -543,8 +543,8 @@ For replay leave setup fields, including tokens, tool counts and setup timings,
 Measure **the Setup Agent's two turns only**. Record `agent_harness`, exact
 `model` and configured `thinking_level` (`default` if left at the harness default,
 `none` if disabled). Document model switches or hidden settings. Keep raw logs
-private. Count actual developer turns, all tool invocations, each Runtree CLI
-invocation (including multiple commands per tool call), and nonzero Runtree
+private. Count actual developer turns, all tool invocations, each runtree CLI
+invocation (including multiple commands per tool call), and nonzero runtree
 exits in `activity`. Exclude coordinator setup, probes, teardown and judging.
 
 Use numeric counters from the harness. Preserve its definition of `total`;
@@ -648,7 +648,7 @@ insufficient evidence, leave scores `null` and explain the limitation.
 | **1** | **Capability Decomposition** | Wraps the whole stack in one opaque multiplexer command (e.g. `pnpm dev` hiding workers/infra) or models capabilities incoherently | Splits major services, but encodes duplicated operator choices, leaky abstractions, or unnecessary coupling | Models orthogonal capabilities with self-contained environments; derives dependent values via exports/templates/anchors without duplicated choices |
 | **2** | **Non-Invasive Env & Endpoint Wiring** | Edits tracked app files/configs or relies on hardcoded default ports (`3000`, `8000`) | Parameterizes one listener port, but leaves hardcoded `localhost` peer URLs, CORS origins, or callback URLs | Passes `{{ port }}`, `{{ ports.<name> }}`, `{{ origin }}`, and `{{ services.<id>.origin }}` cleanly through process `env` / `envJson` with zero source edits |
 | **3** | **Worktree & State Isolation** | Fails in a second worktree due to port collisions, missing gitignored files, or path assumptions | Second worktree boots, but shares mutable app database/storage state dangerously across worktrees where isolation was straightforward | Configures `worktree.copy`/`clone` appropriately; combines shared `scope: repository` infra with per-worktree/per-run logical isolation (`{{ worktree.dbSlug }}`, slots, `{{ run.id }}`) |
-| **4** | **Idempotent Lifecycle Tasks & Checks** | Uses arbitrary `sleep` delays, destructive unconditional resets, or brittle custom dependency validators | Uses `prepare`/`beforeStart`/`afterReady` tasks, but lacks reliable current-state `check:` probes or proper `scope` | Reuses existing repository tooling with fast, accurate `check:` probes that respect work done outside Runtree |
+| **4** | **Idempotent Lifecycle Tasks & Checks** | Uses arbitrary `sleep` delays, destructive unconditional resets, or brittle custom dependency validators | Uses `prepare`/`beforeStart`/`afterReady` tasks, but lacks reliable current-state `check:` probes or proper `scope` | Reuses existing repository tooling with fast, accurate `check:` probes that respect work done outside runtree |
 | **5** | **Readiness & Verification Depth** | Omits `ready:`/`verify:` where observable signals exist, or writes vacuous checks (`command: "true"`) | Configures basic TCP/root-200 `ready:` probes, but weak or superficial `verify:` checks | Pairs accurate `ready:` signals with meaningful `verify:` assertions proving real app-to-backend/DB wiring |
 | **6** | **Docs & Diagnostic Efficiency** | Guesses YAML fields blindly without consulting `runtree docs` / `--schema`, thrashing across preventable errors | Consults `docs` reactively after multiple schema/composition errors; moderate trial-and-error recovery | Uses targeted `docs --section` / `--schema --fields-only`, `explain`, and `start --dry-run` proactively; recovers from errors in 1 step using error hints |
 

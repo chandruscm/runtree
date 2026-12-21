@@ -1764,7 +1764,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             {
                 return Err(RuntreeError::new(
                     "SERVICE_NOT_MANAGED",
-                    format!("Runtree does not own `{}` ({})", s.id, s.ownership),
+                    format!("runtree does not own `{}` ({})", s.id, s.ownership),
                     ExitCode::Conflict,
                 )
                 .with_hint(
@@ -1804,7 +1804,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             {
                 return Err(RuntreeError::new(
                     "SERVICE_NOT_MANAGED",
-                    format!("Runtree does not own `{}` ({})", s.id, s.ownership),
+                    format!("runtree does not own `{}` ({})", s.id, s.ownership),
                     ExitCode::Conflict,
                 )
                 .with_hint(

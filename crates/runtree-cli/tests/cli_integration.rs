@@ -12712,7 +12712,7 @@ services:
     assert!(stdout.contains("API_TOKEN=***REDACTED***"), "{stdout}");
     assert!(!stdout.contains("super-secret-canary"), "{stdout}");
     assert!(
-        stdout.contains("Boundary: shows inputs supplied by Runtree"),
+        stdout.contains("Boundary: shows inputs supplied by runtree"),
         "{stdout}"
     );
 

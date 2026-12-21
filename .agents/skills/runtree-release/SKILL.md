@@ -1,9 +1,9 @@
 ---
 name: runtree-release
-description: Use when preparing or reviewing Runtree versions, release archives, GitHub Actions, Homebrew or npm packaging and publication.
+description: Use when preparing or reviewing runtree versions, release archives, GitHub Actions, Homebrew or npm packaging and publication.
 ---
 
-# Package and release Runtree
+# Package and release runtree
 
 Use `.github/workflows/release.yml` at the repository root as the source of truth. Version bumps, tags, pushes and publication require an explicit request. Both a `v*` tag push and manual workflow dispatch can publish a release.
 

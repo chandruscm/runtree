@@ -165,7 +165,7 @@ fn display_path(parts: &[PathSegment]) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LiteralMode {
     None,
-    /// Reject Runtree `{{ ... }}` templates while permitting POSIX shell `${VAR}` syntax.
+    /// Reject runtree `{{ ... }}` templates while permitting POSIX shell `${VAR}` syntax.
     NoRuntreeTemplates,
     /// Reject both `{{ ... }}` and `${...}` syntax.
     Strict,
@@ -359,7 +359,7 @@ impl Diagnostics<'_> {
         if value.as_str().is_some_and(|raw| literal.rejects(raw)) {
             let hint = match (parent, self.last_key()) {
                 ("PrerequisiteCheckConfig", Some("command")) => {
-                    "Prerequisites run statically during `runtree doctor --services` and do not expand Runtree templates. Use a literal check here, or move context/selection-dependent checks into a `prepare` task (supports `{{ contexts.* }}` and `{{ worktree.* }}`) or `beforeStart`/`verify` (supports `{{ services.* }}`)."
+                    "Prerequisites run statically during `runtree doctor --services` and do not expand runtree templates. Use a literal check here, or move context/selection-dependent checks into a `prepare` task (supports `{{ contexts.* }}` and `{{ worktree.* }}`) or `beforeStart`/`verify` (supports `{{ services.* }}`)."
                 }
                 ("PrerequisiteCheckConfig", _) => {
                     "Prerequisites run statically during `runtree doctor --services` and require literal fields. Move selection-dependent checks into a `prepare`, `beforeStart`, or `verify` step."
@@ -473,7 +473,7 @@ impl Diagnostics<'_> {
             self.path.push(PathSegment::Key(key.clone()));
             if let Some(property) = schema["properties"].get(key) {
                 // Derive literal enforcement from schema `x-runtree.templates == "no"`.
-                // Literal shell commands disallow Runtree `{{ ... }}` templates while allowing
+                // Literal shell commands disallow runtree `{{ ... }}` templates while allowing
                 // POSIX shell `${VAR}` expansion; prose fields (`description`, `hint`, `notes`)
                 // remain unchecked.
                 let field_mode = if (def == "PrerequisiteCheckConfig" && key == "command")

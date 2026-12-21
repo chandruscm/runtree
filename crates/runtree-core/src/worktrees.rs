@@ -400,7 +400,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> RuntreeResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Walks upward from `start` looking for a Runtree configuration.
+/// Walks upward from `start` looking for a runtree configuration.
 fn find_config_root_upward(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {

@@ -1,14 +1,14 @@
-# Runtree
+# runtree
 
-Runtree is a single-binary Rust CLI and TUI for orchestrating local and remote
+runtree is a single-binary Rust CLI and TUI for orchestrating local and remote
 development services across Git worktrees.
 
-This repository builds Runtree itself. Run Cargo commands from the workspace
-root. You don't need a `runtree.yaml` to work on Runtree.
+This repository builds runtree itself. Run Cargo commands from the workspace
+root. You don't need a `runtree.yaml` to work on runtree.
 
 ## Product philosophy
 
-Runtree is agent-first. Runtree understands infrastructure. Coding agents
+runtree is agent-first. runtree understands infrastructure. Coding agents
 understand applications. Users define workflows.
 
 - Authoring `runtree.yaml` is usually a one-time investment, revisited when
@@ -41,22 +41,24 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 
 ## Design principles
 
+- Always spell `runtree` in lowercase in user-facing text, including headings and sentence starts. Preserve technical identifiers.
+
 - Keep application, framework, package manager and provider decisions in `runtree.yaml`.
   Never infer behavior from tool names, manifests or repository layout, or rewrite commands for a particular stack.
   Keep documentation, examples, prompts, help and diagnostics technology-agnostic.
-  Use generic executables to demonstrate Runtree behavior. Leave application-specific instructions to the application.
+  Use generic executables to demonstrate runtree behavior. Leave application-specific instructions to the application.
   Before adding a primitive, try the existing ones and explain how an unrelated application would use it.
 - Teach the smallest useful example first. Give each concept one authoritative explanation
   and point to it when more detail is needed. Review everyday commands: what capability
   or independent choice does each selection provide? Distinguish repeated literals,
   derived values and decisions the operator has to make twice.
 - One config file should normally suffice. Pass values through process environments without rewriting application sources or `.env` files.
-  Support inline commands, checks and multiline scripts; reuse existing scripts without requiring Runtree-specific files.
+  Support inline commands, checks and multiline scripts; reuse existing scripts without requiring runtree-specific files.
   Keep runtime state and personal presets outside the checkout. Ship one native binary with no external runtime dependencies.
 - **Stateless between runs.** Observe the current filesystem, live processes and explicitly configured checks.
   Never persist input fingerprints, task completion records or historical timestamps to decide whether preparation is needed.
   Active orchestration and cleanup may require bookkeeping. Clearing caches after stopping all runs must not affect startup correctness.
-- Respect work performed outside Runtree by developers, agents, IDEs, Git hooks and other tools. Recheck current conditions regardless of who produced them.
+- Respect work performed outside runtree by developers, agents, IDEs, Git hooks and other tools. Recheck current conditions regardless of who produced them.
 - **Observe, don't infer.** Report process lifecycle events, exit codes, infrastructure conditions and explicitly configured checks.
   Logs provide context for people and agents. Never classify application success or failure from log content or arbitrary startup delays.
 - Prefer existing repository tooling for application repairs. Automate recurring work with tasks where useful; avoid steering authors toward custom dependency validators.

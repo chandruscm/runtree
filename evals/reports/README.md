@@ -1,4 +1,4 @@
-# Runtree evaluation archive
+# runtree evaluation archive
 
 Git is the long-term store. Keep one [Markdown report](TEMPLATE.md) for each
 attempt, including blocked, invalid and failed trials. A report in an ephemeral
@@ -81,7 +81,7 @@ first replay is ineligible as a source of YAML.
   `config_sha256`. Mark `assessment.comparable: false`
   for dirty or unidentified builds, protocol deviations, incomparable controls,
   `blocked` and `invalid`. Keep negative product results in comparable cohorts.
-- For a **Runtree change**, hold setup harness, model and thinking level fixed
+- For a **runtree change**, hold setup harness, model and thinking level fixed
   for fresh trials. Compare error recovery after prompt, documentation or hint
   changes. For runtime changes replay identical YAML against both builds and
   compare gate transitions, observed ownership and startup timings. A fresh
@@ -107,7 +107,7 @@ unmeasured or inapplicable. The four local pilots below used a draft of
 protocol 1 and a dirty build. Exclude them from regression comparisons.
 The reviewed Mosquitto setup can still supply the YAML for new replays.
 
-| Date | Project | Tier | Mode | Agent / Model (Thinking) | Runtree Commit | Setup Time | 2nd WT Start | Tokens | Gates | Rubric | Outcome | Report | Processed |
+| Date | Project | Tier | Mode | Agent / Model (Thinking) | runtree Commit | Setup Time | 2nd WT Start | Tokens | Gates | Rubric | Outcome | Report | Processed |
 |---|---|---|---|---|---|---:|---:|---:|---|---:|---|---|---|
 | 2026-12-20 | memos | 1 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 143.7621 | 9.852 | 975,317 | 2/4 | 8/12 | fail | [mm01](2026-12-20_memos_codex-cli-gpt-6-1-terra-mm01.md) | [Review 001](../reviews/001-initial-pilots.md) |
 | 2026-12-20 | langfuse | 4 | fresh | Codex CLI / gpt-6.1-terra (default) | `077da94` dirty | 230.1044 | — | 1,358,001 | 2/4 | 4/12 | fail | [lf01](2026-12-20_langfuse_codex-cli-gpt-6-1-terra-lf01.md) | [Review 001](../reviews/001-initial-pilots.md) |

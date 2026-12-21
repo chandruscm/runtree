@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-const HEADER_SECTION: &str = r#"# Runtree — offline reference
+const HEADER_SECTION: &str = r#"# runtree — offline reference
 
 Configure a repository once in `runtree.yaml`. Compose services from the CLI or TUI.
 Use `runtree prompt setup` to author a configuration, `prompt onboard` to prepare a machine,
@@ -201,7 +201,7 @@ two selections, and `runtree explain PAIRS --text` to inspect one selection."#;
 const COMPOSITION_SECTION: &str = r#"## Selections and relationships (`composition`)
 
 Choose a complete preset **or** explicit pairs. Select each required service exactly once,
-even when it has only one environment. Runtree never adds services automatically.
+even when it has only one environment. runtree never adds services automatically.
 In the `walkthrough`, `client=local api=hosted` and `client=local api=local` are complete selections.
 
 | Relationship | Effect |
@@ -334,7 +334,7 @@ detection port. Configure readiness separately. A direct route or one dynamic na
 detected listener. External proxy routes and ambiguous mappings fail with `EXTERNAL_ENDPOINT_CONFLICT`.
 
 `--no-external-reuse` or personal `runtime: {allowExternalReuse: false}` disables borrowing.
-Declared URLs are independent of detection. Runtree never stops external processes, even with `--force`.
+Declared URLs are independent of detection. runtree never stops external processes, even with `--force`.
 
 ### Restart policy
 
@@ -345,9 +345,9 @@ establish readiness. See `ready` for explicit monitoring."#;
 
 const ROUTING_SECTION: &str = r#"## HTTP and TCP endpoints (`routing`)
 
-`route: true` gives a managed process an HTTP endpoint. Runtree sets `PORT` (or `route.portVar`).
+`route: true` gives a managed process an HTTP endpoint. runtree sets `PORT` (or `route.portVar`).
 If the executable needs flags, supply them in `command: ./serve --port {{ port }}`.
-Runtree never appends arguments. Dynamic ports follow the process scope (`concepts`).
+runtree never appends arguments. Dynamic ports follow the process scope (`concepts`).
 Use `route.appPort` for a fixed port; conflicts can fail with `PORT_IN_USE`.
 
 - **Proxy** (default): the built-in HTTP/1.1, HTTP/2 and WebSocket proxy supports local HTTPS.
@@ -512,7 +512,7 @@ executables **as they exist now** and evaluates applicable checks. For shell scr
 the interpreter only. It never runs the service command. A task may supply a missing
 executable; inspect preparation before installing anything. Omit `--compact` for successful checks.
 
-Prerequisite fields are literal: Runtree `{{ ... }}` templates are rejected on load with
+Prerequisite fields are literal: runtree `{{ ... }}` templates are rejected on load with
 `TEMPLATE_NOT_SUPPORTED` (use `prepare`, `beforeStart` or `verify` for templated or derived checks;
 POSIX `${VAR}` expansion still works inside `command`). Use `file` (supports `~/` and
 checkout-relative paths), `host` with optional `expectLoopback`, or `command` with optional `shell`
@@ -559,7 +559,7 @@ as an executable or as an interpreter argument. See `templates` for escaping.
 ### Conditional work
 
 Add a read-only `check` when current state reliably identifies a remedy. Respect work done outside
-Runtree. Prefer repository tooling over custom dependency validators, and never persist completion
+runtree. Prefer repository tooling over custom dependency validators, and never persist completion
 markers or input fingerprints between runs. Distinguish **availability checks** (confirming a
 required directory or artifact exists) from **consistency checks** (confirming installed artifacts
 match current repository declarations): when only an availability check is practical, report its
@@ -683,7 +683,7 @@ other members. Literal duplicate keys are errors. Merged defaults precede explic
 later configuration layers take precedence. When distinct keys render to one name, the last declaration
 replaces the entire earlier member. For `{main: old, "{{ env.NAME }}": new}` with `NAME=main`, `new` wins.
 
-Runtree builds each object before applying RFC 7396. Object patches merge recursively, null members
+runtree builds each object before applying RFC 7396. Object patches merge recursively, null members
 delete keys, and arrays and scalars replace. Each `exportsPatch` key names an existing export;
 a top-level null sets that export to null. Consumers read the final value. Referencing the property
 being constructed creates a cycle. `env --explain` shows overwritten indices and patch operations;
@@ -1002,7 +1002,7 @@ With `--json`, `ok` describes the requested operation. Inspect:
 - `id`, `worktree`, `selections` and `services` keyed by ID. Each routed or remote service reports
   `services.<id>.url` (display/routed URL) and `services.<id>.originUrl` (scheme + authority origin
   or declared endpoint; omitted in `--compact` when identical to `url`, never at the response root).
-  `action` describes what Runtree did, `state` what it observed, `readiness` the startup probe
+  `action` describes what runtree did, `state` what it observed, `readiness` the startup probe
   (reported as `services.<id>.startupReadiness` in `status`) and `health` ongoing monitoring. A
   process can exit after observation. There is no grace period or log-based success test.
 - `passed` means the check succeeded, `not-configured` that no check was specified, and `skipped`

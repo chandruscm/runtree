@@ -1,9 +1,9 @@
 ---
 name: runtree-eval
-description: Use when running or reviewing Runtree qualitative/quantitative agent setup evaluations against open-source projects under evals/.
+description: Use when running or reviewing runtree qualitative/quantitative agent setup evaluations against open-source projects under evals/.
 ---
 
-# Runtree evaluation coordinator
+# runtree evaluation coordinator
 
 Read `evals/README.md`, `evals/PROJECTS.md`, `evals/reports/TEMPLATE.md`
 and `evals/reports/README.md`. These are coordinator-only materials.
@@ -39,7 +39,7 @@ and `evals/reports/README.md`. These are coordinator-only materials.
 ## 2. Choose one execution path
 
 **Fresh:** launch a separate context-blind Setup Subagent or clean CLI session
-rooted in the clone. Never perform setup inline after reading Runtree's `AGENTS.md`,
+rooted in the clone. Never perform setup inline after reading runtree's `AGENTS.md`,
 source or evaluation material. Limit repository access to the target checkout.
 
 1. Generate `"$RUNTREE_BIN" prompt setup` inside the clone. Send only the exact

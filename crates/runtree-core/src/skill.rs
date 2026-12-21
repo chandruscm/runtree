@@ -319,7 +319,7 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
     };
     format!(
         r#"{AGENTS_SECTION_START}
-## Runtree
+## runtree
 
 Use `runtree prompt operate` for project choices and `runtree prompt onboard` for machine setup.{clone}
 Inspect `runtree status --active --compact --json`. Use explicit selections or `runtree start -i`.

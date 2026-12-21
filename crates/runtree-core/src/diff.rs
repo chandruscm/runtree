@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::composition::Composition;
 use crate::resolver::EnvironmentTrace;
 
-pub const DIFF_BOUNDARY_NOTE: &str = "Shows inputs supplied by Runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.";
+pub const DIFF_BOUNDARY_NOTE: &str = "Shows inputs supplied by runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

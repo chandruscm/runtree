@@ -1,4 +1,4 @@
-//! Shared parser and quote-aware scanner for Runtree `{{ ... }}` template expressions,
+//! Shared parser and quote-aware scanner for runtree `{{ ... }}` template expressions,
 //! including optional peer references with explicit `??` fallbacks:
 //! `{{ services.<id>?.<prop> ?? <fallback> }}`.
 use crate::config::is_valid_identifier;
@@ -209,7 +209,7 @@ pub fn exact_standalone_expr(raw: &str) -> Option<&str> {
     }
 }
 
-/// Returns true when `other` names a built-in Runtree template variable (as opposed to an
+/// Returns true when `other` names a built-in runtree template variable (as opposed to an
 /// unrecognized identifier or unquoted literal).
 pub fn is_known_builtin_term(other: &str) -> bool {
     if matches!(

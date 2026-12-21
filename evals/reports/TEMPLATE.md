@@ -103,11 +103,11 @@ gates:
 - **What Worked Smoothly:** ...
 - **Primary Friction / Blockers:** ...
 
-## 2. Timings, Token Usage & Runtree CLI Trajectory
+## 2. Timings, Token Usage & runtree CLI Trajectory
 
 - **Evidence:** isolation audit, harness version, token source and counting convention; identify missing or skipped measurements.
 - **Docs & Schema Queries Run by Agent:** (e.g. `docs --section composition`, `docs --schema EnvironmentConfig --fields-only`)
-- **Runtree Error Codes Hit & Recovery:**
+- **runtree Error Codes Hit & Recovery:**
   - `<ERROR_CODE>` (count: `N`) — What triggered it and how many steps the agent needed to recover.
 
 ## 3. Concurrent Worktree Verification (`main` + `eval-wt-2`)
@@ -130,11 +130,11 @@ gates:
 | 5 | Readiness & Verification Depth | — | ... |
 | 6 | Docs & Diagnostic Efficiency | — | ... |
 
-## 5. Runtree Product Gaps & Improvement Ideas
+## 5. runtree Product Gaps & Improvement Ideas
 
 List concrete findings tagged by category (`missing-primitive`, `docs-or-prompt`, `diagnostic-hint`, `worktree-or-lifecycle`, `routing-or-proxy`, `ecosystem-quirk`):
 
-- **`[<category>]` <Short Title>:** Detailed observation from the trajectory and actionable idea for improving Runtree.
+- **`[<category>]` <Short Title>:** Detailed observation from the trajectory and actionable idea for improving runtree.
 
 ## 6. Authored `runtree.yaml`
 

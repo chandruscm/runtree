@@ -14,7 +14,7 @@ use crate::worktrees::find_missing_env_template_pairs;
 /// Agents discover the application. Setup must not assume a user's workflows.
 pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
     format!(
-        r#"Set up Runtree for `{repo_name}` in `{}`. Use the supplied Runtree binary for all commands.
+        r#"Set up runtree for `{repo_name}` in `{}`. Use the supplied runtree binary for all commands.
 
 **Stage 1 — First runnable loop (start here):**
 1. Inspect the repository's real commands, inputs and observable checks. Read `runtree docs --section authoring`.

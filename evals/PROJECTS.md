@@ -1,4 +1,4 @@
-# Runtree OSS benchmark: 16 projects
+# runtree OSS benchmark: 16 projects
 
 **Coordinator reference.** Follow the [protocol](README.md). In a fresh trial,
 only the quoted Turn 2 request goes to the Setup Agent, after its first response.

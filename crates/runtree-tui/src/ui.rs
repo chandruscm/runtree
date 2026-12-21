@@ -627,7 +627,7 @@ fn render_right_workspace(
         } else if svc.state == ServiceState::External {
             format!(
                 "Service `{}` is running externally (PID: {}, port: {}).\n\
-                 Runtree does not manage its terminal.",
+                 runtree does not manage its terminal.",
                 svc.id,
                 svc.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
                 svc.port

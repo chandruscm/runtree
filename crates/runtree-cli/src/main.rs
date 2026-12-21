@@ -1795,7 +1795,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .any(|w| find_config_file(Path::new(&w.path)).is_some())
                 && io::stdin().is_terminal()
             {
-                outln!("No Runtree configuration found in this repository.");
+                outln!("No runtree configuration found in this repository.");
                 let mut ctx = ctx;
                 ctx.current_worktree_path = wt.path.clone();
                 ctx.current_worktree = wt;
@@ -3277,7 +3277,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                     }
                     output::writeln_stdout(
-                        "  Boundary: shows inputs supplied by Runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.",
+                        "  Boundary: shows inputs supplied by runtree; processes, wrapper scripts or host tools may also read unlisted files or defaults at runtime.",
                     );
                     for warn in &resolved.link_warnings {
                         outln!("  warning: {warn}");
@@ -5669,7 +5669,7 @@ async fn handle_init_cmd(
     let service_ids: Vec<String> = starter_cfg.services.keys().cloned().collect();
     let presets: Vec<_> = starter_cfg.presets.keys().collect();
 
-    const STARTER_NOTE: &str = "Setup is usually a one-time investment. Give the output of `runtree prompt setup` to a coding agent to investigate this repository, or edit the generic starter yourself. Runtree does not infer commands from manifests.";
+    const STARTER_NOTE: &str = "Setup is usually a one-time investment. Give the output of `runtree prompt setup` to a coding agent to investigate this repository, or edit the generic starter yourself. runtree does not infer commands from manifests.";
     if dry_run {
         let project_source = if template {
             ctx.repo_name_source

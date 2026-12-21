@@ -71,7 +71,7 @@ async fn resolve_service_context_inner(
     let (allocated_ports, allocated_named_ports) =
         extract_live_allocated_ports(config, repo_root, &wt.path, selector, &panes, &routes);
     // External direct routes may be added below. They supply a port, but
-    // Runtree never injected PORT/HOST into the external process.
+    // runtree never injected PORT/HOST into the external process.
     let managed: std::collections::BTreeSet<_> = allocated_ports.keys().cloned().collect();
     let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
         config,
