@@ -15,6 +15,7 @@ use ratatui::{
 };
 use std::io::{self, Write};
 use std::sync::LazyLock;
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -598,6 +599,11 @@ pub struct Inline<W: Write> {
 impl<W: Write> Inline<W> {
     pub fn enter(out: W) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
+        // Prime crossterm's lazy SIGWINCH handler before querying terminal size
+        // and flushing the first frame so immediate resizes are never missed.
+        if !TERMINAL.plain {
+            let _ = event::poll(Duration::ZERO);
+        }
         let mut inline = Self {
             out: io::BufWriter::new(out),
             showing_menu: false,
@@ -680,7 +686,8 @@ impl<W: Write> Inline<W> {
 
     pub fn read(&mut self, menu: &Menu, scroll: &mut i32) -> io::Result<KeyEvent> {
         loop {
-            let (cols, rows) = terminal::size().unwrap_or((80, 24));
+            let size = terminal::size().unwrap_or((80, 24));
+            let (cols, rows) = size;
             let width = if cols == 0 {
                 80
             } else {
@@ -702,6 +709,9 @@ impl<W: Write> Inline<W> {
             }
             execute!(self.out, MoveToColumn(0))?;
             loop {
+                if terminal::size().ok().is_some_and(|current| current != size) {
+                    break;
+                }
                 match event::read()? {
                     Event::Key(key)
                         if key.kind == KeyEventKind::Press
