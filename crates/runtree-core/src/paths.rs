@@ -242,15 +242,31 @@ pub(crate) fn check_outside_checkouts<'a>(
             .with_hint("Use a --state-dir without `..` after a missing directory."));
         }
         let destination = existing.join(suffix);
-        // A linked checkout has a .git file. Check ancestors too, so passive
-        // loads can reject grants in siblings without running Git.
-        if roots
+        let canonical_roots: Vec<PathBuf> = roots
             .into_iter()
-            .any(|root| destination.starts_with(root.canonicalize().as_deref().unwrap_or(root)))
-            || destination
-                .ancestors()
-                .skip(1)
-                .any(|dir| dir.join(".git").try_exists().unwrap_or(true))
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+            .collect();
+        let home = std::env::home_dir()
+            .and_then(|dir| dir.canonicalize().ok())
+            .filter(|dir| !canonical_roots.iter().any(|root| root == dir));
+        // A linked checkout has a .git file. Check ancestors too, so passive
+        // loads can reject grants in siblings without running Git. Ignore
+        // `$HOME/.git` when `$HOME` is not itself a checkout root, and ignore
+        // unreadable ancestor directories outside the destination.
+        let in_git_checkout = destination.ancestors().skip(1).any(|dir| {
+            if home.as_deref() == Some(dir) {
+                return false;
+            }
+            match dir.join(".git").try_exists() {
+                Ok(exists) => exists,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
+                Err(_) => true,
+            }
+        });
+        if canonical_roots
+            .iter()
+            .any(|root| destination.starts_with(root))
+            || in_git_checkout
         {
             return Err(RuntreeError::new(
                 "INSECURE_PATH",
