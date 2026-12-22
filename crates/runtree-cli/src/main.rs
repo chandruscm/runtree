@@ -2430,7 +2430,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )?
                 else {
                     if should_emit_json(g_json) {
-                        print_json_ok(json!({"cancelled": true}), &[]);
+                        let mut payload = json!({"cancelled": true});
+                        if compact {
+                            payload["compact"] = json!(true);
+                        }
+                        print_json_ok(payload, &[]);
                     }
                     return Ok(ExitCode::Ok);
                 };

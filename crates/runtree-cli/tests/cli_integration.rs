@@ -155,10 +155,12 @@ personal = Path(personal)
 repo = Path(root) / 'runtree.yaml'
 def run(*args):
     return json.loads(subprocess.check_output([binary,'--state-dir',state,'--json',*args],cwd=root))
-def drive(args, steps, width=120, height=40, env=None, expected=0):
+def drive(args, steps, width=120, height=40, env=None, expected=0, stdout=None):
     pid, fd=pty.fork()
     if pid==0:
         os.chdir(root)
+        if stdout is not None:
+            os.dup2(stdout.fileno(),1)
         # Capture OSC 52 in this PTY so the test never touches the user's clipboard.
         os.environ['SSH_TTY']='test'
         os.environ.update(TERM='xterm-256color', LC_ALL='C.UTF-8', RUNTREE_ASCII='0', NO_COLOR='')
@@ -305,6 +307,18 @@ services:
 expected = run('start','app=local','--dry-run')['id'].encode()
 review = run('start','app=review','--dry-run')['id'].encode()
 preview=['start','-i','--json','--dry-run']
+# The editor uses stderr. Keep stdout independently parseable, including on quit.
+import tempfile
+for key in [b'\x03',b'\r']:
+    with tempfile.TemporaryFile() as output:
+        screen=drive(preview+['--compact','app=local'],[(choose,key)],stdout=output)
+        output.seek(0)
+        raw=output.read()
+        assert len(raw.splitlines())==1 and b'\x1b' not in raw,raw
+        result=json.loads(raw)
+        assert result['ok'] and result['compact']
+        if key==b'\x03': assert result['cancelled']
+        else: assert result['id'].encode()==expected
 screen=drive(preview,[],env={'TERM':'dumb'},expected=2)
 assert b'TTY_REQUIRED' in screen and b'service=environment' in screen,screen
 screen=drive(['run'],[(choose,b'\r'),(b'Run task check?',b'\x1b'),(choose,b'\r'),(b'Run task check?',b'\x03')])
