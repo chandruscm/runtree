@@ -3,7 +3,7 @@ name: runtree-ux
 description: Use when adding, changing or reviewing runtree interactive flows, keyboard controls, terminal rendering, prompts, CLI help and output, TUI labels, diagnostics, documentation or generated guides.
 ---
 
-# Write for someone new to runtree
+# Design terminal interactions and write for someone new to runtree
 
 Assume the reader knows their project and Git. Start with what they want to do.
 Read the code that handles the action first. Check what it reads, writes, runs
@@ -110,6 +110,16 @@ file paths and keyboard hints readable when text wraps. Use **No** by default
 for overwrites and actions that require permission. Keep the filename in the
 completed action, for example `Action › Replace runtree.yaml`.
 
+Show only choices that still apply. Report the write after it succeeds:
+
+```text
+✓  Configuration › Personal
+✓  Personal settings › Merge
+✓  Copy setup prompt › No
+✓  Created ~/.runtree/projects/example/runtree.local.yaml
+Edit runtree.local.yaml, then run `runtree start -i`.
+```
+
 ## Terminal rendering
 
 - Share `runtree-tui/src/menu.rs` between inline CLI prompts and workspace
@@ -128,6 +138,15 @@ completed action, for example `Action › Replace runtree.yaml`.
 - Check the actual input and rendering streams. On limited terminals use simple
   numbered prompts or show an explicit command. Keep JSON stdout clean and
   preserve non-interactive behavior in scripts and pipes.
+- Use `menu::TERMINAL` for capabilities. Check `RUNTREE_ASCII=1` and
+  `NO_COLOR=1` independently. With `TERM=dumb`, use numbered choices for
+  simple questions. Point to explicit selections for `start -i` and to
+  `runtree status` for the workspace. Keep raw terminal controls out of the
+  numbered prompts.
+- In the CLI, keep reversible questions in `prompts::Flow`. Back can revisit
+  earlier questions, so keep writes, clipboard access and launches outside
+  the decision loop. In a workspace dialog, retain the editor or picker until
+  the confirmation is resolved.
 - Restore the cursor, terminal mode, mouse capture and alternate screen on
   success, quit and error. Verify cleanup on partial initialization failures.
 

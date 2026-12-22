@@ -296,7 +296,9 @@ and `boundBy` under `contexts`. The interactive editor shows bindings below the 
 `runtree start -i` and Start in the TUI offer presets and Custom. With no presets, or with
 `runtree start -i client=local` or `runtree start -i -p mine`, you go straight to the service list.
 Use ↑/↓ or j/k to move and Enter to choose a service, then its environment. Choose Not selected
-to remove it. Esc goes back or cancels; Ctrl+C cancels the interaction. Editing a preset makes
+to remove it. Esc goes back one step or quits at the first question. Ctrl+C quits the whole
+sequence. In the workspace, either way of quitting a dialog returns you to the workspace.
+Press q there to exit. In a service terminal Ctrl+C goes to the service. Editing a preset makes
 a custom copy. Tab/Shift+Tab cycle compatible choices on a service. Use PgUp/PgDn for details.
 
 Review missing requirements, conflicting choices and context bindings. `Can bind <context>` marks
@@ -981,6 +983,12 @@ Use `runtree` for the workspace or `runtree start -i` to choose services (`compo
 `init` offers an editable starter; replace its placeholder command. For existing files, use a
 coding agent to run the project or request edits. **Set up this worktree** prepares missing files
 and runs setup checks without starting services. Replacement requires confirmation in the wizard.
+At the final prompt, Yes saves the file and copies the prompt. No saves the file only.
+Esc goes back or quits at the first question. Ctrl+C quits setup without saving.
+
+Use `NO_COLOR=1` for menus without color and `RUNTREE_ASCII=1` for ASCII symbols.
+With `TERM=dumb`, setup and simple pickers accept numbers. Use `runtree status` and
+`runtree start service=environment` when the terminal lacks cursor controls.
 
 ### Agent guides
 

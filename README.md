@@ -66,7 +66,11 @@ runtree start -i                                          # Choose services and 
 runtree                                                   # Open the interactive split-pane TUI
 ```
 
-In `runtree start -i` or **Start** in the workspace, choose a preset or **Custom**. With no presets, the service list opens directly. Use ↑/↓ and Enter to choose an environment for each service you need. Leave the others unselected. Editing a preset makes a custom copy. Choose **Start services** to run your selection. Esc goes back or cancels.
+In `runtree start -i` or **Start** in the workspace, choose a preset or **Custom**. With no presets, the service list opens directly. Use ↑/↓ or j/k to move and Enter to choose an environment for each service you need. Leave the others unselected. Editing a preset makes a custom copy. Choose **Start services** to run your selection.
+
+In setup and other prompts, **Esc** goes back one step or quits at the first question. **Ctrl+C** quits the whole sequence. In the workspace, this closes the dialog. Press **q** in the main workspace to leave services running and exit. When typing in a service terminal, Ctrl+C goes to the service.
+
+Use Page Up and Page Down to read longer menus. Set `NO_COLOR=1` to turn off menu colors or `RUNTREE_ASCII=1` for plain keyboard symbols. With `TERM=dumb`, setup and simple pickers use numbered choices. Use explicit selections and `runtree status` in place of `start -i` and the workspace.
 
 **3. Inspect, verify and stop:**
 ```bash
