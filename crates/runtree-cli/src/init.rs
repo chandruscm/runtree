@@ -1039,7 +1039,8 @@ pub(super) async fn run(
             );
         } else if !dest.agents_only {
             outln!(
-                "✓ {} {}",
+                "{} {} {}",
+                symbol("✓", "[ok]"),
                 if dest.existing { "Replaced" } else { "Created" },
                 dest.target.display()
             );

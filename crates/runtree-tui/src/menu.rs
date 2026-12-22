@@ -139,9 +139,9 @@ struct Row {
 impl Row {
     fn marker(&self) -> Color {
         match self.prefix {
-            "◆  " => Color::Cyan,
-            "   ● " | "   › " | "✓  " => Color::Green,
-            "✖  " | "   ⚠ " => Color::Yellow,
+            "◆  " | "?  " => Color::Cyan,
+            "   ● " | "   › " | "✓  " | "   > " | "[ok] " => Color::Green,
+            "✖  " | "   ⚠ " | "[x] " | " [!] " => Color::Yellow,
             _ => Color::Reset,
         }
     }
@@ -337,13 +337,16 @@ impl Menu {
         self.focus += 2;
     }
 
-    fn layout(&self, width: usize, height: usize, scroll: i32) -> Vec<Row> {
+    fn layout_scroll(&self, width: usize, height: usize, scroll: i32) -> (Vec<Row>, i32) {
         if width < 24 || height < 7 {
-            return vec![Row {
-                prefix: "",
-                text: "Resize to 40x12".chars().take(width).collect(),
-                tone: Tone::Bold,
-            }];
+            return (
+                vec![Row {
+                    prefix: "",
+                    text: "Resize to 40x12".chars().take(width).collect(),
+                    tone: Tone::Bold,
+                }],
+                0,
+            );
         }
         let mut lines = vec![];
         let mut focus = 0;
@@ -394,6 +397,7 @@ impl Menu {
                 tone: Tone::Normal,
             });
         }
+        let mut clamped = 0;
         if lines.len() > room {
             let indicator = room >= 6;
             room -= usize::from(indicator);
@@ -408,11 +412,13 @@ impl Menu {
             } else {
                 0
             };
-            let start = focus
+            let base = focus
                 .saturating_sub((room / 3).max(pinned))
-                .min(lines.len() - room)
+                .min(lines.len() - room);
+            let start = base
                 .saturating_add_signed(scroll as isize)
                 .min(lines.len() - room);
+            clamped = start as i32 - base as i32;
             if indicator {
                 footer.insert(
                     0,
@@ -433,7 +439,15 @@ impl Menu {
         }
         lines.extend(footer);
         lines.truncate(height);
-        lines
+        (lines, clamped)
+    }
+
+    fn layout(&self, width: usize, height: usize, scroll: i32) -> Vec<Row> {
+        self.layout_scroll(width, height, scroll).0
+    }
+
+    pub fn clamp_scroll(&self, width: usize, height: usize, scroll: i32) -> i32 {
+        self.layout_scroll(width, height, scroll).1
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, scroll: i32) {
@@ -511,6 +525,43 @@ mod tests {
             let top = menu.layout(width, height, -100);
             assert!(top.iter().any(|r| r.text == "service-0"));
         }
+    }
+
+    #[test]
+    fn ascii_markers_retain_color_and_scroll_clamps_without_drift() {
+        for (unicode, ascii) in [
+            ("◆  ", "?  "),
+            ("   ● ", "   > "),
+            ("   › ", "   > "),
+            ("✓  ", "[ok] "),
+            ("✖  ", "[x] "),
+            ("   ⚠ ", " [!] "),
+        ] {
+            let u = Row {
+                prefix: unicode,
+                text: String::new(),
+                tone: Tone::Normal,
+            };
+            let a = Row {
+                prefix: ascii,
+                text: String::new(),
+                tone: Tone::Normal,
+            };
+            assert_eq!(a.marker(), u.marker(), "{unicode:?} vs {ascii:?}");
+            assert_ne!(a.marker(), Color::Reset, "{ascii:?}");
+        }
+
+        let mut menu = Menu::new("Long list");
+        for i in 0..40 {
+            menu.option(&format!("item-{i}"), i == 0);
+        }
+        // Pressing PageUp repeatedly at the top clamps back to 0 so the next PageDown moves immediately.
+        assert_eq!(menu.clamp_scroll(60, 12, -3), 0);
+        assert_eq!(menu.clamp_scroll(60, 12, -100), 0);
+        let max_scroll = menu.clamp_scroll(60, 12, 1000);
+        assert!(max_scroll > 0);
+        assert_eq!(menu.clamp_scroll(60, 12, max_scroll + 30), max_scroll);
+        assert!(menu.clamp_scroll(60, 12, max_scroll - 3) < max_scroll);
     }
 
     #[test]
@@ -627,7 +678,7 @@ impl<W: Write> Inline<W> {
         }
     }
 
-    pub fn read(&mut self, menu: &Menu, scroll: i32) -> io::Result<KeyEvent> {
+    pub fn read(&mut self, menu: &Menu, scroll: &mut i32) -> io::Result<KeyEvent> {
         loop {
             let (cols, rows) = terminal::size().unwrap_or((80, 24));
             let width = if cols == 0 {
@@ -636,7 +687,8 @@ impl<W: Write> Inline<W> {
                 cols.saturating_sub(1)
             };
             let height = if rows == 0 { 24 } else { rows };
-            let lines = menu.layout(width.into(), height.into(), scroll);
+            let (lines, clamped) = menu.layout_scroll(width.into(), height.into(), *scroll);
+            *scroll = clamped;
             self.showing_menu = true;
             queue!(self.out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
             for (i, line) in lines.iter().enumerate() {
@@ -737,7 +789,7 @@ impl Confirmation {
                 self.scroll = 0;
             }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(3).min(0),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(3),
             _ => {}
         }
         None

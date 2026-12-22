@@ -708,8 +708,11 @@ fn render_right_workspace(
                 .as_deref()
                 .unwrap_or("Provides configuration values");
             format!(
-                "{}={} · {}\n{detail}\n\nPress [s] to choose services or [e] to switch runs.",
-                svc.id, svc.environment, svc.ownership
+                "{}={} {} {}\n{detail}\n\nPress [s] to choose services or [e] to switch runs.",
+                svc.id,
+                svc.environment,
+                symbol("·", "|"),
+                svc.ownership
             )
         } else if svc.state == ServiceState::External {
             format!(
@@ -900,6 +903,85 @@ pub(crate) fn diagnostic_limit(text: &str, width: u16, height: u16) -> u16 {
     diagnostic(text, Rect::new(0, 0, width, height), "").2
 }
 
+pub(crate) fn modal_menu_area(percent_x: u16, width: u16, height: u16) -> Rect {
+    centered_rect(
+        percent_x,
+        height.saturating_sub(4),
+        Rect::new(0, 0, width, height),
+    )
+}
+
+pub(crate) fn confirm_env_menu(
+    confirmation: &crate::menu::Confirmation,
+    plan: &runtree_core::composition::Composition,
+    restart: &Option<Option<String>>,
+) -> crate::menu::Menu {
+    let question = match restart {
+        Some(Some(service)) => format!("Restart {service}?"),
+        Some(None) => "Restart these services?".into(),
+        None => "Start these services?".into(),
+    };
+    confirmation.menu(
+        &question,
+        &crate::menu::confirmation_targets(&plan.protected),
+        restart.is_none(),
+    )
+}
+
+pub(crate) fn confirm_task_menu(
+    confirmation: &crate::menu::Confirmation,
+    task_id: &str,
+    protected: &[String],
+) -> crate::menu::Menu {
+    let targets = if protected.is_empty() {
+        vec![]
+    } else {
+        crate::menu::confirmation_targets(protected)
+    };
+    confirmation.menu(&format!("Run task {task_id}?"), &targets, true)
+}
+
+pub(crate) fn task_picker_menu(
+    task_ids: &[(String, Option<String>)],
+    selected: usize,
+) -> crate::menu::Menu {
+    let mut menu = crate::menu::Menu::new("Which task would you like to run?");
+    if task_ids.is_empty() {
+        menu.note("No tasks available. Add a task under `tasks` to run it here.");
+    }
+    for (i, (id, desc)) in task_ids.iter().enumerate() {
+        menu.option(id, i == selected);
+        if i == selected
+            && let Some(hint) = desc
+        {
+            menu.hint(hint);
+        }
+    }
+    menu
+}
+
+pub(crate) fn link_picker_menu(
+    links: &[runtree_protocol::ResolvedLink],
+    selected: usize,
+) -> crate::menu::Menu {
+    let mut menu = crate::menu::Menu::new("Which link would you like to open?");
+    if links.is_empty() {
+        menu.note("This run has no links to open.");
+    }
+    for (i, link) in links.iter().enumerate() {
+        let tag = link
+            .app
+            .as_deref()
+            .map(|app| format!(" [{app}]"))
+            .unwrap_or_default();
+        menu.option(&format!("{}{tag}", link.id), i == selected);
+        if i == selected {
+            menu.hint(&link.url);
+        }
+    }
+    menu
+}
+
 fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
@@ -919,55 +1001,25 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             confirmation,
             ..
         } => {
-            let question = match restart {
-                Some(Some(service)) => format!("Restart {service}?"),
-                Some(None) => "Restart these services?".into(),
-                None => "Start these services?".into(),
-            };
-            confirmation
-                .menu(
-                    &question,
-                    &crate::menu::confirmation_targets(&plan.protected),
-                    restart.is_none(),
-                )
-                .draw(
-                    frame,
-                    centered_rect(80, area.height.saturating_sub(4), area),
-                    confirmation.scroll,
-                );
+            confirm_env_menu(confirmation, plan, restart).draw(
+                frame,
+                centered_rect(80, area.height.saturating_sub(4), area),
+                confirmation.scroll,
+            );
         }
         ActiveModal::ConfirmTask {
             task_id,
             protected,
             confirmation,
         } => {
-            let targets = if protected.is_empty() {
-                vec![]
-            } else {
-                crate::menu::confirmation_targets(protected)
-            };
-            confirmation
-                .menu(&format!("Run task {task_id}?"), &targets, true)
-                .draw(
-                    frame,
-                    centered_rect(80, area.height.saturating_sub(4), area),
-                    confirmation.scroll,
-                );
+            confirm_task_menu(confirmation, task_id, protected).draw(
+                frame,
+                centered_rect(80, area.height.saturating_sub(4), area),
+                confirmation.scroll,
+            );
         }
         ActiveModal::TaskPicker { selected, scroll } => {
-            let mut menu = crate::menu::Menu::new("Which task would you like to run?");
-            if view.task_ids.is_empty() {
-                menu.note("No tasks available. Add a task under `tasks` to run it here.");
-            }
-            for (i, (id, desc)) in view.task_ids.iter().enumerate() {
-                menu.option(id, i == *selected);
-                if i == *selected
-                    && let Some(hint) = desc
-                {
-                    menu.hint(hint);
-                }
-            }
-            menu.draw(
+            task_picker_menu(view.task_ids, *selected).draw(
                 frame,
                 centered_rect(80, area.height.saturating_sub(4), area),
                 *scroll,
@@ -981,22 +1033,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 .and_then(|wg| wg.deployments.get(view.selected_dep_idx))
                 .map(|d| d.links.as_slice())
                 .unwrap_or(&[]);
-            let mut menu = crate::menu::Menu::new("Which link would you like to open?");
-            if cur_links.is_empty() {
-                menu.note("This run has no links to open.");
-            }
-            for (i, link) in cur_links.iter().enumerate() {
-                let tag = link
-                    .app
-                    .as_deref()
-                    .map(|app| format!(" [{app}]"))
-                    .unwrap_or_default();
-                menu.option(&format!("{}{tag}", link.id), i == *selected);
-                if i == *selected {
-                    menu.hint(&link.url);
-                }
-            }
-            menu.draw(
+            link_picker_menu(cur_links, *selected).draw(
                 frame,
                 centered_rect(80, area.height.saturating_sub(4), area),
                 *scroll,
@@ -1005,13 +1042,13 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
         ActiveModal::NewWorktree { input } => {
             let mut menu = crate::menu::Menu::new("Create a Git worktree");
             menu.input("Branch name", input);
-            menu.footer("Enter create · Esc quit · Ctrl+C quit");
+            menu.footer("Enter create · Esc quit");
             menu.draw(frame, centered_rect(70, 9, area), 0);
         }
         ActiveModal::Filter { input, .. } => {
             let mut menu = crate::menu::Menu::new("Filter worktrees");
             menu.input("Filter", input);
-            menu.footer("Enter apply · Esc quit · Ctrl+C quit");
+            menu.footer("Enter apply · Esc quit");
             menu.draw(frame, centered_rect(70, 9, area), 0);
         }
         ActiveModal::Help(offset) => {

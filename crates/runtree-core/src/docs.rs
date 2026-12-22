@@ -301,7 +301,7 @@ sequence. In the workspace, either way of quitting a dialog returns you to the w
 Press q there to exit. In a service terminal Ctrl+C goes to the service. Editing a preset makes
 a custom copy. Tab/Shift+Tab cycle compatible choices on a service. Use PgUp/PgDn for details.
 
-Review missing requirements, conflicting choices and context bindings. `Can bind <context>` marks
+Review missing requirements, conflicting choices and context bindings. `Can provide <context>` marks
 providers of a missing context. Resolve any issues, then choose Start services (Preview services
 with `--dry-run`). Choices marked Requires confirmation ask for approval before launch.
 

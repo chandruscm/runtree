@@ -977,6 +977,12 @@ impl Composer {
         menu
     }
 
+    pub fn clamp_scroll(&mut self, area: Rect) {
+        self.scroll = self
+            .menu()
+            .clamp_scroll(area.width.into(), area.height.into(), self.scroll);
+    }
+
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
         self.menu().draw(frame, area, self.scroll);
     }
@@ -1017,7 +1023,8 @@ pub fn interactive(
         let mut terminal = Inline::enter(io::stderr())?;
         let mut editor = Composer::open(config, worktree, request, command);
         'edit: loop {
-            let key = terminal.read(&editor.menu(), editor.scroll)?;
+            let menu = editor.menu();
+            let key = terminal.read(&menu, &mut editor.scroll)?;
             match editor.handle(key, config, root) {
                 Action::Cancel => {
                     terminal.finish("Selection", None)?;
@@ -1030,7 +1037,7 @@ pub fn interactive(
                         let mut state = menu::Confirmation::default();
                         loop {
                             let prompt = state.menu("Start these services?", &context, true);
-                            let key = terminal.read(&prompt, state.scroll)?;
+                            let key = terminal.read(&prompt, &mut state.scroll)?;
                             match menu::exit(key, true) {
                                 Some(menu::Exit::Back) => continue 'edit,
                                 Some(menu::Exit::Quit) => {

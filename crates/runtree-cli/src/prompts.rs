@@ -114,7 +114,7 @@ impl Flow {
                 if TERMINAL.plain {
                     return terminal.numbered(&menu, true, nested);
                 }
-                let key = terminal.read(&menu, state.scroll)?;
+                let key = terminal.read(&menu, &mut state.scroll)?;
                 if let Some(exit) = menu::exit(key, nested) {
                     return Ok(Err(exit));
                 }
@@ -220,7 +220,7 @@ impl Flow {
                 if TERMINAL.plain {
                     return terminal.numbered(&menu, false, nested);
                 }
-                let key = terminal.read(&menu, scroll)?;
+                let key = terminal.read(&menu, &mut scroll)?;
                 if let Some(exit) = menu::exit(key, nested) {
                     return Ok(Err(exit));
                 }

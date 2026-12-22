@@ -732,12 +732,25 @@ pub async fn run_tui(
                                 }
                                 send_pane_input(&mut rpc_client, pid, text.as_bytes()).await;
                             }
-                        } else if let ActiveModal::NewWorktree { ref mut input } | ActiveModal::Filter { ref mut input, .. } = modal {
+                        } else if let ActiveModal::NewWorktree { ref mut input } = modal {
                             for ch in text.chars() {
                                 if ch != '\r' && ch != '\n' && !ch.is_control() {
                                     input.push(ch);
                                 }
                             }
+                        } else if let ActiveModal::Filter { ref mut input, .. } = modal {
+                            for ch in text.chars() {
+                                if ch != '\r' && ch != '\n' && !ch.is_control() {
+                                    input.push(ch);
+                                }
+                            }
+                            filter_text = input.clone();
+                            recompute_filter(
+                                &snapshot,
+                                &filter_text,
+                                &mut filtered_wt_indices,
+                                &mut selected_wt_pos,
+                            );
                         }
                         dirty = true;
                         render_deadline = None;
@@ -2007,14 +2020,28 @@ fn handle_modal_key(
         *modal = ActiveModal::None;
         return;
     }
-    if let ActiveModal::TaskPicker { scroll, .. } | ActiveModal::LinkPicker { scroll, .. } = modal {
-        match key.code {
-            KeyCode::PageUp => {
-                *scroll = scroll.saturating_sub(3);
+    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        let delta = if key.code == KeyCode::PageUp { -3 } else { 3 };
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = crate::ui::modal_menu_area(80, width, height);
+        match modal {
+            ActiveModal::TaskPicker { selected, scroll } => {
+                let menu = crate::ui::task_picker_menu(task_ids, *selected);
+                *scroll = menu.clamp_scroll(
+                    area.width.into(),
+                    area.height.into(),
+                    scroll.saturating_add(delta),
+                );
                 return;
             }
-            KeyCode::PageDown => {
-                *scroll = scroll.saturating_add(3);
+            ActiveModal::LinkPicker { selected, scroll } => {
+                let links = cur_dep.map(|d| d.links.as_slice()).unwrap_or(&[]);
+                let menu = crate::ui::link_picker_menu(links, *selected);
+                *scroll = menu.clamp_scroll(
+                    area.width.into(),
+                    area.height.into(),
+                    scroll.saturating_add(delta),
+                );
                 return;
             }
             _ => {}
@@ -2064,7 +2091,13 @@ fn handle_modal_key(
                 return;
             }
             match editor.handle(key, &loaded.config, ctx.repo_root.as_ref()) {
-                crate::composer::Action::Edit => *modal = ActiveModal::Compose(editor),
+                crate::composer::Action::Edit => {
+                    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                        editor.clamp_scroll(crate::ui::modal_menu_area(85, width, height));
+                    }
+                    *modal = ActiveModal::Compose(editor);
+                }
                 crate::composer::Action::Cancel => *modal = ActiveModal::None,
                 crate::composer::Action::SavePreset(name, plan) => {
                     editor.set_message(format!("Saving preset `{name}`..."));
@@ -2190,6 +2223,12 @@ fn handle_modal_key(
             }
             Some(false) => *modal = ActiveModal::None,
             None => {
+                if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                    let area = crate::ui::modal_menu_area(80, width, height);
+                    confirmation.scroll = crate::ui::confirm_env_menu(&confirmation, &plan, &restart)
+                        .clamp_scroll(area.width.into(), area.height.into(), confirmation.scroll);
+                }
                 *modal = ActiveModal::ConfirmEnv {
                     confirmation,
                     editor,
@@ -2286,6 +2325,17 @@ fn handle_modal_key(
                 *status_message = "Task cancelled".into();
             }
             None => {
+                if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                    let area = crate::ui::modal_menu_area(80, width, height);
+                    confirmation.scroll =
+                        crate::ui::confirm_task_menu(&confirmation, &task_id, &protected)
+                            .clamp_scroll(
+                                area.width.into(),
+                                area.height.into(),
+                                confirmation.scroll,
+                            );
+                }
                 *modal = ActiveModal::ConfirmTask {
                     task_id,
                     protected,
