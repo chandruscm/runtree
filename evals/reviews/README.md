@@ -61,6 +61,9 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 004 · Cloud Antigravity batch across all four tiers](004-cloud-antigravity-batch.md) —
+  IPv6 loopback TCP readiness, redaction false positives, pre-launch port checks,
+  dotenv fidelity, link origins and setup verification discipline.
 - [Review 003 · Full-stack development workflows](003-full-stack-workflows.md) —
   verification ownership, preview redaction, prerequisites and browser access.
 - [Review 002 · First batch across all four tiers](002-first-tier-batch.md) —
