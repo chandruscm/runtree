@@ -726,13 +726,7 @@ fn load_selected(
     })
 }
 
-pub fn save_personal_preset(
-    repo_root: &Path,
-    config: &RuntreeConfig,
-    name: &str,
-    plan: &crate::composition::Composition,
-) -> RuntreeResult<()> {
-    use std::io::Write;
+pub fn validate_preset_name(config: &RuntreeConfig, name: &str) -> RuntreeResult<()> {
     if !runtree_protocol::is_valid_identifier(name) {
         return Err(RuntreeError::new(
             "INVALID_PRESET",
@@ -740,16 +734,28 @@ pub fn save_personal_preset(
             ExitCode::InvalidArgs,
         ));
     }
-    let conflict = || {
-        RuntreeError::new(
-            "PRESET_EXISTS",
-            format!("Preset `{name}` already exists. Choose another name."),
-            ExitCode::Conflict,
-        )
-    };
     if config.presets.contains_key(name) {
-        return Err(conflict());
+        return Err(preset_conflict(name));
     }
+    Ok(())
+}
+
+fn preset_conflict(name: &str) -> RuntreeError {
+    RuntreeError::new(
+        "PRESET_EXISTS",
+        format!("Preset `{name}` already exists. Choose another name."),
+        ExitCode::Conflict,
+    )
+}
+
+pub fn save_personal_preset(
+    repo_root: &Path,
+    config: &RuntreeConfig,
+    name: &str,
+    plan: &crate::composition::Composition,
+) -> RuntreeResult<()> {
+    use std::io::Write;
+    validate_preset_name(config, name)?;
     let dir = crate::paths::project_config_dir_for_repo(repo_root)?.join("presets");
     crate::paths::ensure_secure_dir(&dir)?;
     let path = dir.join(format!("{name}.json"));
@@ -759,7 +765,7 @@ pub fn save_personal_preset(
     };
     let mut file = fs::File::create_new(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            conflict()
+            preset_conflict(name)
         } else {
             io_error(e)
         }

@@ -88,9 +88,9 @@ pub fn render_pty_pane(
     input_mode: bool,
 ) {
     let icon = match pane.kind {
-        PaneKind::Runner => "▶",
+        PaneKind::Runner => crate::menu::symbol("▶", ">"),
         PaneKind::Shell => "$",
-        PaneKind::Custom => "◆",
+        PaneKind::Custom => crate::menu::symbol("◆", "+"),
     };
     let status_tag = if pane.running {
         match pane.pid {
@@ -116,22 +116,24 @@ pub fn render_pty_pane(
     };
     let health_tag = match pane.health {
         Some(runtree_protocol::ServiceHealthState::Degraded) => {
-            format!(" [▲ degraded ({})]", pane.consecutive_failures)
+            format!(" [! degraded ({})]", pane.consecutive_failures)
         }
         Some(runtree_protocol::ServiceHealthState::Unhealthy) => {
             if let Some(ref err) = pane.last_health_error {
                 let short: String = err.chars().take(48).collect();
-                format!(" [✖ unhealthy: {short}]")
+                format!(" [x unhealthy: {short}]")
             } else {
-                " [✖ unhealthy]".to_string()
+                " [x unhealthy]".to_string()
             }
         }
         _ => String::new(),
     };
 
     let title = format!(
-        " {icon} {} · {} ({status_tag}){health_tag}{scroll_tag}{mode_tag} ",
-        pane.service_id, pane.name
+        " {icon} {} {} {} ({status_tag}){health_tag}{scroll_tag}{mode_tag} ",
+        pane.service_id,
+        crate::menu::symbol("·", "|"),
+        pane.name
     );
 
     let border_style = if is_focused && input_mode {
@@ -145,6 +147,7 @@ pub fn render_pty_pane(
     };
 
     let block = Block::default()
+        .border_set(crate::menu::borders())
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(title);

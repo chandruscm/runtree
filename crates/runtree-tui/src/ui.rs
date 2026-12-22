@@ -9,7 +9,25 @@ use runtree_protocol::{
     AgentOrigin, PaneInfo, RepoStatusSnapshot, ServiceScope, ServiceState, SplitLayout,
 };
 
+use crate::menu::{TERMINAL, borders, symbol};
 use crate::pane_view::{LocalPaneBuffer, render_pty_pane};
+use unicode_width::UnicodeWidthStr;
+
+fn status_symbol(dot: &'static str) -> &'static str {
+    if !TERMINAL.ascii {
+        return dot;
+    }
+    match dot {
+        "●" => "*",
+        "○" => "o",
+        "◆" => "+",
+        "▲" => "!",
+        "↗" => "^",
+        "✖" => "x",
+        "◐" => "~",
+        other => other,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
@@ -38,6 +56,7 @@ pub enum ActiveModal {
     Diagnostic(String, u16),
     Compose(crate::composer::Composer),
     ConfirmEnv {
+        editor: Option<Box<crate::composer::Composer>>,
         confirmation: crate::menu::Confirmation,
         plan: runtree_core::composition::Composition,
         restart: Option<Option<String>>,
@@ -45,6 +64,7 @@ pub enum ActiveModal {
     },
     TaskPicker {
         selected: usize,
+        scroll: i32,
     },
     ConfirmTask {
         confirmation: crate::menu::Confirmation,
@@ -53,14 +73,16 @@ pub enum ActiveModal {
     },
     LinkPicker {
         selected: usize,
+        scroll: i32,
     },
     NewWorktree {
         input: String,
     },
     Filter {
         input: String,
+        original: String,
     },
-    Help,
+    Help(u16),
 }
 
 /// Interactive screen coordinates recorded on every render pass for accurate mouse click & scroll hit-testing.
@@ -115,8 +137,9 @@ pub struct UiStateView<'a> {
 pub fn draw_workspace(frame: &mut Frame<'_>, view: &UiStateView<'_>, hits: &mut HitRegions) {
     hits.clear();
     let area = frame.area();
-    if area.width < 20 || area.height < 8 {
-        let msg = Paragraph::new("Terminal too small — resize to at least 40×12")
+    if area.width < 40 || area.height < 12 {
+        let msg = Paragraph::new("Resize to 40x12")
+            .wrap(Wrap { trim: true })
             .alignment(Alignment::Center);
         frame.render_widget(msg, area);
         return;
@@ -149,6 +172,11 @@ pub fn draw_workspace(frame: &mut Frame<'_>, view: &UiStateView<'_>, hits: &mut 
 
     // Render modal overlay on top if active
     render_modal(frame, area, view);
+    if !crate::menu::TERMINAL.color {
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().fg(Color::Reset).bg(Color::Reset));
+    }
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
@@ -160,8 +188,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
 
     let dep_label = match (cur_wt, cur_dep) {
         (Some(wg), Some(dep)) => format!(
-            "{} · {} · {}",
-            wg.worktree.slug, dep.deployment_id, dep.env_name
+            "{} {} {} {} {}",
+            wg.worktree.slug,
+            symbol("·", "|"),
+            dep.deployment_id,
+            symbol("·", "|"),
+            dep.env_name
         ),
         (Some(wg), None) => wg.worktree.slug.clone(),
         _ => "no worktree".to_string(),
@@ -187,15 +219,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
 
     let proxy_span = match &view.snapshot.proxy_url {
         Some(url) => Span::styled(
-            format!(" · proxy {url} "),
+            format!(" {} proxy {url} ", symbol("·", "|")),
             Style::default().fg(Color::Green),
         ),
-        None => Span::styled(" · proxy idle ", Style::default().fg(Color::DarkGray)),
+        None => Span::styled(
+            symbol(" · proxy idle ", " | proxy idle "),
+            Style::default().fg(Color::DarkGray),
+        ),
     };
 
     let busy_span = match view.busy_label {
         Some(lbl) => Span::styled(
-            format!(" ⟳ {lbl} "),
+            format!(" {} {lbl} ", symbol("⟳", "*")),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -206,14 +241,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     let line = Line::from(vec![
         Span::styled(
             format!(
-                " runtree · {} ",
+                " runtree {} {} ",
+                symbol("·", "|"),
                 cur_wt
                     .and_then(|g| g.project.as_deref())
                     .unwrap_or(&view.snapshot.project)
             ),
             Style::default()
                 .fg(Color::White)
-                .bg(Color::Rgb(30, 41, 59))
+                .bg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!(" [{dep_label}] "), Style::default().fg(Color::Cyan)),
@@ -227,7 +263,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
         mode_span,
     ]);
 
-    let bar = Paragraph::new(line).style(Style::default().bg(Color::Rgb(15, 23, 42)));
+    let bar = Paragraph::new(line);
     frame.render_widget(bar, area);
 }
 
@@ -257,10 +293,7 @@ fn render_toolbar(frame: &mut Frame<'_>, area: Rect, hits: &mut HitRegions) {
         hits.toolbar_buttons.push((btn_rect, *action));
         spans.push(Span::styled(
             padded,
-            Style::default()
-                .fg(*color)
-                .bg(Color::Rgb(30, 41, 59))
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(*color).add_modifier(Modifier::BOLD),
         ));
         cursor_x = cursor_x.saturating_add(w);
         if idx + 1 < buttons.len() && cursor_x < area.x.saturating_add(area.width) {
@@ -269,7 +302,7 @@ fn render_toolbar(frame: &mut Frame<'_>, area: Rect, hits: &mut HitRegions) {
         }
     }
 
-    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(17, 24, 39)));
+    let p = Paragraph::new(Line::from(spans));
     frame.render_widget(p, area);
 }
 
@@ -309,13 +342,23 @@ fn render_sidebar(
         format!(" Worktrees [/{}] ", view.filter_text)
     };
     let wt_block = Block::default()
+        .border_set(borders())
         .borders(Borders::ALL)
         .border_style(wt_border_style)
         .title(wt_title);
     let wt_inner = wt_block.inner(sections[0]);
 
     let mut wt_items = Vec::new();
-    for (row_i, &wt_idx) in view.filtered_wt_indices.iter().enumerate() {
+    let offset = view
+        .selected_wt_pos
+        .saturating_sub(wt_inner.height.saturating_sub(1) as usize);
+    for (row_i, &wt_idx) in view
+        .filtered_wt_indices
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(wt_inner.height as usize)
+    {
         let Some(wg) = view.snapshot.worktrees.get(wt_idx) else {
             continue;
         };
@@ -331,9 +374,10 @@ fn render_sidebar(
                 "●",
                 Color::Green,
                 format!(
-                    " {}/{} · {}",
+                    " {}/{} {} {}",
                     run_index + 1,
                     wg.deployments.len(),
+                    symbol("·", "|"),
                     d.preset.as_deref().unwrap_or(&d.deployment_id)
                 ),
             ),
@@ -353,10 +397,14 @@ fn render_sidebar(
             _ => ("○", Color::DarkGray, " idle".to_string()),
         };
 
-        let prefix = if is_selected { "▸ " } else { "  " };
+        let prefix = if is_selected {
+            symbol("› ", "> ")
+        } else {
+            "  "
+        };
         let line = Line::from(vec![
             Span::raw(prefix),
-            Span::styled(dot, Style::default().fg(dot_color)),
+            Span::styled(status_symbol(dot), Style::default().fg(dot_color)),
             Span::raw(" "),
             Span::styled(
                 wg.worktree.slug.clone(),
@@ -386,18 +434,21 @@ fn render_sidebar(
         ]);
 
         let style = if is_selected {
-            Style::default().bg(Color::Rgb(30, 58, 95))
+            Style::default().add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
         wt_items.push(ListItem::new(line).style(style));
 
-        if (row_i as u16) < wt_inner.height {
-            hits.worktree_rows.push((
-                Rect::new(wt_inner.x, wt_inner.y + row_i as u16, wt_inner.width, 1),
-                row_i,
-            ));
-        }
+        hits.worktree_rows.push((
+            Rect::new(
+                wt_inner.x,
+                wt_inner.y + (row_i - offset) as u16,
+                wt_inner.width,
+                1,
+            ),
+            row_i,
+        ));
     }
     frame.render_widget(List::new(wt_items).block(wt_block), sections[0]);
 
@@ -418,12 +469,17 @@ fn render_sidebar(
             if !d.missing_required_env_files.is_empty()
                 || !d.missing_required_env_vars.is_empty() =>
         {
-            " Services · Missing environment settings ".to_string()
+            symbol(
+                " Services · Missing environment settings ",
+                " Services | Missing environment settings ",
+            )
+            .to_string()
         }
-        Some(d) => format!(" Services · {} ", d.deployment_id),
+        Some(d) => format!(" Services {} {} ", symbol("·", "|"), d.deployment_id),
         None => " Services ".to_string(),
     };
     let svc_block = Block::default()
+        .border_set(borders())
         .borders(Borders::ALL)
         .border_style(svc_border_style)
         .title(svc_title);
@@ -431,7 +487,16 @@ fn render_sidebar(
 
     let mut svc_items = Vec::new();
     if let Some(dep) = cur_dep {
-        for (i, svc) in dep.services.iter().enumerate() {
+        let offset = view
+            .selected_svc_idx
+            .saturating_sub(svc_inner.height.saturating_sub(1) as usize);
+        for (i, svc) in dep
+            .services
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(svc_inner.height as usize)
+        {
             let is_selected = i == view.selected_svc_idx;
             let (dot, dot_color) = match svc.state {
                 ServiceState::Running
@@ -452,10 +517,14 @@ fn render_sidebar(
                 ""
             };
             let port_tag = svc.port.map(|p| format!(" :{p}")).unwrap_or_default();
-            let prefix = if is_selected { "▸ " } else { "  " };
+            let prefix = if is_selected {
+                symbol("› ", "> ")
+            } else {
+                "  "
+            };
             let line = Line::from(vec![
                 Span::raw(prefix),
-                Span::styled(dot, Style::default().fg(dot_color)),
+                Span::styled(status_symbol(dot), Style::default().fg(dot_color)),
                 Span::raw(" "),
                 Span::styled(
                     format!("{}={}", svc.id, svc.environment),
@@ -471,18 +540,21 @@ fn render_sidebar(
                 Span::styled(shared_tag, Style::default().fg(Color::Yellow)),
             ]);
             let style = if is_selected {
-                Style::default().bg(Color::Rgb(30, 58, 95))
+                Style::default().add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
             svc_items.push(ListItem::new(line).style(style));
 
-            if (i as u16) < svc_inner.height {
-                hits.service_rows.push((
-                    Rect::new(svc_inner.x, svc_inner.y + i as u16, svc_inner.width, 1),
-                    i,
-                ));
-            }
+            hits.service_rows.push((
+                Rect::new(
+                    svc_inner.x,
+                    svc_inner.y + (i - offset) as u16,
+                    svc_inner.width,
+                    1,
+                ),
+                i,
+            ));
         }
         for (id, task) in &dep.tasks {
             let color = match task.status.as_str() {
@@ -492,7 +564,9 @@ fn render_sidebar(
             };
             svc_items.push(
                 ListItem::new(format!(
-                    "  ↻ {id} · {}{}",
+                    "  {} {id} {} {}{}",
+                    symbol("↻", "*"),
+                    symbol("·", "|"),
                     task.status,
                     task.failure_phase
                         .as_ref()
@@ -541,8 +615,8 @@ fn render_right_workspace(
                 _ => "○",
             };
             let is_active = idx == view.selected_svc_idx;
-            let label = format!(" {dot} {} ", svc.id);
-            let w = label.chars().count() as u16;
+            let label = format!(" {} {} ", status_symbol(dot), svc.id);
+            let w = label.width() as u16;
             if cursor_x.saturating_add(w) > rows[0].x.saturating_add(rows[0].width) {
                 break;
             }
@@ -554,7 +628,7 @@ fn render_right_workspace(
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray).bg(Color::Rgb(30, 41, 59))
+                Style::default()
             };
             tab_spans.push(Span::styled(label, style));
             cursor_x = cursor_x.saturating_add(w);
@@ -564,10 +638,7 @@ fn render_right_workspace(
             }
         }
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(Color::Rgb(15, 23, 42))),
-        rows[0],
-    );
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[0]);
 
     let viewport = rows[1];
     let Some(dep) = cur_dep else {
@@ -755,6 +826,7 @@ fn render_pane_into_rect(
 
 fn render_empty_viewport(frame: &mut Frame<'_>, area: Rect, text: &str) {
     let block = Block::default()
+        .border_set(borders())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(" Workspace ");
@@ -767,29 +839,39 @@ fn render_empty_viewport(frame: &mut Frame<'_>, area: Rect, text: &str) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
+    if *view.modal != ActiveModal::None {
+        return;
+    }
     let mouse_tag = if view.mouse_enabled { "ON" } else { "OFF" };
     let compare_hint = if view.compare_mode {
         " · [ ] ] Cycle right"
     } else {
         ""
     };
+    let shortcuts = if view.input_mode {
+        " | Ctrl+\\ returns to workspace controls".into()
+    } else if area.width < 100 || TERMINAL.ascii {
+        " | [?] Help | [q] Quit".into()
+    } else {
+        format!(
+            " │ [e] Switch run · [Tab] Focus · Click/Enter pane to type (Ctrl+\\ exits) · [w] Close split{compare_hint} · [m] Mouse: {mouse_tag} · [?] Help · [q] Quit"
+        )
+    };
     let line = Line::from(vec![
         Span::styled(
-            format!(" {} ", view.status_message),
-            Style::default().fg(Color::White),
+            format!(" {} ", crate::menu::annotation(view.status_message)),
+            Style::default(),
         ),
-        Span::styled(
-            format!(
-                " │ [e] Switch run · [Tab] Focus · Click/Enter pane to type (Ctrl+\\ exits) · [w] Close split{compare_hint} · [m] Mouse: {mouse_tag} · [?] Help · [q] Quit"
-            ),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(shortcuts, Style::default()),
     ]);
-    let p = Paragraph::new(line).style(Style::default().bg(Color::Rgb(15, 23, 42)));
+    let p = Paragraph::new(line);
     frame.render_widget(p, area);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
+    if r.width < 60 || r.height < 18 {
+        return r;
+    }
     let popup_w = ((r.width as u32 * percent_x as u32) / 100)
         .max(36)
         .min(r.width.saturating_sub(2) as u32) as u16;
@@ -799,13 +881,14 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     Rect::new(x, y, popup_w, popup_h)
 }
 
-fn diagnostic(text: &str, area: Rect) -> (Rect, Paragraph<'_>, u16) {
+fn diagnostic<'a>(text: &'a str, area: Rect, title: &'static str) -> (Rect, Paragraph<'a>, u16) {
     let popup = centered_rect(85, area.height.saturating_sub(4), area);
     let message = Paragraph::new(text).wrap(Wrap { trim: false }).block(
         Block::default()
+            .border_set(borders())
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan))
-            .title(" Diagnostics · ↑/↓ scroll · Esc to close "),
+            .title(title),
     );
     let limit = message
         .line_count(popup.width)
@@ -814,14 +897,15 @@ fn diagnostic(text: &str, area: Rect) -> (Rect, Paragraph<'_>, u16) {
 }
 
 pub(crate) fn diagnostic_limit(text: &str, width: u16, height: u16) -> u16 {
-    diagnostic(text, Rect::new(0, 0, width, height)).2
+    diagnostic(text, Rect::new(0, 0, width, height), "").2
 }
 
 fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
     match view.modal {
         ActiveModal::None => {}
         ActiveModal::Diagnostic(text, offset) => {
-            let (popup, message, limit) = diagnostic(text, area);
+            let (popup, message, limit) =
+                diagnostic(text, area, " Diagnostics | j/k scroll | Esc quit ");
             frame.render_widget(Clear, popup);
             frame.render_widget(message.scroll((limit.min(*offset), 0)), popup);
         }
@@ -844,6 +928,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 .menu(
                     &question,
                     &crate::menu::confirmation_targets(&plan.protected),
+                    restart.is_none(),
                 )
                 .draw(
                     frame,
@@ -862,14 +947,14 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
                 crate::menu::confirmation_targets(protected)
             };
             confirmation
-                .menu(&format!("Run task {task_id}?"), &targets)
+                .menu(&format!("Run task {task_id}?"), &targets, true)
                 .draw(
                     frame,
                     centered_rect(80, area.height.saturating_sub(4), area),
                     confirmation.scroll,
                 );
         }
-        ActiveModal::TaskPicker { selected } => {
+        ActiveModal::TaskPicker { selected, scroll } => {
             let mut menu = crate::menu::Menu::new("Which task would you like to run?");
             if view.task_ids.is_empty() {
                 menu.note("No tasks available. Add a task under `tasks` to run it here.");
@@ -885,10 +970,10 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             menu.draw(
                 frame,
                 centered_rect(80, area.height.saturating_sub(4), area),
-                0,
+                *scroll,
             );
         }
-        ActiveModal::LinkPicker { selected } => {
+        ActiveModal::LinkPicker { selected, scroll } => {
             let cur_links = view
                 .filtered_wt_indices
                 .get(view.selected_wt_pos)
@@ -914,45 +999,33 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
             menu.draw(
                 frame,
                 centered_rect(80, area.height.saturating_sub(4), area),
-                0,
+                *scroll,
             );
         }
         ActiveModal::NewWorktree { input } => {
-            let popup = centered_rect(55, 7, area);
-            frame.render_widget(Clear, popup);
-            let p = Paragraph::new(format!(
-                "\nBranch name: {input}█\n\nEnter to create · Esc to cancel"
-            ))
-            .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Green))
-                    .title(" Create a Git worktree "),
-            );
-            frame.render_widget(p, popup);
+            let mut menu = crate::menu::Menu::new("Create a Git worktree");
+            menu.input("Branch name", input);
+            menu.footer("Enter create · Esc quit · Ctrl+C quit");
+            menu.draw(frame, centered_rect(70, 9, area), 0);
         }
-        ActiveModal::Filter { input } => {
-            let popup = centered_rect(50, 7, area);
-            frame.render_widget(Clear, popup);
-            let p = Paragraph::new(format!(
-                "\nFilter worktrees: {input}█\n\nEnter to apply · Esc to clear"
-            ))
-            .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Filter worktrees "),
-            );
-            frame.render_widget(p, popup);
+        ActiveModal::Filter { input, .. } => {
+            let mut menu = crate::menu::Menu::new("Filter worktrees");
+            menu.input("Filter", input);
+            menu.footer("Enter apply · Esc quit · Ctrl+C quit");
+            menu.draw(frame, centered_rect(70, 9, area), 0);
         }
-        ActiveModal::Help => {
-            let popup = centered_rect(70, 20, area);
+        ActiveModal::Help(offset) => {
+            let (popup, message, limit) =
+                diagnostic(HELP, area, " Controls | j/k scroll | Esc quit ");
             frame.render_widget(Clear, popup);
-            let help_text = "\
-  ↑/↓ or j/k    Choose a worktree or service
-  ←/→           Switch tabs or panes
+            frame.render_widget(message.scroll((limit.min(*offset), 0)), popup);
+        }
+    }
+}
+
+pub(crate) const HELP: &str = "\
+  Up/Down, j/k  Choose a worktree or service
+  Left/Right    Switch tabs or panes
   Tab           Move between worktrees, services and the active pane
   e             Switch runs in this worktree
   d             View logs, exit status and failed tasks
@@ -969,13 +1042,3 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, view: &UiStateView<'_>) {
   v / ]         Compare services or change the service on the right
   m             Toggle mouse controls (turn off to select text)
   Mouse wheel   Scroll through terminal output";
-            let p = Paragraph::new(help_text).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(" Workspace controls · Esc or ? to close "),
-            );
-            frame.render_widget(p, popup);
-        }
-    }
-}

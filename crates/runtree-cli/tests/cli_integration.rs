@@ -155,12 +155,14 @@ personal = Path(personal)
 repo = Path(root) / 'runtree.yaml'
 def run(*args):
     return json.loads(subprocess.check_output([binary,'--state-dir',state,'--json',*args],cwd=root))
-def drive(args, steps, width=120, height=40):
+def drive(args, steps, width=120, height=40, env=None, expected=0):
     pid, fd=pty.fork()
     if pid==0:
         os.chdir(root)
         # Capture OSC 52 in this PTY so the test never touches the user's clipboard.
         os.environ['SSH_TTY']='test'
+        os.environ.update(TERM='xterm-256color', LC_ALL='C.UTF-8', RUNTREE_ASCII='0', NO_COLOR='')
+        os.environ.update(env or {})
         os.execv(binary, [binary,'--state-dir',state]+args)
     def resize(cols):
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',height,cols,0,0))
@@ -183,12 +185,20 @@ def drive(args, steps, width=120, height=40):
                 if isinstance(keys, int): resize(keys)
                 else: os.write(fd,keys)
         assert not steps,(steps,buf)
+        flags=termios.tcgetattr(fd)[3]
+        assert flags & termios.ICANON and flags & termios.ECHO,flags
+        if b'\x1b[?25l' in transcript:
+            assert transcript.rfind(b'\x1b[?25h') > transcript.rfind(b'\x1b[?25l')
+        if b'\x1b[?1049h' in transcript:
+            assert b'\x1b[?1049l' in transcript and b'\x1b[?1000l' in transcript
+        if env and env.get('TERM')=='dumb': assert b'\x1b[' not in transcript,transcript
+        if env and env.get('NO_COLOR'): assert not re.search(rb'\x1b\[[\d;]*m', transcript),transcript
     finally:
         os.close(fd)
         _,status=os.waitpid(pid,0)
-    assert status==0,buf
+    assert os.waitstatus_to_exitcode(status)==expected,buf
     return re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', transcript)
-choose=b'Esc cancel'
+choose=b'Esc quit'
 done=b'Copy a prompt to help your coding agent'
 for width in [40,60,80,120,160]:
     screen=drive([],[(choose,b'\x1b')],width).decode()
@@ -196,12 +206,18 @@ for width in [40,60,80,120,160]:
     assert screen.index('Repository') < screen.index('./runtree.yaml') < screen.index('Personal') < screen.index('Use runtree'),screen
     assert 'runtree.local.yaml' in ''.join(screen.split()),screen
 drive(['init'],[(choose,40),(choose,120),(choose,b'\x03')])
+drive(['init'],[(b'Resize to',40),(choose,b'\x1b')],18,12)
+screen=drive(['init'],[(choose,b'\r'),(b'Ctrl+C quit',b'\x1b'),(choose,b'\x03')],40,12,{'NO_COLOR':'1','LC_ALL':'C'})
+assert b'> Repository' in screen and b'Up/Down' in screen and screen.isascii(),screen
+screen=drive(['init'],[(b'Choose 1-2',b'2\r'),(b'Esc back',b'\x1b'),(b'Choose 1-2 [2]',b'\x03')],env={'TERM':'dumb'})
+assert b'1. Repository' in screen and b'2. Personal' in screen
+drive(['init'],[(choose,b'j\r'),(done,b'\x03')])
 assert not personal.exists() and not repo.exists()
 screen=drive(['init'],[(choose,b'\x1b[B\r'),(done,b'\x1b[B\r')],48).decode()
 assert 'Configuration › Personal' in screen and 'Copy setup prompt › No' in screen,screen
 assert '● Yes\r\n   ○ No' in screen and '○ Yes\r\n   ● No' in screen,screen
 assert not repo.exists() and 'configMode: fallback' in personal.read_text()
-drive([],[(choose,b'\x1b'),(b'Personal',b'q')])
+drive([],[(b'Which services',b'\x1b'),(b'Personal',b'q')])
 before=personal.read_bytes()
 screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yaml',b'k\r'),(b'Overwrite your personal runtree.local.yaml?',b'\r')])
 assert b'Use a coding agent' in screen and b'Check this project for setup issues.' in screen
@@ -209,7 +225,7 @@ assert b'Update agent guides' not in screen and b'Set up this machine' not in sc
 assert personal.read_bytes()==before
 other=personal.with_suffix('.yml')
 personal.rename(other)
-screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yml',b'\x1b')])
+screen=drive(['init'],[(choose,b'j\r'),(b'Replace runtree.local.yml',b'\x03')])
 assert b'Manage your personal runtree.local.yml.' in screen and b'runtree.local.yaml' not in screen
 other.rename(personal)
 personal.unlink()
@@ -217,7 +233,9 @@ repo.write_text('broken: [')
 drive(['init'],[(choose,b'j\r'),(b'Use a new personal runtree.local.yaml instead?',b'\r')])
 assert not personal.exists() and repo.read_text()=='broken: ['
 repo.unlink()
-drive(['init'],[(choose,b'\r'),(done,b'\x1b')])
+drive(['init'],[(choose,b'\r'),(done,b'\x1b'),(choose,b'\x1b')])
+assert not repo.exists()
+drive(['init'],[(choose,b'\r'),(done,b'n')])
 assert 'Primary runtree' in repo.read_text()
 repo.write_text(repo.read_text().replace('./replace-with-your-command','./custom'))
 screen=drive(['init'],[(choose,b'\r'),(b'Replace runtree.yaml',b'k\r'),(b"Overwrite this project's runtree.yaml?",b'\r')])
@@ -227,18 +245,25 @@ assert './custom' in repo.read_text()
 for directory in ['.claude','.cursor']:
     (Path(root)/directory/'skills').mkdir(parents=True)
 guides=[(choose,b'\r'),(b'Update agent guides',b'jj\r')]
-drive(['init'],guides+[(b'Where should runtree save the agent guides?',b'\x1b')])
+drive(['init'],guides+[(b'Where should runtree save the agent guides?',b'\x1b'),(b'Update agent guides',b'\x03')])
 assert not (Path(root)/'CLAUDE.md').exists()
 drive(['init'],guides+[(b'Where should runtree save the agent guides?',b'j\r')])
 assert (Path(root)/'.cursor/skills/runtree/SKILL.md').exists()
 assert not (Path(root)/'.claude/skills/runtree').exists()
-screen=drive(['init'],[(choose,b'\r'),(b'.cursor/skills/runtree/SKILL.md',b'\x1b')])
+screen=drive(['init'],[(choose,b'\r'),(b'.cursor/skills/runtree/SKILL.md',b'\x03')])
 assert b'./AGENTS.md' in screen
 mode=b'How should runtree use your personal settings?'
+screen=drive(['init'],[(choose,b'j\r'),(mode,b'j\r'),(b'Blank starter',b'j\r'),(done,b'\x1b'),(b'Blank starter',b'\x1b'),(mode,b'\x1b'),(choose,b'\r'),(mode,b'\x03')])
+assert '● Blank starter' in screen.decode() and '● Override' in screen.decode()
+assert not personal.exists()
+screen=drive(['init'],[(choose,b'\r'),(b'Replace runtree.yaml',b'k\r'),(b'Overwrite this project',b'y'),(done,b'\x1b'),(b'Overwrite this project',b'\x1b'),(b'Replace runtree.yaml',b'\r'),(b'Overwrite this project',b'\r')])
+assert './custom' in repo.read_text()
+drive(['init'],[(choose,b'\r'),(b'Replace runtree.yaml',b'k\r'),(b'Overwrite this project',b'y'),(done,b'\x03')])
+assert './custom' in repo.read_text()
 screen=drive(['init'],[(choose,b'j\r'),(mode,b'\r'),(done,b'n')])
 assert b"Keep using this project's runtree.yaml" in screen and b'Use only your personal runtree.local.yaml' in screen
 assert 'configMode: merge' in personal.read_text() and 'services:' not in personal.read_text()
-drive([],[(choose,b'\x1b'),(b'Merged',b'q')])
+drive([],[(b'Which services',b'\x1b'),(b'Merged',b'q')])
 personal.unlink()
 screen=drive(['init'],[(choose,b'j\r'),(mode,b'j\r'),(b'Blank starter',b'\r'),(done,b'n')])
 assert b"project's current runtree configuration" in screen
@@ -257,7 +282,7 @@ expected=run('start','app=local','--dry-run')['id']
 preview=drive(['start','-i','--json','--dry-run'],[(choose,b'\r\rj\r')])
 assert expected.encode() in preview,preview[-500:]
 try:
-    drive([],[(choose,b'\r\rj\r'),(expected.encode(),b'q')])
+    drive([],[(b'Which services',b'\r\rj\r'),(expected.encode(),b'q')])
     assert [d['id'] for d in run('status','--active','--compact')['deployments']]==[expected]
 finally:
     run('stop','--all')
@@ -269,6 +294,8 @@ project: sample
 defaultPreset: dev
 presets:
   dev: {app: local}
+tasks:
+  check: {command: "touch unexpected", confirm: true}
 services:
   app:
     environments:
@@ -278,6 +305,10 @@ services:
 expected = run('start','app=local','--dry-run')['id'].encode()
 review = run('start','app=review','--dry-run')['id'].encode()
 preview=['start','-i','--json','--dry-run']
+screen=drive(preview,[],env={'TERM':'dumb'},expected=2)
+assert b'TTY_REQUIRED' in screen and b'service=environment' in screen,screen
+screen=drive(['run'],[(choose,b'\r'),(b'Run task check?',b'\x1b'),(choose,b'\r'),(b'Run task check?',b'\x03')])
+assert not (Path(root)/'unexpected').exists()
 screen=drive(preview,[(choose,b'\r\r')])
 assert b'dev (default)' in screen and b'Review your selection' in screen and expected in screen,screen
 screen=drive(preview+['-p','dev'],[(choose,b'k\rj\rj\r')])
@@ -285,16 +316,30 @@ assert b'What would you like to start?' not in screen and review in screen,scree
 assert run('start','-p','dev','--dry-run')['id'].encode()==expected
 screen=drive(preview,[(choose,b'j\r\r'),(b'Which environment',b'\x1b'),(b'Which services',b'\x1b'),(b'What would',b'\x1b')])
 assert b'"cancelled": true' in screen,screen
-screen=drive(['start','-i','-p','dev','--json'],[(choose,b'smine\r'),(b'Saved personal preset',b'\x1b')])
-assert run('start','-p','mine','--dry-run')['id'].encode()==expected
+screen=drive(preview,[(choose,b'\rk\rj\r'),(b'Which services',b'\x1b'),(b'What would',b'\rj\r')])
+assert review in screen,screen
+for keys, marker in [(b'\r',b'Review your selection'),(b'\rk\r',b'Which environment'),(b'\rs',b'Name:')]:
+    screen=drive(['start','-i','--json'],[(choose,keys),(marker,b'\x03')])
+    assert b'"cancelled": true' in screen
+screen=drive(['start','-i','-p','dev','--json'],[(choose,b'sqa!\r'),(b'Start with a letter',b'\x7f\r'),(b'Saved personal preset',b'\x1b')])
+assert run('start','-p','qa','--dry-run')['id'].encode()==expected
 live=['start','-i','app=review','--json']
+screen=drive(live,[(choose,b'\r'),(b'Start these services?',b'\x03')],env={'RUNTREE_ASCII':'1','NO_COLOR':'1'})
+assert b'> Start services' in screen and b'> No' in screen and screen.isascii(),screen
+screen=drive(live,[(choose,b'\r'),(b'Start these services?',b'\x1b'),(choose,b'\r'),(b'Start these services?',b'\x03')])
+assert b'"cancelled": true' in screen and '› Start services' in screen.decode()
 screen=drive(live,[(choose,b'\r'),(b'Start these services?',b'\r')])
 assert b'Requires confirmation' in screen and b'"cancelled": true' in screen,screen
 assert not run('status','--active','--compact')['deployments']
+screen=drive([],[(b'[s] Start',b's'),(b'What would',b'\rk\rj\rj\r'),(b'Start these services?',b'\x1b'),(b'Which services',b'\x03q')])
+assert not run('status','--active','--compact')['deployments']
+drive([],[(b'[s] Start',b'?'),(b'Controls',b'\x1b[6~\x03q')],40,12)
 try:
-    screen=drive([],[(b'[s] Start',b's'),(b'What would',b'\r\r'),(b'readiness checks passed',b'q')])
+    screen=drive([],[(b'[s] Start',b's'),(b'What would',b'\r\r'),(b'readiness',b'q')])
     active=run('status','--active','--compact')['deployments']
     assert [d['id'].encode() for d in active]==[expected], (active,screen[-1500:])
+    drive([],[(b'[s] Start',b't'),(b'Which task',b'\r'),(b'Run task check?',b'\x1b'),(b'Which task',b'\x03q')])
+    assert not (Path(root)/'unexpected').exists()
 finally:
     run('stop','--all')
 try:
@@ -319,6 +364,8 @@ services:
 env=Path(root)/'.env'
 (Path(root)/'.env.example').write_text('NAME=sample\n')
 setup=[(choose,b'\r'),(b'Set up this worktree',b'j\r')]
+drive(['init'],setup+[(b'Create .env from .env.example?',b'\x1b'),(b'Set up this worktree',b'\x03')])
+assert not env.exists()
 screen=drive(['init'],setup+[(b'Create .env from .env.example?',b'n')])
 assert b'Replace runtree.yml' in screen and b'Create .env from an example' in screen
 assert not env.exists() and b'Review the values' not in screen
@@ -332,17 +379,17 @@ linked=Path(root).parent/'branch-例'
 git('worktree','add','-b','feature',str(linked))
 (Path(root)/'local.txt').write_text('example')
 init=['-w',str(linked),'init']
-screen=drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'\x1b')])
+screen=drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'\x1b'),(choose,b'\x1b')])
 assert b"main checkout's runtree.yml" in screen
 assert not (linked/'runtree.yaml').exists()
 drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'j\r'),(done,b'n')])
 assert (linked/'runtree.yaml').exists()
-screen=drive(init,[(choose,b'\r'),(b'Bring over required files',b'\x1b')])
+screen=drive(init,[(choose,b'\r'),(b'Bring over required files',b'\x03')])
 assert not (linked/'local.txt').exists()
 screen=drive(init,setup.copy())
 assert (linked/'local.txt').read_text()=='example'
 assert b'Review the values' not in screen
-screen=drive(init,[(choose,b'\r'),(b'Check this project for setup issues.',b'\x1b')])
+screen=drive(init,[(choose,b'\r'),(b'Check this project for setup issues.',b'\x03')])
 assert b'Bring over required files' not in screen
 "#;
     let info = cli_json(&repo, &state, &["init", "--personal", "--dry-run"], 0);
@@ -11688,6 +11735,7 @@ sys.stdout.buffer.write(buf)
 sys.exit(os.waitstatus_to_exitcode(status))
 "#;
     let pty_out = Command::new("python3")
+        .env("TERM", "xterm")
         .args([
             "-c",
             pty_script,
@@ -11757,6 +11805,7 @@ sys.stdout.buffer.write(buf)
 sys.exit(os.waitstatus_to_exitcode(status))
 "#;
     let esc_out = Command::new("python3")
+        .env("TERM", "xterm")
         .args([
             "-c",
             esc_script,

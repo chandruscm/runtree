@@ -4,6 +4,7 @@ use prompts::SelectOption;
 use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources, LoadedConfig};
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
 use runtree_core::skill::{FileDiffSummary, GuidePaths, GuidePlan, guide_choices, plan_agent_docs};
+use runtree_tui::menu::symbol;
 
 fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
     PossibleValuesParser::new(ConfigMode::ALL.map(ConfigMode::name)).try_map(ConfigMode::try_from)
@@ -298,16 +299,21 @@ fn display_paths_use_the_callers_directory_and_home() {
 }
 
 fn choose(
+    flow: &mut prompts::Flow,
     title: &str,
     summary: &str,
     choices: &[SelectOption<'_>],
 ) -> RuntreeResult<Option<String>> {
-    prompts::select_setup(title, summary, choices).map_err(prompt_error)
+    flow.select(title, summary, choices, true)
+        .map_err(prompt_error)
 }
 
 fn copy(prompt: &str) {
     if copy_to_clipboard(prompt).is_ok() {
-        outln!("✓ Prompt copied. Paste it into your coding agent.");
+        outln!(
+            "{} Prompt copied. Paste it into your coding agent.",
+            symbol("✓", "[ok]")
+        );
     } else {
         outln!("{prompt}");
     }
@@ -347,6 +353,7 @@ async fn copy_existing(
 /// Return None when the user cancels. An existing repository is consulted
 /// only for a merge or a requested copy, never for a fresh override.
 fn personal_choice(
+    flow: &mut prompts::Flow,
     args: &InitArgs,
     paths: &ConfigPaths,
     interactive: bool,
@@ -360,14 +367,14 @@ fn personal_choice(
         _ if args.from_repo => ConfigMode::Override,
         _ if !has_repo => ConfigMode::Fallback,
         _ if interactive && !valid_repo => {
-            if prompts::confirm(
-                io::stdout(),
-                &format!("Can't load {project}. Use a new personal {personal} instead?"),
-                "Use personal settings",
-                &[display_path(&paths.personal)],
-                false,
-            )
-            .map_err(prompt_error)?
+            if flow
+                .confirm(
+                    &format!("Can't load {project}. Use a new personal {personal} instead?"),
+                    "Use personal settings",
+                    &[display_path(&paths.personal)],
+                    false,
+                )
+                .map_err(prompt_error)?
                 != Some(true)
             {
                 return Ok(None);
@@ -376,6 +383,7 @@ fn personal_choice(
         }
         _ if interactive => {
             match choose(
+                flow,
                 "How should runtree use your personal settings?",
                 "Personal settings",
                 &[
@@ -407,6 +415,7 @@ fn personal_choice(
     let from_repo = if interactive && valid_repo && mode == ConfigMode::Override && !args.from_repo
     {
         match choose(
+            flow,
             "What would you like to start with?",
             "Starting point",
             &[
@@ -477,6 +486,7 @@ impl Destination {
 }
 
 fn select_destination(
+    flow: &mut prompts::Flow,
     ctx: &RepoContext,
     args: &InitArgs,
     paths: &ConfigPaths,
@@ -506,6 +516,7 @@ fn select_destination(
         let repo_hint = format!("Manage {project}.");
         let personal_hint = format!("Manage your personal {}.", filename(&paths.personal));
         let answer = choose(
+            flow,
             if has_repo || has_personal {
                 "Which file would you like to manage?"
             } else {
@@ -564,6 +575,7 @@ fn select_destination(
             format!("This worktree uses {project}.")
         };
         match choose(
+            flow,
             &title,
             "Repository file",
             &[
@@ -677,19 +689,19 @@ fn select_destination(
             SelectOption::new("replace", &label, replace_hint.as_str())
                 .detail(display_path(&target)),
         );
-        match choose("What would you like to do?", "Action", &actions)?.as_deref() {
+        match choose(flow, "What would you like to do?", "Action", &actions)?.as_deref() {
             Some("agent") => return Ok(InitAction::Agent(target)),
             Some("bootstrap") => return Ok(InitAction::Bootstrap),
             Some("agents") => agents_only = true,
             Some("replace") => {
-                replace = prompts::confirm(
-                    io::stdout(),
-                    &format!("Overwrite {file}?"),
-                    "Overwrite",
-                    &[display_path(&target)],
-                    false,
-                )
-                .map_err(prompt_error)?
+                replace = flow
+                    .confirm(
+                        &format!("Overwrite {file}?"),
+                        "Overwrite",
+                        &[display_path(&target)],
+                        false,
+                    )
+                    .map_err(prompt_error)?
                     == Some(true);
                 if !replace {
                     return Ok(InitAction::Done);
@@ -700,7 +712,7 @@ fn select_destination(
     }
     let mode = if personal {
         let valid = interactive && has_repo && repo_config(wt, root, paths).is_ok();
-        let Some((mode, copy)) = personal_choice(args, paths, interactive, valid)? else {
+        let Some((mode, copy)) = personal_choice(flow, args, paths, interactive, valid)? else {
             return Ok(InitAction::Done);
         };
         from_repo = copy;
@@ -719,6 +731,7 @@ fn select_destination(
                 })
                 .collect::<Vec<_>>();
             let Some(answer) = choose(
+                flow,
                 "Where should runtree save the agent guides?",
                 "Agent guides",
                 &options,
@@ -745,16 +758,6 @@ fn select_destination(
                         .join(", ")
                 ))
             })?;
-        if ask_guides
-            && (args.agents_only || args.agents)
-            && (guide_options.len() == 1 || args.agent_dir.is_some())
-        {
-            outln!(
-                "Agent guides:\n  {}\n  {}",
-                display_path(&paths.instructions),
-                display_path(&paths.skill)
-            );
-        }
         Some(paths.clone())
     } else {
         None
@@ -892,16 +895,83 @@ pub(super) async fn run(
     let interactive = ask_guides && !args.agents_only;
     let paths = ConfigPaths::discover(wt, root)?;
     let options = guide_choices(wt);
-    let dest = match select_destination(ctx, args, &paths, interactive, &options, ask_guides)? {
-        InitAction::Done => return Ok(ExitCode::Ok),
-        InitAction::Agent(target) => {
-            copy(&commands.prompt(agent_prompt(ctx, &target)));
-            return Ok(ExitCode::Ok);
+    let mut flow = prompts::Flow::default();
+    let (dest, copy_prompt) = loop {
+        match select_destination(
+            &mut flow,
+            ctx,
+            args,
+            &paths,
+            interactive,
+            &options,
+            ask_guides,
+        )? {
+            InitAction::Done if flow.retry() => continue,
+            InitAction::Done => {
+                flow.finish().map_err(prompt_error)?;
+                return Ok(ExitCode::Ok);
+            }
+            InitAction::Agent(target) => {
+                flow.finish().map_err(prompt_error)?;
+                copy(&commands.prompt(agent_prompt(ctx, &target)));
+                return Ok(ExitCode::Ok);
+            }
+            InitAction::Onboard => {
+                flow.finish().map_err(prompt_error)?;
+                return copy_existing(ctx, commands, json_mode).await;
+            }
+            InitAction::Bootstrap => {
+                let loaded = load_config(wt, root, None)?;
+                let Some(from_example) = ask_examples(&mut flow, &loaded, wt)? else {
+                    if flow.retry() {
+                        continue;
+                    }
+                    return Ok(ExitCode::Ok);
+                };
+                flow.finish().map_err(prompt_error)?;
+                return bootstrap(ctx, &commands.prefix, loaded, from_example).await;
+            }
+            InitAction::Write(dest) => {
+                let copy_prompt = if interactive && !dest.agents_only {
+                    let mut context = vec![
+                        if dest.existing {
+                            "Both Yes and No replace this file:".to_owned()
+                        } else {
+                            "Both Yes and No create this file:".to_owned()
+                        },
+                        display_path(&dest.target),
+                    ];
+                    if let Some(paths) = &dest.guides {
+                        context.extend([
+                            "Both also update the agent guides:".into(),
+                            display_path(&paths.instructions),
+                            display_path(&paths.skill),
+                        ]);
+                    }
+                    let Some(answer) = flow
+                        .confirm(
+                            "Copy a prompt to help your coding agent finish setup?",
+                            "Copy setup prompt",
+                            &context,
+                            true,
+                        )
+                        .map_err(prompt_error)?
+                    else {
+                        if flow.retry() {
+                            continue;
+                        }
+                        return Ok(ExitCode::Ok);
+                    };
+                    answer
+                } else {
+                    false
+                };
+                break (dest, copy_prompt);
+            }
         }
-        InitAction::Onboard => return copy_existing(ctx, commands, json_mode).await,
-        InitAction::Bootstrap => return bootstrap(ctx, &commands.prefix).await,
-        InitAction::Write(dest) => dest,
     };
+    flow.finish().map_err(prompt_error)?;
+    // Read guide contents and check destinations after the last prompt.
     let mut setup = plan_setup(ctx, &paths, &dest)?;
     if !json_mode && let Some(message) = &setup.warning {
         outln!("Warning: {message}");
@@ -962,7 +1032,8 @@ pub(super) async fn run(
     } else {
         if interactive && !dest.agents_only {
             outln!(
-                "✓  {} {}",
+                "{}  {} {}",
+                symbol("✓", "[ok]"),
                 if dest.existing { "Replaced" } else { "Created" },
                 display_path(&dest.target)
             );
@@ -977,40 +1048,33 @@ pub(super) async fn run(
             outln!("{} ({})", change.path, change.status);
         }
         if interactive && !dest.agents_only {
-            match prompts::confirm(
-                io::stdout(),
-                "Copy a prompt to help your coding agent finish setup?",
-                "Copy setup prompt",
-                &[],
-                true,
-            )
-            .map_err(prompt_error)?
-            {
-                Some(true) => copy(&prompt()),
-                Some(false) if setup.active => outln!(
+            match copy_prompt {
+                true => copy(&prompt()),
+                false if setup.active => outln!(
                     "Edit {}, then run `{} start -i`.",
                     filename(&dest.target),
                     commands.prefix
                 ),
-                Some(false) => outln!(
+                false => outln!(
                     "Check which files runtree uses with `{} inspect config --paths`.",
                     commands.prefix
                 ),
-                None => {}
             }
         }
     }
     Ok(ExitCode::Ok)
 }
 
-async fn bootstrap(ctx: &RepoContext, prefix: &str) -> RuntreeResult<ExitCode> {
-    let wt_path = PathBuf::from(&ctx.current_worktree_path);
-    let loaded = load_config(&wt_path, Path::new(&ctx.repo_root), None)?;
-    let missing_tpls = find_missing_env_template_pairs(&loaded.config, &wt_path);
-    let init_from_example = if !missing_tpls.is_empty() {
+fn ask_examples(
+    flow: &mut prompts::Flow,
+    loaded: &LoadedConfig,
+    wt_path: &Path,
+) -> RuntreeResult<Option<bool>> {
+    let missing_tpls = find_missing_env_template_pairs(&loaded.config, wt_path);
+    if !missing_tpls.is_empty() {
         let pairs: Vec<String> = missing_tpls
             .iter()
-            .map(|(dst, tpl)| format!("{dst} ← {tpl}"))
+            .map(|(dst, tpl)| format!("{dst} {} {tpl}", symbol("←", "<-")))
             .collect();
         let question =
             if let Some((dst, tpl)) = missing_tpls.first_key_value().filter(|_| pairs.len() == 1) {
@@ -1018,22 +1082,24 @@ async fn bootstrap(ctx: &RepoContext, prefix: &str) -> RuntreeResult<ExitCode> {
             } else {
                 "Create these missing environment files from examples?".into()
             };
-        match prompts::confirm(
-            io::stdout(),
+        flow.confirm(
             &question,
             "Create environment files",
             if pairs.len() == 1 { &[] } else { &pairs },
             true,
         )
-        .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?
-        {
-            Some(ans) => ans,
-            None => return Ok(ExitCode::Ok),
-        }
+        .map_err(prompt_error)
     } else {
-        false
-    };
+        Ok(Some(false))
+    }
+}
 
+async fn bootstrap(
+    ctx: &RepoContext,
+    prefix: &str,
+    loaded: LoadedConfig,
+    init_from_example: bool,
+) -> RuntreeResult<ExitCode> {
     let res = hydrate_worktree(
         ctx,
         &loaded.config,
@@ -1059,7 +1125,8 @@ async fn bootstrap(ctx: &RepoContext, prefix: &str) -> RuntreeResult<ExitCode> {
     }
     if !res.initialized_from_example.is_empty() {
         outln!(
-            "✓ Created from examples: {}",
+            "{} Created from examples: {}",
+            symbol("✓", "[ok]"),
             res.initialized_from_example.join(", ")
         );
     }

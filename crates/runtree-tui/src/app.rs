@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Stdout};
+use std::io::{self, IsTerminal, Stdout};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -267,6 +267,9 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
         enable_raw_mode()?;
+        let guard = Self {
+            mouse_enabled: true,
+        };
         let mut stdout = io::stdout();
         execute!(
             stdout,
@@ -276,12 +279,7 @@ impl TerminalGuard {
         )?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
-        Ok((
-            Self {
-                mouse_enabled: true,
-            },
-            terminal,
-        ))
+        Ok((guard, terminal))
     }
 
     fn set_mouse(&mut self, enabled: bool) {
@@ -336,6 +334,16 @@ pub async fn run_tui(
     explicit_config: Option<PathBuf>,
     launch_opts: TuiLaunchOptions,
 ) -> RuntreeResult<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || crate::menu::TERMINAL.plain {
+        return Err(RuntreeError::new(
+            "TTY_REQUIRED",
+            "The workspace needs a terminal with cursor controls.",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Use `runtree status` to see runs or `runtree logs <service>` to read output.",
+        ));
+    }
     // Ensure terminal restores cleanly even on panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -590,7 +598,11 @@ pub async fn run_tui(
                 task_ids: &task_ids,
                 pane_buffers: &pane_buffers,
             };
-            let _ = terminal.draw(|f| draw_workspace(f, &view, &mut hits));
+            terminal
+                .draw(|f| draw_workspace(f, &view, &mut hits))
+                .map_err(|e| {
+                    RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError)
+                })?;
             dirty = false;
             render_deadline = None;
             last_draw = tokio::time::Instant::now();
@@ -674,6 +686,12 @@ pub async fn run_tui(
                 };
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        let size = terminal.size().unwrap_or_default();
+                        if !input_mode && (size.width < 40 || size.height < 12)
+                            && crate::menu::exit(key, false).is_none()
+                            && !(modal == ActiveModal::None && key.code == KeyCode::Char('q')) {
+                            continue;
+                        }
                         if handle_key_event(
                             key,
                             &mut ctx,
@@ -714,7 +732,7 @@ pub async fn run_tui(
                                 }
                                 send_pane_input(&mut rpc_client, pid, text.as_bytes()).await;
                             }
-                        } else if let ActiveModal::NewWorktree { ref mut input } | ActiveModal::Filter { ref mut input } = modal {
+                        } else if let ActiveModal::NewWorktree { ref mut input } | ActiveModal::Filter { ref mut input, .. } = modal {
                             for ch in text.chars() {
                                 if ch != '\r' && ch != '\n' && !ch.is_control() {
                                     input.push(ch);
@@ -905,7 +923,7 @@ pub async fn run_tui(
                             if !matches!(
                                 modal,
                                 ActiveModal::Filter { .. }
-                                    | ActiveModal::Help
+                                    | ActiveModal::Help(_)
                                     | ActiveModal::Diagnostic(..)
                             ) {
                                 modal = ActiveModal::None;
@@ -920,7 +938,7 @@ pub async fn run_tui(
                             && !matches!(
                                 modal,
                                 ActiveModal::Filter { .. }
-                                    | ActiveModal::Help
+                                    | ActiveModal::Help(_)
                                     | ActiveModal::Diagnostic(..)
                             )
                         {
@@ -1296,16 +1314,23 @@ async fn trigger_toolbar_action(
                         confirmation: Default::default(),
                         plan,
                         restart: Some(svc_id),
+                        editor: None,
                         worktree: wg.worktree.path.clone(),
                     };
                 }
             }
         }
         ToolbarAction::Task => {
-            *modal = ActiveModal::TaskPicker { selected: 0 };
+            *modal = ActiveModal::TaskPicker {
+                selected: 0,
+                scroll: 0,
+            };
         }
         ToolbarAction::Open => {
-            *modal = ActiveModal::LinkPicker { selected: 0 };
+            *modal = ActiveModal::LinkPicker {
+                selected: 0,
+                scroll: 0,
+            };
         }
         ToolbarAction::AddSplit => {
             if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
@@ -1835,10 +1860,11 @@ async fn handle_key_event(
         KeyCode::Char('/') => {
             *modal = ActiveModal::Filter {
                 input: filter_text.clone(),
+                original: filter_text.clone(),
             };
         }
         KeyCode::Char('?') => {
-            *modal = ActiveModal::Help;
+            *modal = ActiveModal::Help(0);
         }
         KeyCode::Char('d') if busy_label.is_none() => {
             if let Some(dep) = filtered
@@ -1977,30 +2003,54 @@ fn handle_modal_key(
         .and_then(|&idx| snapshot.worktrees.get(idx));
     let cur_dep = cur_wg.and_then(|w| w.deployments.get(selected_dep_idx));
 
+    if crate::menu::cancelled(key) && !matches!(modal, ActiveModal::Filter { .. }) {
+        *modal = ActiveModal::None;
+        return;
+    }
+    if let ActiveModal::TaskPicker { scroll, .. } | ActiveModal::LinkPicker { scroll, .. } = modal {
+        match key.code {
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(3);
+                return;
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(3);
+                return;
+            }
+            _ => {}
+        }
+    }
     match modal.clone() {
         ActiveModal::None => {}
-        ActiveModal::Diagnostic(text, offset)
+        ActiveModal::Diagnostic(_, offset) | ActiveModal::Help(offset)
             if matches!(
                 key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Char('j' | 'k')
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
             ) =>
         {
             let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-            let limit = crate::ui::diagnostic_limit(&text, width, height);
+            let text = match modal {
+                ActiveModal::Diagnostic(text, _) => text.as_str(),
+                _ => crate::ui::HELP,
+            };
+            let limit = crate::ui::diagnostic_limit(text, width, height);
             let page = height.saturating_sub(7).max(1);
             let next = match key.code {
-                KeyCode::Up => offset.saturating_sub(1),
+                KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
                 KeyCode::PageUp => offset.saturating_sub(page),
                 KeyCode::PageDown => offset.saturating_add(page),
                 _ => offset.saturating_add(1),
             };
-            *modal = ActiveModal::Diagnostic(text, next.min(limit));
+            if let ActiveModal::Diagnostic(_, offset) | ActiveModal::Help(offset) = modal {
+                *offset = next.min(limit);
+            }
         }
-        ActiveModal::Help | ActiveModal::Diagnostic(..) => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-            ) {
+        ActiveModal::Help(_) | ActiveModal::Diagnostic(..) => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) {
                 *modal = ActiveModal::None;
             }
         }
@@ -2064,6 +2114,7 @@ fn handle_modal_key(
                             confirmation: Default::default(),
                             plan,
                             restart: None,
+                            editor: Some(Box::new(editor)),
                             worktree: wg.worktree.path.clone(),
                         };
                     }
@@ -2071,7 +2122,19 @@ fn handle_modal_key(
             }
         }
         ActiveModal::ConfirmEnv {
+            editor, worktree, ..
+        } if key.code == KeyCode::Esc => {
+            *modal = match (editor, loaded, cur_wg) {
+                (Some(mut editor), Some(loaded), Some(wg)) if wg.worktree.path == worktree => {
+                    editor.update(&loaded.config);
+                    ActiveModal::Compose(*editor)
+                }
+                _ => ActiveModal::None,
+            };
+        }
+        ActiveModal::ConfirmEnv {
             mut confirmation,
+            editor,
             plan,
             restart,
             worktree,
@@ -2129,17 +2192,20 @@ fn handle_modal_key(
             None => {
                 *modal = ActiveModal::ConfirmEnv {
                     confirmation,
+                    editor,
                     plan,
                     restart,
                     worktree,
                 }
             }
         },
-        ActiveModal::TaskPicker { mut selected } => match key.code {
+        ActiveModal::TaskPicker { mut selected, .. } => match key.code {
             KeyCode::Esc => *modal = ActiveModal::None,
-            _ if crate::menu::cancelled(key) => *modal = ActiveModal::None,
             code if crate::menu::navigate(&mut selected, task_ids.len(), code) => {
-                *modal = ActiveModal::TaskPicker { selected };
+                *modal = ActiveModal::TaskPicker {
+                    selected,
+                    scroll: 0,
+                };
             }
             KeyCode::Enter => {
                 *modal = ActiveModal::None;
@@ -2177,6 +2243,15 @@ fn handle_modal_key(
             }
             _ => {}
         },
+        ActiveModal::ConfirmTask { task_id, .. } if key.code == KeyCode::Esc => {
+            let selected = loaded
+                .and_then(|l| l.config.tasks.keys().position(|id| id == &task_id))
+                .unwrap_or(0);
+            *modal = ActiveModal::TaskPicker {
+                selected,
+                scroll: 0,
+            };
+        }
         ActiveModal::ConfirmTask {
             task_id,
             protected,
@@ -2218,13 +2293,15 @@ fn handle_modal_key(
                 }
             }
         },
-        ActiveModal::LinkPicker { mut selected } => {
+        ActiveModal::LinkPicker { mut selected, .. } => {
             let links = cur_dep.map(|d| d.links.as_slice()).unwrap_or(&[]);
             match key.code {
                 KeyCode::Esc => *modal = ActiveModal::None,
-                _ if crate::menu::cancelled(key) => *modal = ActiveModal::None,
                 code if crate::menu::navigate(&mut selected, links.len(), code) => {
-                    *modal = ActiveModal::LinkPicker { selected };
+                    *modal = ActiveModal::LinkPicker {
+                        selected,
+                        scroll: 0,
+                    };
                 }
                 KeyCode::Enter => {
                     *modal = ActiveModal::None;
@@ -2247,9 +2324,6 @@ fn handle_modal_key(
         }
         ActiveModal::NewWorktree { mut input } => match key.code {
             KeyCode::Esc => *modal = ActiveModal::None,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                *modal = ActiveModal::None;
-            }
             KeyCode::Backspace => {
                 input.pop();
                 *modal = ActiveModal::NewWorktree { input };
@@ -2313,14 +2387,12 @@ fn handle_modal_key(
             }
             _ => {}
         },
-        ActiveModal::Filter { mut input } => match key.code {
-            KeyCode::Esc => {
-                filter_text.clear();
-                recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
-                *modal = ActiveModal::None;
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                filter_text.clear();
+        ActiveModal::Filter {
+            mut input,
+            original,
+        } => match key.code {
+            _ if crate::menu::exit(key, false).is_some() => {
+                *filter_text = original;
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
                 *modal = ActiveModal::None;
             }
@@ -2328,7 +2400,7 @@ fn handle_modal_key(
                 input.pop();
                 *filter_text = input.clone();
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
-                *modal = ActiveModal::Filter { input };
+                *modal = ActiveModal::Filter { input, original };
             }
             KeyCode::Char(c)
                 if !key
@@ -2338,9 +2410,11 @@ fn handle_modal_key(
                 input.push(c);
                 *filter_text = input.clone();
                 recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
-                *modal = ActiveModal::Filter { input };
+                *modal = ActiveModal::Filter { input, original };
             }
             KeyCode::Enter => {
+                *filter_text = input;
+                recompute_filter(snapshot, filter_text, filtered, selected_wt_pos);
                 *modal = ActiveModal::None;
             }
             _ => {}

@@ -2426,6 +2426,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         flags,
                         dry_run,
                     },
+                    yes,
                 )?
                 else {
                     if should_emit_json(g_json) {
@@ -2434,22 +2435,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     return Ok(ExitCode::Ok);
                 };
                 if !dry_run && !yes && !plan.protected.is_empty() {
-                    let confirmed = prompts::confirm(
-                        io::stderr(),
-                        "Start these services?",
-                        "Start services",
-                        &runtree_tui::menu::confirmation_targets(&plan.protected),
-                        false,
-                    )
-                    .map_err(|e| {
-                        RuntreeError::new("TERMINAL_ERROR", e.to_string(), ExitCode::GeneralError)
-                    })?;
-                    if confirmed != Some(true) {
-                        if should_emit_json(g_json) {
-                            print_json_ok(json!({"cancelled": true}), &[]);
-                        }
-                        return Ok(ExitCode::Ok);
-                    }
+                    // The editor only returns protected live selections after confirmation.
                     yes = true;
                 }
                 plan
@@ -3870,64 +3856,94 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             )
             .await?;
 
-            let task_id = match task {
-                Some(t) => t,
-                None => {
-                    if loaded.config.tasks.is_empty() {
-                        return Err(RuntreeError::new(
-                            "NO_TASKS_CONFIGURED",
-                            "No tasks are defined under `tasks:` in the active configuration",
-                            ExitCode::NotFound,
-                        ));
+            let picking = task.is_none() && is_tty_interactive(g_json);
+            let mut flow = prompts::Flow::default();
+            let prompt_error = |e: io::Error| {
+                RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
+            };
+            let (task_id, resolved_task) = loop {
+                let task_id = match &task {
+                    Some(t) => t.clone(),
+                    None => {
+                        if loaded.config.tasks.is_empty() {
+                            return Err(RuntreeError::new(
+                                "NO_TASKS_CONFIGURED",
+                                "No tasks are defined under `tasks:` in the active configuration",
+                                ExitCode::NotFound,
+                            ));
+                        }
+                        if picking {
+                            let items: Vec<(String, Option<String>)> = loaded
+                                .config
+                                .tasks
+                                .iter()
+                                .map(|(id, cfg)| {
+                                    (
+                                        id.clone(),
+                                        cfg.description
+                                            .clone()
+                                            .or_else(|| cfg.command.clone())
+                                            .or_else(|| {
+                                                cfg.file.as_ref().map(|f| format!("file:{f}"))
+                                            }),
+                                    )
+                                })
+                                .collect();
+                            let opts: Vec<prompts::SelectOption<'_>> = items
+                                .iter()
+                                .map(|(id, desc)| {
+                                    prompts::SelectOption::new(id, id, desc.as_deref())
+                                })
+                                .collect();
+                            let Some(chosen) = flow
+                                .select("Which task would you like to run?", "Task", &opts, false)
+                                .map_err(prompt_error)?
+                            else {
+                                return Ok(ExitCode::Ok);
+                            };
+                            chosen
+                        } else {
+                            let names: Vec<String> = loaded.config.tasks.keys().cloned().collect();
+                            return Err(RuntreeError::new(
+                                "TASK_REQUIRED",
+                                "Task name is required when running non-interactively",
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_hint(format!("Available tasks: {}", names.join(", "))));
+                        }
                     }
-                    if is_tty_interactive(g_json) {
-                        let items: Vec<(String, Option<String>)> = loaded
-                            .config
-                            .tasks
-                            .iter()
-                            .map(|(id, cfg)| {
-                                (
-                                    id.clone(),
-                                    cfg.description
-                                        .clone()
-                                        .or_else(|| cfg.command.clone())
-                                        .or_else(|| cfg.file.as_ref().map(|f| format!("file:{f}"))),
-                                )
-                            })
-                            .collect();
-                        let opts: Vec<prompts::SelectOption<'_>> = items
-                            .iter()
-                            .map(|(id, desc)| prompts::SelectOption::new(id, id, desc.as_deref()))
-                            .collect();
-                        let Some(chosen) = prompts::select(
-                            "Which task would you like to run?",
-                            &opts,
-                        )
-                        .map_err(|e| {
-                            RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
-                        })?
-                        else {
-                            return Ok(ExitCode::Ok);
-                        };
-                        chosen
+                };
+
+                let resolved_task = resolve_task_with_overrides(
+                    &loaded.config,
+                    &resolved_dep,
+                    &task_id,
+                    &env_overrides,
+                )?;
+                if picking && !dry_run && resolved_task.confirm && !yes {
+                    let protected = runtree_core::composition::catalog(&loaded.config)
+                        .resolve(&env)?
+                        .protected;
+                    let context = if protected.is_empty() {
+                        vec![]
                     } else {
-                        let names: Vec<String> = loaded.config.tasks.keys().cloned().collect();
-                        return Err(RuntreeError::new(
-                            "TASK_REQUIRED",
-                            "Task name is required when running non-interactively",
-                            ExitCode::InvalidArgs,
-                        )
-                        .with_hint(format!("Available tasks: {}", names.join(", "))));
+                        runtree_tui::menu::confirmation_targets(&protected)
+                    };
+                    match flow
+                        .confirm(&format!("Run task {task_id}?"), "Run task", &context, false)
+                        .map_err(prompt_error)?
+                    {
+                        Some(true) => {}
+                        None if flow.retry() => continue,
+                        _ => {
+                            flow.finish().map_err(prompt_error)?;
+                            return Ok(ExitCode::Ok);
+                        }
                     }
                 }
+                break (task_id, resolved_task);
             };
-
-            let resolved_task = resolve_task_with_overrides(
-                &loaded.config,
-                &resolved_dep,
-                &task_id,
-                &env_overrides,
-            )?;
+            flow.finish().map_err(prompt_error)?;
 
             if dry_run {
                 if should_emit_json(g_json) {
@@ -3963,7 +3979,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 return Ok(ExitCode::Ok);
             }
 
-            if resolved_task.confirm && !yes {
+            if resolved_task.confirm && !yes && !picking {
                 let mut protected = runtree_core::composition::catalog(&loaded.config)
                     .resolve(&env)
                     .map(|p| p.protected)
@@ -7631,7 +7647,7 @@ async fn run_foreground_log_stream(
     started: &runtree_daemon::orchestrator::StartDeploymentResult,
     quiet: bool,
 ) -> RuntreeResult<ExitCode> {
-    let use_color = io::stdout().is_terminal();
+    let use_color = io::stdout().is_terminal() && runtree_tui::menu::TERMINAL.color;
     const ANSI_PALETTE: &[&str] = &[
         "\x1b[36m", // cyan
         "\x1b[32m", // green

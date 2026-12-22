@@ -637,6 +637,7 @@ impl Composer {
             return Action::Cancel;
         }
         if let Some(name) = self.save_name.as_mut() {
+            self.message.clear();
             match key.code {
                 KeyCode::Esc => self.save_name = None,
                 KeyCode::Char(c)
@@ -650,6 +651,10 @@ impl Composer {
                     name.pop();
                 }
                 KeyCode::Enter => {
+                    if let Err(e) = runtree_core::config::validate_preset_name(config, name) {
+                        self.message = e.message;
+                        return Action::Edit;
+                    }
                     let name = self.save_name.take().unwrap();
                     match self.plan(config) {
                         Ok(plan) => return Action::SavePreset(name, plan),
@@ -680,13 +685,21 @@ impl Composer {
             match key.code {
                 KeyCode::Esc => return Action::Cancel,
                 KeyCode::Enter => {
-                    self.request = match config.presets.keys().nth(*index) {
-                        Some(name) => Request::Preset(name.clone()),
-                        None => Request::Explicit(Selections::new()),
+                    let next = config.presets.keys().nth(*index);
+                    let resume = match (&self.request, next) {
+                        (Request::Explicit(_), None) => true,
+                        (Request::Preset(old), Some(name)) => old == name,
+                        _ => false,
                     };
                     self.screen = Screen::Services;
-                    self.update(config);
-                    self.focus_review();
+                    if !resume {
+                        self.request = match next {
+                            Some(name) => Request::Preset(name.clone()),
+                            None => Request::Explicit(Selections::new()),
+                        };
+                        self.update(config);
+                        self.focus_review();
+                    }
                 }
                 _ => {}
             }
@@ -728,7 +741,12 @@ impl Composer {
             return Action::Edit;
         }
         match key.code {
-            KeyCode::Esc if self.preset_cursor.is_some() => self.screen = Screen::Presets,
+            KeyCode::Esc if self.preset_cursor.is_some() => {
+                if matches!(self.request, Request::Explicit(_)) {
+                    self.preset_cursor = Some(self.presets.len());
+                }
+                self.screen = Screen::Presets;
+            }
             KeyCode::Esc => return Action::Cancel,
             KeyCode::Enter if self.cursor < count => {
                 let service = self.rows[self.cursor].id.clone();
@@ -838,8 +856,11 @@ impl Composer {
         if let Some(name) = &self.save_name {
             let mut menu = Menu::new("What would you like to name this personal preset?");
             menu.hint("Reuse these choices across this project's worktrees.");
-            menu.note(&format!("Name: {name}▏"));
-            menu.footer("Enter save · Esc back");
+            menu.input("Name", name);
+            if !self.message.is_empty() {
+                menu.warning(&self.message);
+            }
+            menu.footer("Enter save · Esc back · Ctrl+C quit");
             return menu;
         }
         match &self.screen {
@@ -863,7 +884,7 @@ impl Composer {
                 let options = &self.rows[self.cursor].options;
                 for (i, option) in options.iter().enumerate() {
                     menu.option(&option.environment, i == *index);
-                    menu.hint(&option.description);
+                    menu.hint(&menu::annotation(&option.description));
                     if !option.compatible {
                         menu.warning(&format!(
                             "Incompatible with {}",
@@ -890,8 +911,12 @@ impl Composer {
             "Which services would you like to start?"
         });
         match &self.request {
-            Request::Preset(name) => menu.summary(&format!("Preset › {name}")),
-            Request::Explicit(_) if self.preset_cursor.is_some() => menu.summary("Preset › Custom"),
+            Request::Preset(name) => {
+                menu.summary(&format!("Preset {} {name}", menu::symbol("›", ">")))
+            }
+            Request::Explicit(_) if self.preset_cursor.is_some() => {
+                menu.summary(menu::symbol("Preset › Custom", "Preset > Custom"))
+            }
             _ => {}
         }
         if self.preset_cursor.is_some() {
@@ -906,7 +931,7 @@ impl Composer {
             .unwrap_or(0)
             .min(18);
         for (i, row) in self.rows.iter().enumerate() {
-            let label = format!("{:<column$}   {}", row.id, row.selection);
+            let label = format!("{:<column$}   {}", row.id, menu::annotation(&row.selection));
             menu.choice(&label, i == self.cursor, row.state != RowState::Normal);
         }
         menu.space();
@@ -925,13 +950,14 @@ impl Composer {
         }
         menu.space();
         if !self.message.is_empty() {
-            menu.note(&self.message);
+            menu.note(&menu::annotation(&self.message));
         }
         for entry in &self.context_bar {
+            let label = menu::annotation(&entry.label);
             match entry.state {
-                ContextBarState::Missing | ContextBarState::Conflict => menu.warning(&entry.label),
+                ContextBarState::Missing | ContextBarState::Conflict => menu.warning(&label),
                 ContextBarState::Unbound => (),
-                _ => menu.note(&entry.label),
+                _ => menu.note(&label),
             }
         }
         let note = self
@@ -939,7 +965,7 @@ impl Composer {
             .get(self.cursor)
             .map_or(&self.launch_waves, |row| &row.relationships);
         if !note.is_empty() {
-            menu.muted(note);
+            menu.note(&menu::annotation(note));
         }
         if self.valid {
             menu.note(&self.preview);
@@ -962,6 +988,7 @@ pub fn interactive(
     worktree: &str,
     request: Option<Request>,
     command: StartCommand,
+    yes: bool,
 ) -> RuntreeResult<Option<Composition>> {
     // Missing or incompatible choices are editable. Unknown names have no corresponding row.
     if let Some(request) = &request
@@ -978,10 +1005,10 @@ pub fn interactive(
     {
         return Err(e);
     }
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || menu::TERMINAL.plain {
         return Err(RuntreeError::new(
             "TTY_REQUIRED",
-            "Interactive selection requires a terminal",
+            "Interactive selection needs a terminal with cursor controls.",
             ExitCode::InvalidArgs,
         )
         .with_hint("Use `runtree start -p <preset>` or `runtree start service=environment`."));
@@ -989,7 +1016,7 @@ pub fn interactive(
     let run = || -> io::Result<_> {
         let mut terminal = Inline::enter(io::stderr())?;
         let mut editor = Composer::open(config, worktree, request, command);
-        loop {
+        'edit: loop {
             let key = terminal.read(&editor.menu(), editor.scroll)?;
             match editor.handle(key, config, root) {
                 Action::Cancel => {
@@ -998,6 +1025,30 @@ pub fn interactive(
                 }
                 Action::Edit => {}
                 Action::Start(plan) => {
+                    if !yes && !editor.command.dry_run && !plan.protected.is_empty() {
+                        let context = menu::confirmation_targets(&plan.protected);
+                        let mut state = menu::Confirmation::default();
+                        loop {
+                            let prompt = state.menu("Start these services?", &context, true);
+                            let key = terminal.read(&prompt, state.scroll)?;
+                            match menu::exit(key, true) {
+                                Some(menu::Exit::Back) => continue 'edit,
+                                Some(menu::Exit::Quit) => {
+                                    terminal.finish("Selection", None)?;
+                                    return Ok(None);
+                                }
+                                None => {}
+                            }
+                            match state.handle(key) {
+                                Some(true) => break,
+                                Some(false) => {
+                                    terminal.finish("Start services", Some("No"))?;
+                                    return Ok(None);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
                     terminal.finish("Selection", Some(&plan.key().replace(',', " ")))?;
                     return Ok(Some(plan));
                 }
@@ -1053,7 +1104,7 @@ mod tests {
         let press = |editor: &mut Composer, key| {
             editor.handle(KeyEvent::new(key, KeyModifiers::NONE), &cfg, Path::new("."))
         };
-        assert!(render(&editor).contains("● dev (default)"));
+        assert!(render(&editor).contains(menu::symbol("● dev (default)", "> dev (default)")));
         press(&mut editor, KeyCode::Enter);
         assert_eq!(
             editor.preview,
@@ -1759,8 +1810,8 @@ mod tests {
         );
         press(&mut editor, KeyCode::Enter);
         let rendered = render(&editor);
-        assert!(rendered.contains("● staging"));
-        assert!(rendered.contains("○ testing"));
+        assert!(rendered.contains(menu::symbol("● staging", "> staging")));
+        assert!(rendered.contains(menu::symbol("○ testing", "  testing")));
         assert!(rendered.contains("Incompatible with functions=staging"));
     }
 
