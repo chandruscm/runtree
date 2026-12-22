@@ -3926,8 +3926,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )?;
                 if picking && !dry_run && resolved_task.confirm && !yes {
                     let protected = runtree_core::composition::catalog(&loaded.config)
-                        .resolve(&env)?
-                        .protected;
+                        .task_protected(&env, &task_id);
                     let context = if protected.is_empty() {
                         vec![]
                     } else {
@@ -3984,21 +3983,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             }
 
             if resolved_task.confirm && !yes && !picking {
-                let mut protected = runtree_core::composition::catalog(&loaded.config)
-                    .resolve(&env)
-                    .map(|p| p.protected)
-                    .unwrap_or_default();
-                if loaded
-                    .config
-                    .tasks
-                    .get(&task_id)
-                    .is_some_and(|t| t.confirm == Some(true))
-                {
-                    let task_label = format!("task:{task_id}");
-                    if !protected.contains(&task_label) {
-                        protected.push(task_label);
-                    }
-                }
+                let protected = runtree_core::composition::catalog(&loaded.config)
+                    .task_protected(&env, &task_id);
                 return Err(RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
                     format!(

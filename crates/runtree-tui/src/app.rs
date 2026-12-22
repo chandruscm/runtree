@@ -2258,10 +2258,16 @@ fn handle_modal_key(
                     let plan = runtree_core::composition::catalog(config).resolve(&dep.env_name);
                     match plan {
                         Err(e) => *status_message = e.message,
-                        Ok(p)
+                        Ok(mut p)
                             if !p.protected.is_empty()
                                 || config.tasks[task_id].confirm.unwrap_or(false) =>
                         {
+                            if config.tasks[task_id].confirm == Some(true) {
+                                let task_label = format!("task:{task_id}");
+                                if !p.protected.contains(&task_label) {
+                                    p.protected.push(task_label);
+                                }
+                            }
                             *modal = ActiveModal::ConfirmTask {
                                 confirmation: Default::default(),
                                 task_id: task_id.clone(),

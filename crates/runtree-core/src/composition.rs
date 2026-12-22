@@ -1555,6 +1555,22 @@ impl Catalog<'_> {
         self.compose(&req)
     }
 
+    /// Collect all protected targets that require confirmation to run `task_id` in `selector`.
+    pub fn task_protected(&self, selector: &str, task_id: &str) -> Vec<String> {
+        let mut protected = self.resolve(selector).map(|p| p.protected).unwrap_or_default();
+        if self
+            .tasks
+            .get(task_id)
+            .is_some_and(|t| t.confirm == Some(true))
+        {
+            let task_label = format!("task:{task_id}");
+            if !protected.contains(&task_label) {
+                protected.push(task_label);
+            }
+        }
+        protected
+    }
+
     pub fn protected(&self, env: &EnvironmentConfig) -> bool {
         env.confirm
             || env

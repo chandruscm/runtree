@@ -322,6 +322,7 @@ for key in [b'\x03',b'\r']:
 screen=drive(preview,[],env={'TERM':'dumb'},expected=2)
 assert b'TTY_REQUIRED' in screen and b'service=environment' in screen,screen
 screen=drive(['run'],[(choose,b'\r'),(b'Run task check?',b'\x1b'),(choose,b'\r'),(b'Run task check?',b'\x03')])
+assert b'Requires confirmation' in screen and b'task:check' in screen,screen
 assert not (Path(root)/'unexpected').exists()
 screen=drive(preview,[(choose,b'\r\r')])
 assert b'dev (default)' in screen and b'Review your selection' in screen and expected in screen,screen
@@ -352,7 +353,8 @@ try:
     screen=drive([],[(b'[s] Start',b's'),(b'What would',b'\r\r'),(b'readiness',b'q')])
     active=run('status','--active','--compact')['deployments']
     assert [d['id'].encode() for d in active]==[expected], (active,screen[-1500:])
-    drive([],[(b'[s] Start',b't'),(b'Which task',b'\r'),(b'Run task check?',b'\x1b'),(b'Which task',b'\x03q')])
+    screen=drive([],[(b'[s] Start',b't'),(b'Which task',b'\r'),(b'Run task check?',b'\x1b'),(b'Which task',b'\x03q')])
+    assert b'Requires' in screen and b'confirmation:' in screen and b'task:check' in screen,screen
     assert not (Path(root)/'unexpected').exists()
 finally:
     run('stop','--all')
