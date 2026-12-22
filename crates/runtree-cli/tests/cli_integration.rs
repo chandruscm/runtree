@@ -398,6 +398,8 @@ init=['-w',str(linked),'init']
 screen=drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'\x1b'),(choose,b'\x1b')])
 assert b"main checkout's runtree.yml" in screen
 assert not (linked/'runtree.yaml').exists()
+screen=drive(['-w',str(linked),'init','--agents'],[(b'Update agent guides',b'\r')])
+assert (linked/'AGENTS.md').exists() and not (linked/'runtree.yaml').exists(),screen
 drive(init,[(choose,b'\r'),(b'Create a copy in this worktree',b'j\r'),(done,b'n')])
 assert (linked/'runtree.yaml').exists()
 screen=drive(init,[(choose,b'\r'),(b'Bring over required files',b'\x03')])
@@ -9530,11 +9532,16 @@ defaultPreset: local
         doc_json["checks"]["missingEnvTemplates"][".env"],
         ".env.example"
     );
+    let expected_prefix = runtree_core::command::command_prefix(
+        Some(&repo.canonicalize().unwrap()),
+        Some(&state_dir),
+        None,
+    );
     assert!(
         doc_json["checks"]["freshCloneHint"]
             .as_str()
             .unwrap_or("")
-            .contains("runtree wt setup --from-example"),
+            .contains(&format!("{expected_prefix} wt setup --from-example")),
         "expected freshCloneHint in doctor: {doc_json}"
     );
 

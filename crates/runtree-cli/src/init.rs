@@ -553,7 +553,7 @@ fn select_destination(
         };
         personal = answer == "personal";
     }
-    let target = if personal {
+    let mut target = if personal {
         paths.personal.clone()
     } else if paths.inherited && !agents_only {
         wt.join("runtree.yaml")
@@ -574,6 +574,11 @@ fn select_destination(
         } else {
             format!("This worktree uses {project}.")
         };
+        let use_hint = if args.agents {
+            format!("Update agent guides using {project}.")
+        } else {
+            "Copy a prompt to help you run this project locally.".into()
+        };
         match choose(
             flow,
             &title,
@@ -581,14 +586,14 @@ fn select_destination(
             &[
                 SelectOption::new(
                     "use",
-                    if inactive {
+                    if inactive && !args.agents {
                         "Keep using your personal settings"
                     } else {
                         "Keep using the main checkout's file"
                     },
-                    "Copy a prompt to help you run this project locally.",
+                    use_hint.as_str(),
                 )
-                .detail(display_path(if inactive {
+                .detail(display_path(if inactive && !args.agents {
                     &paths.personal
                 } else {
                     &paths.repository
@@ -603,6 +608,10 @@ fn select_destination(
         )?
         .as_deref()
         {
+            Some("use") if args.agents => {
+                agents_only = true;
+                target = paths.repository.clone();
+            }
             Some("use") => return Ok(InitAction::Onboard),
             Some(_) => from_repo = true,
             None => return Ok(InitAction::Done),
@@ -929,7 +938,7 @@ pub(super) async fn run(
                     return Ok(ExitCode::Ok);
                 };
                 flow.finish().map_err(prompt_error)?;
-                return bootstrap(ctx, &commands.prefix, loaded, from_example).await;
+                return bootstrap(ctx, commands, loaded, from_example).await;
             }
             InitAction::Write(dest) => {
                 let copy_prompt = if interactive && !dest.agents_only {
@@ -1097,10 +1106,11 @@ fn ask_examples(
 
 async fn bootstrap(
     ctx: &RepoContext,
-    prefix: &str,
+    commands: &CommandContext,
     loaded: LoadedConfig,
     init_from_example: bool,
 ) -> RuntreeResult<ExitCode> {
+    let prefix = &commands.prefix;
     let res = hydrate_worktree(
         ctx,
         &loaded.config,
@@ -1134,7 +1144,7 @@ async fn bootstrap(
     outln!();
     let result = handle_doctor_cmd(
         ctx,
-        None,
+        commands,
         &ctx.current_worktree,
         None,
         loaded.config.default_preset.is_some(),

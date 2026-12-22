@@ -1834,7 +1834,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             .await
         }
         Some(Commands::Doctor { services, compact }) => {
-            handle_doctor_cmd(&ctx, g_cfg, &wt, g_env, services, compact, g_json).await
+            handle_doctor_cmd(&ctx, &commands(), &wt, g_env, services, compact, g_json).await
         }
         Some(Commands::Explain {
             services,
@@ -2378,8 +2378,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 g_env.is_some() || !services.is_empty() || !cli.selectors.select.is_empty();
             let request =
                 target::composition_request(&catalog, g_env, services, cli.selectors.select)?;
-            let prefix =
-                CommandContext::new(&cwd, Some(&wt_path), cli.state_dir.as_deref(), g_cfg).prefix;
+            let commands = commands();
+            let prefix = commands.for_worktree(&wt_path);
             let launch_flags = || {
                 let mut flags = String::new();
                 for (enabled, flag) in [
@@ -2422,7 +2422,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     &wt.slug,
                     supplied.then_some(request),
                     runtree_tui::composer::StartCommand {
-                        prefix: commands().prefix,
+                        prefix: commands.prefix.clone(),
                         flags,
                         dry_run,
                     },
@@ -3948,14 +3948,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             };
             flow.finish().map_err(prompt_error)?;
 
+            let prefix = commands().for_worktree(&wt_path);
             if dry_run {
                 if should_emit_json(g_json) {
                     let confirm = if resolved_task.confirm { " --yes" } else { "" };
-                    let next_run = format!(
-                        "runtree run {task_id} {} {}{confirm}",
-                        worktree_arg(&wt.path),
-                        selector_arg(&env)
-                    );
+                    let next_run = format!("{prefix} run {task_id} {}{confirm}", selector_arg(&env));
                     print_json_ok(
                         json!({
                             "dryRun": true,
@@ -3994,8 +3991,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )
                 .with_detail("protected", json!(protected))
                 .with_hint(format!(
-                    "If authorized, run `runtree run {task_id} {} {} --yes`.",
-                    worktree_arg(&wt.path),
+                    "If authorized, run `{prefix} run {task_id} {} --yes`.",
                     selector_arg(&env)
                 )));
             }
@@ -5315,6 +5311,7 @@ async fn find_target_pane_id(
 /// Preserve the caller's targets when a command is copied into another shell.
 struct CommandContext {
     prefix: String,
+    state: Option<PathBuf>,
     explicit: Option<PathBuf>,
 }
 
@@ -5329,7 +5326,19 @@ impl CommandContext {
         let explicit = config.map(|path| cwd.join(path));
         let prefix =
             runtree_core::command::command_prefix(worktree, state.as_deref(), explicit.as_deref());
-        Self { prefix, explicit }
+        Self {
+            prefix,
+            state,
+            explicit,
+        }
+    }
+
+    fn for_worktree(&self, worktree: &Path) -> String {
+        runtree_core::command::command_prefix(
+            Some(worktree),
+            self.state.as_deref(),
+            self.explicit.as_deref(),
+        )
     }
 
     fn prompt(&self, body: String) -> String {
@@ -5719,13 +5728,14 @@ async fn evaluate_prerequisites(
 
 async fn handle_doctor_cmd(
     ctx: &RepoContext,
-    explicit_cfg: Option<&Path>,
+    commands: &CommandContext,
     target_wt: &WorktreeInfo,
     env_sel: Option<&str>,
     check_services: bool,
     compact: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
+    let explicit_cfg = commands.explicit.as_deref();
     let wt_path = PathBuf::from(&target_wt.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
 
@@ -6151,9 +6161,9 @@ async fn handle_doctor_cmd(
                 } else {
                     format!(" {}", selector_arg(&target_env))
                 };
+                let prefix = commands.for_worktree(Path::new(&target_wt.path));
                 Some(format!(
-                    "Preview missing environment files with `runtree wt setup --from-example {}{selection} --dry-run`. Omit --dry-run to apply the setup steps.",
-                    worktree_arg(&target_wt.path)
+                    "Preview missing environment files with `{prefix} wt setup --from-example{selection} --dry-run`. Omit --dry-run to apply the setup steps.",
                 ))
             } else {
                 None
