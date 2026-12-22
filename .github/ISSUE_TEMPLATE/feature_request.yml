@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new capability, CLI improvement, or configuration primitive
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to runtree!
+        Please keep in mind that runtree stays stack- and framework-agnostic—application and framework details belong in `runtree.yaml`, not hardcoded in Rust.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI behavior, TUI UX, or `runtree.yaml` syntax you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: design-fit
+    attributes:
+      label: Fit with existing primitives
+      description: Could this be done with existing `runtree.yaml` primitives? If proposing a new primitive, how would an unrelated application stack use it?
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+      description: Any alternative designs or current workarounds you have tried.
+    validations:
+      required: false

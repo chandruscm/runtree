@@ -116,6 +116,7 @@ Review and commit both generated diffs with the configuration change.
   Return a stable `UPPER_SNAKE_CASE` error code, semantic `ExitCode`, structured details and a concrete recovery hint.
 - For config or flag changes, update CLI help, offline docs, prompts, starter examples and generated guides as applicable.
   `crates/runtree-core/src/skill.rs` discovers and updates application guides (default `.agents/skills/runtree/` and `AGENTS.md`). Keep personal presets out of committed guides.
+- When changing build/test commands, workspace layout, security boundaries, supported versions or repository workflows, review `CONTRIBUTING.md`, `SECURITY.md` and `.github/` templates/release settings and update them as needed.
 - Prefer dependencies already locked in `Cargo.lock`. Keep config and protocol versions at `1` unless explicitly directed otherwise.
 
 ## Verification
