@@ -23,13 +23,14 @@ pub fn build_authoring_prompt(repo_root: &Path, repo_name: &str, destination: &s
 
 **Stage 1 — First runnable loop (start here):**
 1. Inspect commands, inputs and checks. Read `runtree docs --section authoring`.
-2. Check `runtree inspect config --paths`. {destination} Preserve other files, sources and `.env`. Keep secrets out of YAML. Start with one safe `service=environment` selection.
-3. Preview with `runtree start PAIRS --dry-run --text`, launch with `runtree start PAIRS --compact --json`, and verify behavior. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
+2. Check `runtree inspect config --paths`. {destination} Preserve other files, sources and `.env`. Keep secrets out of YAML. Start with one safe `service=environment` selection for the primary application workflow.
+3. Preview with `runtree start PAIRS --dry-run --text`, launch with `runtree start PAIRS --compact --json`, and verify the primary application live (not only backing infrastructure). Do not stop at `--dry-run` when `prepare`/`beforeStart` tasks can install or build missing checkout dependencies. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
 If this repository only has 1–2 standalone services, skip straight to Stage 3.
 
 **Stage 2 — Expand combinations & checkout setup (only if needed):**
-4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Consult `runtree docs --section list` as needed. Use `requires` for selection-only rules and `dependsOn` only for startup order. Use stateless repository checks for `prepare`.
-5. Audit with `runtree inspect --text` and `runtree wt setup --dry-run --text` (keep `git status` clean). Compare representative selections with `runtree inspect diff A --vs B --text` to review env-file defaults and overrides. Verify representative combinations live where safe.
+4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Consult `runtree docs --section list` as needed. Use `requires` for selection-only rules, `dependsOn` only for startup order, and stateless repository checks for `prepare`.
+5. Check worktree isolation and listener safety: use dynamic ports and loopback binds (`127.0.0.1`/`localhost`) on `run`/`worktree` services unless remote access is requested; derive mutable paths, DB/namespace names and container/project names from scope (`{{{{ worktree.slug }}}}`, `{{{{ worktree.dbSlug }}}}`, `{{{{ worktree.slot }}}}`, `{{{{ run.id }}}}`); audit wrapped container/orchestrator files for fixed names, `0.0.0.0` binds and host socket mounts; and confirm user-visible or cross-service behavior in `verify` (real payload/origin agreement, not placeholder HTTP 200).
+6. Audit with `runtree inspect --text`, `runtree wt setup --dry-run --text` (keep `git status` clean) and `runtree inspect diff A --vs B --text`. Verify the primary application and representative combinations live where safe, plus requested presets once added.
 
 **Stage 3 — Handoff ledger:**
 Check `git status` and report four concise bullets:
@@ -37,7 +38,7 @@ Check `git status` and report four concise bullets:
 - **Preparation-check limits** (availability vs. consistency).
 - **Fixed choices & exclusions** (evidence for fixed ports or omitted variants).
 - **Prerequisites, blockers & runs left active**, plus `runtree start -i`.
-Ask which workflows the user wants saved as presets. Omit `presets` and `defaultPreset` unless requested."#,
+Ask which workflows to save as presets, and verify added presets live. Omit `presets` and `defaultPreset` unless requested."#,
         repo_root.display()
     )
 }

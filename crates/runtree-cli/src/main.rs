@@ -214,7 +214,36 @@ impl Cli {
     }
 
     fn parse_command() -> Self {
-        let matches = Self::with_selectors().get_matches();
+        let matches = match Self::with_selectors().try_get_matches() {
+            Ok(m) => m,
+            Err(err) => {
+                if err.kind() == clap::error::ErrorKind::UnknownArgument {
+                    let raw_args: Vec<String> = std::env::args()
+                        .skip(1)
+                        .take_while(|a| a != "--")
+                        .collect();
+                    let passed_schema = raw_args
+                        .iter()
+                        .any(|a| a == "--schema" || a.starts_with("--schema="));
+                    let has_docs = raw_args.iter().any(|a| a == "docs");
+                    if passed_schema && !has_docs {
+                        let json_mode = raw_args.iter().any(|a| a == "--json")
+                            && !raw_args.iter().any(|a| a == "--text");
+                        let rerr = RuntreeError::new(
+                            "INVALID_ARGS",
+                            "`--schema` is a flag on `runtree docs`, not a top-level flag.",
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_hint(
+                            "Run `runtree docs --schema` for the full JSON Schema, or `runtree docs --schema list` to browse definitions.",
+                        );
+                        let code = print_error(&rerr, json_mode);
+                        std::process::exit(code & 0xff);
+                    }
+                }
+                err.exit();
+            }
+        };
         let mut cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
         let mut current = &matches;
         while let Some((_, sub)) = current.subcommand() {
@@ -840,6 +869,13 @@ fn suggest_schema_defs<'a>(query: &str, names: &[&'a str]) -> Vec<&'a str> {
         .into_iter()
         .filter(|t| t.len() >= 4 && !matches!(t.as_str(), "config" | "confg" | "object"))
         .collect();
+    let prioritize_root = matches!(
+        q_stem,
+        "project" | "preset" | "presets" | "root" | "runtree" | "config" | "defaultpreset"
+    ) || matches!(
+        q.as_str(),
+        "projectconfig" | "presetconfig" | "presetsconfig" | "rootconfig"
+    );
     let mut scored: Vec<(usize, &'a str)> = Vec::new();
     for &name in names {
         let lower = name.to_ascii_lowercase();
@@ -857,7 +893,76 @@ fn suggest_schema_defs<'a>(query: &str, names: &[&'a str]) -> Vec<&'a str> {
         }
     }
     scored.sort_by_key(|(d, n)| (*d, *n));
-    scored.into_iter().take(3).map(|(_, n)| n).collect()
+    let mut out: Vec<&'a str> = Vec::with_capacity(3);
+    if prioritize_root {
+        out.push("RuntreeConfig");
+    }
+    for (_, name) in scored {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn suggest_doc_section<'a>(
+    query: &str,
+    sections: &[&'a str],
+) -> Option<(&'a str, Option<&'static str>)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mapped = match q.as_str() {
+        "preset" | "presets" | "selection" | "selections" | "context" | "contexts"
+        | "dependencies" | "dependson" | "requires" => Some((
+            "composition",
+            Some("Presets, selections and contexts are documented in `composition`."),
+        )),
+        "prerequisite" | "prerequisites" | "prereq" | "prereqs" | "doctor" | "checks"
+        | "verification" => Some((
+            "verify",
+            Some("Machine prerequisites and application checks are documented in `verify`."),
+        )),
+        "port" | "ports" | "proxy" | "route" | "routes" | "tls" | "https" => Some((
+            "routing",
+            Some("HTTP routes, named TCP ports and TLS are documented in `routing`."),
+        )),
+        "dotenv" | "envfiles" | "secrets" | "exports" => Some((
+            "env",
+            Some("Environment files, exports and redaction are documented in `env`."),
+        )),
+        "readiness" | "health" | "probes" => Some((
+            "ready",
+            Some("Readiness and health probes are documented in `ready`."),
+        )),
+        "hooks" | "watch" | "prepare" | "task" => Some((
+            "tasks",
+            Some("Lifecycle tasks, watch triggers and timeouts are documented in `tasks`."),
+        )),
+        "worktree" | "personal" | "cleanup" => Some((
+            "worktrees",
+            Some("Worktree setup, personal configs and cleanup are documented in `worktrees`."),
+        )),
+        "exit" | "exitcode" | "exitcodes" | "codes" => Some((
+            "exit-codes",
+            Some("Semantic exit codes are documented in `exit-codes`."),
+        )),
+        _ => None,
+    };
+    if let Some((target, note)) = mapped
+        && let Some(&exact) = sections.iter().find(|&&s| s == target)
+    {
+        return Some((exact, note));
+    }
+    let mut best: Option<(usize, &'a str)> = None;
+    for &sec in sections {
+        let dist = runtree_core::config::edit_distance(&q, sec);
+        if dist <= 3 && best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, sec));
+        }
+    }
+    best.map(|(_, s)| (s, None))
 }
 
 fn summarize_schema_prop(val: &serde_json::Value) -> serde_json::Value {
@@ -1684,12 +1789,28 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 return Ok(ExitCode::Ok);
             }
             let Some(body) = render_doc_section(&sec) else {
-                return Err(RuntreeError::new(
+                let mut err = RuntreeError::new(
                     "SECTION_NOT_FOUND",
                     format!("Documentation section \"{sec}\" not found"),
                     ExitCode::NotFound,
-                )
-                .with_hint(format!("Available sections: {}", sections.join(", "))));
+                );
+                let hint = if let Some((suggested, note)) = suggest_doc_section(&sec, &sections) {
+                    err = err.with_detail("suggestedSection", json!(suggested));
+                    if let Some(note) = note {
+                        format!(
+                            "{note} Run `runtree docs --section {suggested}`. Available sections: {}",
+                            sections.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Did you mean `{suggested}`? Run `runtree docs --section {suggested}`. Available sections: {}",
+                            sections.join(", ")
+                        )
+                    }
+                } else {
+                    format!("Available sections: {}", sections.join(", "))
+                };
+                return Err(err.with_hint(hint));
             };
             if g_json {
                 print_json_ok(
@@ -4357,9 +4478,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .find(|s| s.id == sid)
                         .and_then(runtree_protocol::ResolvedService::origin_url)
                 });
+                let link_origin = derive_link_origin(&l.url, svc_origin);
                 entries.insert(
                     l.id.clone(),
-                    (l.url.clone(), svc_origin, l.service_id.clone()),
+                    (l.url.clone(), link_origin, l.service_id.clone()),
                 );
             }
 
@@ -5595,9 +5717,95 @@ struct PrerequisiteCheckResult {
     required: bool,
     duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    matched_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+}
+
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn strip_default_port<'a>(scheme: &str, host_port: &'a str) -> &'a str {
+    let default_port = match scheme {
+        "http" | "ws" => Some("80"),
+        "https" | "wss" => Some("443"),
+        _ => None,
+    };
+    let Some(def) = default_port else {
+        return host_port;
+    };
+    if let Some((host, port)) = host_port.rsplit_once(':')
+        && (!host.contains(':') || host.ends_with(']'))
+        && port == def
+    {
+        return host;
+    }
+    host_port
+}
+
+fn derive_link_origin(raw_url: &str, svc_origin: Option<String>) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && is_valid_uri_scheme(scheme)
+    {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        if host_port.is_empty() {
+            return None;
+        }
+        let normalized = strip_default_port(&scheme_lower, host_port);
+        return Some(format!("{scheme_lower}://{normalized}"));
+    }
+    // Absolute URI without an authority (e.g. `mailto:...`) has no origin.
+    if let Some((scheme, _)) = trimmed.split_once(':')
+        && is_valid_uri_scheme(scheme)
+        && !trimmed.starts_with('/')
+    {
+        return None;
+    }
+    // Protocol-relative URL (e.g. `//example.test/path`).
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        if !host_port.is_empty()
+            && let Some((parent_scheme, _)) =
+                svc_origin.as_deref().and_then(|o| o.split_once("://"))
+        {
+            let scheme_lower = parent_scheme.to_ascii_lowercase();
+            let normalized = strip_default_port(&scheme_lower, host_port);
+            return Some(format!("{scheme_lower}://{normalized}"));
+        }
+        return None;
+    }
+    svc_origin
+}
+
+fn format_shell_path_arg(raw: &str) -> String {
+    if raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | '$' | '`' | '\\' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '*'
+                        | '?' | '[' | ']'
+                )
+        })
+    {
+        shell_arg(raw)
+    } else {
+        raw.to_string()
+    }
 }
 
 async fn evaluate_prerequisites(
@@ -5642,37 +5850,59 @@ async fn evaluate_prerequisites(
         }
         let started = std::time::Instant::now();
 
-        if let Some(ref skip_svc) = prereq.skip_if_reused {
-            if external_reused_services.contains(skip_svc) {
-                results.push(PrerequisiteCheckResult {
-                    id: id.clone(),
-                    selection,
-                    description: prereq.description.clone(),
-                    status: "skipped".to_string(),
-                    ok: true,
-                    required: prereq.required,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    error: None,
-                    hint: Some(format!(
-                        "Skipped because service \"{skip_svc}\" is already running externally."
-                    )),
-                });
-                continue;
-            }
+        if let Some(ref skip_svc) = prereq.skip_if_reused
+            && external_reused_services.contains(skip_svc)
+        {
+            results.push(PrerequisiteCheckResult {
+                id: id.clone(),
+                selection,
+                description: prereq.description.clone(),
+                status: "skipped".to_string(),
+                ok: true,
+                required: prereq.required,
+                duration_ms: started.elapsed().as_millis() as u64,
+                matched_in: None,
+                warning: None,
+                error: None,
+                hint: Some(format!(
+                    "Skipped because service \"{skip_svc}\" is already running externally."
+                )),
+            });
+            continue;
         }
 
         let mut failure_err: Option<String> = None;
         let mut fallback_hint: Option<String> = None;
+        let mut matched_in: Option<String> = None;
+        let mut pass_warning: Option<String> = None;
+        let mut pass_hint: Option<String> = None;
 
         if let Some(ref raw_file) = prereq.file {
             let expanded = expand_tilde_path(raw_file);
             let p = Path::new(&expanded);
-            let exists = if p.is_absolute() {
-                p.exists()
+            if p.is_absolute() {
+                if p.exists() {
+                    matched_in = Some("absolute".to_string());
+                } else {
+                    failure_err = Some(format!("Required path \"{raw_file}\" not found"));
+                }
+            } else if wt_path.join(p).exists() {
+                matched_in = Some("worktree".to_string());
+            } else if repo_root.join(p).exists() {
+                matched_in = Some("main".to_string());
+                let test_flag = if repo_root.join(p).is_dir() {
+                    "-d"
+                } else {
+                    "-f"
+                };
+                let arg = format_shell_path_arg(raw_file);
+                pass_warning = Some(format!(
+                    "Path \"{raw_file}\" is missing in this worktree and only exists in the main checkout."
+                ));
+                pass_hint = Some(format!(
+                    "Use `command: test {test_flag} {arg}` if each worktree needs its own copy."
+                ));
             } else {
-                wt_path.join(p).exists() || repo_root.join(p).exists()
-            };
-            if !exists {
                 failure_err = Some(format!("Required path \"{raw_file}\" not found"));
             }
         }
@@ -5741,6 +5971,8 @@ async fn evaluate_prerequisites(
                 ok: false,
                 required: prereq.required,
                 duration_ms,
+                matched_in,
+                warning: None,
                 error: Some(err_msg),
                 hint: prereq.hint.clone().or(fallback_hint),
             });
@@ -5753,8 +5985,10 @@ async fn evaluate_prerequisites(
                 ok: true,
                 required: prereq.required,
                 duration_ms,
+                matched_in,
+                warning: pass_warning,
                 error: None,
-                hint: None,
+                hint: pass_hint,
             });
         }
     }
@@ -5846,6 +6080,7 @@ async fn handle_doctor_cmd(
         wildcard_dns_note,
         fresh_clone_hint,
         cookie_advisory,
+        cookie_compact_warning,
     ) = match cfg_check {
         Ok(loaded) => {
             let target_env = env_sel
@@ -6154,43 +6389,59 @@ async fn handle_doctor_cmd(
             // Non-failing browser cookie scope advisory for direct mode or opt-in proxy shareCookies
             let mut direct_hosts: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
-            let mut has_direct_route = false;
+            let mut direct_route_count = 0usize;
             if let Some(ref dep) = target_resolved {
                 for s in &dep.services {
-                    if let Some(ref r) = s.route {
-                        if r.mode == RouteMode::Direct {
-                            has_direct_route = true;
-                            direct_hosts.insert(r.hostname.clone());
-                        }
+                    if let Some(ref r) = s.route
+                        && r.mode == RouteMode::Direct
+                    {
+                        direct_route_count += 1;
+                        direct_hosts.insert(r.hostname.clone());
                     }
                 }
             }
-            let cookie_note: Option<String> = if has_direct_route {
-                let hosts = if direct_hosts.is_empty() {
-                    loaded
-                        .config
-                        .routing
-                        .host
-                        .clone()
-                        .unwrap_or_else(|| "localhost".into())
+            let (cookie_note, cookie_compact_warning): (Option<String>, bool) =
+                if direct_route_count > 0 {
+                    let hosts = if direct_hosts.is_empty() {
+                        loaded
+                            .config
+                            .routing
+                            .host
+                            .clone()
+                            .unwrap_or_else(|| "localhost".into())
+                    } else {
+                        direct_hosts.into_iter().collect::<Vec<_>>().join(", ")
+                    };
+                    if direct_route_count == 1 {
+                        (
+                            Some(format!(
+                                "Note: direct mode serves one routed service on `{hosts}`. If you run concurrent worktrees or additional services on `{hosts}`, browsers share cookies across ports (localStorage stays isolated per port)."
+                            )),
+                            false,
+                        )
+                    } else {
+                        (
+                            Some(format!(
+                                "Direct mode on `{hosts}`: ports alone do not isolate cookies across services or worktrees on the same host. localStorage is origin-specific. Session reuse depends on browser policy and application state."
+                            )),
+                            true,
+                        )
+                    }
+                } else if uses_proxy_mode && loaded.config.routing.share_cookies {
+                    let shared_dom = format!(
+                        "{}.{}",
+                        runtree_core::worktrees::slugify(&loaded.config.project),
+                        loaded.config.routing.tld
+                    );
+                    (
+                        Some(format!(
+                            "routing.shareCookies is enabled (rewriting eligible Set-Cookie headers to Domain={shared_dom}, skipping __Host- cookies). Session reuse depends on browser policy and application state."
+                        )),
+                        true,
+                    )
                 } else {
-                    direct_hosts.into_iter().collect::<Vec<_>>().join(", ")
+                    (None, false)
                 };
-                Some(format!(
-                    "Direct mode on `{hosts}`: ports alone do not isolate cookies. localStorage is origin-specific. Session reuse depends on browser policy and application state."
-                ))
-            } else if uses_proxy_mode && loaded.config.routing.share_cookies {
-                let shared_dom = format!(
-                    "{}.{}",
-                    runtree_core::worktrees::slugify(&loaded.config.project),
-                    loaded.config.routing.tld
-                );
-                Some(format!(
-                    "routing.shareCookies is enabled (rewriting eligible Set-Cookie headers to Domain={shared_dom}, skipping __Host- cookies). Session reuse depends on browser policy and application state."
-                ))
-            } else {
-                None
-            };
 
             let clone_hint = if target_wt.is_main && !target_missing_templates.is_empty() {
                 let selection = if target_env.is_empty() {
@@ -6245,6 +6496,7 @@ async fn handle_doctor_cmd(
                 dns_note,
                 clone_hint,
                 cookie_note,
+                cookie_compact_warning,
             )
         }
         Err(e) => (
@@ -6272,6 +6524,7 @@ async fn handle_doctor_cmd(
             None,
             None,
             None,
+            false,
         ),
     };
 
@@ -6378,6 +6631,27 @@ async fn handle_doctor_cmd(
             issue.check = Some(check.id.clone());
             issue.selection = check.selection.clone();
         }
+        for check in prereq_checks
+            .iter()
+            .flatten()
+            .filter(|p| p.ok && p.warning.is_some())
+        {
+            let name = check.description.as_ref().unwrap_or(&check.id);
+            let selection = check
+                .selection
+                .as_ref()
+                .map(|s| format!("{s} · "))
+                .unwrap_or_default();
+            let warning = check.warning.as_deref().unwrap_or_default();
+            let issue = summary.issue(
+                false,
+                "PREREQUISITE_MAIN_FALLBACK",
+                &format!("{selection}{name}: {warning}"),
+                check.hint.as_deref(),
+            );
+            issue.check = Some(check.id.clone());
+            issue.selection = check.selection.clone();
+        }
         for (code, messages) in [
             ("LINK", &link_warnings),
             ("ENV", &env_warnings),
@@ -6393,7 +6667,10 @@ async fn handle_doctor_cmd(
         for (code, message) in [
             ("SANDBOX", sandbox_warning),
             ("DNS", wildcard_dns_note),
-            ("COOKIE_SCOPE", cookie_advisory),
+            (
+                "COOKIE_SCOPE",
+                cookie_compact_warning.then_some(cookie_advisory).flatten(),
+            ),
         ] {
             if let Some(message) = message {
                 summary.issue(false, code, &message, None);
@@ -6661,7 +6938,14 @@ async fn handle_doctor_cmd(
                         p.hint.as_deref().unwrap_or("reused external service")
                     );
                 } else if p.ok {
-                    outln!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
+                    if let Some(ref warn) = p.warning {
+                        outln!("    ! {:<14} ok ({}ms) — {warn}", p.id, p.duration_ms);
+                        if let Some(ref hint) = p.hint {
+                            outln!("        hint: {hint}");
+                        }
+                    } else {
+                        outln!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
+                    }
                 } else {
                     let icon = if p.required { "✖" } else { "!" };
                     outln!(

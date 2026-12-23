@@ -1240,7 +1240,7 @@ services:
         let setup = prompt::build_setup_prompt(dir.path(), "sample");
         let word_count = setup.split_whitespace().count();
         assert!(
-            word_count <= 320,
+            word_count <= 420,
             "setup prompt should stay concise and progressive, got {word_count} words"
         );
         for expected in [
@@ -1250,11 +1250,21 @@ services:
             "runtree init --personal",
             "--section authoring",
             "skip straight to Stage 3",
+            "Do not stop at `--dry-run`",
+            "primary application",
             "what can run together",
             "what must agree",
             "operational variant",
             "`requires`",
             "`dependsOn`",
+            "127.0.0.1",
+            "{{ worktree.slug }}",
+            "{{ worktree.dbSlug }}",
+            "{{ worktree.slot }}",
+            "{{ run.id }}",
+            "0.0.0.0",
+            "host socket mounts",
+            "placeholder HTTP 200",
             "runtree inspect --text",
             "runtree wt setup --dry-run --text",
             "runtree inspect diff A --vs B --text",
@@ -1265,6 +1275,7 @@ services:
             "Fixed choices & exclusions",
             "service=environment",
             "repository evidence",
+            "verify added presets live",
             "Omit `presets` and `defaultPreset`",
             "runtree start -i",
         ] {

@@ -377,6 +377,23 @@ Use `route.appPort` for a fixed port; conflicts can fail with `PORT_IN_USE`.
 - **Named TCP ports**: use `ports: [rpc]` or `ports: {rpc: auto, metrics: 9090}`. Pass
   `{{ ports.rpc }}` to the listener and `{{ services.api.ports.rpc }}` to a consumer.
   Preview symbols such as `<api-port>` and `<api-rpc-port>` represent unallocated ports.
+  Non-HTTP services can allocate and share named ports without `route: true`:
+
+```yaml
+services:
+  queue:
+    environments:
+      local:
+        command: ./serve-queue --bind 127.0.0.1:{{ ports.broker }}
+        ports: [broker]
+        ready: {tcp: "127.0.0.1:{{ ports.broker }}"}
+  worker:
+    environments:
+      local:
+        command: ./run-worker
+        dependsOn: [queue]
+        env: {BROKER_ADDR: "127.0.0.1:{{ services.queue.ports.broker }}"}
+```
 
 `origin` is the public scheme and authority. `url` includes the optional `route.path` entry path.
 `runtree url SERVICE` prints a usable live URL. Set `route.link: false` to suppress the automatic link.
@@ -402,8 +419,11 @@ for repository scope). Apply these layers in order:
 
 1. `envFiles`: read files in order, looking in `dir` first and then the checkout root.
    Use `{path: .env.base, required: true}` for required files. Paths can reference a selection,
-   for example `.env.{{ services.api.environment }}`. `envExclude` filters loaded and inherited
-   names or trailing-wildcard prefixes before service-owned values are applied.
+   for example `.env.{{ services.api.environment }}`. `envFiles` loads raw values without
+   `${VAR}` interpolation (unlike YAML `env:`). If an external tool normally interpolates its own
+   `.env` file, override or expand the affected key explicitly in YAML `env:` so runtree does not
+   pass a literal `${VAR}` value. `envExclude` filters loaded and inherited names or
+   trailing-wildcard prefixes before service-owned values are applied.
 2. `envCommand`: fetch additional or replacement values. Supply a command string or
    `{command, shell, format, ttl, timeout, required, hint}`. Output a key-value object in
    `auto`, `json` or `dotenv` format. Commands can run during previews.
@@ -518,6 +538,8 @@ returned ID (project checks have no service prefix).
 ### Machine access
 
 Place `prerequisites` on the environment that needs access. Reserve project checks for shared needs.
+`prerequisites` are evaluated by `runtree doctor --services` and **do not block `runtree start`** —
+use `prepare` or `beforeStart` tasks (`tasks`) when a condition must block launch.
 `runtree doctor --services --select client=local --select api=hosted --compact --json` inspects
 executables **as they exist now** and evaluates applicable checks. For shell scripts it checks
 the interpreter only. It never runs the service command. A task may supply a missing
@@ -526,7 +548,9 @@ executable; inspect preparation before installing anything. Omit `--compact` for
 Prerequisite fields are literal: runtree `{{ ... }}` templates are rejected on load with
 `TEMPLATE_NOT_SUPPORTED` (use `prepare`, `beforeStart` or `verify` for templated or derived checks;
 POSIX `${VAR}` expansion still works inside `command`). Use `file` (supports `~/` and
-checkout-relative paths), `host` with optional `expectLoopback`, or `command` with optional `shell`
+checkout-relative paths; relative paths check the selected worktree first and fall back to the main
+checkout with `matchedIn: "main"`, so use `command: test -f <path>` when each linked worktree needs
+its own copy), `host` with optional `expectLoopback`, or `command` with optional `shell`
 and `timeout`. Provide a recovery `hint`. `environments` matches selected environment names.
 `skipIfReused: <service-id>` takes a **service ID string** (for example `skipIfReused: relay`), not
 a boolean, and skips the check when that service is reused externally. Required failures exit 1;
@@ -555,6 +579,8 @@ services:
 
 - `prepare` evaluates once per selected task per operation after file setup, even on reuse.
   It runs before service inputs resolve; no service references, `envFrom` or `dependsOn` are available.
+  Checkout-local dependency installs and builds belong in `scope: worktree` `prepare` tasks rather
+  than `prerequisites` (which `doctor` evaluates without blocking `start`).
   `runtree wt setup reader=local` prepares without launch. Previews leave checks unevaluated.
 - `beforeStart` runs after dependencies are ready, immediately before launch. `afterReady` runs
   after readiness and before dependents start. Reused processes skip both launch hooks.
@@ -562,6 +588,17 @@ services:
   skips launch hooks and verification. A full restart runs the lifecycle again.
 - `runtree run sync --id ID --dry-run --json` previews a manual task. Omit `--dry-run` to run it.
   Repeat `--set KEY=VALUE` for temporary overrides. Choices and tasks with `confirm: true` require confirmation.
+- **Timeouts:** `TaskConfig.timeout` defaults to `2m`. Set a longer `timeout` explicitly for cold
+  builds or dependency installs:
+
+```yaml
+tasks:
+  install:
+    scope: worktree
+    timeout: 10m
+    check: test -d .deps
+    command: ./install-deps
+```
 
 Give the interpreter and arguments as one string, e.g. `shell: /bin/sh -c` (the inline default).
 Source is appended as one argument. Use `command: |` for multiline source. A `file` runs directly
@@ -662,7 +699,22 @@ Outputs of preparation or optional clones can remain unverified. Review `validat
 `preRemove` hooks. External deletion triggers daemon cleanup of orphaned panes, routes and ownership.
 `wt gc --dry-run` previews cleanup of orphaned state, slots and `postRemove` hooks. `--prune-git`
 also prunes Git metadata. `--stale 7d` considers inactive, clean, fully pushed linked checkouts.
-Review candidates carefully; `--force` can bypass safeguards including mounted-volume protection."#;
+Review candidates carefully; `--force` can bypass safeguards including mounted-volume protection.
+
+### Isolation and cleanup patterns
+
+- **Logical isolation over a shared store:** Run one `scope: repository` data store from the main
+  checkout and isolate each worktree's database, schema or keyspace via `{{ worktree.dbSlug }}`
+  (SQL-safe identifier) or `{{ worktree.slot }}` (numeric index; main is `0`).
+- **Isolated containers, loopback binds and non-invasive overrides:** Derive container or
+  orchestrator project names from scope (`{{ project }}_{{ worktree.dbSlug }}` or `{{ run.id }}`),
+  publish ports on loopback (`127.0.0.1:{{ port }}` or `127.0.0.1:{{ ports.db }}`) rather than
+  `0.0.0.0`, apply worktree-specific overrides via environment variables or separate override
+  arguments instead of modifying tracked definitions, and register `worktree.preRemove` commands
+  to clean up per-worktree containers, volumes or logical databases on `wt rm`.
+- **Checkout-local prerequisites:** Relative `file:` prerequisites look in the selected worktree
+  first and fall back to the main checkout (`matchedIn: "main"`). When files in `main` must not
+  satisfy a linked worktree, check the active checkout directly with `command: test -f <path>`."#;
 
 const TEMPLATES_SECTION: &str = r#"## Template reference (`templates`)
 
@@ -1018,8 +1070,8 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
   emits `processRunningCompositions` and `processFreeCompositions`, while `--compact --json` omits
   both when all valid compositions run processes), sharing, representative valid commands and
   objective review observations (`unreachableEnvironment`, `mixedProtection`, `sharedIdentityHazard`,
-  `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`, `unboundContextRecord`,
-  `unusedContext`, `deferredIssue`).
+  `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`, `fixedPortWorktreeHazard`,
+  `unboundContextRecord`, `unusedContext`, `deferredIssue`).
 - `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
   effective YAML definition for a service environment (or the whole config when omitted).
 - `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
@@ -1105,7 +1157,10 @@ After rollback, `runnerAvailable: false` means no runner pane remains. Use captu
 repair with repository tooling and retry the same selection. For a retained run inspect
 `runtree status --id ID --compact --logs 25 --json` for later output and `processExitCode`.
 Use `runtree logs SERVICE --id ID --tail 100 --plain` for more or press `d` in the TUI.
-For `VERIFY_FAILED` retry the failing check (`verify`). For task failures see `tasks`."#;
+For `VERIFY_FAILED` retry the failing check (`verify`). `verify` returns `RUN_STARTING` while a
+run is still starting and `SERVICE_NOT_RUNNING` when a targeted service is no longer running.
+On `DAEMON_UNREACHABLE`, check `runtree daemon status`, inspect sandbox socket permissions, clear
+any stale `RUNTREE_DAEMON_SOCKET` or pass `--state-dir DIR`. For task failures see `tasks`."#;
 
 const EXIT_CODES_SECTION: &str = r#"## Semantic exit codes (`exit-codes`)
 
@@ -1280,8 +1335,45 @@ mod tests {
             "Prerequisite fields are literal",
             "TEMPLATE_NOT_SUPPORTED",
             "skipIfReused: <service-id>",
+            "do not block `runtree start`",
+            "command: test -f <path>",
         ] {
             assert!(verify.contains(needle), "verify missing {needle}");
+        }
+
+        let tasks = render_doc_section("tasks").unwrap();
+        for needle in [
+            "TaskConfig.timeout",
+            "defaults to `2m`",
+            "timeout: 10m",
+            "scope: worktree",
+        ] {
+            assert!(tasks.contains(needle), "tasks missing {needle}");
+        }
+
+        let worktrees = render_doc_section("worktrees").unwrap();
+        for needle in [
+            "scope: repository",
+            "{{ worktree.dbSlug }}",
+            "{{ worktree.slot }}",
+            "127.0.0.1:{{ port }}",
+            "worktree.preRemove",
+            "command: test -f <path>",
+        ] {
+            assert!(worktrees.contains(needle), "worktrees missing {needle}");
+        }
+
+        let env_doc = render_doc_section("env").unwrap();
+        for needle in [
+            "without\n   `${VAR}` interpolation",
+            "literal `${VAR}` value",
+        ] {
+            assert!(env_doc.contains(needle), "env missing {needle}");
+        }
+
+        let routing = render_doc_section("routing").unwrap();
+        for needle in ["ports: [broker]", "services.queue.ports.broker"] {
+            assert!(routing.contains(needle), "routing missing {needle}");
         }
 
         let commands = render_doc_section("commands").unwrap();
@@ -1292,6 +1384,10 @@ mod tests {
             "processRunningCompositions",
             "coverage.bounded",
             "verifyOnlyCoupling",
+            "fixedPortWorktreeHazard",
+            "RUN_STARTING",
+            "SERVICE_NOT_RUNNING",
+            "DAEMON_UNREACHABLE",
             "validation.inputs",
             "deployments[].lastVerify",
             "worktrees[].deployments[].lastVerify",
