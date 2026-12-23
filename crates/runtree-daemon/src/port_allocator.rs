@@ -1,14 +1,15 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nix::fcntl::{Flock, FlockArg};
-use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
+use runtree_core::process_probe::SystemProcessSnapshot;
+use runtree_protocol::{DeploymentKey, ExitCode, PaneInfo, RuntreeError, RuntreeResult};
 use tokio::net::TcpSocket;
 
 const PORT_RANGE_START: u16 = 4100;
@@ -93,6 +94,12 @@ pub(crate) fn reserve_free_ports(
     allocate(&dir, reserved, count, next_scan_start()).map_err(allocation_error)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedPortSource<'a> {
+    RouteAppPort,
+    NamedPort(&'a str),
+}
+
 // TcpListener enables SO_REUSEADDR on Unix, which can accept a port
 // already used by a wildcard listener on macOS. Probe without reuse
 // and without briefly answering the service's own readiness check.
@@ -100,6 +107,137 @@ fn bind_port(port: u16) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
     Ok(socket)
+}
+
+fn is_ipv6_unavailable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    ) || matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == nix::libc::EAFNOSUPPORT
+                || code == nix::libc::EPROTONOSUPPORT
+                || code == nix::libc::EADDRNOTAVAIL
+    )
+}
+
+fn probe_ipv6_loopback_port_available(port: u16) -> io::Result<()> {
+    match TcpSocket::new_v6() {
+        Ok(socket) => match socket.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+            Ok(()) => Ok(()),
+            Err(err) if is_ipv6_unavailable(&err) => Ok(()),
+            Err(err) => Err(err),
+        },
+        Err(err) if is_ipv6_unavailable(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Probes loopback port availability without `SO_REUSEADDR` on IPv4 (`127.0.0.1`)
+/// and, where IPv6 is available, IPv6 (`[::1]`), so wildcard listeners on macOS
+/// and IPv6-only listeners are detected reliably.
+pub(crate) fn probe_loopback_port_available(port: u16) -> io::Result<()> {
+    let v4 = bind_port(port)?;
+    drop(v4);
+    probe_ipv6_loopback_port_available(port)
+}
+
+/// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held
+/// by another active runtree pane or external OS listener, returning an actionable
+/// `PORT_IN_USE` (`exit 5`) conflict error with a source-accurate hint.
+pub(crate) fn check_fixed_port_available_against_panes(
+    panes: &[PaneInfo],
+    ignore_owner: Option<(&DeploymentKey, &str)>,
+    service_id: &str,
+    fixed_port: u16,
+    source: FixedPortSource<'_>,
+) -> RuntreeResult<()> {
+    let conflicting_pane = panes.iter().find(|pane| {
+        if !pane.running {
+            return false;
+        }
+        if let Some((own_key, own_service)) = ignore_owner
+            && pane.deployment_key() == *own_key
+            && pane.service_id == own_service
+        {
+            return false;
+        }
+        pane.route_port == Some(fixed_port)
+            || pane.allocated_ports.values().any(|&pt| pt == fixed_port)
+    });
+
+    if let Some(other) = conflicting_pane {
+        let (message, hint) = match source {
+            FixedPortSource::RouteAppPort => (
+                format!(
+                    "Fixed port {fixed_port} for service \"{service_id}\" is already in use by worktree \"{}\" service \"{}\" ({})",
+                    other.worktree_slug, other.service_id, other.env_name
+                ),
+                "Find the owning runs with `runtree status --active --json` and stop them with `runtree stop --id <id>`, or omit `route.appPort` to allocate distinct ports.".to_string(),
+            ),
+            FixedPortSource::NamedPort(name) => (
+                format!(
+                    "Fixed port {fixed_port} (`ports.{name}`) for service \"{service_id}\" is already in use by worktree \"{}\" service \"{}\" ({})",
+                    other.worktree_slug, other.service_id, other.env_name
+                ),
+                format!(
+                    "Find the owning runs with `runtree status --active --json` and stop them with `runtree stop --id <id>`, or remove the fixed port from `ports.{name}` (use dynamic `ports: [{name}]`) to allocate distinct ports."
+                ),
+            ),
+        };
+        let mut err = RuntreeError::new("PORT_IN_USE", message, ExitCode::Conflict)
+            .with_detail("port", serde_json::json!(fixed_port))
+            .with_detail("service", serde_json::json!(service_id))
+            .with_detail("conflictWorktree", serde_json::json!(other.worktree_slug))
+            .with_detail("conflictService", serde_json::json!(other.service_id))
+            .with_detail("conflictEnv", serde_json::json!(other.env_name))
+            .with_hint(hint);
+        if let FixedPortSource::NamedPort(name) = source {
+            err = err.with_detail("portName", serde_json::json!(name));
+        }
+        return Err(err);
+    }
+
+    if let Err(err) = probe_loopback_port_available(fixed_port)
+        && err.kind() == io::ErrorKind::AddrInUse
+    {
+        let snap = SystemProcessSnapshot::capture();
+        let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
+        let (owner_desc, ext_pid) = match ext {
+            Some(l) => (format!("PID {}", l.pid), Some(l.pid)),
+            None => ("another local process".to_string(), None),
+        };
+        let (message, hint) = match source {
+            FixedPortSource::RouteAppPort => (
+                format!(
+                    "Fixed port {fixed_port} for service \"{service_id}\" is already in use by {owner_desc}"
+                ),
+                "Stop the conflicting process or omit `route.appPort` so runtree auto-allocates a free port.".to_string(),
+            ),
+            FixedPortSource::NamedPort(name) => (
+                format!(
+                    "Fixed port {fixed_port} (`ports.{name}`) for service \"{service_id}\" is already in use by {owner_desc}"
+                ),
+                format!(
+                    "Stop the conflicting process or remove the fixed port from `ports.{name}` (use dynamic `ports: [{name}]`) so runtree auto-allocates a free port."
+                ),
+            ),
+        };
+        let mut rerr = RuntreeError::new("PORT_IN_USE", message, ExitCode::Conflict)
+            .with_detail("port", serde_json::json!(fixed_port))
+            .with_detail("service", serde_json::json!(service_id))
+            .with_hint(hint);
+        if let FixedPortSource::NamedPort(name) = source {
+            rerr = rerr.with_detail("portName", serde_json::json!(name));
+        }
+        if let Some(pid) = ext_pid {
+            rerr = rerr.with_detail("conflictPid", serde_json::json!(pid));
+        }
+        return Err(rerr);
+    }
+
+    Ok(())
 }
 
 fn allocate(
@@ -120,8 +258,8 @@ fn allocate(
         let Some(lease) = try_lease(dir, port)? else {
             continue;
         };
-        match bind_port(port) {
-            Ok(_) => leases.push((port, lease)),
+        match probe_loopback_port_available(port) {
+            Ok(()) => leases.push((port, lease)),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -139,7 +277,21 @@ fn allocate(
     while leases.len() < count {
         let socket = bind_port(0)?;
         let port = socket.local_addr()?.port();
-        if !reserved.contains(&port)
+        drop(socket);
+        let ipv6_ok = match probe_ipv6_loopback_port_available(port) {
+            Ok(()) => true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        if ipv6_ok
+            && !reserved.contains(&port)
             && let Some(lease) = try_lease(dir, port)?
         {
             leases.push((port, lease));
@@ -174,13 +326,62 @@ mod tests {
     }
 
     #[test]
-    fn skips_ports_taken_by_wildcard_listeners() {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+    fn skips_ports_taken_by_wildcard_and_ipv6_listeners() {
+        let v4_wild = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let v4_port = v4_wild.local_addr().unwrap().port();
         assert_eq!(
-            bind_port(port).unwrap_err().kind(),
+            probe_loopback_port_available(v4_port).unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
+
+        if let Ok(v6_lo) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let v6_port = v6_lo.local_addr().unwrap().port();
+            assert_eq!(
+                probe_loopback_port_available(v6_port).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
+        }
+
+        if let Ok(v6_wild) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+            let v6_wild_port = v6_wild.local_addr().unwrap().port();
+            assert_eq!(
+                probe_loopback_port_available(v6_wild_port)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AddrInUse
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_port_conflict_hint_distinguishes_named_ports_from_route_app_port() {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let named_err = check_fixed_port_available_against_panes(
+            &[],
+            None,
+            "worker",
+            port,
+            FixedPortSource::NamedPort("metrics"),
+        )
+        .unwrap_err();
+        assert_eq!(named_err.code, "PORT_IN_USE");
+        let named_hint = named_err.hint.as_deref().unwrap_or_default();
+        assert!(named_hint.contains("ports.metrics"), "{named_hint}");
+        assert!(!named_hint.contains("route.appPort"), "{named_hint}");
+
+        let route_err = check_fixed_port_available_against_panes(
+            &[],
+            None,
+            "web",
+            port,
+            FixedPortSource::RouteAppPort,
+        )
+        .unwrap_err();
+        assert_eq!(route_err.code, "PORT_IN_USE");
+        let route_hint = route_err.hint.as_deref().unwrap_or_default();
+        assert!(route_hint.contains("route.appPort"), "{route_hint}");
     }
 
     #[test]

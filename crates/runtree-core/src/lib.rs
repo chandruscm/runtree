@@ -1562,6 +1562,8 @@ defaultPreset: local
                 pid: 700,
                 port: 55432,
                 process_name: "com.docker.backend".into(),
+                bind_addr: Some("127.0.0.1".into()),
+                is_wildcard: false,
             }],
             probe_restricted: false,
             probe_warning: None,

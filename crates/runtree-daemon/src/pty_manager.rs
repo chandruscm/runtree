@@ -484,71 +484,19 @@ impl PtyManager {
         self.panes.lock().expect("panes map lock").len()
     }
 
-    /// Checks whether a fixed port (`route.appPort`) is already held by another active runtree pane
-    /// or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`) conflict error.
-    fn check_fixed_port_available(&self, service_id: &str, fixed_port: u16) -> RuntreeResult<()> {
-        let conflicting_pane: Option<PaneInfo> = {
-            let map = self.panes.lock().expect("panes map lock");
-            map.values().find_map(|p| {
-                let g = p.lock().ok()?;
-                if !g.info.running {
-                    return None;
-                }
-                let owns_port = g.info.route_port == Some(fixed_port)
-                    || g.info.allocated_ports.values().any(|&pt| pt == fixed_port);
-                if owns_port {
-                    Some(g.info.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(other) = conflicting_pane {
-            return Err(RuntreeError::new(
-                "PORT_IN_USE",
-                format!(
-                    "Fixed port {fixed_port} for service \"{service_id}\" is already in use by worktree \"{}\" service \"{}\" ({})",
-                    other.worktree_slug, other.service_id, other.env_name
-                ),
-                ExitCode::Conflict,
-            )
-            .with_detail("port", serde_json::json!(fixed_port))
-            .with_detail("service", serde_json::json!(service_id))
-            .with_detail("conflictWorktree", serde_json::json!(other.worktree_slug))
-            .with_detail("conflictService", serde_json::json!(other.service_id))
-            .with_detail("conflictEnv", serde_json::json!(other.env_name))
-            .with_hint(
-                "Find the owning runs with `runtree status --active --json` and stop them with `runtree stop --id <id>`, or omit `route.appPort` to allocate distinct ports.",
-            ));
-        }
-
-        if let Err(err) = std::net::TcpListener::bind(("127.0.0.1", fixed_port)) {
-            if err.kind() == std::io::ErrorKind::AddrInUse {
-                let snap = SystemProcessSnapshot::capture();
-                let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
-                let (owner_desc, ext_pid) = match ext {
-                    Some(l) => (format!("PID {}", l.pid), Some(l.pid)),
-                    None => ("another local process".to_string(), None),
-                };
-                let mut rerr = RuntreeError::new(
-                    "PORT_IN_USE",
-                    format!(
-                        "Fixed port {fixed_port} for service \"{service_id}\" is already in use by {owner_desc}"
-                    ),
-                    ExitCode::Conflict,
-                )
-                .with_detail("port", serde_json::json!(fixed_port))
-                .with_detail("service", serde_json::json!(service_id))
-                .with_hint(
-                    "Stop the conflicting process or omit `route.appPort` so runtree auto-allocates a free port.",
-                );
-                if let Some(pid) = ext_pid {
-                    rerr = rerr.with_detail("conflictPid", serde_json::json!(pid));
-                }
-                return Err(rerr);
-            }
-        }
-        Ok(())
+    /// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held by another
+    /// active runtree pane or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`)
+    /// conflict error.
+    fn check_fixed_port_available(
+        &self,
+        service_id: &str,
+        fixed_port: u16,
+        source: crate::port_allocator::FixedPortSource<'_>,
+    ) -> RuntreeResult<()> {
+        let panes = self.list_panes();
+        crate::port_allocator::check_fixed_port_available_against_panes(
+            &panes, None, service_id, fixed_port, source,
+        )
     }
 
     /// Serialize standalone preflight requests with launch through registration.
@@ -670,13 +618,21 @@ impl PtyManager {
         let mut svc_env = req.env.clone();
         let mut allocated_port: Option<u16> = None;
         let mut registered_route: Option<RouteInfo> = None;
-        for port in req.allocated_ports.values() {
-            self.check_fixed_port_available(&req.service_id, *port)?;
+        for (port_name, port) in &req.allocated_ports {
+            self.check_fixed_port_available(
+                &req.service_id,
+                *port,
+                crate::port_allocator::FixedPortSource::NamedPort(port_name),
+            )?;
         }
 
         if let Some(ref route_spec) = req.route {
             if let Some(fixed_port) = route_spec.app_port {
-                self.check_fixed_port_available(&req.service_id, fixed_port)?;
+                self.check_fixed_port_available(
+                    &req.service_id,
+                    fixed_port,
+                    crate::port_allocator::FixedPortSource::RouteAppPort,
+                )?;
             }
 
             let target_port = match route_spec.app_port.or(route_spec.allocated_port) {
@@ -2188,5 +2144,124 @@ mod tests {
         );
         assert_eq!(exhausted_calls, OPENPTY_ENXIO_BACKOFF_MS.len() + 1);
         assert_eq!(exhausted_sleeps.len(), OPENPTY_ENXIO_BACKOFF_MS.len());
+    }
+
+    #[tokio::test]
+    async fn start_service_reports_named_port_conflict_hint_against_pane_and_wildcard_listener() {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let (events_tx, _) = broadcast::channel(16);
+        let proxy = Arc::new(ProxyManager::new());
+        let pty = PtyManager::new(proxy, events_tx);
+        let temp = std::env::temp_dir().to_string_lossy().into_owned();
+
+        // 1. External wildcard listener conflict on named port `broker` references `ports.broker`.
+        let ext = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let ext_port = ext.local_addr().unwrap().port();
+        let err = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-ext".into(),
+                repo_root: temp.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: temp.clone(),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Run,
+                cwd: temp.clone(),
+                command: "/bin/sh -c 'sleep 30'".into(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::from([("broker".into(), ext_port)]),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "PORT_IN_USE");
+        let hint = err.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("ports.broker"), "{hint}");
+        assert!(!hint.contains("route.appPort"), "{hint}");
+        drop(ext);
+
+        // 2. Active daemon pane holding named port `grpc` triggers `ports.grpc` hint for second worktree.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let first = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-1".into(),
+                repo_root: temp.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: format!("{temp}/wt-1"),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Run,
+                cwd: temp.clone(),
+                command: "/bin/sh -c 'sleep 30'".into(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::from([("grpc".into(), free)]),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("first service should start");
+
+        let second_err = pty
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-2".into(),
+                repo_root: temp.clone(),
+                worktree_slug: "feat".into(),
+                worktree_path: format!("{temp}/wt-2"),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Run,
+                cwd: temp.clone(),
+                command: "/bin/sh -c 'sleep 30'".into(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::from([("grpc".into(), free)]),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(second_err.code, "PORT_IN_USE");
+        let second_hint = second_err.hint.as_deref().unwrap_or_default();
+        assert!(second_hint.contains("ports.grpc"), "{second_hint}");
+        assert!(!second_hint.contains("route.appPort"), "{second_hint}");
+
+        for pane in first.panes {
+            let _ = pty.stop_and_remove_pane(&pane.pane_id, true).await;
+        }
     }
 }

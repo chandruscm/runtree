@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 use tokio::process::Command;
 
 pub use crate::stop::{stop_all_deployments, stop_deployment, stop_selection};
 use runtree_core::detector::RuntimeSnapshot;
+use runtree_core::process_probe::{SystemProcessSnapshot, parse_tcp_port};
 use runtree_core::resolver::{
     ResolveOptions, contains_unallocated_port, env_cmd_scope_service, resolve_deployment,
     resolve_task, with_resolution_context,
@@ -1148,6 +1150,9 @@ impl<'a> LaunchBatch<'a> {
             })
             .await?;
         }
+        let wildcard_note =
+            detect_wildcard_listener_warning(resolved, svc, runner_pid, started.allocated_port)
+                .await;
         let url = started
             .route
             .as_ref()
@@ -1164,7 +1169,7 @@ impl<'a> LaunchBatch<'a> {
             action: "started".into(),
             scope: svc.scope,
             origin: Some(ServiceOrigin::Runtree),
-            note: None,
+            note: wildcard_note,
             url: url.map(|url| resolved.sensitive.scrub(url)),
             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
             allocated_port: started.allocated_port.or_else(|| svc.single_named_port()),
@@ -1450,6 +1455,10 @@ async fn start_prepared(
                     }
                 }
             }
+
+            // Validate fixed port availability before running `beforeStart` tasks so
+            // port conflicts fail fast before compilation or migrations execute.
+            check_service_fixed_ports_available(&mut client, &resolved, svc).await?;
 
             // Run `beforeStart` one-shot tasks (once per deployment start)
             if opts.run_tasks {
@@ -2262,5 +2271,354 @@ fn build_start_service_request(
         health: svc.health.clone(),
         cols: 100,
         rows: 30,
+    }
+}
+
+async fn check_service_fixed_ports_available(
+    client: &mut DaemonClient,
+    resolved: &ResolvedDeployment,
+    svc: &ResolvedService,
+) -> RuntreeResult<()> {
+    let mut fixed_ports: Vec<(u16, crate::port_allocator::FixedPortSource<'_>)> = Vec::new();
+    for (name, fixed) in &svc.named_ports {
+        if let Some(port) = fixed {
+            fixed_ports.push((
+                *port,
+                crate::port_allocator::FixedPortSource::NamedPort(name),
+            ));
+        }
+    }
+    if let Some(port) = svc.route.as_ref().and_then(|r| r.app_port) {
+        fixed_ports.push((port, crate::port_allocator::FixedPortSource::RouteAppPort));
+    }
+    if fixed_ports.is_empty() {
+        return Ok(());
+    }
+    let panes = client.list_panes().await?;
+    let own_key = resolved.service_key(svc);
+    for (port, source) in fixed_ports {
+        crate::port_allocator::check_fixed_port_available_against_panes(
+            &panes,
+            Some((&own_key, svc.id.as_str())),
+            &svc.id,
+            port,
+            source,
+        )
+        .map_err(|err| err.with_detail("phase", "launch".into()))?;
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn expects_loopback_bind(resolved: &ResolvedDeployment, svc: &ResolvedService) -> bool {
+    if !is_loopback_host(&resolved.routing_bind) {
+        return false;
+    }
+    if let Some(route) = &svc.route
+        && let Some(ref bind_host) = route.bind_host
+    {
+        return is_loopback_host(bind_host);
+    }
+    true
+}
+
+fn expected_service_ports(
+    svc: &ResolvedService,
+    started_allocated_port: Option<u16>,
+) -> BTreeSet<u16> {
+    let mut ports = BTreeSet::new();
+    if let Some(p) = started_allocated_port {
+        ports.insert(p);
+    }
+    if let Some(p) = svc
+        .route
+        .as_ref()
+        .and_then(|r| r.allocated_port.or(r.app_port))
+    {
+        ports.insert(p);
+    }
+    ports.extend(svc.allocated_ports.values().copied());
+    ports.extend(svc.named_ports.values().flatten().copied());
+    if ports.is_empty()
+        && let Some(ready) = &svc.ready
+    {
+        if let Some(ref tcp) = ready.tcp
+            && let Some((host, _)) = tcp.rsplit_once(':')
+            && is_loopback_host(host)
+            && let Some(p) = parse_tcp_port(tcp)
+        {
+            ports.insert(p);
+        }
+        if let Some(ref http) = ready.http
+            && let Ok(parsed) = url::Url::parse(http)
+            && parsed.host_str().is_some_and(is_loopback_host)
+            && let Some(p) = parsed.port_or_known_default()
+        {
+            ports.insert(p);
+        }
+    }
+    ports
+}
+
+fn wildcard_listener_warning_from_snapshot(
+    resolved: &ResolvedDeployment,
+    svc: &ResolvedService,
+    runner_pid: Option<u32>,
+    started_allocated_port: Option<u16>,
+    snapshot: &SystemProcessSnapshot,
+) -> Option<String> {
+    let pid = runner_pid?;
+    if !expects_loopback_bind(resolved, svc) {
+        return None;
+    }
+    let expected_ports = expected_service_ports(svc, started_allocated_port);
+    if expected_ports.is_empty() {
+        return None;
+    }
+    let wildcard_endpoints: BTreeSet<String> = snapshot
+        .find_listening_sockets_for_tree(pid)
+        .into_iter()
+        .filter(|sock| sock.is_wildcard && expected_ports.contains(&sock.port))
+        .map(|sock| {
+            let addr = sock.bind_addr.as_deref().unwrap_or("*");
+            if addr.contains(':') {
+                format!("[{addr}]:{}", sock.port)
+            } else {
+                format!("{addr}:{}", sock.port)
+            }
+        })
+        .collect();
+    if wildcard_endpoints.is_empty() {
+        return None;
+    }
+    let list = wildcard_endpoints
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "warning: listening on wildcard address {list} while loopback-only binding is expected — bind to 127.0.0.1 or set routing.bind / route.bindHost if remote access is intended"
+    ))
+}
+
+async fn detect_wildcard_listener_warning(
+    resolved: &ResolvedDeployment,
+    svc: &ResolvedService,
+    runner_pid: Option<u32>,
+    started_allocated_port: Option<u16>,
+) -> Option<String> {
+    let pid = runner_pid?;
+    if !expects_loopback_bind(resolved, svc) {
+        return None;
+    }
+    if expected_service_ports(svc, started_allocated_port).is_empty() {
+        return None;
+    }
+    let snapshot = tokio::task::spawn_blocking(SystemProcessSnapshot::capture)
+        .await
+        .ok()?;
+    wildcard_listener_warning_from_snapshot(
+        resolved,
+        svc,
+        Some(pid),
+        started_allocated_port,
+        &snapshot,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtree_core::process_probe::{ListeningSocket, OsProcessInfo};
+    use runtree_protocol::{AgentOrigin, RuntreeConfig};
+
+    fn resolve_fixture(value: serde_json::Value) -> ResolvedDeployment {
+        let cfg: RuntreeConfig = serde_json::from_value(value).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: "/tmp/repo".into(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut opts = ResolveOptions::default();
+        opts.allocated_ports.insert("app".into(), 4123);
+        resolve_deployment(&cfg, &wt, "app=local", "/tmp/repo", &opts).unwrap()
+    }
+
+    #[test]
+    fn wildcard_listener_warning_fires_for_loopback_service_and_skips_remote_config() {
+        let dep = resolve_fixture(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "run-server",
+                            "route": true
+                        }
+                    }
+                }
+            }
+        }));
+        let svc = &dep.services[0];
+
+        let mut procs = BTreeMap::new();
+        procs.insert(
+            100,
+            OsProcessInfo {
+                pid: 100,
+                ppid: Some(1),
+                command: "sh -c run-server".into(),
+                cwd: None,
+            },
+        );
+        procs.insert(
+            101,
+            OsProcessInfo {
+                pid: 101,
+                ppid: Some(100),
+                command: "run-server".into(),
+                cwd: None,
+            },
+        );
+
+        // Descendant bound to 0.0.0.0 on the allocated port triggers warning.
+        let wildcard_snap = SystemProcessSnapshot {
+            processes: procs.clone(),
+            listeners: vec![ListeningSocket {
+                pid: 101,
+                port: 4123,
+                process_name: "run-server".into(),
+                bind_addr: Some("0.0.0.0".into()),
+                is_wildcard: true,
+            }],
+            probe_restricted: false,
+            probe_warning: None,
+        };
+        let note = wildcard_listener_warning_from_snapshot(
+            &dep,
+            svc,
+            Some(100),
+            Some(4123),
+            &wildcard_snap,
+        )
+        .expect("expected wildcard listener warning");
+        assert!(note.contains("0.0.0.0:4123"), "{note}");
+        assert!(note.contains("loopback-only"), "{note}");
+
+        // IPv6 wildcard `::` also triggers warning with bracketed formatting.
+        let wildcard_v6_snap = SystemProcessSnapshot {
+            processes: procs.clone(),
+            listeners: vec![ListeningSocket {
+                pid: 101,
+                port: 4123,
+                process_name: "run-server".into(),
+                bind_addr: Some("::".into()),
+                is_wildcard: true,
+            }],
+            probe_restricted: false,
+            probe_warning: None,
+        };
+        let v6_note = wildcard_listener_warning_from_snapshot(
+            &dep,
+            svc,
+            Some(100),
+            Some(4123),
+            &wildcard_v6_snap,
+        )
+        .expect("expected IPv6 wildcard listener warning");
+        assert!(v6_note.contains("[::]:4123"), "{v6_note}");
+
+        // Loopback bind produces no warning.
+        let loopback_snap = SystemProcessSnapshot {
+            processes: procs,
+            listeners: vec![ListeningSocket {
+                pid: 101,
+                port: 4123,
+                process_name: "run-server".into(),
+                bind_addr: Some("127.0.0.1".into()),
+                is_wildcard: false,
+            }],
+            probe_restricted: false,
+            probe_warning: None,
+        };
+        assert!(
+            wildcard_listener_warning_from_snapshot(
+                &dep,
+                svc,
+                Some(100),
+                Some(4123),
+                &loopback_snap,
+            )
+            .is_none()
+        );
+
+        // Explicit remote `routing.bind: "0.0.0.0"` suppresses the warning.
+        let remote_dep = resolve_fixture(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "routing": {
+                "bind": "0.0.0.0"
+            },
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "run-server",
+                            "route": true
+                        }
+                    }
+                }
+            }
+        }));
+        assert!(
+            wildcard_listener_warning_from_snapshot(
+                &remote_dep,
+                &remote_dep.services[0],
+                Some(100),
+                Some(4123),
+                &wildcard_snap,
+            )
+            .is_none()
+        );
+
+        // Explicit `route.bindHost: "0.0.0.0"` suppresses the warning.
+        let bind_host_dep = resolve_fixture(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "run-server",
+                            "route": {
+                                "bindHost": "0.0.0.0"
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        assert!(
+            wildcard_listener_warning_from_snapshot(
+                &bind_host_dep,
+                &bind_host_dep.services[0],
+                Some(100),
+                Some(4123),
+                &wildcard_snap,
+            )
+            .is_none()
+        );
     }
 }

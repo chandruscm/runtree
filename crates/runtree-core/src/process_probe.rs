@@ -1,6 +1,6 @@
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -45,11 +45,29 @@ pub struct OsProcessInfo {
     pub cwd: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListeningSocket {
     pub pid: u32,
     pub port: u16,
     pub process_name: String,
+    pub bind_addr: Option<String>,
+    pub is_wildcard: bool,
+}
+
+/// Returns `true` if `addr` represents an unspecified/wildcard bind address
+/// such as `0.0.0.0`, `::`, `[::]`, `::ffff:0.0.0.0`, or `*`.
+pub fn is_wildcard_bind_addr(addr: &str) -> bool {
+    let trimmed = addr.trim().trim_matches(['[', ']']);
+    if trimmed == "*" {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_unspecified(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,20 +200,54 @@ impl SystemProcessSnapshot {
 
     /// Finds all distinct listening TCP ports owned by `root_pid` or any of its descendants.
     pub fn find_all_listening_ports_for_tree(&self, root_pid: u32) -> Vec<u16> {
-        let tree = self.collect_descendants(&[root_pid]);
         let mut ports: BTreeSet<u16> = BTreeSet::new();
-        for l in &self.listeners {
-            if tree.contains(&l.pid) {
-                ports.insert(l.port);
-            }
+        for l in self.find_listening_sockets_for_tree(root_pid) {
+            ports.insert(l.port);
         }
         ports.into_iter().collect()
     }
+
+    /// Returns all listening TCP sockets owned by `root_pid` or any of its descendants.
+    pub fn find_listening_sockets_for_tree(&self, root_pid: u32) -> Vec<&ListeningSocket> {
+        let tree = self.collect_descendants(&[root_pid]);
+        self.listeners
+            .iter()
+            .filter(|l| tree.contains(&l.pid))
+            .collect()
+    }
 }
 
-/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` contents and extracts `(local_port, socket_inode)`
-/// pairs for every row in `TCP_LISTEN` state (`0A`). Pure function testable on all platforms.
-pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcNetTcpListener {
+    pub port: u16,
+    pub inode: u64,
+    pub bind_addr: Option<String>,
+    pub is_wildcard: bool,
+}
+
+fn parse_proc_net_hex_ip(hex_ip: &str) -> Option<String> {
+    match hex_ip.len() {
+        8 => {
+            let word = u32::from_str_radix(hex_ip, 16).ok()?;
+            Some(Ipv4Addr::from(word.to_ne_bytes()).to_string())
+        }
+        32 => {
+            let mut bytes = [0u8; 16];
+            for (idx, chunk) in hex_ip.as_bytes().as_chunks::<8>().0.iter().enumerate() {
+                let s = std::str::from_utf8(chunk).ok()?;
+                let word = u32::from_str_radix(s, 16).ok()?;
+                bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            Some(Ipv6Addr::from(bytes).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` contents and extracts port,
+/// socket inode, local bind address, and wildcard status for every row in
+/// `TCP_LISTEN` state (`0A`). Pure function testable on all platforms.
+pub fn parse_proc_net_tcp_listeners(content: &str) -> Vec<ProcNetTcpListener> {
     let mut out = Vec::new();
     for line in content.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -206,7 +258,7 @@ pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
         if !cols[3].eq_ignore_ascii_case("0A") {
             continue;
         }
-        let Some((_, hex_port)) = cols[1].rsplit_once(':') else {
+        let Some((hex_ip, hex_port)) = cols[1].rsplit_once(':') else {
             continue;
         };
         let Ok(port) = u16::from_str_radix(hex_port, 16) else {
@@ -216,10 +268,26 @@ pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
             continue;
         };
         if port > 0 && inode > 0 {
-            out.push((port, inode));
+            let bind_addr = parse_proc_net_hex_ip(hex_ip);
+            let is_wildcard = bind_addr.as_deref().is_some_and(is_wildcard_bind_addr);
+            out.push(ProcNetTcpListener {
+                port,
+                inode,
+                bind_addr,
+                is_wildcard,
+            });
         }
     }
     out
+}
+
+/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` contents and extracts `(local_port, socket_inode)`
+/// pairs for every row in `TCP_LISTEN` state (`0A`). Pure function testable on all platforms.
+pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
+    parse_proc_net_tcp_listeners(content)
+        .into_iter()
+        .map(|row| (row.port, row.inode))
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -231,7 +299,7 @@ fn list_listening_sockets(
 
     let mut read_any_table = false;
     let mut last_error = None;
-    let mut inode_ports: HashMap<u64, Vec<u16>> = HashMap::new();
+    let mut inode_listeners: HashMap<u64, Vec<ProcNetTcpListener>> = HashMap::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
@@ -241,14 +309,14 @@ fn list_listening_sockets(
             }
         };
         read_any_table = true;
-        for (port, inode) in parse_proc_net_tcp_listening_inodes(&content) {
-            inode_ports.entry(inode).or_default().push(port);
+        for row in parse_proc_net_tcp_listeners(&content) {
+            inode_listeners.entry(row.inode).or_default().push(row);
         }
     }
     if !read_any_table {
         return Err(last_error.expect("both socket tables failed"));
     }
-    if inode_ports.is_empty() {
+    if inode_listeners.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -282,17 +350,19 @@ fn list_listening_sockets(
             let Ok(inode) = inner.parse::<u64>() else {
                 continue;
             };
-            if let Some(ports) = inode_ports.get(&inode) {
+            if let Some(rows) = inode_listeners.get(&inode) {
                 let cname = proc_name.get_or_insert_with(|| {
                     fs::read_to_string(entry.path().join("comm"))
                         .map(|s| s.trim().to_string())
                         .unwrap_or_default()
                 });
-                for &port in ports {
+                for row in rows {
                     results.push(ListeningSocket {
                         pid,
-                        port,
+                        port: row.port,
                         process_name: cname.clone(),
+                        bind_addr: row.bind_addr.clone(),
+                        is_wildcard: row.is_wildcard,
                     });
                 }
             }
@@ -307,7 +377,12 @@ fn list_listening_sockets(
 ) -> std::io::Result<Vec<ListeningSocket>> {
     use nix::libc;
     unsafe extern "C" {
-        fn runtree_tcp_listener_port(pid: i32, fd: i32) -> i32;
+        fn runtree_tcp_listener_info(
+            pid: i32,
+            fd: i32,
+            out_family: *mut i32,
+            out_addr: *mut u8,
+        ) -> i32;
     }
 
     // Reuse a single descriptor buffer. A full buffer may indicate truncation.
@@ -347,9 +422,32 @@ fn list_listening_sockets(
             if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                 continue;
             }
-            // SAFETY: scalar inputs; the SDK shim owns its output structure.
-            let port = unsafe { runtree_tcp_listener_port(pid as i32, fd.proc_fd) };
+            let mut family: i32 = 0;
+            let mut addr_bytes = [0u8; 16];
+            // SAFETY: scalar inputs plus valid writable stack pointers for family and 16-byte addr.
+            let port = unsafe {
+                runtree_tcp_listener_info(
+                    pid as i32,
+                    fd.proc_fd,
+                    &mut family,
+                    addr_bytes.as_mut_ptr(),
+                )
+            };
             if port > 0 {
+                let bind_addr = match family {
+                    4 => Some(
+                        Ipv4Addr::from([
+                            addr_bytes[0],
+                            addr_bytes[1],
+                            addr_bytes[2],
+                            addr_bytes[3],
+                        ])
+                        .to_string(),
+                    ),
+                    6 => Some(Ipv6Addr::from(addr_bytes).to_string()),
+                    _ => None,
+                };
+                let is_wildcard = bind_addr.as_deref().is_some_and(is_wildcard_bind_addr);
                 results.push(ListeningSocket {
                     pid,
                     port: port as u16,
@@ -359,6 +457,8 @@ fn list_listening_sockets(
                         .next()
                         .unwrap_or_default()
                         .into(),
+                    bind_addr,
+                    is_wildcard,
                 });
             }
         }
@@ -411,4 +511,114 @@ pub fn tcp_probe_sync(target: &str, timeout_ms: u64) -> bool {
 
 pub fn parse_tcp_port(target: &str) -> Option<u16> {
     target.rsplit(':').next()?.trim().parse::<u16>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn classifies_wildcard_bind_addresses() {
+        assert!(is_wildcard_bind_addr("0.0.0.0"));
+        assert!(is_wildcard_bind_addr("::"));
+        assert!(is_wildcard_bind_addr("[::]"));
+        assert!(is_wildcard_bind_addr("*"));
+        assert!(is_wildcard_bind_addr("::ffff:0.0.0.0"));
+
+        assert!(!is_wildcard_bind_addr("127.0.0.1"));
+        assert!(!is_wildcard_bind_addr("::1"));
+        assert!(!is_wildcard_bind_addr("[::1]"));
+        assert!(!is_wildcard_bind_addr("::ffff:127.0.0.1"));
+        assert!(!is_wildcard_bind_addr("192.168.1.10"));
+        assert!(!is_wildcard_bind_addr("localhost"));
+        assert!(!is_wildcard_bind_addr(""));
+    }
+
+    #[test]
+    fn parses_proc_net_tcp_and_tcp6_bind_addresses_and_wildcards() {
+        let ipv4_sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 45678 1 00000000 100 0 0 10 0
+   1: 00000000:1004 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765 1 00000000 100 0 0 10 0
+   2: 0100007F:C350 0100007F:1538 01 00000000:00000000 00:00000000 00000000  1000        0 11111 1 00000000 100 0 0 10 0
+";
+        let v4 = parse_proc_net_tcp_listeners(ipv4_sample);
+        assert_eq!(v4.len(), 2);
+        assert_eq!(v4[0].port, 5432);
+        assert_eq!(v4[0].inode, 45678);
+        assert_eq!(v4[0].bind_addr.as_deref(), Some("127.0.0.1"));
+        assert!(!v4[0].is_wildcard);
+        assert_eq!(v4[1].port, 4100);
+        assert_eq!(v4[1].inode, 98765);
+        assert_eq!(v4[1].bind_addr.as_deref(), Some("0.0.0.0"));
+        assert!(v4[1].is_wildcard);
+
+        let ipv6_sample = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:0BDC 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20001 1 00000000 100 0 0 10 0
+   1: 00000000000000000000000000000000:0BDD 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20002 1 00000000 100 0 0 10 0
+   2: 0000000000000000FFFF00000100007F:0BDE 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20003 1 00000000 100 0 0 10 0
+";
+        let v6 = parse_proc_net_tcp_listeners(ipv6_sample);
+        assert_eq!(v6.len(), 3);
+        assert_eq!(v6[0].port, 3036);
+        assert_eq!(v6[0].bind_addr.as_deref(), Some("::1"));
+        assert!(!v6[0].is_wildcard);
+        assert_eq!(v6[1].port, 3037);
+        assert_eq!(v6[1].bind_addr.as_deref(), Some("::"));
+        assert!(v6[1].is_wildcard);
+        assert_eq!(v6[2].port, 3038);
+        assert_eq!(v6[2].bind_addr.as_deref(), Some("::ffff:127.0.0.1"));
+        assert!(!v6[2].is_wildcard);
+    }
+
+    #[test]
+    fn snapshot_captures_live_loopback_and_wildcard_bind_addresses() {
+        let lo4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let lo4_port = lo4.local_addr().unwrap().port();
+        let any4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let any4_port = any4.local_addr().unwrap().port();
+        let lo6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).ok();
+        let any6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).ok();
+
+        let snap = SystemProcessSnapshot::capture();
+        if snap.probe_restricted {
+            return;
+        }
+        let mine = snap.find_listening_sockets_for_tree(std::process::id());
+
+        let found_lo4 = mine
+            .iter()
+            .find(|s| s.port == lo4_port)
+            .expect("expected loopback IPv4 listener");
+        assert_eq!(found_lo4.bind_addr.as_deref(), Some("127.0.0.1"));
+        assert!(!found_lo4.is_wildcard);
+
+        let found_any4 = mine
+            .iter()
+            .find(|s| s.port == any4_port)
+            .expect("expected wildcard IPv4 listener");
+        assert_eq!(found_any4.bind_addr.as_deref(), Some("0.0.0.0"));
+        assert!(found_any4.is_wildcard);
+
+        if let Some(ref listener) = lo6 {
+            let port = listener.local_addr().unwrap().port();
+            let found = mine
+                .iter()
+                .find(|s| s.port == port)
+                .expect("expected loopback IPv6 listener");
+            assert_eq!(found.bind_addr.as_deref(), Some("::1"));
+            assert!(!found.is_wildcard);
+        }
+        if let Some(ref listener) = any6 {
+            let port = listener.local_addr().unwrap().port();
+            let found = mine
+                .iter()
+                .find(|s| s.port == port)
+                .expect("expected wildcard IPv6 listener");
+            assert_eq!(found.bind_addr.as_deref(), Some("::"));
+            assert!(found.is_wildcard);
+        }
+    }
 }

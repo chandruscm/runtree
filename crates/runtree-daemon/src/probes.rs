@@ -6,7 +6,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgrp};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -1480,25 +1480,32 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                     .with_detail("logsTruncated", logs.logs_truncated.into());
             }
             if let Some(expected_port) = ctx.allocated_port {
-                let listening_ports = known_pid
+                let (listening_ports, matching_bind_addrs) = known_pid
                     .map(|pid| {
-                        SystemProcessSnapshot::capture().find_all_listening_ports_for_tree(pid)
+                        let snap = SystemProcessSnapshot::capture();
+                        let sockets = snap.find_listening_sockets_for_tree(pid);
+                        let ports: std::collections::BTreeSet<u16> =
+                            sockets.iter().map(|s| s.port).collect();
+                        let binds: std::collections::BTreeSet<String> = sockets
+                            .iter()
+                            .filter(|s| s.port == expected_port)
+                            .filter_map(|s| s.bind_addr.clone())
+                            .collect();
+                        (
+                            ports.into_iter().collect::<Vec<_>>(),
+                            binds.into_iter().collect::<Vec<_>>(),
+                        )
                     })
                     .unwrap_or_default();
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
                     err = err.with_detail("listeningPorts", serde_json::json!(listening_ports));
-                    if !listening_ports.contains(&expected_port) {
-                        let ports_str = listening_ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        hint = format!(
-                            "Listening on port(s) {ports_str} (e.g. localhost:{}) instead of allocated port {expected_port} — app may ignore $PORT / --port. Configure it to read $PORT (or set `route.portVar`), or declare fixed `route.appPort: {}`.",
-                            listening_ports[0], listening_ports[0]
-                        );
-                    }
+                    hint = ready_timeout_hint(
+                        &last_failure,
+                        Some(expected_port),
+                        &listening_ports,
+                        &matching_bind_addrs,
+                    );
                 }
             }
 
@@ -1577,6 +1584,81 @@ pub(crate) async fn build_early_exit_error(
     )
 }
 
+fn ready_timeout_hint(
+    last_failure: &str,
+    expected_port: Option<u16>,
+    listening_ports: &[u16],
+    matching_bind_addrs: &[String],
+) -> String {
+    if let Some(expected_port) = expected_port
+        && !listening_ports.is_empty()
+    {
+        if !listening_ports.contains(&expected_port) {
+            let ports_str = listening_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(
+                "Listening on port(s) {ports_str} (e.g. localhost:{}) instead of allocated port {expected_port} — app may ignore $PORT / --port. Configure it to read $PORT (or set `route.portVar`), or declare fixed `route.appPort: {}`.",
+                listening_ports[0], listening_ports[0]
+            );
+        }
+        let bind_note = if matching_bind_addrs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", matching_bind_addrs.join(", "))
+        };
+        return format!(
+            "Process is listening on port {expected_port}{bind_note}, but the readiness probe failed: {last_failure}. Check for an IPv4/IPv6 loopback address-family mismatch (for example `127.0.0.1` vs `[::1]`) or a probe path, status, or protocol mismatch."
+        );
+    }
+    format!(
+        "Last readiness probe failed: {last_failure}. Review the probe settings and available startup output."
+    )
+}
+
+async fn resolve_tcp_probe_addrs(
+    addr: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock_addr]);
+    }
+    if let Some((raw_host, raw_port)) = addr.rsplit_once(':')
+        && let Ok(port) = raw_port.parse::<u16>()
+    {
+        let host = raw_host.trim().trim_matches(['[', ']']);
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return Ok(vec![
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ]);
+        }
+    }
+    let Some(rem) = remaining_budget(deadline) else {
+        return Err(format!("TCP connect {addr} timed out"));
+    };
+    match tokio::time::timeout(rem, tokio::net::lookup_host(addr)).await {
+        Ok(Ok(iter)) => {
+            let mut addrs = Vec::new();
+            for sock in iter {
+                if !addrs.contains(&sock) {
+                    addrs.push(sock);
+                }
+            }
+            if addrs.is_empty() {
+                Err(format!("TCP connect {addr} failed: no addresses resolved"))
+            } else {
+                Ok(addrs)
+            }
+        }
+        Ok(Err(e)) => Err(format!("TCP connect {addr} failed: {e}")),
+        Err(_) => Err(format!("TCP connect {addr} timed out")),
+    }
+}
+
 /// Connects to `addr` over TCP and optionally sends a payload (`tcpSend`) and/or
 /// asserts a substring in the server's response/greeting banner (`tcpExpect`).
 pub async fn check_tcp_ready_probe(
@@ -1593,12 +1675,48 @@ async fn check_tcp_ready_probe_with_redaction(
     expect: Option<&str>,
     sensitive: &SensitiveValues,
 ) -> Result<(), String> {
-    let mut stream =
-        match tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(format!("TCP connect {addr} failed: {e}")),
-            Err(_) => return Err(format!("TCP connect {addr} timed out")),
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    let addrs = resolve_tcp_probe_addrs(addr, connect_deadline).await?;
+    let mut connected: Option<TcpStream> = None;
+    let mut last_err: Option<String> = None;
+    let mut all_timed_out = true;
+
+    for (idx, sock_addr) in addrs.iter().enumerate() {
+        let Some(rem) = remaining_budget(connect_deadline) else {
+            last_err = Some(format!("{sock_addr}: timed out"));
+            break;
         };
+        let left = (addrs.len() - idx) as u32;
+        let attempt_budget = if left > 1 { rem / left } else { rem };
+        match tokio::time::timeout(attempt_budget, TcpStream::connect(*sock_addr)).await {
+            Ok(Ok(s)) => {
+                connected = Some(s);
+                break;
+            }
+            Ok(Err(e)) => {
+                all_timed_out = false;
+                last_err = Some(if addrs.len() == 1 {
+                    e.to_string()
+                } else {
+                    format!("{sock_addr}: {e}")
+                });
+            }
+            Err(_) => {
+                last_err = Some(format!("{sock_addr}: timed out"));
+            }
+        }
+    }
+
+    let mut stream = match connected {
+        Some(s) => s,
+        None if all_timed_out => return Err(format!("TCP connect {addr} timed out")),
+        None => {
+            return Err(format!(
+                "TCP connect {addr} failed: {}",
+                last_err.unwrap_or_else(|| "connection failed".into())
+            ));
+        }
+    };
 
     if let Some(payload) = send {
         match tokio::time::timeout(Duration::from_millis(1000), async {
@@ -1719,13 +1837,8 @@ async fn check_probe_once(
 
     if let Some(ref tcp_target) = ready.tcp {
         ran_any = true;
-        let addr = if tcp_target.starts_with("localhost:") {
-            tcp_target.replacen("localhost:", "127.0.0.1:", 1)
-        } else {
-            tcp_target.clone()
-        };
         check_tcp_ready_probe_with_redaction(
-            &addr,
+            tcp_target,
             ready.tcp_send.as_deref(),
             ready.tcp_expect.as_deref(),
             sensitive,
@@ -2856,6 +2969,105 @@ mod tests {
             err.message.contains("***REDACTED***"),
             "expected redaction: {:?}",
             err
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_ready_probe_connects_to_ipv4_and_ipv6_loopback_for_localhost() {
+        use tokio::net::TcpListener;
+
+        // IPv4-only loopback listener passes `localhost:<port>`.
+        let v4_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let v4_port = v4_listener.local_addr().unwrap().port();
+        let v4_task = tokio::spawn(async move {
+            let _ = v4_listener.accept().await;
+        });
+        check_tcp_ready_probe(&format!("localhost:{v4_port}"), None, None)
+            .await
+            .expect("localhost TCP probe should connect to IPv4 loopback");
+        v4_task.abort();
+
+        // IPv6-only loopback listener (`[::1]`) passes `localhost:<port>` via both
+        // `check_tcp_ready_probe` and `check_probe_once`, including `tcpSend`/`tcpExpect`.
+        let Ok(v6_listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let v6_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = v6_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(b"PONG\r\n").await;
+                }
+            }
+        });
+
+        let target = format!("localhost:{v6_port}");
+        check_tcp_ready_probe(&target, Some("PING\r\n"), Some("PONG"))
+            .await
+            .expect("localhost TCP probe should fall back to IPv6 [::1]");
+
+        let ready = ResolvedReadyCheck {
+            tcp: Some(target),
+            tcp_send: Some("PING\r\n".into()),
+            tcp_expect: Some("PONG".into()),
+            http: None,
+            headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            body_contains: vec![],
+            body_not_contains: vec![],
+            json: BTreeMap::new(),
+            command: None,
+            shell: None,
+            cwd: None,
+            command_env: None,
+            status: 200,
+            timeout_ms: 5_000,
+            interval_ms: 100,
+        };
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        check_probe_once(
+            &ready,
+            &cwd,
+            &BTreeMap::new(),
+            &SensitiveValues::default(),
+            None,
+            Duration::from_secs(2),
+            false,
+        )
+        .await
+        .expect("check_probe_once must not rewrite localhost: to 127.0.0.1:");
+        v6_task.abort();
+    }
+
+    #[test]
+    fn ready_timeout_hint_reports_address_family_mismatch_when_expected_port_is_listening() {
+        let same_port = ready_timeout_hint(
+            "TCP connect 127.0.0.1:3036 failed: Connection refused",
+            Some(3036),
+            &[3036],
+            &["::1".into()],
+        );
+        assert!(same_port.contains("listening on port 3036"), "{same_port}");
+        assert!(same_port.contains("::1"), "{same_port}");
+        assert!(same_port.contains("127.0.0.1"), "{same_port}");
+        assert!(same_port.contains("address-family mismatch"), "{same_port}");
+
+        let wrong_port = ready_timeout_hint("TCP connect failed", Some(4100), &[3000], &[]);
+        assert!(
+            wrong_port.contains("instead of allocated port 4100"),
+            "{wrong_port}"
+        );
+
+        let no_listener = ready_timeout_hint("TCP connect failed", Some(4100), &[], &[]);
+        assert!(
+            no_listener.contains("Last readiness probe failed"),
+            "{no_listener}"
         );
     }
 }
