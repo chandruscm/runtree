@@ -642,7 +642,10 @@ async fn run_task_command(task: &ResolvedTask) -> RuntreeResult<(i32, String)> {
                     format!("Task \"{}\" timed out after {}ms", task.id, task.timeout_ms),
                     ExitCode::ReadyTimeout,
                 )
-                .with_detail("timeoutMs", task.timeout_ms.into()),
+                .with_detail("timeoutMs", task.timeout_ms.into())
+                .with_hint(
+                    "Increase `tasks.<id>.timeout` (default: 2m, e.g. `timeout: 10m`) for cold builds or installs.",
+                ),
                 &task_text(task, &stdout, &stderr),
             ),
             CommandTimeoutError::Wait(err) => RuntreeError::new(
@@ -1045,6 +1048,13 @@ async fn launch_error(
                     && p.deployment_key() == plan.service_key(svc)
             });
             error = error.with_detail("runnerAvailable", available.into());
+            if !available {
+                let rollback_note = "The failed runner pane was rolled back; inspect the captured startup diagnostics in `error.details.recentLogs`.";
+                error.hint = Some(match error.hint.take() {
+                    Some(existing) if !existing.is_empty() => format!("{existing} {rollback_note}"),
+                    _ => rollback_note.to_string(),
+                });
+            }
         }
         error = error.with_detail("environment", svc.environment.clone().into());
         if !error
@@ -1063,6 +1073,20 @@ async fn launch_error(
 }
 
 impl<'a> LaunchBatch<'a> {
+    fn acquired_keys(&self, plan: &ResolvedDeployment) -> Vec<(DeploymentKey, String)> {
+        self.acquired
+            .iter()
+            .map(|svc| (plan.service_key(svc), svc.id.clone()))
+            .collect()
+    }
+
+    fn launched_keys(&self, plan: &ResolvedDeployment) -> Vec<(DeploymentKey, String)> {
+        self.launched
+            .iter()
+            .map(|svc| (plan.service_key(svc), svc.id.clone()))
+            .collect()
+    }
+
     fn claim(&mut self, plan: &ResolvedDeployment, svc: &'a ResolvedService) -> RuntreeResult<()> {
         if svc.scope != ServiceScope::Run
             && register_shared_owner(
@@ -1104,6 +1128,7 @@ impl<'a> LaunchBatch<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &mut self,
         client: &mut DaemonClient,
@@ -1112,6 +1137,7 @@ impl<'a> LaunchBatch<'a> {
         passthrough: &[String],
         wait_ready: bool,
         replacing_owned: bool,
+        pending: Option<(&mut RunRecord, u64)>,
     ) -> RuntreeResult<ServiceActionResult> {
         let request = build_start_service_request(resolved, svc, passthrough);
         let started = client.start_service(request).await.map_err(|err| {
@@ -1122,6 +1148,21 @@ impl<'a> LaunchBatch<'a> {
             self.launched.push(svc);
         }
         self.claim(resolved, svc)?;
+        let mut pending = pending;
+        if let Some((pending_run, token)) = pending.as_mut() {
+            pending_run
+                .origins
+                .insert(svc.id.clone(), ServiceOrigin::Runtree);
+            client
+                .update_pending_start(
+                    pending_run.key.clone(),
+                    *token,
+                    pending_run.clone(),
+                    self.acquired_keys(resolved),
+                    self.launched_keys(resolved),
+                )
+                .await?;
+        }
         let runner_pid = started
             .panes
             .iter()
@@ -1153,6 +1194,23 @@ impl<'a> LaunchBatch<'a> {
         let wildcard_note =
             detect_wildcard_listener_warning(resolved, svc, runner_pid, started.allocated_port)
                 .await;
+        let observation = ServiceObservation::new(svc, wait_ready, ServiceState::Running);
+        if let Some((pending_run, token)) = pending.as_mut()
+            && let Some(readiness) = observation.readiness
+        {
+            pending_run
+                .startup_readiness
+                .insert(svc.id.clone(), readiness.to_string());
+            client
+                .update_pending_start(
+                    pending_run.key.clone(),
+                    *token,
+                    pending_run.clone(),
+                    self.acquired_keys(resolved),
+                    self.launched_keys(resolved),
+                )
+                .await?;
+        }
         let url = started
             .route
             .as_ref()
@@ -1176,9 +1234,28 @@ impl<'a> LaunchBatch<'a> {
             allocated_ports: svc.allocated_ports.clone(),
             pid: runner_pid,
             runner_pane_id: Some(started.runner_pane_id),
-            observation: ServiceObservation::new(svc, wait_ready, ServiceState::Running),
+            observation,
         })
     }
+}
+
+async fn wait_for_start_cancel(
+    cancel_client: &mut DaemonClient,
+    key: &DeploymentKey,
+    token: u64,
+) {
+    while let Ok(Some(ev)) = cancel_client.next_event().await {
+        if let runtree_protocol::RpcPushEvent::StartCancelled {
+            key: ev_key,
+            token: ev_token,
+        } = ev
+            && ev_key == *key
+            && ev_token == token
+        {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Starts a full selection in one worktree:
@@ -1292,20 +1369,28 @@ async fn start_prepared(
     check_managed_reuse(&mut client, &resolved, &existing_dep, &opts.env_passthrough).await?;
 
     let target_services = &resolved.services;
+    let prev_run = client
+        .ping()
+        .await
+        .ok()
+        .and_then(|p| {
+            p.runs
+                .into_iter()
+                .find(|r| r.key == deployment_key(&resolved, ServiceScope::Run) && !r.starting)
+        });
 
-    // Ensure built-in reverse proxy is running ONLY when at least one targeted service uses `mode: proxy`
-    if resolved.routing_enabled
-        && target_services.iter().any(|s| {
-            s.route
-                .as_ref()
-                .map(|r| r.mode == RouteMode::Proxy)
-                .unwrap_or(false)
-        })
-    {
-        client
-            .ensure_proxy(crate::proxy::listener_settings(&resolved))
-            .await?;
+    let mut cancel_client = DaemonClient::connect_or_spawn().await?;
+    cancel_client
+        .subscribe_with_options(vec![], true, true)
+        .await?;
+
+    let mut pending_run = resolved.run_record();
+    pending_run.starting = true;
+    if opts.preset.is_some() {
+        pending_run.preset = opts.preset.clone();
     }
+    let pending_key = pending_run.key.clone();
+    let start_token = client.begin_start(pending_run.clone()).await?;
 
     let mut actions = Vec::new();
     let mut tasks_ran = prepared.results;
@@ -1320,276 +1405,341 @@ async fn start_prepared(
         })
         .collect();
     let mut batch = LaunchBatch::default();
-    let launch: RuntreeResult<DeploymentKey> = async {
-        for svc in target_services {
-            let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
-
-            if !svc.managed {
-                let provider = existing_svc.expect("every selected service has a status");
-                if opts.wait_ready
-                    && let Some(ready) = &svc.ready
-                {
-                    wait_for_service_ready(&ReadyProbeContext {
-                        service_id: &svc.id,
-                        runner_pane_id: None,
-                        runner_pid: None,
-                        allocated_port: None,
-                        proxy_port: None,
-                        proxy_https: false,
-                        route_hostname: None,
-                        public_url: None,
-                        routing_tld: &resolved.routing_tld,
-                        cwd: &svc.cwd,
-                        env: &svc.env,
-                        sensitive: &resolved.sensitive,
-                        ready,
-                    })
+    let launch_res: RuntreeResult<DeploymentKey> = {
+        let launch_fut = async {
+            // Ensure built-in reverse proxy is running ONLY when at least one targeted service uses `mode: proxy`
+            if resolved.routing_enabled
+                && target_services.iter().any(|s| {
+                    s.route
+                        .as_ref()
+                        .map(|r| r.mode == RouteMode::Proxy)
+                        .unwrap_or(false)
+                })
+            {
+                client
+                    .ensure_proxy(crate::proxy::listener_settings(&resolved))
                     .await?;
-                }
-                actions.push(ServiceActionResult {
-                    service_id: svc.id.clone(),
-                    action: "configured".into(),
-                    scope: svc.scope,
-                    origin: Some(provider.origin),
-                    url: svc.endpoint.as_ref().map(|u| resolved.sensitive.scrub(u)),
-                    origin_url: svc.origin_url().map(|u| resolved.sensitive.scrub(&u)),
-                    allocated_port: None,
-                    allocated_ports: BTreeMap::new(),
-                    pid: None,
-                    runner_pane_id: None,
-                    observation: ServiceObservation::new(
-                        svc,
-                        opts.wait_ready,
-                        ServiceState::Configured,
-                    ),
-                    note: None,
-                });
-                continue;
             }
-            if !opts.no_reuse || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree) {
-                if let Some(ex) = existing_svc {
-                    let already_up = matches!(
-                        ex.state,
-                        ServiceState::Running | ServiceState::External | ServiceState::Unhealthy
-                    );
-                    if already_up {
-                        if opts.wait_ready {
-                            if let Some(ready) = &svc.ready {
-                                let runner = ex.panes.iter().find(|p| {
-                                    ex.origin == ServiceOrigin::Runtree
-                                        && p.kind == PaneKind::Runner
-                                });
-                                wait_for_service_ready(&ReadyProbeContext {
-                                    service_id: &svc.id,
-                                    runner_pane_id: runner.map(|p| p.pane_id.as_str()),
-                                    runner_pid: ex.pid,
-                                    allocated_port: ex.port,
-                                    proxy_port: Some(resolved.routing_port),
-                                    proxy_https: resolved.routing_https,
-                                    route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
-                                    public_url: svc
-                                        .route
-                                        .as_ref()
-                                        .and_then(|r| r.public_url.as_deref())
-                                        .or(resolved.routing_public_url.as_deref()),
-                                    routing_tld: &resolved.routing_tld,
-                                    cwd: &svc.cwd,
-                                    env: &svc.env,
-                                    sensitive: &resolved.sensitive,
-                                    ready,
-                                })
+
+            for svc in target_services {
+                let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
+
+                if !svc.managed {
+                    let provider = existing_svc.expect("every selected service has a status");
+                    if opts.wait_ready
+                        && let Some(ready) = &svc.ready
+                    {
+                        wait_for_service_ready(&ReadyProbeContext {
+                            service_id: &svc.id,
+                            runner_pane_id: None,
+                            runner_pid: None,
+                            allocated_port: None,
+                            proxy_port: None,
+                            proxy_https: false,
+                            route_hostname: None,
+                            public_url: None,
+                            routing_tld: &resolved.routing_tld,
+                            cwd: &svc.cwd,
+                            env: &svc.env,
+                            sensitive: &resolved.sensitive,
+                            ready,
+                        })
+                        .await?;
+                    }
+                    let obs =
+                        ServiceObservation::new(svc, opts.wait_ready, ServiceState::Configured);
+                    pending_run.origins.insert(svc.id.clone(), provider.origin);
+                    if let Some(readiness) = obs.readiness {
+                        pending_run
+                            .startup_readiness
+                            .insert(svc.id.clone(), readiness.to_string());
+                    }
+                    client
+                        .update_pending_start(
+                            pending_key.clone(),
+                            start_token,
+                            pending_run.clone(),
+                            batch.acquired_keys(&resolved),
+                            batch.launched_keys(&resolved),
+                        )
+                        .await?;
+                    actions.push(ServiceActionResult {
+                        service_id: svc.id.clone(),
+                        action: "configured".into(),
+                        scope: svc.scope,
+                        origin: Some(provider.origin),
+                        url: svc.endpoint.as_ref().map(|u| resolved.sensitive.scrub(u)),
+                        origin_url: svc.origin_url().map(|u| resolved.sensitive.scrub(&u)),
+                        allocated_port: None,
+                        allocated_ports: BTreeMap::new(),
+                        pid: None,
+                        runner_pane_id: None,
+                        observation: obs,
+                        note: None,
+                    });
+                    continue;
+                }
+                if !opts.no_reuse || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree)
+                {
+                    if let Some(ex) = existing_svc {
+                        let already_up = matches!(
+                            ex.state,
+                            ServiceState::Running | ServiceState::External | ServiceState::Unhealthy
+                        );
+                        if already_up {
+                            if opts.wait_ready {
+                                if let Some(ready) = &svc.ready {
+                                    let runner = ex.panes.iter().find(|p| {
+                                        ex.origin == ServiceOrigin::Runtree
+                                            && p.kind == PaneKind::Runner
+                                    });
+                                    wait_for_service_ready(&ReadyProbeContext {
+                                        service_id: &svc.id,
+                                        runner_pane_id: runner.map(|p| p.pane_id.as_str()),
+                                        runner_pid: ex.pid,
+                                        allocated_port: ex.port,
+                                        proxy_port: Some(resolved.routing_port),
+                                        proxy_https: resolved.routing_https,
+                                        route_hostname: svc
+                                            .route
+                                            .as_ref()
+                                            .map(|r| r.hostname.as_str()),
+                                        public_url: svc
+                                            .route
+                                            .as_ref()
+                                            .and_then(|r| r.public_url.as_deref())
+                                            .or(resolved.routing_public_url.as_deref()),
+                                        routing_tld: &resolved.routing_tld,
+                                        cwd: &svc.cwd,
+                                        env: &svc.env,
+                                        sensitive: &resolved.sensitive,
+                                        ready,
+                                    })
+                                    .await?;
+                                }
+                            }
+                            if ex.origin == ServiceOrigin::Runtree {
+                                batch.claim(&resolved, svc)?;
+                            }
+                            pending_run.origins.insert(svc.id.clone(), ex.origin);
+                            pending_run
+                                .startup_readiness
+                                .insert(svc.id.clone(), "reused".to_string());
+                            client
+                                .update_pending_start(
+                                    pending_key.clone(),
+                                    start_token,
+                                    pending_run.clone(),
+                                    batch.acquired_keys(&resolved),
+                                    batch.launched_keys(&resolved),
+                                )
                                 .await?;
-                            }
-                        }
-                        if ex.origin == ServiceOrigin::Runtree {
-                            batch.claim(&resolved, svc)?;
-                        }
-                        let reuse_note = if ex.origin == ServiceOrigin::External {
-                            match ex.pid {
-                                Some(pid) => format!(
-                                    "reused external PID {pid} — config command not executed"
-                                ),
-                                None => "reused external process — config command not executed"
-                                    .to_string(),
-                            }
-                        } else {
-                            "already running in runtree".to_string()
-                        };
-                        let live_url = svc
-                            .route
-                            .as_ref()
-                            .map(|r| r.url.clone())
-                            .or_else(|| ex.url.clone())
-                            .or_else(|| {
-                                svc.links
-                                    .iter()
-                                    .find(|l| !contains_unallocated_port(&l.url))
-                                    .map(|l| l.url.clone())
-                            });
-                        actions.push(ServiceActionResult {
-                            observation: ServiceObservation::new(svc, opts.wait_ready, ex.state),
-                            service_id: svc.id.clone(),
-                            action: "reused".into(),
-                            scope: svc.scope,
-                            origin: Some(ex.origin),
-                            note: Some(reuse_note),
-                            url: live_url.map(|url| resolved.sensitive.scrub(&url)),
-                            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-                            allocated_port: ex.port.or_else(|| svc.single_named_port()),
-                            allocated_ports: if !ex.allocated_ports.is_empty() {
-                                ex.allocated_ports.clone()
+                            let reuse_note = if ex.origin == ServiceOrigin::External {
+                                match ex.pid {
+                                    Some(pid) => format!(
+                                        "reused external PID {pid} — config command not executed"
+                                    ),
+                                    None => "reused external process — config command not executed"
+                                        .to_string(),
+                                }
                             } else {
-                                svc.allocated_ports.clone()
-                            },
-                            pid: ex.pid,
-                            runner_pane_id: ex
-                                .panes
-                                .iter()
-                                .find(|p| {
-                                    ex.origin == ServiceOrigin::Runtree
-                                        && p.kind == PaneKind::Runner
-                                })
-                                .map(|p| p.pane_id.clone()),
-                        });
-                        continue;
+                                "already running in runtree".to_string()
+                            };
+                            let live_url = svc
+                                .route
+                                .as_ref()
+                                .map(|r| r.url.clone())
+                                .or_else(|| ex.url.clone())
+                                .or_else(|| {
+                                    svc.links
+                                        .iter()
+                                        .find(|l| !contains_unallocated_port(&l.url))
+                                        .map(|l| l.url.clone())
+                                });
+                            actions.push(ServiceActionResult {
+                                observation: ServiceObservation::new(
+                                    svc,
+                                    opts.wait_ready,
+                                    ex.state,
+                                ),
+                                service_id: svc.id.clone(),
+                                action: "reused".into(),
+                                scope: svc.scope,
+                                origin: Some(ex.origin),
+                                note: Some(reuse_note),
+                                url: live_url.map(|url| resolved.sensitive.scrub(&url)),
+                                origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
+                                allocated_port: ex.port.or_else(|| svc.single_named_port()),
+                                allocated_ports: if !ex.allocated_ports.is_empty() {
+                                    ex.allocated_ports.clone()
+                                } else {
+                                    svc.allocated_ports.clone()
+                                },
+                                pid: ex.pid,
+                                runner_pane_id: ex
+                                    .panes
+                                    .iter()
+                                    .find(|p| {
+                                        ex.origin == ServiceOrigin::Runtree
+                                            && p.kind == PaneKind::Runner
+                                    })
+                                    .map(|p| p.pane_id.clone()),
+                            });
+                            continue;
+                        }
                     }
                 }
-            }
 
-            // Validate fixed port availability before running `beforeStart` tasks so
-            // port conflicts fail fast before compilation or migrations execute.
-            check_service_fixed_ports_available(&mut client, &resolved, svc).await?;
+                // Validate fixed port availability before running `beforeStart` tasks so
+                // port conflicts fail fast before compilation or migrations execute.
+                check_service_fixed_ports_available(&mut client, &resolved, svc).await?;
 
-            // Run `beforeStart` one-shot tasks (once per deployment start)
-            if opts.run_tasks {
-                for task_id in &svc.before_start {
-                    if completed_tasks.insert(task_id.clone()) {
-                        let task = resolve_task(config, &resolved, task_id)?;
-                        crate::triggers::preflight(
-                            &mut client,
-                            &resolved.deployment_id,
-                            config,
-                            &task,
-                            true,
-                        )
-                        .await?;
-                        let res = evaluate_maybe_locked(&prepared.locks, &task)
-                            .await
-                            .map_err(|e| {
-                                e.with_detail("service", svc.id.clone().into())
-                                    .with_detail("trigger", "beforeStart".into())
-                            })?;
-                        tasks_ran.push(res);
-                    }
-                }
-            }
-
-            let replacing_owned = existing_svc
-                .and_then(|s| s.shared_owners.as_ref())
-                .is_some_and(|owners| !owners.is_empty());
-            actions.push(
-                batch
-                    .launch(
-                        &mut client,
-                        &resolved,
-                        svc,
-                        &opts.env_passthrough,
-                        opts.wait_ready,
-                        replacing_owned,
-                    )
-                    .await?,
-            );
-            if opts.wait_ready && opts.run_tasks {
-                for task_id in &svc.after_ready {
-                    if completed_tasks.insert(task_id.clone()) {
-                        let task = resolve_task(config, &resolved, task_id)?;
-                        crate::triggers::preflight(
-                            &mut client,
-                            &resolved.deployment_id,
-                            config,
-                            &task,
-                            true,
-                        )
-                        .await?;
-                        tasks_ran.push(
-                            evaluate_maybe_locked(&prepared.locks, &task)
+                // Run `beforeStart` one-shot tasks (once per deployment start)
+                if opts.run_tasks {
+                    for task_id in &svc.before_start {
+                        if completed_tasks.insert(task_id.clone()) {
+                            let task = resolve_task(config, &resolved, task_id)?;
+                            crate::triggers::preflight(
+                                &mut client,
+                                &resolved.deployment_id,
+                                config,
+                                &task,
+                                true,
+                            )
+                            .await?;
+                            let res = evaluate_maybe_locked(&prepared.locks, &task)
                                 .await
                                 .map_err(|e| {
                                     e.with_detail("service", svc.id.clone().into())
-                                        .with_detail("trigger", "afterReady".into())
-                                })?,
-                        );
+                                        .with_detail("trigger", "beforeStart".into())
+                                })?;
+                            tasks_ran.push(res);
+                        }
+                    }
+                }
+
+                let replacing_owned = existing_svc
+                    .and_then(|s| s.shared_owners.as_ref())
+                    .is_some_and(|owners| !owners.is_empty());
+                actions.push(
+                    batch
+                        .launch(
+                            &mut client,
+                            &resolved,
+                            svc,
+                            &opts.env_passthrough,
+                            opts.wait_ready,
+                            replacing_owned,
+                            Some((&mut pending_run, start_token)),
+                        )
+                        .await?,
+                );
+                if opts.wait_ready && opts.run_tasks {
+                    for task_id in &svc.after_ready {
+                        if completed_tasks.insert(task_id.clone()) {
+                            let task = resolve_task(config, &resolved, task_id)?;
+                            crate::triggers::preflight(
+                                &mut client,
+                                &resolved.deployment_id,
+                                config,
+                                &task,
+                                true,
+                            )
+                            .await?;
+                            tasks_ran.push(
+                                evaluate_maybe_locked(&prepared.locks, &task)
+                                    .await
+                                    .map_err(|e| {
+                                        e.with_detail("service", svc.id.clone().into())
+                                            .with_detail("trigger", "afterReady".into())
+                                    })?,
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        if opts.wait_ready {
-            observe_runners(&mut client, &mut actions).await?;
-        }
-        let mut record = resolved.run_record();
-        let prev_run = client
-            .ping()
-            .await
-            .ok()
-            .and_then(|p| p.runs.into_iter().find(|r| r.key == record.key));
-        let all_managed_reused = prev_run.is_some()
-            && actions
-                .iter()
-                .filter(|a| a.origin == Some(ServiceOrigin::Runtree))
-                .all(|a| a.action == "reused");
-        for action in &actions {
-            if let Some(origin) = action.origin {
-                record.origins.insert(action.service_id.clone(), origin);
+            if opts.wait_ready {
+                observe_runners(&mut client, &mut actions).await?;
             }
-            let readiness = if action.action == "reused" {
-                prev_run
-                    .as_ref()
-                    .and_then(|prev| prev.startup_readiness.get(&action.service_id).cloned())
-                    .or_else(|| Some("reused".to_string()))
-            } else {
-                action.observation.readiness.map(str::to_string)
-            };
-            if let Some(r) = readiness {
-                record
-                    .startup_readiness
-                    .insert(action.service_id.clone(), r);
+            let mut record = resolved.run_record();
+            let all_managed_reused = prev_run.is_some()
+                && actions
+                    .iter()
+                    .filter(|a| a.origin == Some(ServiceOrigin::Runtree))
+                    .all(|a| a.action == "reused");
+            for action in &actions {
+                if let Some(origin) = action.origin {
+                    record.origins.insert(action.service_id.clone(), origin);
+                }
+                let readiness = if action.action == "reused" {
+                    prev_run
+                        .as_ref()
+                        .and_then(|prev| prev.startup_readiness.get(&action.service_id).cloned())
+                        .or_else(|| Some("reused".to_string()))
+                } else {
+                    action.observation.readiness.map(str::to_string)
+                };
+                if let Some(r) = readiness {
+                    record
+                        .startup_readiness
+                        .insert(action.service_id.clone(), r);
+                }
             }
-        }
-        if !opts.run_verify && !resolved.verify.is_empty() {
-            if all_managed_reused
-                && let Some(prev) = &prev_run
-                && prev.verify_observed_at.is_some()
-            {
-                record.verify_observations = prev.verify_observations.clone();
-                record.verify_configured_count = prev.verify_configured_count;
-                record.verify_observed_at = prev.verify_observed_at.clone();
-                record.verify_stale_reason = prev.verify_stale_reason.clone();
-            } else {
-                record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
+            if !opts.run_verify && !resolved.verify.is_empty() {
+                if all_managed_reused
+                    && let Some(prev) = &prev_run
+                    && prev.verify_observed_at.is_some()
+                {
+                    record.verify_observations = prev.verify_observations.clone();
+                    record.verify_configured_count = prev.verify_configured_count;
+                    record.verify_observed_at = prev.verify_observed_at.clone();
+                    record.verify_stale_reason = prev.verify_stale_reason.clone();
+                } else {
+                    record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
+                }
             }
+            if opts.preset.is_some() {
+                record.preset = opts.preset.clone();
+            }
+            let run_key = record.key.clone();
+            let subscriptions = opts
+                .run_tasks
+                .then(|| crate::triggers::subscriptions(config, &resolved, &record))
+                .transpose()?;
+            client
+                .call(RpcMethod::RecordRun {
+                    run: record,
+                    subscriptions,
+                    start_token: Some(start_token),
+                })
+                .await?;
+            Ok(run_key)
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_start_cancel(&mut cancel_client, &pending_key, start_token) => {
+                Err(RuntreeError::new(
+                    "START_CANCELLED",
+                    format!("Start for run {} was cancelled", resolved.deployment_id),
+                    ExitCode::Conflict,
+                )
+                .with_detail("cancelled", serde_json::json!(true))
+                .with_hint("Run `runtree start` again when ready."))
+            }
+            res = launch_fut => res,
         }
-        if opts.preset.is_some() {
-            record.preset = opts.preset.clone();
-        }
-        let run_key = record.key.clone();
-        let subscriptions = opts
-            .run_tasks
-            .then(|| crate::triggers::subscriptions(config, &resolved, &record))
-            .transpose()?;
-        client
-            .call(RpcMethod::RecordRun {
-                run: record,
-                subscriptions,
-            })
-            .await?;
-        Ok(run_key)
-    }
-    .await;
-    let run_key = match launch {
+    };
+    drop(cancel_client);
+    let run_key = match launch_res {
         Ok(key) => key,
         Err(error) => {
             batch.rollback(&mut client, &resolved).await;
+            let _ = client.forget_pending_start(pending_key, start_token).await;
+            if has_shared {
+                let _ = client.release_op_lock(&shared_lock).await;
+            }
+            let _ = client.release_op_lock(&dep_lock).await;
             return Err(launch_error(&mut client, &resolved, error).await);
         }
     };
@@ -1944,6 +2094,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                         &[],
                         wait_ready,
                         replacing_owned,
+                        None,
                     )
                     .await?;
                 action.action = "restarted".into();
@@ -1973,6 +2124,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                 .call(RpcMethod::RecordRun {
                     run: record.clone(),
                     subscriptions,
+                    start_token: None,
                 })
                 .await?;
             Ok(())
@@ -1992,6 +2144,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                     .call(RpcMethod::RecordRun {
                         run: prev_rec,
                         subscriptions: None,
+                        start_token: None,
                     })
                     .await;
             }

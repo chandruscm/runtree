@@ -51,6 +51,182 @@ pub async fn stop_deployment(
     stop_selection(ctx, worktree, &key, Some(config), opts).await
 }
 
+const CANCEL_WAIT_LOCK_MS: u64 = 10_000;
+
+async fn cancel_pending_start(
+    client: &mut DaemonClient,
+    run: RunRecord,
+    opts: &StopOptions,
+) -> RuntreeResult<StopDeploymentResult> {
+    let cancel_resp = client.cancel_start(run.key.clone()).await?;
+    if !cancel_resp.cancelled {
+        // The pending start may have finished committing right before cancel arrived.
+        client
+            .acquire_op_lock(&run.key.lock_key(), "stop", CANCEL_WAIT_LOCK_MS)
+            .await?;
+        if let Some(committed) = client
+            .ping()
+            .await?
+            .runs
+            .into_iter()
+            .find(|r| r.key == run.key && !r.starting)
+        {
+            return stop_locked(client, committed, opts).await;
+        }
+        return Ok(StopDeploymentResult {
+            deployment_id: run.id,
+            worktree_slug: run.worktree_slug,
+            env_name: run.key.env_name,
+            cleaned_panes: 0,
+            services: vec![],
+        });
+    }
+
+    let snapshot_run = cancel_resp.run.unwrap_or(run);
+    // Wait for the aborted start to complete rollback and release its op locks.
+    client
+        .acquire_op_lock(&snapshot_run.key.lock_key(), "stop", CANCEL_WAIT_LOCK_MS)
+        .await?;
+    let has_shared = !cancel_resp.acquired_shared.is_empty()
+        || snapshot_run
+            .scopes
+            .values()
+            .any(|s| *s != ServiceScope::Run);
+    if has_shared {
+        client
+            .acquire_op_lock(
+                &DeploymentKey::shared_operation_lock(&snapshot_run.key.repo_root),
+                "stop",
+                CANCEL_WAIT_LOCK_MS,
+            )
+            .await?;
+    }
+
+    // Defensive owner-safe fallback cleanup in case the start process died before rolling back.
+    let mut kept_shared = BTreeSet::new();
+    for (svc_key, svc_id) in &cancel_resp.acquired_shared {
+        let remaining = release_shared_owner(
+            &snapshot_run.key.repo_root,
+            &svc_key.owner_environment(),
+            svc_id,
+            &snapshot_run.id,
+        )?;
+        if !remaining.is_empty() {
+            kept_shared.insert(svc_id.clone());
+        }
+    }
+    let panes = client.list_panes().await?;
+    let mut launched_ids = BTreeSet::new();
+    for (svc_key, svc_id) in &cancel_resp.launched_services {
+        launched_ids.insert(svc_id.clone());
+        if kept_shared.contains(svc_id) {
+            continue;
+        }
+        let still_exists = panes
+            .iter()
+            .any(|p| p.service_id == *svc_id && p.deployment_key() == *svc_key);
+        if still_exists {
+            let _ = client
+                .stop_service(StopServiceRequest {
+                    deployment: svc_key.clone(),
+                    service_id: svc_id.clone(),
+                    force: opts.force,
+                })
+                .await;
+        }
+    }
+
+    let mut actions = Vec::new();
+    let mut handled = BTreeSet::new();
+    for (_, svc_id) in &cancel_resp.acquired_shared {
+        if !handled.insert(svc_id.clone()) {
+            continue;
+        }
+        let scope = snapshot_run
+            .scopes
+            .get(svc_id)
+            .copied()
+            .unwrap_or(ServiceScope::Repository);
+        let action = if kept_shared.contains(svc_id) {
+            "kept-shared"
+        } else if launched_ids.contains(svc_id) {
+            "stopped"
+        } else {
+            "kept-shared"
+        };
+        actions.push(ServiceActionResult {
+            service_id: svc_id.clone(),
+            scope,
+            origin: Some(ServiceOrigin::Runtree),
+            action: action.into(),
+            note: Some("cancelled pending start".into()),
+            url: None,
+            origin_url: None,
+            allocated_port: None,
+            allocated_ports: Default::default(),
+            pid: None,
+            runner_pane_id: None,
+            observation: Default::default(),
+        });
+    }
+    for (_, svc_id) in &cancel_resp.launched_services {
+        if !handled.insert(svc_id.clone()) {
+            continue;
+        }
+        let scope = snapshot_run
+            .scopes
+            .get(svc_id)
+            .copied()
+            .unwrap_or(ServiceScope::Run);
+        actions.push(ServiceActionResult {
+            service_id: svc_id.clone(),
+            scope,
+            origin: Some(ServiceOrigin::Runtree),
+            action: "stopped".into(),
+            note: Some("cancelled pending start".into()),
+            url: None,
+            origin_url: None,
+            allocated_port: None,
+            allocated_ports: Default::default(),
+            pid: None,
+            runner_pane_id: None,
+            observation: Default::default(),
+        });
+    }
+    for svc_id in snapshot_run.selections.keys() {
+        if !handled.insert(svc_id.clone()) {
+            continue;
+        }
+        let scope = snapshot_run
+            .scopes
+            .get(svc_id)
+            .copied()
+            .unwrap_or(ServiceScope::Run);
+        actions.push(ServiceActionResult {
+            service_id: svc_id.clone(),
+            scope,
+            origin: snapshot_run.origins.get(svc_id).copied(),
+            action: "cancelled".into(),
+            note: Some("cancelled pending start".into()),
+            url: None,
+            origin_url: None,
+            allocated_port: None,
+            allocated_ports: Default::default(),
+            pid: None,
+            runner_pane_id: None,
+            observation: Default::default(),
+        });
+    }
+
+    Ok(StopDeploymentResult {
+        deployment_id: snapshot_run.id,
+        worktree_slug: snapshot_run.worktree_slug,
+        env_name: snapshot_run.key.env_name,
+        cleaned_panes: 0,
+        services: actions,
+    })
+}
+
 pub async fn stop_selection(
     ctx: &RepoContext,
     wt: &WorktreeInfo,
@@ -61,7 +237,39 @@ pub async fn stop_selection(
     let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Run);
     if let Some(mut client) = DaemonClient::try_connect().await? {
         client.ensure_compatible().await?;
-        client.acquire_op_lock(&key.lock_key(), "stop", 0).await?;
+        if let Some(run) = client
+            .ping()
+            .await?
+            .runs
+            .into_iter()
+            .find(|r| r.key == key && r.starting)
+        {
+            return cancel_pending_start(&mut client, run, opts).await;
+        }
+        match client.acquire_op_lock(&key.lock_key(), "stop", 0).await {
+            Ok(()) => {}
+            Err(err)
+                if err.code == "DEPLOYMENT_BUSY"
+                    && err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("holdingOp"))
+                        .and_then(|v| v.as_str())
+                        == Some("start") =>
+            {
+                if let Some(run) = client
+                    .ping()
+                    .await?
+                    .runs
+                    .into_iter()
+                    .find(|r| r.key == key && r.starting)
+                {
+                    return cancel_pending_start(&mut client, run, opts).await;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
         if let Some(run) = client.ping().await?.runs.into_iter().find(|r| r.key == key) {
             return stop_locked(&mut client, run, opts).await;
         }
@@ -230,6 +438,7 @@ pub(crate) async fn stop_locked(
             .call(RpcMethod::RecordRun {
                 run: run.clone(),
                 subscriptions: None,
+                start_token: None,
             })
             .await?;
     }
@@ -259,13 +468,24 @@ pub async fn stop_all_deployments(
             continue;
         }
         let mut selected = opts.clone();
-        selected.services.retain(|id| run.origins.contains_key(id));
+        if run.starting {
+            selected
+                .services
+                .retain(|id| run.selections.contains_key(id));
+        } else {
+            selected.services.retain(|id| run.origins.contains_key(id));
+        }
         if !opts.services.is_empty() && selected.services.is_empty() {
             continue;
         }
         let Some(mut conn) = DaemonClient::try_connect().await? else {
             break;
         };
+        conn.ensure_compatible().await?;
+        if run.starting {
+            results.push(cancel_pending_start(&mut conn, run, &selected).await?);
+            continue;
+        }
         conn.acquire_op_lock(&run.key.lock_key(), "stop", 0).await?;
         if let Some(current) = conn
             .ping()
@@ -274,7 +494,11 @@ pub async fn stop_all_deployments(
             .into_iter()
             .find(|r| r.key == run.key)
         {
-            results.push(stop_locked(&mut conn, current, &selected).await?);
+            if current.starting {
+                results.push(cancel_pending_start(&mut conn, current, &selected).await?);
+            } else {
+                results.push(stop_locked(&mut conn, current, &selected).await?);
+            }
         }
     }
     Ok(results)

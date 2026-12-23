@@ -26,6 +26,64 @@ where
     f()
 }
 
+/// Normalizes a state directory or socket parent path by resolving `.` / `..` segments
+/// against existing ancestors while preserving symlink detection on the final component
+/// and leaving paths with `..` after a missing directory untouched for `INSECURE_PATH` checks.
+pub fn normalize_state_path(path: PathBuf) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        std::path::absolute(&path).unwrap_or(path)
+    };
+    let has_dot_segments = abs.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    });
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            // Preserve the symlink final component so `ensure_secure_dir` rejects it,
+            // while normalizing its parent if it contains `.` / `..`.
+            if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+                let norm_parent = normalize_state_path(parent.to_path_buf());
+                return norm_parent.join(name);
+            }
+            return abs;
+        }
+        if let Ok(canon) = fs::canonicalize(&abs)
+            && (has_dot_segments || canon.as_os_str().len() < abs.as_os_str().len())
+        {
+            return canon;
+        }
+        return abs;
+    }
+
+    for ancestor in abs.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(canon) = fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let Ok(suffix) = abs.strip_prefix(ancestor) else {
+            break;
+        };
+        if suffix
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return abs;
+        }
+        let candidate = canon.join(suffix);
+        if has_dot_segments || candidate.as_os_str().len() < abs.as_os_str().len() {
+            return candidate;
+        }
+        return abs;
+    }
+    abs
+}
+
 /// Returns the root state directory (`~/.runtree` or parent of `RUNTREE_DAEMON_SOCKET` if overridden).
 pub fn runtree_home_dir() -> RuntreeResult<PathBuf> {
     #[cfg(test)]
@@ -38,7 +96,7 @@ pub fn runtree_home_dir() -> RuntreeResult<PathBuf> {
             let p = PathBuf::from(trimmed);
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
-                    return Ok(parent.to_path_buf());
+                    return Ok(normalize_state_path(parent.to_path_buf()));
                 }
             }
         }
@@ -46,7 +104,7 @@ pub fn runtree_home_dir() -> RuntreeResult<PathBuf> {
     if let Ok(home) = std::env::var("RUNTREE_HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            return Ok(normalize_state_path(PathBuf::from(trimmed)));
         }
     }
     let home = dirs::home_dir().ok_or_else(|| {
@@ -141,7 +199,13 @@ pub fn daemon_socket_path() -> RuntreeResult<PathBuf> {
     if let Ok(sock) = std::env::var("RUNTREE_DAEMON_SOCKET") {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            let p = PathBuf::from(trimmed);
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+                && !parent.as_os_str().is_empty()
+            {
+                return Ok(normalize_state_path(parent.to_path_buf()).join(name));
+            }
+            return Ok(p);
         }
     }
     Ok(runtree_home_dir()?.join("daemon.sock"))

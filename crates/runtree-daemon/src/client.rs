@@ -1,6 +1,7 @@
 use std::fs;
+use std::os::unix::net::SocketAddr;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,9 +13,10 @@ use runtree_core::paths::{
     daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
 };
 use runtree_protocol::{
-    CreateSplitRequest, DaemonInfo, EnsureProxyRequest, ExitCode, PaneInfo, PaneSnapshot,
-    RouteInfo, RpcMethod, RpcPushEvent, RpcRequest, RpcResultData, RuntreeError, RuntreeResult,
-    ServerFrame, StartServiceRequest, StartServiceResponse, StopServiceRequest,
+    CancelStartResponse, CreateSplitRequest, DaemonInfo, DeploymentKey, EnsureProxyRequest,
+    ExitCode, PaneInfo, PaneSnapshot, RouteInfo, RpcMethod, RpcPushEvent, RpcRequest,
+    RpcResultData, RunRecord, RuntreeError, RuntreeResult, ServerFrame, StartServiceRequest,
+    StartServiceResponse, StopServiceRequest,
 };
 
 use crate::server::DaemonMetaFile;
@@ -31,47 +33,150 @@ pub enum DaemonConnectProbe {
     Connected(DaemonClient),
     NotRunning,
     PermissionDenied(String),
+    Unreachable(String),
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn daemon_unreachable_error(
+    sock_path: &Path,
+    home: &Path,
+    reason: &str,
+    permission_denied: bool,
+) -> RuntreeError {
+    let hint = if permission_denied {
+        format!(
+            "Cannot access daemon socket at {} (sandboxed environment or permissions?). Run unsandboxed, set `RUNTREE_HOME=/tmp/runtree`, or pass `--state-dir /tmp/runtree`.",
+            sock_path.display()
+        )
+    } else {
+        "Use a shorter `--state-dir` / `RUNTREE_HOME` (e.g. `/tmp/runtree`), verify `RUNTREE_DAEMON_SOCKET`, or reset the daemon with `runtree daemon stop`.".to_string()
+    };
+    let mut err = RuntreeError::new(
+        "DAEMON_UNREACHABLE",
+        format!(
+            "Cannot reach runtree daemon at {}: {reason}",
+            sock_path.display()
+        ),
+        ExitCode::GeneralError,
+    )
+    .with_detail("socketPath", serde_json::json!(sock_path.to_string_lossy()))
+    .with_detail("stateDir", serde_json::json!(home.to_string_lossy()))
+    .with_hint(hint);
+    if permission_denied {
+        err = err.with_detail("sandboxRestricted", serde_json::json!(true));
+    }
+    err
 }
 
 impl DaemonClient {
-    /// Probes daemon connectivity while distinguishing `PermissionDenied` (sandboxed shells)
-    /// from an absent/idle daemon socket.
+    /// Probes daemon connectivity while distinguishing genuine `NotRunning` (socket absent
+    /// or stale socket whose `daemon.json` PID is dead) from `PermissionDenied` and
+    /// `Unreachable` (overlong Unix socket path, live-PID `ConnectionRefused`, or other I/O errors).
     pub async fn try_connect_probe() -> RuntreeResult<DaemonConnectProbe> {
         let sock_path = daemon_socket_path()?;
-        match fs::metadata(&sock_path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Ok(DaemonConnectProbe::PermissionDenied(e.to_string()));
-            }
-            Err(_) => return Ok(DaemonConnectProbe::NotRunning),
+        let meta_path = daemon_meta_path()?;
+        Ok(Self::try_connect_probe_at(&sock_path, &meta_path).await)
+    }
+
+    pub(crate) async fn try_connect_probe_at(
+        sock_path: &Path,
+        meta_path: &Path,
+    ) -> DaemonConnectProbe {
+        if let Err(e) = SocketAddr::from_pathname(sock_path) {
+            return DaemonConnectProbe::Unreachable(format!(
+                "Unix socket path exceeds OS limit ({} bytes): {e}",
+                sock_path.as_os_str().len()
+            ));
         }
-        match UnixStream::connect(&sock_path).await {
+        match fs::metadata(sock_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return DaemonConnectProbe::NotRunning;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return DaemonConnectProbe::PermissionDenied(e.to_string());
+            }
+            Err(e) => {
+                return DaemonConnectProbe::Unreachable(format!("cannot stat socket: {e}"));
+            }
+        }
+        match UnixStream::connect(sock_path).await {
             Ok(stream) => {
                 let (r, w) = stream.into_split();
-                Ok(DaemonConnectProbe::Connected(Self {
+                DaemonConnectProbe::Connected(Self {
                     protocol_checked: false,
                     reader: BufReader::new(r).lines(),
                     writer: w,
-                }))
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                Ok(DaemonConnectProbe::PermissionDenied(e.to_string()))
+                DaemonConnectProbe::PermissionDenied(e.to_string())
             }
-            Err(_) => Ok(DaemonConnectProbe::NotRunning),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConnectProbe::NotRunning,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                match fs::read_to_string(meta_path) {
+                    Ok(raw) => match serde_json::from_str::<DaemonMetaFile>(&raw) {
+                        Ok(meta) => {
+                            if pid_is_alive(meta.pid) {
+                                DaemonConnectProbe::Unreachable(format!(
+                                    "daemon PID {} refused connection: {e}",
+                                    meta.pid
+                                ))
+                            } else {
+                                DaemonConnectProbe::NotRunning
+                            }
+                        }
+                        Err(parse_err) => DaemonConnectProbe::Unreachable(format!(
+                            "connection refused and daemon metadata is unreadable ({parse_err}): {e}"
+                        )),
+                    },
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        DaemonConnectProbe::NotRunning
+                    }
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        DaemonConnectProbe::PermissionDenied(meta_err.to_string())
+                    }
+                    Err(meta_err) => DaemonConnectProbe::Unreachable(format!(
+                        "connection refused and cannot read daemon metadata ({meta_err}): {e}"
+                    )),
+                }
+            }
+            Err(e) => DaemonConnectProbe::Unreachable(e.to_string()),
         }
     }
 
     /// Connects to an already running daemon socket without auto-spawning.
+    /// Returns `Ok(None)` only when the daemon is genuinely not running; unreachable
+    /// or permission-denied sockets return `DAEMON_UNREACHABLE`.
     pub async fn try_connect() -> RuntreeResult<Option<Self>> {
+        let home = runtree_home_dir()?;
+        let sock_path = daemon_socket_path()?;
         match Self::try_connect_probe().await? {
             DaemonConnectProbe::Connected(c) => Ok(Some(c)),
-            DaemonConnectProbe::NotRunning | DaemonConnectProbe::PermissionDenied(_) => Ok(None),
+            DaemonConnectProbe::NotRunning => Ok(None),
+            DaemonConnectProbe::PermissionDenied(msg) => {
+                Err(daemon_unreachable_error(&sock_path, &home, &msg, true))
+            }
+            DaemonConnectProbe::Unreachable(msg) => {
+                Err(daemon_unreachable_error(&sock_path, &home, &msg, false))
+            }
         }
     }
 
     /// Connects to the daemon, lazily spawning `runtree __daemon` detached if not yet running.
     pub async fn connect_or_spawn() -> RuntreeResult<Self> {
         let home = runtree_home_dir()?;
+        let sock_path = daemon_socket_path()?;
         match Self::try_connect_probe().await? {
             DaemonConnectProbe::Connected(client) => return Ok(client),
             DaemonConnectProbe::PermissionDenied(msg) => {
@@ -90,19 +195,18 @@ impl DaemonClient {
                     home.display()
                 )));
             }
+            DaemonConnectProbe::Unreachable(msg) => {
+                return Err(daemon_unreachable_error(&sock_path, &home, &msg, false));
+            }
             DaemonConnectProbe::NotRunning => {}
         }
 
         // Clean stale socket / dead PID metadata
         ensure_secure_dir(&home)?;
-        let sock_path = daemon_socket_path()?;
         let meta_path = daemon_meta_path()?;
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(meta) = serde_json::from_str::<DaemonMetaFile>(&raw) {
-                let pid_alive =
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(meta.pid as i32), None)
-                        .is_ok();
-                if !pid_alive {
+                if !pid_is_alive(meta.pid) {
                     let _ = fs::remove_file(&sock_path);
                     let _ = fs::remove_file(&meta_path);
                 }
@@ -137,6 +241,10 @@ impl DaemonClient {
                         "Cannot access {} (sandboxed environment?). Run unsandboxed, set RUNTREE_HOME=/tmp/runtree, or pass --state-dir /tmp/runtree.",
                         home.display()
                     )));
+                }
+                DaemonConnectProbe::Unreachable(msg) => {
+                    terminate_spawned_daemon(spawned_pid);
+                    return Err(daemon_unreachable_error(&sock_path, &home, &msg, false));
                 }
                 DaemonConnectProbe::NotRunning => {}
             }
@@ -273,6 +381,55 @@ impl DaemonClient {
             _ => Err(RuntreeError::new(
                 "RPC_UNEXPECTED",
                 "Unexpected ping reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn begin_start(&mut self, run: RunRecord) -> RuntreeResult<u64> {
+        match self.call(RpcMethod::BeginStart { run }).await? {
+            RpcResultData::StartToken { token } => Ok(token),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected beginStart reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn update_pending_start(
+        &mut self,
+        key: DeploymentKey,
+        token: u64,
+        run: RunRecord,
+        acquired_shared: Vec<(DeploymentKey, String)>,
+        launched_services: Vec<(DeploymentKey, String)>,
+    ) -> RuntreeResult<()> {
+        let _ = self
+            .call(RpcMethod::UpdatePendingStart {
+                key,
+                token,
+                run,
+                acquired_shared,
+                launched_services,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn forget_pending_start(&mut self, key: DeploymentKey, token: u64) -> RuntreeResult<()> {
+        let _ = self
+            .call(RpcMethod::ForgetPendingStart { key, token })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_start(&mut self, key: DeploymentKey) -> RuntreeResult<CancelStartResponse> {
+        match self.call(RpcMethod::CancelStart { key }).await? {
+            RpcResultData::CancelStart(resp) => Ok(resp),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected cancelStart reply",
                 ExitCode::GeneralError,
             )),
         }

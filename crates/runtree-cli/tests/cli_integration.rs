@@ -8147,7 +8147,7 @@ services:
           timeout: 15s
 tasks:
   slow-prep:
-    command: "sleep 1.2"
+    command: "sleep 10"
 presets:
   local:
     server: local
@@ -8238,8 +8238,11 @@ defaultPreset: local
         "expected last <=3 lines containing LINE_12, got: {tail_lines:?}"
     );
 
-    // 2c. Start the slow preset in the background and immediately call `stop -p slow-start`.
-    //     -> `stop` fails fast with exit 5 (`DEPLOYMENT_BUSY`, holdingOp="start"), while `start` completes cleanly!
+    // 2c. Start the slow preset in the background, wait until it registers as a pending start,
+    //     and call `stop -p slow-start`: `stop` cancels the pending start cleanly (exit 0),
+    //     `start` exits 5 with `START_CANCELLED`, and `local` stays active untouched.
+    //     (Op-lock `DEPLOYMENT_BUSY` / `holdingOp="start"` is verified in `runtree-daemon`'s
+    //     `op_lock_manager_asymmetric_hybrid_and_disconnect_cleanup` unit test.)
     let slow_start_child = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -8255,41 +8258,104 @@ defaultPreset: local
         .spawn()
         .unwrap();
 
-    // Poll briefly until `slow-start` acquires the deployment lock and enters `sleep 1.2`
-    let mut saw_busy = false;
-    for _ in 0..15 {
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let clash_stop = Command::new(runtree_bin())
+    // Poll until `slow-start` is visible as a pending `starting` run before cancelling it.
+    let mut saw_starting = false;
+    for _ in 0..100 {
+        let status_out = Command::new(runtree_bin())
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
-                "stop",
-                "-p",
-                "slow-start",
+                "status",
+                "--active",
+                "--compact",
                 "--json",
             ])
             .current_dir(&repo)
             .output()
             .unwrap();
-        if clash_stop.status.code() == Some(5) {
-            let v: Value = serde_json::from_slice(&clash_stop.stdout).unwrap();
-            assert_eq!(v["error"]["code"], "DEPLOYMENT_BUSY");
-            assert_eq!(v["error"]["details"]["holdingOp"], "start");
-            saw_busy = true;
+        if status_out.status.success()
+            && let Ok(v) = serde_json::from_slice::<Value>(&status_out.stdout)
+            && let Some(deps) = v["deployments"].as_array()
+            && deps
+                .iter()
+                .any(|d| d["preset"] == "slow-start" && d["starting"] == true)
+        {
+            saw_starting = true;
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let slow_res = slow_start_child.wait_with_output().unwrap();
     assert!(
-        slow_res.status.success(),
-        "slow-start should complete cleanly: stdout={} stderr={}",
+        saw_starting,
+        "expected `slow-start` to appear in `status --active` with `starting: true`"
+    );
+
+    let cancel_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "-p",
+            "slow-start",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        cancel_stop.status.success(),
+        "`stop -p slow-start` should cancel the pending start cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&cancel_stop.stdout),
+        String::from_utf8_lossy(&cancel_stop.stderr)
+    );
+    let cancel_v: Value = serde_json::from_slice(&cancel_stop.stdout).unwrap();
+    assert_eq!(cancel_v["ok"], true);
+    let server_action = cancel_v["services"]["server"]["action"].as_str().unwrap_or("");
+    assert!(
+        matches!(server_action, "cancelled" | "stopped"),
+        "expected cancelled/stopped service action: {cancel_v}"
+    );
+    assert_eq!(
+        cancel_v["services"]["server"]["note"],
+        "cancelled pending start"
+    );
+
+    let slow_res = slow_start_child.wait_with_output().unwrap();
+    assert_eq!(
+        slow_res.status.code(),
+        Some(5),
+        "cancelled `slow-start` should exit 5 START_CANCELLED: stdout={} stderr={}",
         String::from_utf8_lossy(&slow_res.stdout),
         String::from_utf8_lossy(&slow_res.stderr)
     );
-    assert!(
-        saw_busy,
-        "expected concurrent `stop` during `start` to fail fast with exit 5 DEPLOYMENT_BUSY"
+    let slow_v: Value = serde_json::from_slice(&slow_res.stdout).unwrap();
+    assert_eq!(slow_v["ok"], false);
+    assert_eq!(slow_v["error"]["code"], "START_CANCELLED");
+    assert_eq!(slow_v["error"]["details"]["cancelled"], true);
+
+    // Only `local` should remain active after cancelling `slow-start`.
+    let after_cancel = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "status",
+            "--active",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(after_cancel.status.success());
+    let after_v: Value = serde_json::from_slice(&after_cancel.stdout).unwrap();
+    let active_deps = after_v["deployments"].as_array().unwrap();
+    assert_eq!(
+        active_deps.len(),
+        1,
+        "only `local` should remain active after cancelling `slow-start`: {after_v}"
     );
+    assert_eq!(active_deps[0]["preset"], "local");
 
     // 2d. Clean up all deployments & daemon
     let stop_all = Command::new(runtree_bin())

@@ -89,6 +89,8 @@ pub struct RunRecord {
     pub verify_observed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_stale_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 impl RunRecord {
@@ -205,6 +207,7 @@ impl crate::ResolvedDeployment {
             verify_configured_count: self.verify.len(),
             verify_observed_at: None,
             verify_stale_reason: None,
+            starting: false,
         }
     }
 }
@@ -394,9 +397,40 @@ pub struct TaskStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelStartResponse {
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acquired_shared: Vec<(DeploymentKey, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launched_services: Vec<(DeploymentKey, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum RpcMethod {
     Ping,
+    BeginStart {
+        run: RunRecord,
+    },
+    UpdatePendingStart {
+        key: DeploymentKey,
+        token: u64,
+        run: RunRecord,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        acquired_shared: Vec<(DeploymentKey, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        launched_services: Vec<(DeploymentKey, String)>,
+    },
+    ForgetPendingStart {
+        key: DeploymentKey,
+        token: u64,
+    },
+    CancelStart {
+        key: DeploymentKey,
+    },
     CheckTask {
         run_id: String,
         reconcile: bool,
@@ -405,6 +439,8 @@ pub enum RpcMethod {
     RecordRun {
         run: RunRecord,
         subscriptions: Option<Vec<TaskSubscription>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_token: Option<u64>,
     },
     RecordVerify {
         key: DeploymentKey,
@@ -557,6 +593,10 @@ pub enum RpcResultData {
         cached: bool,
         fetched_at: String,
     },
+    StartToken {
+        token: u64,
+    },
+    CancelStart(CancelStartResponse),
     Ok,
 }
 
@@ -603,6 +643,10 @@ pub enum RpcPushEvent {
         pane_id: String,
     },
     RoutesChanged,
+    StartCancelled {
+        key: DeploymentKey,
+        token: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -632,6 +676,7 @@ mod tests {
             verify_configured_count: configured,
             verify_observed_at: None,
             verify_stale_reason: None,
+            starting: false,
         }
     }
 

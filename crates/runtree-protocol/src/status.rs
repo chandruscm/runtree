@@ -715,6 +715,8 @@ pub struct DeploymentStatus {
     pub is_main: bool,
     pub env_name: String,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
     pub deployment_id: String,
     pub running_count: usize,
     pub total_count: usize,

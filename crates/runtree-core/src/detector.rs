@@ -372,16 +372,28 @@ pub fn build_workspace_snapshot(
                     if dep.selections == run.selections
                         && dep.services.iter().all(|s| {
                             run.scopes.get(&s.id) == Some(&s.scope)
-                                && run.origins.contains_key(&s.id)
+                                && (run.starting || run.origins.contains_key(&s.id))
                         }) =>
                 {
                     dep.preset = run.preset.clone();
                     dep.tasks = run.tasks.clone();
                     dep.last_verify = run.last_verify_summary();
+                    dep.starting = run.starting;
                     // The run still owns an exited runner until stop removes it.
                     for svc in &mut dep.services {
                         svc.startup_readiness = run.startup_readiness.get(&svc.id).cloned();
-                        if svc.state == ServiceState::Stopped
+                        if run.starting {
+                            if run.origins.get(&svc.id) == Some(&ServiceOrigin::Runtree) {
+                                svc.origin = ServiceOrigin::Runtree;
+                                svc.ownership = svc.origin.ownership(svc.scope).into();
+                            }
+                            if svc.state == ServiceState::Stopped
+                                || (svc.state == ServiceState::Running
+                                    && !run.startup_readiness.contains_key(&svc.id))
+                            {
+                                svc.state = ServiceState::Starting;
+                            }
+                        } else if svc.state == ServiceState::Stopped
                             && run.origins[&svc.id] == ServiceOrigin::Runtree
                             && svc.panes.iter().any(|p| p.kind == PaneKind::Runner)
                         {
@@ -389,9 +401,20 @@ pub fn build_workspace_snapshot(
                             svc.ownership = svc.origin.ownership(svc.scope).into();
                         }
                     }
-                    dep.active |= dep.services.iter().all(|s| {
-                        matches!(s.state, ServiceState::Configured | ServiceState::External)
-                    });
+                    if run.starting {
+                        dep.active = true;
+                        dep.running_count = dep
+                            .services
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.state, ServiceState::Running | ServiceState::External)
+                            })
+                            .count();
+                    } else {
+                        dep.active |= dep.services.iter().all(|s| {
+                            matches!(s.state, ServiceState::Configured | ServiceState::External)
+                        });
+                    }
                     dep
                 }
                 (_, Some(run)) => runtime.recorded_status(wt, run),
@@ -503,25 +526,47 @@ impl RuntimeSnapshot {
         run: &runtree_protocol::RunRecord,
     ) -> DeploymentStatus {
         let mut services = Vec::new();
-        for (id, &origin) in &run.origins {
-            let scope = run.scopes[id];
+        let service_ids: Vec<String> = if run.starting {
+            run.selections.keys().cloned().collect()
+        } else {
+            run.origins.keys().cloned().collect()
+        };
+        for id in service_ids {
+            let origin = run
+                .origins
+                .get(&id)
+                .copied()
+                .unwrap_or(ServiceOrigin::None);
+            let scope = run.scopes.get(&id).copied().unwrap_or(ServiceScope::Run);
             let panes = self
                 .panes_by_svc
-                .get(&(run.service_key(id), id.clone()))
+                .get(&(run.service_key(&id), id.clone()))
                 .cloned()
                 .unwrap_or_default();
             let runner = panes
                 .iter()
                 .find(|p| p.kind == PaneKind::Runner && p.running);
             let route = runner.and_then(|p| self.routes_by_svc.get(&p.pane_id));
-            let state = match origin {
-                ServiceOrigin::Remote | ServiceOrigin::Configuration => ServiceState::Configured,
-                ServiceOrigin::Runtree if runner.is_some() => ServiceState::Running,
-                _ => ServiceState::Stopped,
+            let state = if run.starting {
+                if runner.is_some() && run.startup_readiness.contains_key(&id) {
+                    ServiceState::Running
+                } else if matches!(origin, ServiceOrigin::Remote | ServiceOrigin::Configuration) {
+                    ServiceState::Configured
+                } else {
+                    ServiceState::Starting
+                }
+            } else {
+                match origin {
+                    ServiceOrigin::Remote | ServiceOrigin::Configuration => {
+                        ServiceState::Configured
+                    }
+                    ServiceOrigin::Runtree if runner.is_some() => ServiceState::Running,
+                    _ => ServiceState::Stopped,
+                }
             };
             services.push(ServiceRuntimeStatus {
                 id: id.clone(),
-                environment: run.selections[id].clone(),
+                environment: run.selections[&id].clone(),
                 scope,
                 origin,
                 state,
@@ -542,8 +587,8 @@ impl RuntimeSnapshot {
                     .shared_owners
                     .get(&shared_service_key(
                         &run.key.repo_root,
-                        &run.service_key(id).owner_environment(),
-                        id,
+                        &run.service_key(&id).owner_environment(),
+                        &id,
                     ))
                     .cloned(),
                 health: runner.and_then(|p| p.health),
@@ -551,7 +596,7 @@ impl RuntimeSnapshot {
                 last_health_error: runner.and_then(|p| p.last_health_error.clone()),
                 consecutive_failures: runner.map_or(0, |p| p.consecutive_failures),
                 restart_count: runner.map_or(0, |p| p.restart_count),
-                startup_readiness: run.startup_readiness.get(id).cloned(),
+                startup_readiness: run.startup_readiness.get(&id).cloned(),
                 panes,
             });
         }
@@ -571,8 +616,10 @@ impl RuntimeSnapshot {
             origin: wt.origin,
             is_main: wt.is_main,
             running_count,
-            active: running_count > 0
+            active: run.starting
+                || running_count > 0
                 || services.iter().all(|s| s.state == ServiceState::Configured),
+            starting: run.starting,
             total_count: services.len(),
             services,
             links: vec![],
@@ -659,6 +706,7 @@ pub fn evaluate_deployment_status(
         is_main: resolved.worktree.is_main,
         env_name: resolved.env_name.clone(),
         active,
+        starting: false,
         deployment_id: resolved.deployment_id.clone(),
         running_count,
         total_count: resolved.services.len(),

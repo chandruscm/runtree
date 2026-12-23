@@ -2787,4 +2787,320 @@ print(msg)
             runtree_protocol::ExitCode::ReadyTimeout.as_i32()
         );
     }
+
+    #[tokio::test]
+    async fn daemon_connect_probe_distinguishes_absent_stale_overlong_and_live_refused() {
+        use crate::client::{DaemonClient, DaemonConnectProbe};
+        use crate::server::DaemonMetaFile;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Genuine absent socket -> NotRunning
+        let absent_sock = tmp.path().join("absent.sock");
+        let absent_meta = tmp.path().join("absent.json");
+        assert!(matches!(
+            DaemonClient::try_connect_probe_at(&absent_sock, &absent_meta).await,
+            DaemonConnectProbe::NotRunning
+        ));
+
+        // 2. Overlong Unix socket path -> Unreachable (never silently NotRunning!)
+        let overlong_sock = tmp
+            .path()
+            .join("a".repeat(130))
+            .join("daemon.sock");
+        assert!(matches!(
+            DaemonClient::try_connect_probe_at(&overlong_sock, &absent_meta).await,
+            DaemonConnectProbe::Unreachable(msg) if msg.contains("OS limit") || msg.contains("exceeds")
+        ));
+
+        // 3. Stale socket with dead PID in daemon.json -> NotRunning
+        let stale_sock = tmp.path().join("stale.sock");
+        let stale_meta = tmp.path().join("stale.json");
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+        }
+        let dead_meta = DaemonMetaFile {
+            pid: 999_999,
+            version: "0.1.0".into(),
+            socket_path: stale_sock.to_string_lossy().into(),
+            started_at: "2026-12-23T00:00:00Z".into(),
+        };
+        std::fs::write(&stale_meta, serde_json::to_string(&dead_meta).unwrap()).unwrap();
+        assert!(matches!(
+            DaemonClient::try_connect_probe_at(&stale_sock, &stale_meta).await,
+            DaemonConnectProbe::NotRunning
+        ));
+
+        // 4. ConnectionRefused with LIVE PID in daemon.json -> Unreachable
+        let live_meta = DaemonMetaFile {
+            pid: std::process::id(),
+            version: "0.1.0".into(),
+            socket_path: stale_sock.to_string_lossy().into(),
+            started_at: "2026-12-23T00:00:00Z".into(),
+        };
+        std::fs::write(&stale_meta, serde_json::to_string(&live_meta).unwrap()).unwrap();
+        assert!(matches!(
+            DaemonClient::try_connect_probe_at(&stale_sock, &stale_meta).await,
+            DaemonConnectProbe::Unreachable(msg) if msg.contains("refused connection")
+        ));
+    }
+
+    #[test]
+    fn validate_verify_targets_enforces_ownership_shared_owners_placeholders_and_external_urls() {
+        use runtree_core::resolver::{ResolveOptions, resolve_deployment};
+        use runtree_core::state::shared_service_key;
+        use runtree_protocol::{
+            AgentOrigin, PaneInfo, RuntreeConfig, ServiceOrigin, WorktreeInfo,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let main_path = tmp.path().join("main");
+        let feat_path = tmp.path().join("feat");
+        std::fs::create_dir_all(&main_path).unwrap();
+        std::fs::create_dir_all(&feat_path).unwrap();
+
+        let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "vtest",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "echo api",
+                            "route": { "mode": "direct", "appPort": 18080 },
+                            "verify": {
+                                "health": { "http": "http://127.0.0.1:{{ port }}/health" }
+                            }
+                        }
+                    }
+                },
+                "dynapi": {
+                    "environments": {
+                        "local": {
+                            "command": "echo dyn",
+                            "route": { "mode": "direct" },
+                            "verify": {
+                                "health": { "http": "http://127.0.0.1:{{ port }}/health" }
+                            }
+                        }
+                    }
+                },
+                "db": {
+                    "environments": {
+                        "local": {
+                            "scope": "repository",
+                            "command": "echo db",
+                            "ports": { "pg": 15432 },
+                            "verify": {
+                                "ping": { "command": "echo ok" }
+                            }
+                        }
+                    }
+                },
+                "ext": {
+                    "environments": {
+                        "remote": {
+                            "url": "http://127.0.0.1:19999",
+                            "verify": {
+                                "up": { "http": "{{ url }}/health" }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let repo_root = main_path.to_string_lossy().to_string();
+        let feat_wt = WorktreeInfo {
+            path: feat_path.to_string_lossy().to_string(),
+            head: "abc".into(),
+            branch: Some("feat".into()),
+            slug: "feat".into(),
+            is_main: false,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Git,
+        };
+
+        // 1. Fixed-port managed service owned only by `main` -> rejected for `feat` with SERVICE_NOT_RUNNING
+        let feat_api = resolve_deployment(
+            &cfg,
+            &feat_wt,
+            "api=local",
+            &repo_root,
+            &ResolveOptions::default(),
+        )
+        .unwrap();
+        let main_pane = PaneInfo {
+            pane_id: "p-main".into(),
+            deployment_id: "rt-vtest-main".into(),
+            repo_root: repo_root.clone(),
+            worktree_slug: "main".into(),
+            worktree_path: repo_root.clone(),
+            env_name: "api=local".into(),
+            service_id: "api".into(),
+            scope: ServiceScope::Run,
+            name: "api".into(),
+            kind: PaneKind::Runner,
+            cwd: repo_root.clone(),
+            command: "echo api".into(),
+            pid: Some(1234),
+            running: true,
+            exit_code: None,
+            cols: 80,
+            rows: 24,
+            size_pct: None,
+            route_port: Some(18080),
+            allocated_ports: BTreeMap::new(),
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
+        };
+        let err = live::validate_verify_targets_with_shared(
+            &feat_api,
+            None,
+            &[main_pane],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SERVICE_NOT_RUNNING");
+        assert_eq!(err.exit_code, runtree_protocol::ExitCode::NotFound.as_i32());
+        assert!(!err.hint.as_deref().unwrap_or("").contains("--id "));
+
+        // 2. Shared repository-scoped service: fails if owned solely by `main`, passes once `feat` owns it
+        let feat_db = resolve_deployment(
+            &cfg,
+            &feat_wt,
+            "db=local",
+            &repo_root,
+            &ResolveOptions::default(),
+        )
+        .unwrap();
+        let db_pane = PaneInfo {
+            pane_id: "p-db".into(),
+            deployment_id: "rt-vtest-shared-local".into(),
+            repo_root: repo_root.clone(),
+            worktree_slug: "main".into(),
+            worktree_path: repo_root.clone(),
+            env_name: "local".into(),
+            service_id: "db".into(),
+            scope: ServiceScope::Repository,
+            name: "db".into(),
+            kind: PaneKind::Runner,
+            cwd: repo_root.clone(),
+            command: "echo db".into(),
+            pid: Some(2345),
+            running: true,
+            exit_code: None,
+            cols: 80,
+            rows: 24,
+            size_pct: None,
+            route_port: None,
+            allocated_ports: BTreeMap::from([("pg".into(), 15432)]),
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
+        };
+        let mut feat_db_run = feat_db.run_record();
+        feat_db_run.origins.insert("db".into(), ServiceOrigin::Runtree);
+        let owner_key = shared_service_key(&repo_root, "local", "db");
+        let only_main = BTreeMap::from([(owner_key.clone(), vec!["rt-vtest-main".into()])]);
+        let err = live::validate_verify_targets_with_shared(
+            &feat_db,
+            Some(&feat_db_run),
+            std::slice::from_ref(&db_pane),
+            &only_main,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SERVICE_NOT_RUNNING");
+
+        let with_feat = BTreeMap::from([(
+            owner_key,
+            vec!["rt-vtest-main".into(), feat_db.deployment_id.clone()],
+        )]);
+        assert!(
+            live::validate_verify_targets_with_shared(
+                &feat_db,
+                Some(&feat_db_run),
+                &[db_pane],
+                &with_feat,
+            )
+            .is_ok()
+        );
+
+        // 3. Unresolved `<dynapi-port>` placeholder rejected upfront even if check had no related services
+        let mut feat_dyn = resolve_deployment(
+            &cfg,
+            &feat_wt,
+            "dynapi=local",
+            &repo_root,
+            &ResolveOptions::default(),
+        )
+        .unwrap();
+        feat_dyn.verify[0].related_services.clear();
+        let err = live::validate_verify_targets_with_shared(
+            &feat_dyn,
+            None,
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SERVICE_NOT_RUNNING");
+
+        // 4. Declared external `url:` check is preserved even with no recorded run
+        let feat_ext = resolve_deployment(
+            &cfg,
+            &feat_wt,
+            "ext=remote",
+            &repo_root,
+            &ResolveOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            live::validate_verify_targets_with_shared(&feat_ext, None, &[], &BTreeMap::new())
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn task_timeout_hint_mentions_default_2m_and_10m_example() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task = runtree_protocol::ResolvedTask {
+            scope: ServiceScope::Run,
+            lock_key: format!("task:test:timeout:{}", tmp.path().display()),
+            check: None,
+            sensitive: Default::default(),
+            id: "build".into(),
+            dir: ".".into(),
+            cwd: tmp.path().to_string_lossy().to_string(),
+            command: "sleep 10".into(),
+            shell: None,
+            file: None,
+            description: None,
+            env_from: None,
+            depends_on: vec![],
+            env: BTreeMap::new(),
+            timeout_ms: 150,
+            confirm: false,
+        };
+        let err = orchestrator::execute_task(&task).await.unwrap_err();
+        assert_eq!(err.code, "TASK_TIMEOUT");
+        assert_eq!(
+            err.exit_code,
+            runtree_protocol::ExitCode::ReadyTimeout.as_i32()
+        );
+        let hint = err.hint.expect("TASK_TIMEOUT should include a hint");
+        assert!(hint.contains("2m"), "hint missing 2m default: {hint}");
+        assert!(
+            hint.contains("timeout: 10m"),
+            "hint missing timeout: 10m example: {hint}"
+        );
+    }
 }

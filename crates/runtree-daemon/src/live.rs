@@ -1,13 +1,20 @@
 //! Resolve a user action against a run, without starting a daemon or a service.
 use crate::{client::DaemonClient, orchestrator::resolve_env_commands_for_config};
 use runtree_core::{
+    command::worktree_arg,
     detector::RuntimeSnapshot,
     resolver::{
-        EnvironmentTrace, ResolveOptions, extract_live_allocated_ports, planned_route_overrides,
-        resolve_inputs,
+        EnvironmentTrace, ResolveOptions, contains_unallocated_port, extract_live_allocated_ports,
+        planned_route_overrides, resolve_inputs,
     },
+    state::{load_shared_state, shared_service_key},
 };
-use runtree_protocol::{ResolvedDeployment, RuntreeConfig, RuntreeResult, WorktreeInfo};
+use runtree_protocol::{
+    DeploymentKey, ExitCode, PaneInfo, PaneKind, ResolvedDeployment, ResolvedVerifyCheck,
+    RunRecord, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope,
+    WorktreeInfo,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Service shells and exec see final environment overrides for managed routes.
 /// Tasks, links and checks use configured values with live endpoint bindings.
@@ -166,4 +173,244 @@ async fn resolve_service_context_inner(
         }
     }
     Ok(resolved)
+}
+
+pub struct VerifyContext {
+    pub resolved: ResolvedDeployment,
+    pub recorded_run: Option<RunRecord>,
+    pub panes: Vec<PaneInfo>,
+}
+
+/// Resolves verify context along with the daemon's recorded run and live panes in one pass.
+/// Returns `RUN_STARTING` immediately if this target deployment is currently mid-startup.
+pub async fn resolve_verify_context(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    wt: &WorktreeInfo,
+    selector: &str,
+) -> RuntreeResult<VerifyContext> {
+    let mut client = DaemonClient::try_connect().await?;
+    let (info, panes, routes) = match &mut client {
+        Some(c) => (
+            Some(c.ping().await?),
+            c.list_panes().await?,
+            c.list_routes().await?,
+        ),
+        None => (None, vec![], vec![]),
+    };
+    let (allocated_ports, allocated_named_ports) =
+        extract_live_allocated_ports(config, repo_root, &wt.path, selector, &panes, &routes);
+    let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+        config,
+        repo_root,
+        wt,
+        selector,
+        false,
+        false,
+        client.as_mut(),
+    )
+    .await?;
+    let mut inputs = ResolveOptions {
+        allocated_ports,
+        allocated_named_ports,
+        env_command_values,
+        missing_env_commands,
+        ..Default::default()
+    };
+    let mut resolved = resolve_inputs(config, wt, selector, repo_root, &inputs, None, None)?;
+    if resolved.services.iter().any(|svc| svc.detect.is_some()) {
+        let observed =
+            RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&resolved);
+        RuntimeSnapshot::external_ports(&resolved, &observed, &mut inputs, |_| true)?;
+        resolved = resolve_inputs(config, wt, selector, repo_root, &inputs, None, None)?;
+    }
+
+    let run_key = DeploymentKey::new(
+        &resolved.repo_root,
+        &resolved.env_name,
+        &resolved.worktree.path,
+        ServiceScope::Run,
+    );
+    let recorded_run = info
+        .as_ref()
+        .and_then(|d| d.runs.iter().find(|r| r.key == run_key))
+        .cloned();
+
+    if let Some(ref run) = recorded_run
+        && run.starting
+    {
+        return Err(RuntreeError::new(
+            "RUN_STARTING",
+            format!("Run {} is still starting", run.id),
+            ExitCode::Conflict,
+        )
+        .with_detail("id", serde_json::json!(run.id))
+        .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
+        .with_detail("env", serde_json::json!(resolved.env_name))
+        .with_hint(format!(
+            "Wait for startup to finish, inspect startup logs with `runtree logs --id {}`, or cancel with `runtree stop --id {}`.",
+            run.id, run.id
+        )));
+    }
+
+    Ok(VerifyContext {
+        resolved,
+        recorded_run,
+        panes,
+    })
+}
+
+fn json_contains_unallocated_port(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => contains_unallocated_port(s),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_unallocated_port),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| contains_unallocated_port(k) || json_contains_unallocated_port(v)),
+        _ => false,
+    }
+}
+
+pub fn verify_check_has_unallocated_port(chk: &ResolvedVerifyCheck) -> bool {
+    chk.http.as_deref().is_some_and(contains_unallocated_port)
+        || chk
+            .command
+            .as_deref()
+            .is_some_and(contains_unallocated_port)
+        || chk.body.as_deref().is_some_and(contains_unallocated_port)
+        || chk.headers.values().any(|v| contains_unallocated_port(v))
+        || chk
+            .response_headers
+            .values()
+            .any(|v| contains_unallocated_port(v))
+        || chk
+            .body_contains
+            .iter()
+            .any(|v| contains_unallocated_port(v))
+        || chk
+            .body_not_contains
+            .iter()
+            .any(|v| contains_unallocated_port(v))
+        || chk.json.values().any(json_contains_unallocated_port)
+}
+
+fn verify_start_hint(resolved: &ResolvedDeployment) -> String {
+    let selector = if resolved.env_name.contains('=') {
+        format!("--select {}", resolved.env_name)
+    } else {
+        format!("-p {}", resolved.env_name)
+    };
+    format!(
+        "Start this selection first with `runtree start {} {}`, or inspect active runs with `runtree status --active --compact --json`.",
+        worktree_arg(&resolved.worktree.path),
+        selector
+    )
+}
+
+/// Validates that every managed service targeted by each verify check is active/retained and
+/// owned by this target deployment (including legitimate `scope: repository`/`worktree` shared
+/// ownership), and rejects unresolved `<*-port>` placeholders upfront.
+pub fn validate_verify_targets(
+    resolved: &ResolvedDeployment,
+    recorded_run: Option<&RunRecord>,
+    panes: &[PaneInfo],
+) -> RuntreeResult<()> {
+    let shared_owners = load_shared_state().unwrap_or_default().shared_owners;
+    validate_verify_targets_with_shared(resolved, recorded_run, panes, &shared_owners)
+}
+
+pub fn validate_verify_targets_with_shared(
+    resolved: &ResolvedDeployment,
+    recorded_run: Option<&RunRecord>,
+    panes: &[PaneInfo],
+    shared_owners: &BTreeMap<String, Vec<String>>,
+) -> RuntreeResult<()> {
+    let svc_by_id: BTreeMap<&str, _> = resolved
+        .services
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
+    for chk in &resolved.verify {
+        let mut inactive_services = BTreeSet::new();
+        for svc_id in &chk.related_services {
+            let Some(svc) = svc_by_id.get(svc_id.as_str()) else {
+                continue;
+            };
+            if !svc.managed {
+                continue;
+            }
+            let owned = match recorded_run {
+                Some(run) => match run.origins.get(&svc.id).copied() {
+                    Some(ServiceOrigin::External) => true,
+                    Some(ServiceOrigin::Runtree) => {
+                        let svc_key = resolved.service_key(svc);
+                        let has_pane = panes.iter().any(|p| {
+                            p.kind == PaneKind::Runner
+                                && p.service_id == svc.id
+                                && p.deployment_key() == svc_key
+                        });
+                        if !has_pane {
+                            false
+                        } else if svc.scope != ServiceScope::Run {
+                            let owner_key = shared_service_key(
+                                &resolved.repo_root,
+                                &svc_key.owner_environment(),
+                                &svc.id,
+                            );
+                            shared_owners
+                                .get(&owner_key)
+                                .is_some_and(|owners| owners.contains(&resolved.deployment_id))
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                },
+                None => false,
+            };
+            if !owned {
+                inactive_services.insert(svc.id.clone());
+            }
+        }
+
+        if !inactive_services.is_empty() {
+            let names: Vec<String> = inactive_services.into_iter().collect();
+            return Err(RuntreeError::new(
+                "SERVICE_NOT_RUNNING",
+                format!(
+                    "Cannot run verification check `{}`: managed service(s) {} are not running for {} ({})",
+                    chk.id,
+                    names.join(", "),
+                    resolved.worktree.slug,
+                    resolved.env_name
+                ),
+                ExitCode::NotFound,
+            )
+            .with_detail("check", serde_json::json!(chk.id))
+            .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
+            .with_detail("env", serde_json::json!(resolved.env_name))
+            .with_detail("inactiveServices", serde_json::json!(names))
+            .with_detail("runRecorded", serde_json::json!(recorded_run.is_some()))
+            .with_hint(verify_start_hint(resolved)));
+        }
+
+        if verify_check_has_unallocated_port(chk) {
+            return Err(RuntreeError::new(
+                "SERVICE_NOT_RUNNING",
+                format!(
+                    "Cannot run verification check `{}`: endpoint contains an unresolved port placeholder because the target service is not running",
+                    chk.id
+                ),
+                ExitCode::NotFound,
+            )
+            .with_detail("check", serde_json::json!(chk.id))
+            .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
+            .with_detail("env", serde_json::json!(resolved.env_name))
+            .with_detail("runRecorded", serde_json::json!(recorded_run.is_some()))
+            .with_hint(verify_start_hint(resolved)));
+        }
+    }
+
+    Ok(())
 }

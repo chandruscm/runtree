@@ -244,9 +244,20 @@ impl EnvCommandCache {
     }
 }
 
+struct PendingStartEntry {
+    token: u64,
+    conn_id: u64,
+    run: runtree_protocol::RunRecord,
+    cancelled: bool,
+    acquired_shared: Vec<(runtree_protocol::DeploymentKey, String)>,
+    launched_services: Vec<(runtree_protocol::DeploymentKey, String)>,
+}
+
 struct DaemonCtx {
     workers: Mutex<crate::triggers::Workers>,
     runs: Mutex<BTreeMap<runtree_protocol::DeploymentKey, runtree_protocol::RunRecord>>,
+    pending_starts: Mutex<BTreeMap<runtree_protocol::DeploymentKey, PendingStartEntry>>,
+    next_start_token: AtomicU64,
     version: String,
     socket_path: PathBuf,
     started_at: String,
@@ -276,6 +287,11 @@ struct ActiveConnGuard {
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
+        self.ctx
+            .pending_starts
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.conn_id != self.conn_id);
         self.ctx.locks.release_all_for_conn(self.conn_id);
         self.ctx.active_connections.fetch_sub(1, Ordering::Relaxed);
         self.ctx.touch_activity();
@@ -531,6 +547,8 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         locks,
         env_cache,
         runs: Mutex::default(),
+        pending_starts: Mutex::default(),
+        next_start_token: AtomicU64::new(1),
         workers: Mutex::default(),
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
@@ -656,6 +674,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                 if !idle_timeout.is_zero()
                     && ctx.pty.pane_count() == 0
                     && ctx.runs.lock().unwrap().is_empty()
+                    && ctx.pending_starts.lock().unwrap().is_empty()
                     && ctx.proxy.list_routes().is_empty()
                     && ctx.active_connections.load(Ordering::Relaxed) == 0
                     && ctx.locks.is_empty()
@@ -831,7 +850,8 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                         || filter_panes.is_empty()
                                         || filter_panes.contains(&info.pane_id)
                                 }
-                                RpcPushEvent::RoutesChanged => true,
+                                RpcPushEvent::RoutesChanged
+                                | RpcPushEvent::StartCancelled { .. } => true,
                             };
                             if should_send {
                                 let mut output = None;
@@ -970,11 +990,21 @@ async fn process_client_line(
             Ok(RpcResultData::Pong(DaemonInfo {
                 runs: {
                     let runs = ctx.runs.lock().unwrap();
+                    let pending = ctx.pending_starts.lock().unwrap();
                     let workers = ctx.workers.lock().unwrap();
-                    runs.values()
-                        .cloned()
-                        .map(|r| workers.snapshot(r))
-                        .collect()
+                    let mut combined: BTreeMap<
+                        runtree_protocol::DeploymentKey,
+                        runtree_protocol::RunRecord,
+                    > = BTreeMap::new();
+                    for (k, r) in runs.iter() {
+                        combined.insert(k.clone(), workers.snapshot(r.clone()));
+                    }
+                    for (k, entry) in pending.iter() {
+                        if !entry.cancelled {
+                            combined.insert(k.clone(), entry.run.clone());
+                        }
+                    }
+                    combined.into_values().collect()
                 },
                 protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -990,6 +1020,108 @@ async fn process_client_line(
                 proxy_settings: settings,
             }))
         }
+        RpcMethod::BeginStart { mut run } => {
+            if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
+                Err(RuntreeError::new(
+                    "INVALID_RUN_RECORD",
+                    "Run record scopes reference services absent from selections",
+                    ExitCode::InvalidArgs,
+                ))
+            } else {
+                let runs = ctx.runs.lock().unwrap();
+                let mut pending = ctx.pending_starts.lock().unwrap();
+                if runs.values().any(|r| r.id == run.id && r.key != run.key)
+                    || pending
+                        .values()
+                        .any(|p| !p.cancelled && p.run.id == run.id && p.run.key != run.key)
+                {
+                    Err(RuntreeError::new(
+                        "RUN_ID_CONFLICT",
+                        "The run ID is already in use",
+                        ExitCode::Conflict,
+                    ))
+                } else {
+                    let token = ctx.next_start_token.fetch_add(1, Ordering::Relaxed);
+                    run.starting = true;
+                    run.tasks.clear();
+                    pending.insert(
+                        run.key.clone(),
+                        PendingStartEntry {
+                            token,
+                            conn_id,
+                            run,
+                            cancelled: false,
+                            acquired_shared: Vec::new(),
+                            launched_services: Vec::new(),
+                        },
+                    );
+                    Ok(RpcResultData::StartToken { token })
+                }
+            }
+        }
+        RpcMethod::UpdatePendingStart {
+            key,
+            token,
+            mut run,
+            acquired_shared,
+            launched_services,
+        } => {
+            let mut pending = ctx.pending_starts.lock().unwrap();
+            match pending.get_mut(&key) {
+                Some(entry) if entry.token == token && !entry.cancelled => {
+                    run.starting = true;
+                    run.tasks.clear();
+                    entry.run = run;
+                    entry.acquired_shared = acquired_shared;
+                    entry.launched_services = launched_services;
+                    Ok(RpcResultData::Ok)
+                }
+                _ => Err(RuntreeError::new(
+                    "START_CANCELLED",
+                    "Start operation was cancelled",
+                    ExitCode::Conflict,
+                )),
+            }
+        }
+        RpcMethod::ForgetPendingStart { key, token } => {
+            let mut pending = ctx.pending_starts.lock().unwrap();
+            if pending.get(&key).is_some_and(|entry| entry.token == token) {
+                pending.remove(&key);
+            }
+            Ok(RpcResultData::Ok)
+        }
+        RpcMethod::CancelStart { key } => {
+            let (resp, notify_token) = {
+                let mut pending = ctx.pending_starts.lock().unwrap();
+                if let Some(entry) = pending.get_mut(&key) {
+                    let was_active = !entry.cancelled;
+                    entry.cancelled = true;
+                    let resp = runtree_protocol::CancelStartResponse {
+                        cancelled: true,
+                        run: Some(entry.run.clone()),
+                        acquired_shared: entry.acquired_shared.clone(),
+                        launched_services: entry.launched_services.clone(),
+                    };
+                    (resp, was_active.then_some(entry.token))
+                } else {
+                    (
+                        runtree_protocol::CancelStartResponse {
+                            cancelled: false,
+                            run: None,
+                            acquired_shared: Vec::new(),
+                            launched_services: Vec::new(),
+                        },
+                        None,
+                    )
+                }
+            };
+            if let Some(token) = notify_token {
+                let _ = ctx
+                    .events_tx
+                    .send(RpcPushEvent::StartCancelled { key, token });
+            }
+            Ok(RpcResultData::CancelStart(resp))
+        }
         RpcMethod::CheckTask {
             run_id,
             reconcile,
@@ -1003,6 +1135,7 @@ async fn process_client_line(
         RpcMethod::RecordRun {
             mut run,
             subscriptions,
+            start_token,
         } => {
             if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
                 Err(RuntreeError::new(
@@ -1012,19 +1145,34 @@ async fn process_client_line(
                 ))
             } else {
                 let mut runs = ctx.runs.lock().unwrap();
-                if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                let mut pending = ctx.pending_starts.lock().unwrap();
+                if let Some(tok) = start_token
+                    && !pending
+                        .get(&run.key)
+                        .is_some_and(|entry| entry.token == tok && !entry.cancelled)
+                {
+                    Err(RuntreeError::new(
+                        "START_CANCELLED",
+                        "Start operation was cancelled",
+                        ExitCode::Conflict,
+                    ))
+                } else if runs.values().any(|r| r.id == run.id && r.key != run.key) {
                     Err(RuntreeError::new(
                         "RUN_ID_CONFLICT",
                         "The run ID is already in use",
                         ExitCode::Conflict,
                     ))
                 } else {
+                    run.starting = false;
                     run.tasks.clear();
                     ctx.workers
                         .lock()
                         .unwrap()
                         .update(&run, subscriptions)
                         .map(|()| {
+                            if start_token.is_some() {
+                                pending.remove(&run.key);
+                            }
                             runs.insert(run.key.clone(), run);
                             RpcResultData::Ok
                         })

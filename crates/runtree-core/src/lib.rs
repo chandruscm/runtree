@@ -5011,4 +5011,168 @@ services:
             "/var/run/postgresql/data"
         );
     }
+
+    #[test]
+    fn normalize_state_path_collapses_parent_dirs_and_preserves_security_invariants() {
+        let tmp = TempDir::new().unwrap();
+        let nested = tmp.path().join("a/b");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        // Existing path with `..` collapses cleanly without leaving `..` segments.
+        let with_dotdot = nested.join("../../state");
+        let normalized = paths::normalize_state_path(with_dotdot);
+        assert!(
+            !normalized
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "expected `..` to be collapsed: {}",
+            normalized.display()
+        );
+        assert_eq!(normalized, fs::canonicalize(&state).unwrap());
+
+        // Non-existent final directory under an existing `..` ancestor also collapses cleanly.
+        let future = nested.join("../../new-state");
+        let norm_future = paths::normalize_state_path(future);
+        assert!(
+            !norm_future
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "expected ancestor `..` to be collapsed: {}",
+            norm_future.display()
+        );
+        assert_eq!(
+            norm_future,
+            fs::canonicalize(tmp.path()).unwrap().join("new-state")
+        );
+
+        // Missing directory before `..` is left intact so `check_outside_checkouts` still rejects it.
+        let unresolved = tmp.path().join("missing/../state");
+        let norm_unresolved = paths::normalize_state_path(unresolved.clone());
+        assert!(
+            norm_unresolved
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "unresolved `..` after missing dir must remain intact: {}",
+            norm_unresolved.display()
+        );
+
+        // Symlinked final state directory retains its symlink identity for `ensure_secure_dir`.
+        let link = tmp.path().join("state-link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        let norm_link = paths::normalize_state_path(link.clone());
+        assert!(
+            fs::symlink_metadata(&norm_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink final component must not be dereferenced: {}",
+            norm_link.display()
+        );
+    }
+
+    #[test]
+    fn build_workspace_snapshot_marks_pending_starting_runs_active_and_starting() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            repo.join("runtree.yaml"),
+            r#"
+version: 1
+project: pending-demo
+services:
+  api:
+    environments:
+      local:
+        command: echo hi
+"#,
+        )
+        .unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let wt = WorktreeInfo {
+            path: repo_str.clone(),
+            head: "abc123".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let ctx = runtree_protocol::RepoContext {
+            repo_root: repo_str.clone(),
+            repo_name: "pending-demo".into(),
+            repo_name_source: "test",
+            current_worktree_path: repo_str.clone(),
+            worktrees: vec![wt.clone()],
+            current_worktree: wt.clone(),
+            is_git_repo: false,
+            git_sandbox_restricted: false,
+        };
+        let run_id = composition::run_id(&repo_str, &repo_str, "api=local");
+        let pending_run = runtree_protocol::RunRecord {
+            id: run_id.clone(),
+            key: runtree_protocol::DeploymentKey::new(
+                &repo_str,
+                "api=local",
+                &repo_str,
+                runtree_protocol::ServiceScope::Run,
+            ),
+            worktree_slug: "main".into(),
+            selections: std::collections::BTreeMap::from([("api".into(), "local".into())]),
+            scopes: std::collections::BTreeMap::from([(
+                "api".into(),
+                runtree_protocol::ServiceScope::Run,
+            )]),
+            origins: std::collections::BTreeMap::new(),
+            dependencies: std::collections::BTreeMap::new(),
+            preset: None,
+            tasks: std::collections::BTreeMap::new(),
+            startup_readiness: std::collections::BTreeMap::new(),
+            verify_observations: std::collections::BTreeMap::new(),
+            verify_configured_count: 0,
+            verify_observed_at: None,
+            verify_stale_reason: None,
+            starting: true,
+        };
+        let daemon_info = runtree_protocol::DaemonInfo {
+            runs: vec![pending_run],
+            protocol_version: runtree_protocol::PROTOCOL_VERSION,
+            pid: 99999,
+            version: "0.1.0".into(),
+            socket_path: "/tmp/daemon.sock".into(),
+            started_at: "2026-12-23T00:00:00Z".into(),
+            pane_count: 0,
+            route_count: 0,
+            proxy_listening: false,
+            proxy_https: false,
+            proxy_port: None,
+            proxy_bind: None,
+            proxy_settings: None,
+        };
+
+        let snap = detector::build_workspace_snapshot(
+            &ctx,
+            None,
+            Some(&daemon_info),
+            &[],
+            &[],
+            &detector::StatusSnapshotFilter {
+                active_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(snap.status.active_deployment_count, 1);
+        assert_eq!(snap.status.worktrees.len(), 1);
+        let dep = &snap.status.worktrees[0].deployments[0];
+        assert_eq!(dep.deployment_id, run_id);
+        assert!(dep.active);
+        assert!(dep.starting);
+        assert_eq!(dep.services[0].state, runtree_protocol::ServiceState::Starting);
+    }
 }

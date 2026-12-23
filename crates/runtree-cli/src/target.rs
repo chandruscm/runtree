@@ -198,7 +198,8 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             && (explicit
                 || services.iter().all(|svc| {
                     if is_stop {
-                        run.origins.contains_key(svc)
+                        (run.starting && run.selections.contains_key(svc))
+                            || run.origins.contains_key(svc)
                     } else {
                         run.selections.contains_key(svc)
                     }

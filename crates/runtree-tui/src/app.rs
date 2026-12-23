@@ -861,7 +861,8 @@ pub async fn run_tui(
                         }
                         RpcPushEvent::PaneStatus { .. }
                         | RpcPushEvent::PaneAdded(_)
-                        | RpcPushEvent::RoutesChanged => {
+                        | RpcPushEvent::RoutesChanged
+                        | RpcPushEvent::StartCancelled { .. } => {
                             spawn_snapshot_refresh(
                                 &ctx,
                                 &explicit_config,

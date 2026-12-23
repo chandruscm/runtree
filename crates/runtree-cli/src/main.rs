@@ -48,7 +48,9 @@ use runtree_core::worktrees::{
     remove_worktree, resolve_worktree, run_post_remove_hooks,
 };
 use runtree_daemon::client::{DaemonClient, DaemonConnectProbe};
-use runtree_daemon::live::resolve_service_context;
+use runtree_daemon::live::{
+    resolve_service_context, resolve_verify_context, validate_verify_targets,
+};
 use runtree_daemon::orchestrator::{
     StartOptions, StopOptions, check_managed_reuse, execute_adhoc_captured,
     execute_adhoc_passthrough, execute_task, resolve_env_commands_for_config,
@@ -3501,7 +3503,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 } else if !g_quiet {
                     let stopped_deps = list
                         .iter()
-                        .filter(|d| d.services.iter().any(|s| s.action == "stopped"))
+                        .filter(|d| {
+                            d.services
+                                .iter()
+                                .any(|s| matches!(s.action.as_str(), "stopped" | "cancelled"))
+                        })
                         .count();
                     let cleaned_panes: usize = list.iter().map(|d| d.cleaned_panes).sum();
                     if stopped_deps == 0 && cleaned_panes == 0 {
@@ -3545,8 +3551,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                 } else {
                     let any_stopped = res.services.iter().any(|s| s.action == "stopped");
+                    let any_cancelled = res.services.iter().any(|s| s.action == "cancelled");
                     if any_stopped {
                         outln!("Stopped {} ({}):", res.worktree_slug, res.env_name);
+                    } else if any_cancelled {
+                        outln!(
+                            "Cancelled pending start for {} ({}):",
+                            res.worktree_slug,
+                            res.env_name
+                        );
                     } else {
                         outln!(
                             "Cleaned {} ({}) ({} exited pane(s)):",
@@ -3661,9 +3674,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let mut resolved =
-                resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env, false, true)
-                    .await?;
+            let verify_ctx =
+                resolve_verify_context(&loaded.config, &ctx.repo_root, &wt, &env).await?;
+            let mut resolved = verify_ctx.resolved;
+            let recorded_run = verify_ctx.recorded_run;
+            let panes = verify_ctx.panes;
 
             let all_verify_ids: Vec<String> =
                 resolved.verify.iter().map(|v| v.id.clone()).collect();
@@ -3706,6 +3721,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 return Ok(ExitCode::Ok);
             }
 
+            validate_verify_targets(&resolved, recorded_run.as_ref(), &panes)?;
+
             let checks = run_verify_checks(&resolved).await;
             runtree_daemon::orchestrator::record_verify_results(
                 &resolved,
@@ -3719,7 +3736,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let passed = checks.len() - failed;
 
             if let Some(first) = checks.iter().find(|c| !c.ok) {
-                let retry = first.retry_hint(&resolved.deployment_id);
+                let retry = if recorded_run.is_some() {
+                    first.retry_hint(&resolved.deployment_id)
+                } else {
+                    format!(
+                        "Retry this check with `runtree verify {} {} --check {}`.",
+                        worktree_arg(&wt.path),
+                        selector_arg(&env),
+                        shell_arg(&first.id)
+                    )
+                };
                 let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
                 let reported_checks =
                     runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
@@ -4549,7 +4575,7 @@ async fn handle_daemon_cmd(
     match action {
         DaemonCommands::Status => {
             let info = match DaemonClient::try_connect().await? {
-                Some(mut c) => c.ping().await.ok(),
+                Some(mut c) => Some(c.ping().await?),
                 None => None,
             };
             if should_emit_json(json_flag) {
@@ -4601,7 +4627,7 @@ async fn handle_daemon_cmd(
         }
         DaemonCommands::Routes => {
             let routes = match DaemonClient::try_connect().await? {
-                Some(mut c) => c.list_routes().await.unwrap_or_default(),
+                Some(mut c) => c.list_routes().await?,
                 None => vec![],
             };
             if should_emit_json(json_flag) {
@@ -4720,6 +4746,10 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
         "totalCount": dep.total_count,
         "services": serde_json::Value::Object(services_map),
     });
+    if dep.starting {
+        compact["starting"] = json!(true);
+        compact["state"] = json!("starting");
+    }
     if let Some(ref preset) = dep.preset {
         compact["preset"] = json!(preset);
     }
@@ -4770,14 +4800,14 @@ async fn handle_status_cmd(
     log_lines: Option<u32>,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
-    let (info, panes, routes) = match DaemonClient::try_connect().await? {
+    let (mut daemon_client, info, panes, routes) = match DaemonClient::try_connect().await? {
         Some(mut c) => {
-            let info = c.ping().await.ok();
-            let panes = c.list_panes().await.unwrap_or_default();
-            let routes = c.list_routes().await.unwrap_or_default();
-            (info, panes, routes)
+            let info = c.ping().await?;
+            let panes = c.list_panes().await?;
+            let routes = c.list_routes().await?;
+            (Some(c), Some(info), panes, routes)
         }
-        None => (None, vec![], vec![]),
+        None => (None, None, vec![], vec![]),
     };
 
     let snap = build_workspace_snapshot(
@@ -4797,7 +4827,7 @@ async fn handle_status_cmd(
 
     let mut logs = RunnerLogs::new();
     if let Some(lines) = log_lines
-        && let Ok(Some(mut client)) = DaemonClient::try_connect().await
+        && let Some(ref mut client) = daemon_client
     {
         for svc in snap
             .worktrees
@@ -4906,7 +4936,13 @@ async fn handle_status_cmd(
                 );
             }
             for dep in &wg.deployments {
-                let status_str = if dep.active { "ACTIVE" } else { "idle" };
+                let status_str = if dep.starting {
+                    "STARTING"
+                } else if dep.active {
+                    "ACTIVE"
+                } else {
+                    "idle"
+                };
                 outln!(
                     "\n{} · {} [{}] — {}/{} running",
                     wg.worktree.slug,
@@ -5294,15 +5330,15 @@ async fn find_target_pane_id(
         None => matching.min_by_key(|p| p.kind != PaneKind::Runner),
     }
     .ok_or_else(|| {
-        RuntreeError::new(
-            "PANE_NOT_FOUND",
+        let msg = if run.starting {
             format!(
-                "Service \"{}\" has no active PTY pane (is it started?)",
-                svc_id
-            ),
-            ExitCode::NotFound,
-        )
-        .with_hint(format!("Inspect `runtree status --id {}`.", run.id))
+                "Service \"{svc_id}\" is still starting and has no active PTY pane yet"
+            )
+        } else {
+            format!("Service \"{svc_id}\" has no active PTY pane (is it started?)")
+        };
+        RuntreeError::new("PANE_NOT_FOUND", msg, ExitCode::NotFound)
+            .with_hint(format!("Inspect `runtree status --id {}`.", run.id))
     })?;
 
     Ok(pane.pane_id.clone())
@@ -5755,7 +5791,8 @@ async fn handle_doctor_cmd(
                 c.list_routes().await.unwrap_or_default(),
             ),
             DaemonConnectProbe::NotRunning => (None, None, Some(vec![]), vec![]),
-            DaemonConnectProbe::PermissionDenied(msg) => (None, Some(msg), None, vec![]),
+            DaemonConnectProbe::PermissionDenied(msg)
+            | DaemonConnectProbe::Unreachable(msg) => (None, Some(msg), None, vec![]),
         };
 
     let inspection = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?;

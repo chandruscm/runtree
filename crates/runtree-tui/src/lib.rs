@@ -114,6 +114,7 @@ mod tests {
                     is_main: true,
                     env_name: "local".into(),
                     active: true,
+                    starting: false,
                     deployment_id: "rt-demo-main-local".into(),
                     running_count: 1,
                     total_count: 1,
