@@ -23,7 +23,7 @@ impl SensitiveValues {
     }
 
     fn record_raw(&mut self, value: &str) {
-        if value.trim().is_empty() {
+        if !is_globally_redactable(value) {
             return;
         }
         self.0.insert(value.into());
@@ -133,7 +133,7 @@ impl SensitiveValues {
         Self(
             self.0
                 .iter()
-                .filter(|v| text.contains(v.as_str()))
+                .filter(|v| is_globally_redactable(v) && text.contains(v.as_str()))
                 .cloned()
                 .collect(),
         )
@@ -143,7 +143,7 @@ impl SensitiveValues {
         let mut matches: Vec<_> = self
             .0
             .iter()
-            .filter(|s| text.contains(s.as_str()))
+            .filter(|s| is_globally_redactable(s) && text.contains(s.as_str()))
             .collect();
         matches.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
         matches
@@ -178,7 +178,11 @@ impl SensitiveValues {
         let mut result = redact_env_map(map, reveal);
         if !reveal {
             for value in result.values_mut() {
-                if self.0.iter().any(|s| value.contains(s)) {
+                if self
+                    .0
+                    .iter()
+                    .any(|s| is_globally_redactable(s) && value.contains(s.as_str()))
+                {
                     *value = REDACTED.into();
                 }
             }
@@ -216,9 +220,34 @@ impl SensitiveValues {
     }
 }
 
+/// Returns whether a secret value is specific enough for unanchored global
+/// substring replacement across free text (logs, paths, service names, errors,
+/// previews, and non-secret env values).
+///
+/// Short values (< 8 chars) and simple single-class ASCII words/identifiers
+/// (such as `postgres`, `polar`, `password`, `development`, `localhost`) are
+/// skipped so common local dev defaults cannot corrupt paths, selection pairs,
+/// or service names (e.g. `postgres=local` or `/var/run/postgresql/`). Those
+/// secrets still receive whole-value redaction in `env` maps for secret keys,
+/// URL userinfo, inline `KEY=VALUE`, and CLI option patterns.
+fn is_globally_redactable(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() < 8 {
+        return false;
+    }
+    if trimmed.len() < 16
+        && (trimmed.bytes().all(|b| b.is_ascii_lowercase())
+            || trimmed.bytes().all(|b| b.is_ascii_uppercase())
+            || trimmed.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
+}
+
 static SECRET_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|[_\-.])(?:secret|token|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|jwt|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|webhook)(?:$|[_\-.])",
+        r"(?i)(?:^|[_\-.])(?:secret|token|password|passwd|pwd|api[_-]?key|app[_-]?key|master[_-]?key|secret[_-]?key|auth[_-]?key|hmac[_-]?key|jwt[_-]?key|creds[_-]?(?:key|iv)|private[_-]?key|access[_-]?key|auth|credential|jwt|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|webhook)(?:$|[_\-.])",
     )
     .expect("valid secret key regex")
 });
@@ -237,7 +266,7 @@ static NON_SECRET_METADATA_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static INLINE_URL_CREDS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s]+)(@)")
+    Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@?#]+:)([^/?#@\s]+)(@)")
         .expect("valid url creds regex")
 });
 
@@ -250,7 +279,7 @@ static INLINE_WEBHOOK_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static INLINE_KV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_TOKEN|JWT|WEBHOOK_URL)[A-Z0-9_]*)\s*([=:])\s*(?:"([^"]*)"|'([^']*)'|([^\s,;]+))"#,
+        r#"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APP_KEY|MASTER_KEY|SECRET_KEY|AUTH_KEY|HMAC_KEY|JWT_KEY|CREDS_KEY|CREDS_IV|PRIVATE_KEY|ACCESS_KEY|AUTH_TOKEN|JWT|WEBHOOK_URL)[A-Z0-9_]*)\s*([=:])\s*(?:"([^"]*)"|'([^']*)'|([^\s,;]+))"#,
     )
     .expect("valid inline kv secret regex")
 });
@@ -260,7 +289,7 @@ static INLINE_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SECRET_OPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(--(?:[\w-]*[-_])?(?:token|secret|password|passwd|api[-_]?key|access[-_]?key|credential|auth|cookie))([= \t]+)(?:"[^"]*"|'[^']*'|[^\s;]+)"#)
+    Regex::new(r#"(?i)(--(?:[\w-]*[-_])?(?:token|secret|password|passwd|api[-_]?key|app[-_]?key|master[-_]?key|secret[-_]?key|auth[-_]?key|hmac[-_]?key|jwt[-_]?key|creds[-_]?(?:key|iv)|access[-_]?key|credential|auth|cookie))([= \t]+)(?:"[^"]*"|'[^']*'|[^\s;]+)"#)
         .expect("valid secret option regex")
 });
 
@@ -349,7 +378,14 @@ pub fn scrub_text(input: &str) -> String {
     let s2 = INLINE_WEBHOOK_URL_RE.replace_all(&s1, format!("$1{REDACTED}"));
     let s3 = INLINE_BEARER_RE.replace_all(&s2, format!("$1{REDACTED}"));
     let s4 = INLINE_KNOWN_TOKEN_RE.replace_all(&s3, REDACTED);
-    let s5 = INLINE_KV_SECRET_RE.replace_all(&s4, format!("$1$2{REDACTED}"));
+    let s5 = INLINE_KV_SECRET_RE.replace_all(&s4, |caps: &regex::Captures<'_>| {
+        let key = &caps[1];
+        if NON_SECRET_METADATA_SUFFIX_RE.is_match(key) && !WEBHOOK_KEY_RE.is_match(key) {
+            caps[0].to_string()
+        } else {
+            format!("{key}{}{REDACTED}", &caps[2])
+        }
+    });
     SECRET_OPTION_RE
         .replace_all(&s5, format!("$1$2{REDACTED}"))
         .into_owned()

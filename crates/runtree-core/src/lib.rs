@@ -4914,4 +4914,99 @@ services:
             assert_eq!(err.code, "PATH_ESCAPE");
         });
     }
+
+    #[test]
+    fn env_files_unexpanded_shell_var_warns_without_leaking_values_or_warning_on_yaml_env() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join(".env"),
+            concat!(
+                "DATABASE_URL=postgres://${PGUSER}:secret-val-99@${PGHOST:-127.0.0.1}:5432/app\n",
+                "OVERRIDDEN=${SHOULD_NOT_WARN}\n",
+                "EXCLUDED=${ALSO_NOT_WARN}\n",
+                "ESCAPED=$${LITERAL_ONLY}\n",
+                "BCRYPT=$2b$10$abcdef1234567890\n",
+                "APP_KEY=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=\n",
+                "POSTGRES_PASSWORD=postgres\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: env-warn
+services:
+  postgres:
+    environments:
+      local:
+        command: ./serve-db
+        envFiles: [.env]
+        envExclude: [EXCLUDED]
+        env:
+          OVERRIDDEN: "${RUNTREE_UNSET_TEST_VAR:-yaml-default}"
+          YAML_DEFAULT: "${RUNTREE_UNSET_TEST_VAR:-still-yaml-default}"
+          PGDATA: "/var/run/postgresql/data"
+          RENAMED_APP_KEY: "{{ env.APP_KEY }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let wt = WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "postgres=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+
+        // Only `DATABASE_URL` from `.env` should emit the unexpanded `${VAR}` warning.
+        assert_eq!(
+            resolved.config_warnings.len(),
+            1,
+            "unexpected config_warnings: {:?}",
+            resolved.config_warnings
+        );
+        let warn = &resolved.config_warnings[0];
+        assert!(warn.contains("DATABASE_URL"), "{warn}");
+        assert!(warn.contains(".env"), "{warn}");
+        assert!(warn.contains("runtree loads `envFiles` as literal values"), "{warn}");
+        assert!(!warn.contains("OVERRIDDEN"), "{warn}");
+        assert!(!warn.contains("EXCLUDED"), "{warn}");
+        assert!(!warn.contains("ESCAPED"), "{warn}");
+        assert!(!warn.contains("BCRYPT"), "{warn}");
+        assert!(!warn.contains("YAML_DEFAULT"), "{warn}");
+        assert!(!warn.contains("secret-val-99"), "warning leaked value: {warn}");
+
+        // YAML `env:` `${VAR:-default}` was expanded cleanly.
+        let svc = &resolved.services[0];
+        assert_eq!(svc.env["OVERRIDDEN"], "yaml-default");
+        assert_eq!(svc.env["YAML_DEFAULT"], "still-yaml-default");
+
+        // Redaction: APP_KEY and POSTGRES_PASSWORD redacted in env, APP_KEY redacted when renamed,
+        // while `postgres` does not corrupt selection names or PGDATA.
+        let redacted = resolved.sensitive.env(&svc.env, false);
+        assert_eq!(redacted["APP_KEY"], runtree_protocol::REDACTED);
+        assert_eq!(redacted["RENAMED_APP_KEY"], runtree_protocol::REDACTED);
+        assert_eq!(redacted["POSTGRES_PASSWORD"], runtree_protocol::REDACTED);
+        assert_eq!(redacted["PGDATA"], "/var/run/postgresql/data");
+        assert_eq!(resolved.sensitive.hide("postgres=local"), "postgres=local");
+        assert_eq!(
+            resolved.sensitive.hide("/var/run/postgresql/data"),
+            "/var/run/postgresql/data"
+        );
+    }
 }

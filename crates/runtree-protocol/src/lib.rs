@@ -819,4 +819,182 @@ mod tests {
             "no"
         );
     }
+
+    #[test]
+    fn url_creds_redaction_stays_within_authority_and_preserves_at_paths() {
+        // Paths, queries, and fragments containing `@` after a host:port must not be corrupted.
+        for safe_url in [
+            "http://localhost:3036/packs-dev/@vite/client",
+            "https://cdn.example.com:8443/npm/@scope/pkg@1.2.3/index.js",
+            "http://localhost:3000?email=user@example.com",
+            "http://localhost:3000#user@example.com",
+            "ws://127.0.0.1:5173/@fs/Users/dev/project/src/main.ts",
+        ] {
+            assert_eq!(
+                scrub_text(safe_url),
+                safe_url,
+                "must not corrupt URL without authority credentials: {safe_url}"
+            );
+        }
+
+        // Genuine authority credentials are still redacted, even when path also contains `@`.
+        assert_eq!(
+            scrub_text("https://user:s3cr3t@host.example.test:8443/packs/@vite/client"),
+            format!("https://user:{REDACTED}@host.example.test:8443/packs/@vite/client")
+        );
+        assert_eq!(
+            scrub_text("postgres://admin:p4ss:w0rd@127.0.0.1:5432/app"),
+            format!("postgres://admin:{REDACTED}@127.0.0.1:5432/app")
+        );
+    }
+
+    #[test]
+    fn expanded_secret_keys_redact_app_key_and_preserve_metadata_suffixes() {
+        for secret_key in [
+            "APP_KEY",
+            "LARAVEL_APP_KEY",
+            "appKey",
+            "MASTER_KEY",
+            "RAILS_MASTER_KEY",
+            "masterKey",
+            "SECRET_KEY",
+            "DJANGO_SECRET_KEY",
+            "secretKey",
+            "AUTH_KEY",
+            "authKey",
+            "HMAC_KEY",
+            "hmacKey",
+            "JWT_KEY",
+            "jwtKey",
+            "CREDS_KEY",
+            "CREDS_IV",
+            "APP_CREDS_KEY",
+            "APP_CREDS_IV",
+            "credsKey",
+            "credsIv",
+        ] {
+            assert!(
+                is_secret_key(secret_key),
+                "expected `{secret_key}` to be classified as secret"
+            );
+        }
+
+        // Metadata suffixes and unrelated keys remain non-secret.
+        for non_secret in [
+            "APP_KEY_PATH",
+            "APP_KEY_FILE",
+            "APP_KEY_TYPE",
+            "MASTER_KEY_FILE",
+            "HMAC_KEY_ALGORITHM",
+            "JWT_KEY_EXPIRES_IN",
+            "CREDS_KEY_PATH",
+            "appKeyPath",
+            "APP_NAME",
+            "PRIMARY_KEY",
+            "CACHE_KEY",
+        ] {
+            assert!(
+                !is_secret_key(non_secret),
+                "expected `{non_secret}` to remain non-secret"
+            );
+        }
+
+        let app_key_val = "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=";
+        let mut env = BTreeMap::new();
+        env.insert("APP_KEY".into(), app_key_val.into());
+        env.insert("APP_KEY_PATH".into(), "/etc/app/key.txt".into());
+        env.insert("RENAMED_KEY".into(), app_key_val.into());
+
+        let mut sensitive = SensitiveValues::default();
+        sensitive.record_env(&env);
+        let redacted = sensitive.env(&env, false);
+        assert_eq!(redacted["APP_KEY"], REDACTED);
+        assert_eq!(redacted["APP_KEY_PATH"], "/etc/app/key.txt");
+        assert_eq!(redacted["RENAMED_KEY"], REDACTED);
+        assert_eq!(
+            scrub_text(&format!("APP_KEY={app_key_val} APP_KEY_PATH=/etc/app/key.txt")),
+            format!("APP_KEY={REDACTED} APP_KEY_PATH=/etc/app/key.txt")
+        );
+        assert_eq!(
+            scrub_text(&format!("./run --app-key {app_key_val}")),
+            format!("./run --app-key {REDACTED}")
+        );
+    }
+
+    #[test]
+    fn short_or_common_dev_passwords_do_not_corrupt_free_text_while_real_secrets_redact() {
+        let mut env = BTreeMap::new();
+        env.insert("POSTGRES_PASSWORD".into(), "postgres".into());
+        env.insert("DB_PASSWORD".into(), "polar".into());
+        env.insert("REDIS_PASSWORD".into(), "dev".into());
+        env.insert("ADMIN_PASSWORD".into(), "password".into());
+        env.insert("UPPER_PASSWORD".into(), "POSTGRES".into());
+        env.insert("PIN_SECRET".into(), "12345678".into());
+        env.insert("POSTGRES_USER".into(), "postgres".into());
+        env.insert("PGDATA".into(), "/var/run/postgresql/data".into());
+        env.insert(
+            "DATABASE_URL".into(),
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into(),
+        );
+        env.insert(
+            "APP_KEY".into(),
+            "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=".into(),
+        );
+        env.insert("API_SECRET".into(), "s3cr3t99".into());
+        env.insert(
+            "RENAMED_APP_KEY".into(),
+            "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=".into(),
+        );
+        env.insert("RENAMED_SHORT_REAL".into(), "s3cr3t99".into());
+
+        let mut sensitive = SensitiveValues::default();
+        sensitive.record_env(&env);
+
+        // Secret keys in env maps always receive whole-value redaction regardless of value.
+        let redacted_env = sensitive.env(&env, false);
+        assert_eq!(redacted_env["POSTGRES_PASSWORD"], REDACTED);
+        assert_eq!(redacted_env["DB_PASSWORD"], REDACTED);
+        assert_eq!(redacted_env["REDIS_PASSWORD"], REDACTED);
+        assert_eq!(redacted_env["ADMIN_PASSWORD"], REDACTED);
+        assert_eq!(redacted_env["UPPER_PASSWORD"], REDACTED);
+        assert_eq!(redacted_env["PIN_SECRET"], REDACTED);
+        assert_eq!(redacted_env["APP_KEY"], REDACTED);
+        assert_eq!(redacted_env["API_SECRET"], REDACTED);
+
+        // Real secrets still redact through renamed variables, JSON, free text, and errors.
+        assert_eq!(redacted_env["RENAMED_APP_KEY"], REDACTED);
+        assert_eq!(redacted_env["RENAMED_SHORT_REAL"], REDACTED);
+        assert_eq!(
+            sensitive.hide("key=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg= tok=s3cr3t99"),
+            format!("key={REDACTED} tok={REDACTED}")
+        );
+
+        // Common dev values must NOT corrupt selections, paths, non-secret env vars, or URLs.
+        assert_eq!(redacted_env["POSTGRES_USER"], "postgres");
+        assert_eq!(redacted_env["PGDATA"], "/var/run/postgresql/data");
+        assert_eq!(
+            redacted_env["DATABASE_URL"],
+            format!("postgresql://postgres:{REDACTED}@127.0.0.1:5432/postgres")
+        );
+        assert_eq!(sensitive.hide("postgres=local polar=local"), "postgres=local polar=local");
+        assert_eq!(
+            sensitive.hide("/var/run/postgresql/socket in dev mode"),
+            "/var/run/postgresql/socket in dev mode"
+        );
+        let mut json = serde_json::json!({
+            "service": "postgres",
+            "socket": "/var/run/postgresql/.s.PGSQL.5432",
+            "leaked": "s3cr3t99"
+        });
+        sensitive.hide_json(&mut json);
+        assert_eq!(json["service"], "postgres");
+        assert_eq!(json["socket"], "/var/run/postgresql/.s.PGSQL.5432");
+        assert_eq!(json["leaked"], REDACTED);
+
+        // Inline KEY=VALUE and CLI option patterns still scrub short dev passwords.
+        assert_eq!(
+            sensitive.scrub("POSTGRES_PASSWORD=postgres --password polar"),
+            format!("POSTGRES_PASSWORD={REDACTED} --password {REDACTED}")
+        );
+    }
 }

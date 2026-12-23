@@ -46,8 +46,16 @@ impl Request {
                 runtree_protocol::is_valid_identifier(id)
                     && runtree_protocol::is_valid_identifier(name)
             }) else {
-                return Err(invalid("INVALID_SELECTION", format!("Expected service=environment, got `{arg}`"))
-                    .with_hint("Specify each choice as service=environment, even for a service with one environment."));
+                let hint = if arg.contains(',') || arg.chars().any(char::is_whitespace) {
+                    "Pass each `service=environment` pair as a separate space-separated argument (for example `api=local db=local`), not comma-separated or quoted together."
+                } else {
+                    "Specify each choice as service=environment, even for a service with one environment."
+                };
+                return Err(invalid(
+                    "INVALID_SELECTION",
+                    format!("Expected service=environment, got `{arg}`"),
+                )
+                .with_hint(hint));
             };
             if selections.insert(id.into(), name.into()).is_some() {
                 return Err(invalid(
@@ -2631,5 +2639,34 @@ services:
         conflict_cfg.validate().unwrap();
         let err = catalog(&conflict_cfg).resolve("a=dev,b=prod").unwrap_err();
         assert_eq!(err.code, "INCOMPATIBLE_SELECTION");
+    }
+
+    #[test]
+    fn parse_pairs_gives_targeted_hint_for_comma_or_whitespace_joined_selections() {
+        let comma_err = Request::explicit(["api=local,db=local"]).unwrap_err();
+        assert_eq!(comma_err.code, "INVALID_SELECTION");
+        let comma_hint = comma_err.hint.unwrap_or_default();
+        assert!(
+            comma_hint.contains("separate space-separated argument")
+                && comma_hint.contains("not comma-separated or quoted together"),
+            "unexpected comma hint: {comma_hint}"
+        );
+
+        let space_err = Request::explicit(["api=local db=local"]).unwrap_err();
+        assert_eq!(space_err.code, "INVALID_SELECTION");
+        let space_hint = space_err.hint.unwrap_or_default();
+        assert!(
+            space_hint.contains("separate space-separated argument")
+                && space_hint.contains("not comma-separated or quoted together"),
+            "unexpected space hint: {space_hint}"
+        );
+
+        let bare_err = Request::explicit(["api"]).unwrap_err();
+        assert_eq!(bare_err.code, "INVALID_SELECTION");
+        let bare_hint = bare_err.hint.unwrap_or_default();
+        assert!(
+            bare_hint.contains("Specify each choice as service=environment"),
+            "unexpected bare hint: {bare_hint}"
+        );
     }
 }

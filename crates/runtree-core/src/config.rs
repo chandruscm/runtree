@@ -777,70 +777,179 @@ pub fn save_personal_preset(
 }
 
 /// Parses a `.env` file into key/value pairs. Supports `export KEY=VAL`,
-/// single/double quoted values, inline comments for unquoted values, and `\n`/`\r`/`\t`.
+/// single- and double-quoted multiline values, inline comments for unquoted
+/// values, and double-quoted `\n`/`\r`/`\t`/`\"`/`\\`/`\$` escapes.
 pub fn parse_dotenv_str(content: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        // Skip leading whitespace and blank lines.
+        while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        // Skip comment lines.
+        if bytes[pos] == b'#' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
             continue;
         }
-        let line = line
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(line);
-        let Some((raw_key, raw_val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        if !is_valid_env_key(key) {
+
+        // Optional `export ` / `export\t` prefix.
+        if content[pos..].starts_with("export")
+            && bytes
+                .get(pos + 6)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            pos += 6;
+            while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+        }
+
+        // Scan key up to `=` or end of line.
+        let key_start = pos;
+        while pos < len && !matches!(bytes[pos], b'=' | b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos >= len || bytes[pos] != b'=' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
             continue;
         }
-        let val = raw_val.trim();
-        let parsed = if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-            unescape_double_quoted_dotenv(&val[1..val.len() - 1])
-        } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
-            val[1..val.len() - 1].to_string()
+        let key = content[key_start..pos].trim();
+        pos += 1; // consume `=`
+
+        let raw_val_start = pos;
+        let mut val_start = pos;
+        while val_start < len && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+
+        let parsed = if val_start < len && bytes[val_start] == b'"' {
+            // Double-quoted value (may span multiple lines; supports escapes).
+            pos = val_start + 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while pos < len {
+                let ch = content[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+                match ch {
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        if pos < len {
+                            let next = content[pos..].chars().next().unwrap();
+                            pos += next.len_utf8();
+                            match next {
+                                'n' => out.push('\n'),
+                                'r' => out.push('\r'),
+                                't' => out.push('\t'),
+                                '"' => out.push('"'),
+                                '\\' => out.push('\\'),
+                                '$' => out.push('$'),
+                                other => {
+                                    out.push('\\');
+                                    out.push(other);
+                                }
+                            }
+                        } else {
+                            out.push('\\');
+                        }
+                    }
+                    '\r' => {
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        out.push('\n');
+                    }
+                    other => out.push(other),
+                }
+            }
+            if closed {
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos < len && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+            }
+            out
+        } else if val_start < len && bytes[val_start] == b'\'' {
+            // Single-quoted value (may span multiple lines; literal).
+            pos = val_start + 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while pos < len {
+                let ch = content[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+                match ch {
+                    '\'' => {
+                        closed = true;
+                        break;
+                    }
+                    '\r' => {
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        out.push('\n');
+                    }
+                    other => out.push(other),
+                }
+            }
+            if closed {
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos < len && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+            }
+            out
         } else {
-            // Strip inline comments preceded by space or tab
+            // Unquoted single-line value.
+            pos = raw_val_start;
+            let line_start = pos;
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            let line_end = if pos > line_start && bytes[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            if pos < len && bytes[pos] == b'\n' {
+                pos += 1;
+            }
+            let raw_val = &content[line_start..line_end];
+            // Strip inline comments preceded by space or tab.
             let comment_idx = [" #", "\t#"]
                 .into_iter()
-                .filter_map(|pat| val.find(pat))
+                .filter_map(|pat| raw_val.find(pat))
                 .min();
             let without_comment = match comment_idx {
-                Some(idx) => &val[..idx],
-                None => val,
+                Some(idx) => &raw_val[..idx],
+                None => raw_val,
             };
             without_comment.trim().to_string()
         };
-        map.insert(key.to_string(), parsed);
-    }
-    map
-}
 
-fn unescape_double_quoted_dotenv(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('$') => out.push('$'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
+        if is_valid_env_key(key) {
+            map.insert(key.to_string(), parsed);
         }
     }
-    out
+    map
 }
 
 pub fn load_dotenv_file(path: &Path) -> BTreeMap<String, String> {
@@ -1231,5 +1340,81 @@ services:
             assert_eq!(details["path"], "presets.broken");
             assert_eq!(details["line"], 14, "{details:?}");
         });
+    }
+
+    #[test]
+    fn parse_dotenv_supports_multiline_pem_quotes_exports_escapes_and_comments() {
+        let dotenv = "\u{feff}# Leading comment\n\
+JWT_PUBLIC_KEY=\"-----BEGIN PUBLIC KEY-----\n\
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n\
+line2ofkey\n\
+-----END PUBLIC KEY-----\" # trailing comment\n\
+AFTER_DOUBLE=ok\n\
+SINGLE_PEM='-----BEGIN PRIVATE KEY-----\r\n\
+literal\\nbackslash\r\n\
+-----END PRIVATE KEY-----' # single comment\n\
+export EXPORTED_MULTI=\"first\r\n\
+second\\tindented \\\"quoted\\\" \\$kept\"\n\
+export\tTAB_EXPORT=yes\n\
+ESCAPED_BS=\"foo\\\\nbar\"\n\
+EMPTY_DQ=\"\"\n\
+EMPTY_SQ=''\n\
+EMPTY_UQ=\n\
+EMPTY_COMMENT= # inline comment only\n\
+COLOR=#ff0000\n\
+INLINE_HASH=bar#not-comment # real comment\n";
+
+        let parsed = parse_dotenv_str(dotenv);
+        assert_eq!(
+            parsed["JWT_PUBLIC_KEY"],
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\nline2ofkey\n-----END PUBLIC KEY-----"
+        );
+        assert_eq!(parsed["AFTER_DOUBLE"], "ok");
+        assert_eq!(
+            parsed["SINGLE_PEM"],
+            "-----BEGIN PRIVATE KEY-----\nliteral\\nbackslash\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(
+            parsed["EXPORTED_MULTI"],
+            "first\nsecond\tindented \"quoted\" $kept"
+        );
+        assert_eq!(parsed["TAB_EXPORT"], "yes");
+        assert_eq!(parsed["ESCAPED_BS"], "foo\\nbar");
+        assert_eq!(parsed["EMPTY_DQ"], "");
+        assert_eq!(parsed["EMPTY_SQ"], "");
+        assert_eq!(parsed["EMPTY_UQ"], "");
+        assert_eq!(parsed["EMPTY_COMMENT"], "");
+        assert_eq!(parsed["COLOR"], "#ff0000");
+        assert_eq!(parsed["INLINE_HASH"], "bar#not-comment");
+    }
+
+    #[test]
+    fn effective_config_view_redacts_app_key_and_preserves_app_key_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: app-key-view
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        env:
+          APP_KEY: "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg="
+          APP_KEY_PATH: "/etc/app/key.txt"
+          CREDS_KEY: "creds-secret-value-123"
+          CREDS_IV: "creds-iv-value-456"
+"#,
+        )
+        .unwrap();
+        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let view = loaded.effective_config_view(None, None).unwrap();
+        let env = &view["services"]["web"]["environments"]["local"]["env"];
+        assert_eq!(env["APP_KEY"], runtree_protocol::REDACTED);
+        assert_eq!(env["CREDS_KEY"], runtree_protocol::REDACTED);
+        assert_eq!(env["CREDS_IV"], runtree_protocol::REDACTED);
+        assert_eq!(env["APP_KEY_PATH"], "/etc/app/key.txt");
     }
 }

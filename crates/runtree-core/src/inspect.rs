@@ -192,20 +192,28 @@ fn env_kind(env: &EnvironmentConfig) -> &'static str {
     }
 }
 
-fn fixed_ports_for_env(env: &EnvironmentConfig) -> BTreeSet<u16> {
-    let mut ports = BTreeSet::new();
+fn fixed_declared_ports_for_env(env: &EnvironmentConfig) -> Vec<(String, u16)> {
+    let mut ports = Vec::new();
     if let Some(ServiceRouteConfig::Detailed(route)) = &env.route
         && let Some(p) = route.app_port
     {
-        ports.insert(p);
+        ports.push(("route.appPort".to_string(), p));
     }
     if let Some(named) = &env.ports {
-        for (_, spec) in named.normalized_entries() {
+        for (name, spec) in named.normalized_entries() {
             if let Some(p) = spec {
-                ports.insert(p);
+                ports.push((format!("ports.{name}"), p));
             }
         }
     }
+    ports
+}
+
+fn fixed_ports_for_env(env: &EnvironmentConfig) -> BTreeSet<u16> {
+    let mut ports: BTreeSet<u16> = fixed_declared_ports_for_env(env)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
     if let Some(detect) = &env.detect
         && let Some(p) = detect.port
     {
@@ -858,6 +866,42 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     ServiceScope::Worktree => sharing.worktree_scoped.push(pair.clone()),
                     ServiceScope::Repository => sharing.repository_scoped.push(pair.clone()),
                     ServiceScope::Run => {}
+                }
+                if matches!(env_cfg.scope, ServiceScope::Run | ServiceScope::Worktree) {
+                    let declared_fixed = fixed_declared_ports_for_env(env_cfg);
+                    if !declared_fixed.is_empty() {
+                        let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
+                        let has_route_port = declared_fixed
+                            .iter()
+                            .any(|(source, _)| source == "route.appPort");
+                        let has_named_port = declared_fixed
+                            .iter()
+                            .any(|(source, _)| source.starts_with("ports."));
+                        let port_desc = declared_fixed
+                            .iter()
+                            .map(|(source, port)| format!("{source}={port}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let guidance = match (has_route_port, has_named_port) {
+                            (true, true) => {
+                                "Omit `route.appPort` and use dynamic `auto` entries in `ports`, or set `scope: repository` if the service is shared."
+                            }
+                            (true, false) => {
+                                "Omit `route.appPort` to allocate a dynamic port per run, or set `scope: repository` if the service is shared."
+                            }
+                            (false, true) => {
+                                "Use dynamic `auto` entries in `ports` (e.g. `ports: [name]`), or set `scope: repository` if the service is shared."
+                            }
+                            (false, false) => unreachable!(),
+                        };
+                        observations.push(DesignObservation {
+                            kind: "fixedPortWorktreeHazard",
+                            subject: pair.clone(),
+                            message: format!(
+                                "`{pair}` is {scope_str}-scoped and declares fixed port(s) ({port_desc}); concurrent linked worktrees will fail with PORT_IN_USE. {guidance}"
+                            ),
+                        });
+                    }
                 }
                 if env_cfg.scope != ServiceScope::Run {
                     let prefix = format!("services.{svc_id}.environments.{env_name}");
@@ -1664,5 +1708,79 @@ services:
             "splits command reading context must flag sharedIdentityHazard: {:?}",
             report.sharing.shared_identity_hazards
         );
+    }
+
+    #[test]
+    fn flags_fixed_port_worktree_hazard_only_for_run_or_worktree_managed_services() {
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: worktree-ports
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: { mode: direct, appPort: 3000 }
+  db:
+    environments:
+      worktree_fixed:
+        scope: worktree
+        command: ./db
+        ports: { pg: 5432, metrics: auto }
+      shared_fixed:
+        scope: repository
+        command: ./db
+        ports: { pg: 5432 }
+      dynamic:
+        command: ./db
+        ports: [pg]
+  both:
+    environments:
+      local:
+        command: ./both
+        route: { appPort: 4000 }
+        ports: { admin: 4001 }
+  ext:
+    environments:
+      detect_only:
+        command: ./ext
+        reuseExternal: { port: 6379 }
+      remote:
+        url: https://ext.example.test
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let report = inspect_design(&cfg);
+
+        let hazards: Vec<&DesignObservation> = report
+            .observations
+            .iter()
+            .filter(|o| o.kind == "fixedPortWorktreeHazard")
+            .collect();
+        let subjects: BTreeSet<&str> = hazards.iter().map(|o| o.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            BTreeSet::from(["both=local", "db=worktree_fixed", "web=local"]),
+            "unexpected fixedPortWorktreeHazard subjects: {hazards:?}"
+        );
+
+        let web_obs = hazards.iter().find(|o| o.subject == "web=local").unwrap();
+        assert!(web_obs.message.contains("route.appPort=3000"));
+        assert!(web_obs.message.contains("PORT_IN_USE"));
+
+        let db_obs = hazards
+            .iter()
+            .find(|o| o.subject == "db=worktree_fixed")
+            .unwrap();
+        assert!(db_obs.message.contains("worktree-scoped"));
+        assert!(db_obs.message.contains("ports.pg=5432"));
+        assert!(!db_obs.message.contains("metrics"));
+        assert!(db_obs.message.contains("PORT_IN_USE"));
+
+        let both_obs = hazards.iter().find(|o| o.subject == "both=local").unwrap();
+        assert!(both_obs.message.contains("route.appPort=4000"));
+        assert!(both_obs.message.contains("ports.admin=4001"));
     }
 }

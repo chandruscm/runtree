@@ -1398,6 +1398,42 @@ impl EnvFilePreview<'_> {
     }
 }
 
+fn contains_unexpanded_shell_var(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        if bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let mut preceding_dollars = 0usize;
+            let mut back = i;
+            while back > 0 && bytes[back - 1] == b'$' {
+                preceding_dollars += 1;
+                back -= 1;
+            }
+            if preceding_dollars.is_multiple_of(2) {
+                let mut j = i + 2;
+                if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    j += 1;
+                    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'}' {
+                        return true;
+                    }
+                    if j < len
+                        && matches!(bytes[j], b':' | b'-' | b'?' | b'+')
+                        && value[j..].contains('}')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_env_files(
     base_dir: &Path,
@@ -1409,6 +1445,7 @@ fn resolve_env_files(
     missing_required_out: &mut BTreeSet<String>,
     missing_templates_out: &mut BTreeMap<String, String>,
     loaded_files_out: &mut BTreeSet<String>,
+    mut unexpanded_vars_out: Option<&mut BTreeMap<String, String>>,
     mut preview: Option<&mut EnvFilePreview<'_>>,
     sensitive: &runtree_protocol::SensitiveValues,
     mut trace: Option<(&mut EnvironmentTrace, &str, &str)>,
@@ -1451,7 +1488,7 @@ fn resolve_env_files(
             let trace_label = if from_pending {
                 format!("{clean_label} (pending setup)")
             } else {
-                clean_label
+                clean_label.clone()
             };
             if let Some((trace, id, _)) = trace.as_mut() {
                 trace.loaded_file(id, &trace_label);
@@ -1459,6 +1496,13 @@ fn resolve_env_files(
             for (k, v) in load_dotenv_file(&target) {
                 if let Some((trace, id, scope)) = trace.as_mut() {
                     trace.file(id, scope, index, &k, &trace_label);
+                }
+                if let Some(unexpanded) = unexpanded_vars_out.as_deref_mut() {
+                    if contains_unexpanded_shell_var(&v) {
+                        unexpanded.insert(k.clone(), clean_label.clone());
+                    } else {
+                        unexpanded.remove(&k);
+                    }
                 }
                 out.insert(k, v);
             }
@@ -1953,8 +1997,15 @@ pub fn resolve_inputs(
     }
 
     use crate::composition::ValueStep;
+    struct PendingServiceEnv {
+        env: BTreeMap<String, String>,
+        explicit: BTreeSet<String>,
+        missing_files: Vec<String>,
+        runtime_notes: Vec<String>,
+        unexpanded_env_files: BTreeMap<String, String>,
+    }
     let mut buffers = crate::composition::ExportBuffers::default();
-    let mut environments: BTreeMap<String, (_, BTreeSet<String>, _, _)> = BTreeMap::new();
+    let mut environments: BTreeMap<String, PendingServiceEnv> = BTreeMap::new();
     let graph = &selection.values;
     let mut pending = graph.order(&selection.selections, &buffers)?.0.into_iter();
     let mut completed = BTreeSet::new();
@@ -2034,7 +2085,7 @@ pub fn resolve_inputs(
         if let Some(step @ ValueStep::Export { source, name, .. }) = step {
             let env = environments
                 .get(svc_id)
-                .map(|(env, _, _, _)| env)
+                .map(|pending| &pending.env)
                 .unwrap_or(&empty_tctx_env);
             let field = path.as_deref().unwrap();
             let ctx = base_svc_tctx.with_env(env);
@@ -2055,7 +2106,9 @@ pub fn resolve_inputs(
             continue;
         }
         if let Some(step_val @ ValueStep::Variable(_, phase, key)) = step {
-            let (env, explicit, _, _) = environments.get_mut(svc_id).unwrap();
+            let pending_env = environments.get_mut(svc_id).unwrap();
+            let env = &mut pending_env.env;
+            let explicit = &mut pending_env.explicit;
             let scope = format!("{svc_scope}.{phase}.{key}");
             let step_path = path.as_deref().unwrap();
             if *phase == "env" {
@@ -2145,6 +2198,7 @@ pub fn resolve_inputs(
                         err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
                     })?;
             }
+            let mut svc_unexpanded_env_files = BTreeMap::new();
             let (base_file_vars, base_missing) = resolve_env_files(
                 &svc_cwd_path,
                 service_base_root,
@@ -2155,6 +2209,7 @@ pub fn resolve_inputs(
                 &mut missing_required_env_files,
                 &mut svc_missing_templates,
                 &mut loaded_env_files,
+                Some(&mut svc_unexpanded_env_files),
                 preview.as_deref_mut(),
                 &sensitive.borrow(),
                 trace
@@ -2185,6 +2240,8 @@ pub fn resolve_inputs(
                 }
                 svc_env.retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
                 svc_explicit_keys.retain(|k| !matches_env_exclude(k, &base_svc.env_exclude));
+                svc_unexpanded_env_files
+                    .retain(|k, _| !matches_env_exclude(k, &base_svc.env_exclude));
             }
 
             // Apply envCommand after envFiles/envExclude, before explicit values.
@@ -2197,17 +2254,49 @@ pub fn resolve_inputs(
                         t.command(svc_id, &svc_scope, key);
                     }
                 }
+                for key in svc_cmd_vars.keys() {
+                    svc_unexpanded_env_files.remove(key);
+                }
                 svc_env.extend(svc_cmd_vars.clone());
             }
             sensitive.borrow_mut().record_env(&svc_env);
             environments.insert(
                 svc_id.clone(),
-                (svc_env, svc_explicit_keys, svc_missing_files, Vec::new()),
+                PendingServiceEnv {
+                    env: svc_env,
+                    explicit: svc_explicit_keys,
+                    missing_files: svc_missing_files,
+                    runtime_notes: Vec::new(),
+                    unexpanded_env_files: svc_unexpanded_env_files,
+                },
             );
             continue;
         }
-        let (svc_env, svc_explicit_keys, svc_missing_files, mut runtime_notes) =
-            environments.remove(svc_id).unwrap();
+        let PendingServiceEnv {
+            env: svc_env,
+            explicit: svc_explicit_keys,
+            missing_files: svc_missing_files,
+            mut runtime_notes,
+            unexpanded_env_files: svc_unexpanded_env_files,
+        } = environments.remove(svc_id).unwrap();
+        if !svc_unexpanded_env_files.is_empty() {
+            let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (key, file_label) in svc_unexpanded_env_files {
+                if !svc_explicit_keys.contains(&key)
+                    && svc_env
+                        .get(&key)
+                        .is_some_and(|val| contains_unexpanded_shell_var(val))
+                {
+                    by_file.entry(file_label).or_default().push(key);
+                }
+            }
+            for (file_label, keys) in by_file {
+                config_warnings.push(format!(
+                    "Service \"{svc_id}\" loaded {file_label} with unexpanded `${{VAR}}` syntax in {} — runtree loads `envFiles` as literal values; override these keys in `env:` if variable expansion is needed.",
+                    keys.join(", ")
+                ));
+            }
+        }
         let tctx = base_svc_tctx.with_env(&svc_env);
         let exports = service_endpoints[svc_id].exports.clone();
         let managed = !base_svc.command.trim().is_empty();
@@ -3244,6 +3333,7 @@ fn resolve_task_context(
         &mut BTreeSet::new(),
         &mut BTreeMap::new(),
         &mut BTreeSet::new(),
+        None,
         None,
         &sensitive.borrow(),
         None,

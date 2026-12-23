@@ -917,12 +917,12 @@ services:
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join(".env.left"),
-            "API_SECRET=abc\nMSG=hello-abcdef\n",
+            "API_SECRET=secret-tok-1\nMSG=hello-secret-tok-1234\n",
         )
         .unwrap();
         fs::write(
             dir.path().join(".env.right"),
-            "API_SECRET=abcdef\nMSG=hello-abcdef\n",
+            "API_SECRET=secret-tok-1234\nMSG=hello-secret-tok-1234\n",
         )
         .unwrap();
         let config: RuntreeConfig = serde_yaml_ng::from_str(
@@ -1022,7 +1022,7 @@ services:
         // Inline credentials in exports must be scrubbed and flagged as changed.
         assert!(api.exports.changed.contains_key("dsn"));
         let json = serde_json::to_string(&diff).unwrap();
-        for canary in ["abcdef", "inline-pass-left", "inline-pass-right"] {
+        for canary in ["secret-tok-1234", "inline-pass-left", "inline-pass-right"] {
             assert!(!json.contains(canary), "leaked `{canary}` in {json}");
         }
     }
