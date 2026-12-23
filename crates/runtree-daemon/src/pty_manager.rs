@@ -79,6 +79,42 @@ type SpawnedPtyTuple = (
     Option<u32>,
 );
 
+const OPENPTY_ENXIO_BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
+
+fn is_openpty_enxio(err: &(dyn std::error::Error + 'static)) -> bool {
+    let enxio = nix::errno::Errno::ENXIO as i32;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = current {
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(enxio)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    // portable-pty formats `io::Error::last_os_error()` with `{:?}` into an error string
+    // (`failed to openpty: Os { code: 6, ... }`) rather than preserving the io::Error source.
+    let debug_code = format!("Os {{ code: {enxio},");
+    err.to_string().contains(&debug_code)
+}
+
+fn retry_openpty<T, E>(
+    mut open: impl FnMut() -> Result<T, E>,
+    is_retryable: impl Fn(&E) -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, E> {
+    for delay_ms in OPENPTY_ENXIO_BACKOFF_MS {
+        match open() {
+            Ok(pair) => return Ok(pair),
+            Err(err) if is_retryable(&err) => sleep(Duration::from_millis(delay_ms)),
+            Err(err) => return Err(err),
+        }
+    }
+    open()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_child_pty(
     launch: &LaunchCommand,
@@ -93,20 +129,27 @@ fn spawn_child_pty(
     display_cmd: &str,
 ) -> RuntreeResult<SpawnedPtyTuple> {
     let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| {
-            RuntreeError::new(
-                "PTY_OPEN_FAILED",
-                format!("Failed opening OS PTY for {service_id}/{name}: {e}"),
-                ExitCode::GeneralError,
-            )
-        })?;
+    // macOS XNU's tty_ptmx.c can transiently return ENXIO during concurrent
+    // open/close across 16-slot vector boundaries; retry ENXIO with short backoff.
+    let pair = retry_openpty(
+        || {
+            pty_system.openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+        },
+        |e| is_openpty_enxio(e.as_ref()),
+        std::thread::sleep,
+    )
+    .map_err(|e| {
+        RuntreeError::new(
+            "PTY_OPEN_FAILED",
+            format!("Failed opening OS PTY for {service_id}/{name}: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
 
     let mut cmd = match launch {
         LaunchCommand::Direct(argv) => {
@@ -2068,5 +2111,82 @@ mod tests {
         for pane in resp.panes {
             let _ = pty.stop_and_remove_pane(&pane.pane_id, true).await;
         }
+    }
+
+    #[test]
+    fn openpty_retries_only_enxio_errors_and_handles_portable_pty_format() {
+        let enxio_io = std::io::Error::from_raw_os_error(nix::errno::Errno::ENXIO as i32);
+        assert!(is_openpty_enxio(&enxio_io));
+
+        let portable_enxio = std::io::Error::other(format!("failed to openpty: {enxio_io:?}"));
+        assert!(is_openpty_enxio(&portable_enxio));
+
+        let eacces_io = std::io::Error::from_raw_os_error(nix::errno::Errno::EACCES as i32);
+        assert!(!is_openpty_enxio(&eacces_io));
+        let portable_eacces = std::io::Error::other(format!("failed to openpty: {eacces_io:?}"));
+        assert!(!is_openpty_enxio(&portable_eacces));
+
+        // Transient ENXIO recovers with expected backoff delays.
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let ok = retry_openpty(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    let raw = std::io::Error::from_raw_os_error(nix::errno::Errno::ENXIO as i32);
+                    Err(std::io::Error::other(format!("failed to openpty: {raw:?}")))
+                } else {
+                    Ok("pty-pair")
+                }
+            },
+            |e| is_openpty_enxio(e),
+            |d| sleeps.push(d),
+        )
+        .expect("transient ENXIO should succeed on retry");
+        assert_eq!(ok, "pty-pair");
+        assert_eq!(calls, 3);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(5), Duration::from_millis(10)]
+        );
+
+        // Non-ENXIO errors fail immediately with zero sleeps.
+        let mut non_enxio_calls = 0;
+        let mut non_enxio_sleeps = Vec::new();
+        let err = retry_openpty(
+            || -> Result<(), std::io::Error> {
+                non_enxio_calls += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    nix::errno::Errno::EACCES as i32,
+                ))
+            },
+            |e| is_openpty_enxio(e),
+            |d| non_enxio_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(nix::errno::Errno::EACCES as i32));
+        assert_eq!(non_enxio_calls, 1);
+        assert!(non_enxio_sleeps.is_empty());
+
+        // Exhausted ENXIO stops after the bounded backoff table and returns the final error.
+        let mut exhausted_calls = 0;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = retry_openpty(
+            || -> Result<(), std::io::Error> {
+                exhausted_calls += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    nix::errno::Errno::ENXIO as i32,
+                ))
+            },
+            |e| is_openpty_enxio(e),
+            |d| exhausted_sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(
+            exhausted.raw_os_error(),
+            Some(nix::errno::Errno::ENXIO as i32)
+        );
+        assert_eq!(exhausted_calls, OPENPTY_ENXIO_BACKOFF_MS.len() + 1);
+        assert_eq!(exhausted_sleeps.len(), OPENPTY_ENXIO_BACKOFF_MS.len());
     }
 }

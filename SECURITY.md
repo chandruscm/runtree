@@ -1,0 +1,39 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are applied to `main` and released on the latest minor version line.
+
+| Version | Supported |
+| --- | --- |
+| Latest `0.1.x` / `main` | Yes |
+| Older prereleases | No |
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**
+
+Report vulnerabilities privately using GitHub's Private Vulnerability Reporting:
+
+- https://github.com/chandruscm/runtree/security/advisories/new
+
+To help reproduce and triage the issue quickly, please include:
+
+- A description of the vulnerability and its potential impact.
+- Minimal reproduction steps or a proof-of-concept `runtree.yaml` / command sequence.
+- Your `runtree --version`, operating system, and architecture.
+- Any suggested fix or mitigation, if you have one.
+
+Reports are reviewed on a best-effort basis by the maintainer, typically with an initial response within a few days. Please allow reasonable time to investigate and publish a fix before public disclosure.
+
+## Scope
+
+runtree is a local development orchestrator that intentionally executes commands, scripts, checks, and `envCommand` hooks configured by the user in this project's `runtree.yaml` and your personal `runtree.local.yaml`. Because running configured local commands is runtree's core function, arbitrary command execution via a repository's own `runtree.yaml` when the user invokes runtree is expected behavior—treat `runtree.yaml` with the same trust level as a repository build file or shell script.
+
+Examples of **in-scope** vulnerabilities include:
+
+- **Secret redaction leaks:** Secret values from `envCommand`, redacted exports, or sensitive env vars leaking into logs, `--json` output, dry-run previews, or error messages.
+- **Trust boundary bypasses:** Repository configuration bypassing personal security controls (for example, authorizing `open.trustedSchemes` outside an active personal `runtree.local.yaml`, or bypassing `runtime.allowExternalReuse: false`).
+- **Reverse proxy, TLS, and cookie isolation flaws:** Request smuggling, cross-origin/cookie leakage outside configured scopes, or mishandling of local CA certificates/keys.
+- **Daemon & IPC boundary issues:** Overly permissive Unix socket / state directory permissions or unintended local privilege escalation.
+- **Release & packaging integrity:** Tampering or provenance flaws in official GitHub Release archives, Homebrew formula updates, or npm packages.
