@@ -73,3 +73,45 @@ source out. Write the uniquely named file under `evals/reports/`. For parallel
 jobs let one collector update the index. Start each row with `—` in **Processed**.
 Return a durable file or patch from cloud jobs and confirm delivery.
 Commit, push or open a PR only when authorized.
+
+## Remote Linux environment setup
+
+On an Ubuntu/Linux remote VM (such as Antigravity Remote Agents), bootstrap the
+pinned catalog toolchains, oracle CLIs, non-interactive `PATH` guard and
+Rule-0 helper scripts with the opt-in setup script:
+
+```sh
+bash scripts/eval-env-setup.sh --all   # or --tier 1 --tier 2, --base-only
+bash scripts/eval-env-setup.sh --check
+```
+
+- Run `scripts/eval-env-setup.sh` only when executing evaluations; keep regular
+  development sessions free of multi-ecosystem eval toolchains.
+- The script installs Rule-0 helpers in `$HOME/.local/libexec/runtree-eval/`
+  (`build_runtree.sh`, `run_agy_turn.sh`, `audit_agy.py`) and never writes
+  `runtree` rules or skills into `$HOME/.gemini/`.
+- For headless Antigravity CLI setup agents (`agy -p --model <model>
+  --output-format stream-json`), verify `agy login --status` first (pausing
+  once for `agy login --no-browser` if signed out), build the clean candidate
+  binary via `$HOME/.local/libexec/runtree-eval/build_runtree.sh <sha>`, and
+  clone targets under `/tmp/eval-work/<trial_id>/<project>` (outside the
+  `runtree` checkout so hierarchical discovery never loads `runtree/AGENTS.md`
+  or `.agents/skills/runtree-eval/`).
+- Do not pre-pull all Docker images during environment bootstrap. Pre-pull per
+  project during untimed Phase 0 and run `docker system prune -af --volumes`
+  between heavy Tier 3/4 trials to keep disk space healthy.
+
+## Branch and PR convention
+
+- Name evaluation branches `eval/<short-name>` (for example,
+  `eval/round-2-<short-sha>` for evaluation runs or `eval/remote-env-setup` for
+  evaluation tooling).
+- Keep evaluation archive PRs (`evals/reports/` and `evals/reviews/`) separate
+  from `runtree` runtime source changes.
+- On long sequential runs, write and validate each report with `check_evals`
+  right after Gate 4 and push per-tier checkpoint commits on the `eval/<name>`
+  branch before adding the final cross-report review.
+- Follow `.github/PULL_REQUEST_TEMPLATE.md` when opening the PR, include a
+  concise trial summary table and `check_evals` output, and confirm CI archive
+  checks pass.
+
