@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions
+    url: https://github.com/chandruscm/runtree/discussions
+    about: Ask configuration or usage questions, share runtree.yaml setups, or discuss ideas.
+  - name: Report a Security Vulnerability
+    url: https://github.com/chandruscm/runtree/security/advisories/new
+    about: Privately report security issues through GitHub Security Advisories instead of opening a public issue.
+  - name: Documentation & Reference
+    url: https://github.com/chandruscm/runtree#readme
+    about: Check the README or run `runtree docs` for the complete offline configuration and CLI reference.

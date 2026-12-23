@@ -1,0 +1,86 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in runtree
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        - Please search existing issues first to avoid duplicates.
+        - **Security issues:** Do not open a public issue—use [Private Vulnerability Reporting](https://github.com/chandruscm/runtree/security/advisories/new) instead.
+        - Please redact any tokens, passwords, or private hostnames before pasting configs or logs.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+      placeholder: Describe the actual vs. expected behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or steps to reproduce the issue.
+      placeholder: |
+        1. Run `runtree start ...`
+        2. Run `runtree status ...`
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: runtree version
+      description: Output of `runtree --version`
+      placeholder: e.g. runtree 0.1.0-alpha.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & architecture
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - Linux on WSL2
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Installation method
+      options:
+        - Homebrew (brew install chandruscm/tap/runtree)
+        - npm / npx (@runtree/cli)
+        - Cargo / built from source
+        - GitHub Release archive
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Minimal runtree.yaml (redacted)
+      description: Relevant redacted snippet from this project's `runtree.yaml` or your personal `runtree.local.yaml`, if applicable.
+      render: yaml
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or command output
+      description: Output from `runtree doctor --json`, `runtree status --active --compact --json`, or `runtree logs <service> --plain` (redact secrets).
+      render: shell
+    validations:
+      required: false
