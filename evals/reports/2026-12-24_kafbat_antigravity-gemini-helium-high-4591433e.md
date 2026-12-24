@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "4a3cfed1450a01b578dd0fa3b8b9863469a401782cfb3813019dac8003c4d4eb"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"api": "docker", "kafka": "docker"}
 

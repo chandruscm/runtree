@@ -143,7 +143,7 @@ gates:
 - **[worktree-or-lifecycle] `runtree inspect` / `doctor` should warn when a `scope: repository` service interpolates `worktree.*` template variables:** Interpolating `{{ worktree.dbSlug }}` (or `worktree.slug`/`worktree.slot`/`worktree.path`) inside `command`, `env`, or `exports` of a `scope: repository` service guarantees `SERVICE_CONFIG_CHANGED` when any linked worktree attempts to reuse that repository-scoped service. A static lint check in `inspect`/`doctor` would catch this immediately during Turn 1 authoring.
 - **[schema-ergonomics] `prerequisites` array-vs-map error recurs (`CONFIG_INVALID: expected object, got array`):** Hit in step 99 (`channel-gateway.environments.local.prerequisites`), matching the same authoring pitfall seen in `mosquitto`, `paperless-ngx`, and `mastodon`.
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json

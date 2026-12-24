@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "82ab0d57e27452f240c01d947c92e9f0aea81b4b51f047790f82f77f7f3c1aef"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"admin": "local", "ghost": "local", "infra": "docker"}
 

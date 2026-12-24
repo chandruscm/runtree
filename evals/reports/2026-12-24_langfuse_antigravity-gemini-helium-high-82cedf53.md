@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "b4768dee395f70f0e15bd1b1bb1a61daf590b780d80a2dcf7fcabe6eb004ef64"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"infra": "local", "web": "local", "worker": "local"}
 
@@ -144,7 +144,7 @@ gates:
 - **[schema-ergonomics] `links` array-vs-map and top-level YAML extension key errors recur across trials:** `links: expected object, got array` (step 43) mirrors the recurring `prerequisites` array-vs-map mistake seen in other trials, and step 79 again hit `RuntreeConfig` unknown top-level field.
 - **[runtime-lifecycle] Worktree-scoped `docker compose up` stacks on `main` leave stopped containers/networks/volumes on `stop`:** While `worktree.preRemove` cleaned `eval-wt-2` cleanly on `wt rm`, `main` has no `afterStop` hook to remove its Compose resources when a developer finishes a session.
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json

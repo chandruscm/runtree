@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "1b51214e696fd469c16abd1b5ae4433de3913ca451064efde3e3a31aaa2c7823"
-replayable: false
+replayable: true
 preset: "server"
 selections: {"server": "api"}
 

@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "bc15366f11ca59a65e94f57bca0e332ed0dd60516a8639f1fcc4659de51f569c"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"api": "local", "minio": "local", "mover": "local", "postgres": "local", "redis": "local", "tinybird": "local", "web": "local", "worker": "local"}
 
@@ -145,7 +145,7 @@ gates:
 - **[schema-ergonomics] `TaskConfig` rejects `envPassthrough` and `RuntreeConfig` rejects top-level YAML extension anchors:** `minio-bootstrap` needed `COMPOSE_PROJECT_NAME` passed through cleanly (worked around because `api`/`worker` passed it through to `beforeStart`), and top-level anchor blocks required anchoring inside an existing task instead of `x-*`. Supporting `envPassthrough` on `TaskConfig` and ignoring top-level `x-*` keys would eliminate recurring authoring errors.
 - **[runtime-lifecycle] Auxiliary Docker networks created by optional monitoring services lack an `afterStop` cleanup hook:** `prometheus`/`grafana` created `rt_eval_274263aa-monitoring` on start, which survived `stop --all` until manual cleanup.
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json

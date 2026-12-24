@@ -137,7 +137,7 @@ gates:
 - **[worktree-or-lifecycle] `runtree inspect` / `doctor` should warn when a `scope: repository` service interpolates `worktree.*` variables:** Second trial in Tier 4 (`librechat` `e8ac57f7` and `opentelemetry-demo` `04053aa6`) hitting immediate Gate 3 `SERVICE_CONFIG_CHANGED` (`changedFields: ["command", "splits"]`) because a `scope: repository` service interpolated `{{ worktree.dbSlug }}` without any static diagnostic warning.
 - **[ecosystem-quirk] Upstream multi-service Compose stacks with hardcoded `container_name`, wildcard ports, and `/var/run/docker.sock` mounts remain hard to sanitize via partial `!override`:** Authoring docs could highlight full-overlay sanitization (stripping `container_name`, overriding internal `ports: !override []`, and disabling host/socket mounts in dev).
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json

@@ -151,7 +151,7 @@ gates:
 - **[verification-or-readiness] Default `15s` HTTP `verify` timeout races cold-compiling dev frameworks on linked worktrees:** `app.ready` passed on `/api/system/health/ready`, then `runtree start -w eval-wt-2` immediately fired `app.verify` HTTP probes (`timeoutMs: 15000`) while Phoenix was still lazily compiling/rendering LiveView routes on first request (`15002ms` TTFB). Documenting explicit `verify.<id>.timeout` guidance for cold-compiling frameworks (Phoenix, Rails, Next.js) or supporting a service-level default verify timeout / retry-on-timeout would eliminate false cold-start verify failures.
 - **[schema-ergonomics] `ports.<name>: 0` rejected without hinting `"auto"` until validation:** The agent attempted `ports.http: 0` four times across edits before switching to `http: auto` (error message itself was clear: `must be >= 1 or "auto"`).
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json

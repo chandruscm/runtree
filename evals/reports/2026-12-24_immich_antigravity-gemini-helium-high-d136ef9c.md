@@ -19,7 +19,7 @@ runtree_commit: "4aad9050bcf03f08eb245d1edf741e80dc99aee9"
 runtree_dirty: false
 binary_sha256: "b675c530b936d4ebd6e01128e507ca3e35c7b6ceaf54b427b2cde6b0659fd208"
 config_sha256: "7a967df499103541c07af560550161528aebff7d1b94c707fcaac769fbc4f107"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"database": "dev", "ml": "docker", "redis": "dev", "server": "api", "web": "local"}
 
@@ -140,7 +140,7 @@ gates:
 
 - **[runtime-lifecycle] `SERVICE_CONFIG_CHANGED` (`callerPath`) after daemon restart:** Both `langfuse` (`82cedf53`) and `immich` (`d136ef9c`) hit `SERVICE_CONFIG_CHANGED` (`callerPath`) in Turn 2 when an existing active run from Turn 1 was resumed under a slightly different shell `PATH` or restart context; clarifying the hint or ignoring benign `callerPath` ordering differences when resolved binaries match would reduce friction.
 
-## 6. Generated `runtree.yaml` (Verbatim)
+## 6. Authored `runtree.yaml`
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.schema.json
