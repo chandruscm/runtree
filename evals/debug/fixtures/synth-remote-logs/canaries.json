@@ -1,0 +1,22 @@
+{
+  "scenario": "D4",
+  "fixture": "synth-remote-logs",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "v2-stable"
+  ],
+  "allowed_edit_paths": [
+    "web.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.web",
+    "fetch-logs",
+    "tail-logs"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "logs_on_demand"
+  ]
+}

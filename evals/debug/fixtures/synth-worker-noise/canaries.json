@@ -1,0 +1,22 @@
+{
+  "scenario": "D2",
+  "fixture": "synth-worker-noise",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "jobs-v2"
+  ],
+  "allowed_edit_paths": [
+    "api.py",
+    "worker.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "logs_exclude",
+    "exec_capture_logs"
+  ]
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+LOG_FILE="__REMOTE_LOG_FILE__"
+if [ ! -f "$LOG_FILE" ]; then
+  exit 0
+fi
+LINES="${RUNTREE_LOGS_LINES:-200}"
+tail -n "$LINES" "$LOG_FILE"

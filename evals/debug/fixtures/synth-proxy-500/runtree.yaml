@@ -1,0 +1,54 @@
+version: 1
+project: synth-proxy-500
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+    web: local
+    poller: local
+routing:
+  enabled: true
+  https: false
+  port: __PROXY_PORT__
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route:
+          name: api
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        envCommand: "printf 'DYN_AUDIT_TOKEN=%s\\n' '__D1_DYN_CANARY__'"
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ url }}/health"
+            status: 200
+  web:
+    environments:
+      local:
+        command: "python3 web.py"
+        route:
+          name: web
+        dependsOn: [api]
+        env:
+          API_URL: "{{ services.api.url }}"
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          web-health:
+            http: "{{ url }}/health"
+            status: 200
+  poller:
+    environments:
+      local:
+        command: "python3 poller.py"
+        dependsOn: [api]
+        env:
+          API_URL: "{{ services.api.url }}"

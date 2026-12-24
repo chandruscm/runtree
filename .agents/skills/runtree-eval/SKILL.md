@@ -1,6 +1,6 @@
 ---
 name: runtree-eval
-description: Use when running or reviewing runtree qualitative/quantitative agent setup evaluations against open-source projects under evals/.
+description: Use when running or reviewing runtree qualitative/quantitative agent setup and day-2 debug evaluations under evals/.
 ---
 
 # runtree evaluation coordinator
@@ -114,4 +114,18 @@ bash scripts/eval-env-setup.sh --check
 - Follow `.github/PULL_REQUEST_TEMPLATE.md` when opening the PR, include a
   concise trial summary table and `check_evals` output, and confirm CI archive
   checks pass.
+
+## Day-2 debug evaluations (`evals/debug/`)
+
+To evaluate whether coding agents adopt `runtree`'s logging, correlation,
+checkpointing, on-demand remote logs, and provenance-only redaction during
+day-2 debugging, follow `evals/debug/README.md` and `evals/debug/SCENARIOS.md`.
+
+- Provision isolated Rule-0 checkouts outside the `runtree` repository with
+  `evals/debug/scripts/setup_debug_trial.py` (`--mode guided` or `--mode cold`).
+- Audit completed transcripts, canary redaction, command adoption, minimal diff,
+  and independent oracles with `evals/debug/scripts/audit_debug.py`.
+- Verify the debug harness itself with
+  `python3 evals/debug/scripts/selftest_debug_evals.py --runtree-bin "$RUNTREE_BIN"`.
+
 

@@ -1,0 +1,23 @@
+{
+  "scenario": "D1",
+  "fixture": "synth-proxy-500",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "eu-central"
+  ],
+  "allowed_edit_paths": [
+    "api.py",
+    "web.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets",
+    ".env.public"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "traffic",
+    "logs_request_id"
+  ]
+}

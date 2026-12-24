@@ -1,0 +1,37 @@
+version: 1
+project: synth-worker-noise
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+    worker: local
+    heartbeat: local
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route: true
+        ready:
+          http: "{{ origin }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ origin }}/health"
+            status: 200
+  worker:
+    environments:
+      local:
+        command: "python3 worker.py"
+        envFiles:
+          - path: .env.secrets
+            secret: true
+        env:
+          PUBLIC_QUEUE_TAG: jobs-v2
+  heartbeat:
+    environments:
+      local:
+        command: "python3 heartbeat.py"

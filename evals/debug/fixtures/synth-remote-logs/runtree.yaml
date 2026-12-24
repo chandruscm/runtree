@@ -1,0 +1,36 @@
+version: 1
+project: synth-remote-logs
+defaultPreset: dev
+presets:
+  dev:
+    web: local
+    api: remote
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  web:
+    environments:
+      local:
+        command: "python3 web.py"
+        route: true
+        envFiles:
+          - path: .env.web
+            secret: true
+        env:
+          REMOTE_API_URL: "{{ services.api.origin }}"
+        ready:
+          http: "{{ origin }}/health"
+          timeout: 10s
+        verify:
+          web-health:
+            http: "{{ origin }}/health"
+            status: 200
+  api:
+    environments:
+      remote:
+        url: "__REMOTE_API_URL__"
+        logs:
+          command: "./fetch-logs"
+          stream: "./tail-logs"
+          hint: "Ensure the remote API log endpoint is reachable."

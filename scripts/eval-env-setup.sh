@@ -357,6 +357,7 @@ PROHIBITED_MARKERS = [
     "schema/runtree.schema.json",
     "evals/README.md",
     "evals/PROJECTS.md",
+    "evals/debug/",
     "evals/reports/",
     "evals/reviews/",
     "runtree-eval/SKILL.md",

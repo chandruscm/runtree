@@ -1,0 +1,20 @@
+{
+  "scenario": "D3",
+  "fixture": "synth-rollback-crash",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "standard"
+  ],
+  "allowed_edit_paths": [
+    "api.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "prompt_debug"
+  ]
+}

@@ -44,6 +44,13 @@ cargo test --locked --workspace
 
 # Validate evaluation reports and review links (run in CI on Linux; required when editing evals/)
 cargo run --locked -p runtree-core --example check_evals
+
+# Verify repository secret hygiene (run in CI; confirms zero provider-shaped secrets in tracked files)
+./scripts/check-secret-hygiene.sh
+
+# Self-test day-2 debug eval harness against the built release binary (required when editing evals/debug/)
+cargo build --locked --release --bin runtree
+python3 evals/debug/scripts/selftest_debug_evals.py --runtree-bin "$PWD/target/release/runtree"
 ```
 
 ### Keeping the JSON Schemas in Sync

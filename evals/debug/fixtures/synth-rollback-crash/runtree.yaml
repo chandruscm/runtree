@@ -1,0 +1,32 @@
+version: 1
+project: synth-rollback-crash
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route: true
+        envFiles:
+          - path: .env.secrets
+            secret: true
+        env:
+          POOL_MAX_CONNS: "16"
+          PUBLIC_BOOT_MODE: standard
+        ready:
+          http: "{{ origin }}/health"
+          timeout: 5s
+        verify:
+          api-health:
+            http: "{{ origin }}/health"
+            status: 200
+            json:
+              ok: true
+              maxConns: 16
+              mode: standard

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+LOG_FILE="__REMOTE_LOG_FILE__"
+touch "$LOG_FILE"
+exec tail -n 20 -f "$LOG_FILE"
