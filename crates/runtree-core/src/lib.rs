@@ -5820,9 +5820,41 @@ services:
             Some("./fetch-logs ${RUNTREE_LOGS_REQUEST_ID:+--req=$RUNTREE_LOGS_REQUEST_ID}")
         );
 
-        // 3. Operating guide annotates remote environments with on-demand logs.
+        // 3. Operating guide annotates remote environments with on-demand logs and scopes conditional debug advice.
         let guide = skill::render_operating_instructions(&cfg);
+        assert!(guide.contains("## Observe and debug"), "{guide}");
         assert!(guide.contains("on-demand logs"), "{guide}");
         assert!(guide.contains("onDemandLogs"), "{guide}");
+        assert!(guide.contains("Rolled-back starts retain redacted crash logs"), "{guide}");
+        assert!(
+            !guide.contains("runtree traffic"),
+            "non-proxy config should omit proxy traffic line: {guide}"
+        );
+        let snippet = skill::build_agents_md_snippet(&cfg);
+        assert!(snippet.contains("runtree logs --summary --id ID --text"), "{snippet}");
+        assert!(snippet.contains("runtree prompt debug --id ID"), "{snippet}");
+
+        let proxy_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: proxy-only
+routing:
+  enabled: true
+services:
+  web:
+    environments:
+      local:
+        command: ./serve-web
+        route: true
+"#,
+        )
+        .unwrap();
+        let proxy_guide = skill::render_operating_instructions(&proxy_cfg);
+        assert!(proxy_guide.contains("## Observe and debug"), "{proxy_guide}");
+        assert!(proxy_guide.contains("runtree traffic --id ID --errors --text"), "{proxy_guide}");
+        assert!(
+            !proxy_guide.contains("onDemandLogs"),
+            "config without url logs: should omit onDemandLogs line: {proxy_guide}"
+        );
     }
 }

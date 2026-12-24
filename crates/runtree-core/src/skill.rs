@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:12\n{}",
+        "guide:13\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -279,8 +279,6 @@ In a terminal, use `runtree start -i <service>=<environment>` to complete a sele
 
 Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
 
-Observe and debug with `runtree logs --summary --id ID --text` (which also lists on-demand remote log providers under `onDemandLogs`), then narrow with `runtree logs [SERVICES...] --id ID --text` (`--after`, `logs mark`, `--since-mark`, `--between`, `--exclude`, `--grep -B/-A`, `--request-id`, `--plain`), fetch on-demand `url:` service logs explicitly via `runtree logs SERVICE --since 5m --text` (online or offline with `--select`), bracket repro commands with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`, and inspect proxied HTTP failures with `runtree traffic --id ID --errors --text` (passing HTTP `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` headers directly into `runtree logs --request-id`).
-
 For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {
         sections.push("On `VERIFY_FAILED` (run retained; failing checks appear first in `error.details.checks[]`), retry one check with `runtree verify --id ID --check CHECK --compact --json`.".into());
@@ -288,10 +286,12 @@ For help running the project locally use `runtree prompt onboard`. To investigat
     let mut direct = std::collections::BTreeSet::new();
     let mut has_urls = false;
     let mut has_proxy = false;
+    let mut has_on_demand_logs = false;
     for env in config.environments() {
         let mode = effective_service_route_mode(config, env);
         has_urls |= mode.is_some() || env.url.is_some();
         has_proxy |= mode == Some(RouteMode::Proxy);
+        has_on_demand_logs |= env.logs.is_some();
         if mode == Some(RouteMode::Direct) {
             let host = match &env.route {
                 Some(ServiceRouteConfig::Detailed(route)) => route.host.as_deref(),
@@ -303,6 +303,28 @@ For help running the project locally use `runtree prompt onboard`. To investigat
             );
         }
     }
+    let mut debug_lines = vec![
+        "## Observe and debug".to_string(),
+        String::new(),
+        "1. Start with `runtree logs --summary --id ID --text` for service states, log rates, and recent errors.".to_string(),
+        "2. Drill down with `runtree logs [SERVICES...] --id ID --text` using `--after CURSOR`, `logs mark NAME` / `--since-mark` / `--between A..B`, `--exclude PATTERN`, `--grep PATTERN -B 2 -A 5`, `--count`, or `--plain`. Prefer bounded `--wait-for PATTERN --timeout 10s` / `--wait-quiet 500ms` over unbounded `-f` in non-interactive shells.".to_string(),
+        "3. Reproduce and capture service logs in one call with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`.".to_string(),
+        "4. Rolled-back starts retain redacted crash logs in RAM for 15 minutes (`runtree logs --id ID --text` or `runtree prompt debug --id ID`).".to_string(),
+    ];
+    if has_proxy || has_on_demand_logs {
+        debug_lines.push(String::new());
+    }
+    if has_proxy {
+        debug_lines.push(
+            "- Inspect proxied HTTP failures with `runtree traffic --id ID --errors --text`; pass `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` directly into `runtree logs --request-id REQ_ID --id ID --text`.".to_string(),
+        );
+    }
+    if has_on_demand_logs {
+        debug_lines.push(
+            "- Remote `url:` services with on-demand logs appear under `onDemandLogs` in `logs --summary`; fetch them explicitly with `runtree logs SERVICE --id ID --since 5m --text` (or offline with `--select`).".to_string(),
+        );
+    }
+    sections.push(debug_lines.join("\n"));
     if has_urls {
         sections.push("Read the live address with `runtree url <service> --id ID`.".into());
     }
@@ -392,7 +414,7 @@ pub fn build_agents_md_snippet(config: &RuntreeConfig) -> String {
 ## runtree
 
 Use `runtree prompt operate` for project commands and `runtree prompt onboard` for help running the project locally.{clone}
-Inspect `runtree status --active --compact --json`. Use explicit selections or `runtree start -i`.
+Inspect `runtree status --active --compact --json`, check logs with `runtree logs --summary --id ID --text`, or investigate failures with `runtree prompt debug --id ID`. Use explicit selections or `runtree start -i`.
 Ask before using `--yes`, keep secrets private and target existing runs by `--id`.
 {AGENTS_SECTION_END}"#
     )
