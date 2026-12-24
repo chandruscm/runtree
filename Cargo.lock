@@ -2193,11 +2193,15 @@ dependencies = [
 name = "runtree-protocol"
 version = "0.1.0-alpha.3"
 dependencies = [
+ "aho-corasick",
+ "base64 0.22.1",
  "regex",
+ "ring",
  "schemars",
  "serde",
  "serde_json",
  "url",
+ "vte",
 ]
 
 [[package]]

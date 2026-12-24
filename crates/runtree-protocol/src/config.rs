@@ -31,6 +31,31 @@ pub fn is_valid_env_key(key: &str) -> bool {
     ENV_KEY_RE.is_match(key)
 }
 
+/// Validates an entry in `secrets: [...]` (exact env/export key or trailing `*` prefix).
+pub fn is_valid_secret_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.contains('*') && !pattern.ends_with('*') {
+        return false;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        !prefix.is_empty()
+            && !prefix.contains('*')
+            && (is_valid_env_key(prefix) || is_valid_identifier(prefix))
+    } else {
+        is_valid_env_key(pattern) || is_valid_identifier(pattern)
+    }
+}
+
+/// Returns `true` if `key` matches any exact name or trailing `*` prefix in `patterns`.
+pub fn matches_secret_pattern(key: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|p| {
+        if let Some(prefix) = p.strip_suffix('*') {
+            !prefix.is_empty() && key.starts_with(prefix)
+        } else {
+            key == p
+        }
+    })
+}
+
 pub fn valid_endpoint(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
@@ -506,6 +531,9 @@ pub struct EnvFileObject {
     /// When `true`, missing file fails resolution with `REQUIRED_ENV_FILE_MISSING` instead of silently falling back (recommended for remote envs like `staging`/`production`).
     #[serde(default)]
     pub required: bool,
+    /// When `true`, marks all variables loaded from this file as secrets for provenance-based redaction across previews, diffs, logs, and errors.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 impl EnvFileEntry {
@@ -520,6 +548,13 @@ impl EnvFileEntry {
         match self {
             Self::Path(_) => false,
             Self::Detailed(obj) => obj.required,
+        }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Detailed(obj) => obj.secret,
         }
     }
 }
@@ -558,6 +593,9 @@ pub struct EnvCommandObject {
     /// When `true` (default), failure aborts resolution with `ENV_COMMAND_FAILED` (bypassable under `--dry-run --allow-missing-env`).
     #[serde(default = "default_true")]
     pub required: bool,
+    /// When `true` (default), treats all variables produced by this command as secrets for provenance-based redaction.
+    #[serde(default = "default_true")]
+    pub sensitive: bool,
     /// Optional recovery instructions shown if the command fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
@@ -611,6 +649,13 @@ impl EnvCommandConfig {
         match self {
             Self::Command(_) => true,
             Self::Object(o) => o.required,
+        }
+    }
+
+    pub fn is_sensitive(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Object(o) => o.sensitive,
         }
     }
 
@@ -946,12 +991,15 @@ pub struct EnvironmentConfig {
     /// RFC 7396 merge patches applied to the current JSON strings after `envJson`. A missing base starts as an empty object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.
+    /// Ordered `.env` files (plain path or `{ path, required, secret }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
     /// Optional dynamic environment command evaluated after `envFiles` and cached only in daemon memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_command: Option<EnvCommandConfig>,
+    /// Environment variable or export key names (exact or trailing `*` prefix) whose resolved values must be redacted across previews, diffs, logs, and errors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// Names or trailing-wildcard prefixes excluded from loaded and inherited variables. Explicit `env` values still apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_exclude: Vec<String>,
@@ -1115,9 +1163,12 @@ pub struct TaskConfig {
     /// RFC 7396 JSON merge patches applied onto inherited JSON-encoded environment variables for this task.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_json_patch: BTreeMap<String, Value>,
-    /// Optional `.env` files loaded for this task (plain path string or `{ path, required: true }`).
+    /// Optional `.env` files loaded for this task (plain path string or `{ path, required, secret }`).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
+    /// Environment variable key names (exact or trailing `*` prefix) whose resolved values must be redacted across previews, logs, and errors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// Env var names forwarded from the invoking client's shell (in addition to `PATH`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_passthrough: Vec<String>,
@@ -1649,6 +1700,7 @@ impl RuntreeConfig {
                 if let Some(ref ec) = svc.env_command {
                     validate_env_command(ec, &format!("{path}.envCommand"))?;
                 }
+                validate_secret_patterns(&svc.secrets, &format!("{path}.secrets"))?;
                 for key in &svc.env_passthrough {
                     if !is_valid_env_key(key) {
                         return Err(RuntreeError::new(
@@ -2018,6 +2070,7 @@ impl RuntreeConfig {
                 &format!("tasks.{task_id}.envJsonPatch"),
             )?;
             validate_env_files(&task.env_files, &format!("tasks.{task_id}.envFiles"))?;
+            validate_secret_patterns(&task.secrets, &format!("tasks.{task_id}.secrets"))?;
             for key in &task.env_passthrough {
                 if !is_valid_env_key(key) {
                     return Err(RuntreeError::new(
@@ -2189,6 +2242,23 @@ fn validate_env_files(files: &[EnvFileEntry], path: &str) -> RuntreeResult<()> {
                 format!("Empty envFile path at {path}"),
                 ExitCode::InvalidArgs,
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_secret_patterns(patterns: &[String], path: &str) -> RuntreeResult<()> {
+    for pattern in patterns {
+        if !is_valid_secret_pattern(pattern) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid secret key pattern \"{pattern}\" at {path}: expected an exact variable/export name or trailing `*` prefix (e.g. `API_KEY` or `AUTH_*`)"
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", path.into())
+            .with_hint("Use exact variable or export names, or a non-empty trailing `*` prefix such as `AUTH_*`."));
         }
     }
     Ok(())

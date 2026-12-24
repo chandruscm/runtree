@@ -997,4 +997,119 @@ mod tests {
             format!("POSTGRES_PASSWORD={REDACTED} --password {REDACTED}")
         );
     }
+
+    #[test]
+    fn validates_secret_provenance_config_fields_and_patterns() {
+        assert!(is_valid_secret_pattern("API_KEY"));
+        assert!(is_valid_secret_pattern("AUTH_*"));
+        assert!(is_valid_secret_pattern("db-password"));
+        assert!(is_valid_secret_pattern("secret-*"));
+        assert!(!is_valid_secret_pattern(""));
+        assert!(!is_valid_secret_pattern("*"));
+        assert!(!is_valid_secret_pattern("FOO*BAR"));
+        assert!(!is_valid_secret_pattern("FOO**"));
+        assert!(!is_valid_secret_pattern("BAD KEY"));
+
+        let patterns = vec!["API_KEY".to_string(), "AUTH_*".to_string()];
+        assert!(matches_secret_pattern("API_KEY", &patterns));
+        assert!(matches_secret_pattern("AUTH_SECRET", &patterns));
+        assert!(!matches_secret_pattern("AUTH", &patterns));
+        assert!(!matches_secret_pattern("PORT", &patterns));
+
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "server",
+                            "envFiles": [
+                                ".env",
+                                { "path": ".env.secrets", "required": true, "secret": true }
+                            ],
+                            "envCommand": {
+                                "command": "secret-tool dump",
+                                "sensitive": false
+                            },
+                            "secrets": ["APP_KEY", "AUTH_*"]
+                        }
+                    }
+                }
+            },
+            "tasks": {
+                "seed": {
+                    "command": "seed-tool",
+                    "envFiles": [{ "path": ".env.seed", "secret": true }],
+                    "secrets": ["SEED_TOKEN", "AWS_*"]
+                }
+            }
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        let env = &valid.services["api"].environments["local"];
+        assert!(!env.env_files[0].is_secret());
+        assert!(env.env_files[1].is_secret());
+        assert!(!env.env_command.as_ref().unwrap().is_sensitive());
+        assert_eq!(env.secrets, vec!["APP_KEY", "AUTH_*"]);
+
+        // Plain string envCommand defaults to sensitive: true.
+        let default_cmd: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "server",
+                            "envCommand": "secret-tool dump"
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        default_cmd.validate().unwrap();
+        assert!(
+            default_cmd.services["api"].environments["local"]
+                .env_command
+                .as_ref()
+                .unwrap()
+                .is_sensitive()
+        );
+
+        // Reject invalid wildcard in service or task secrets.
+        let bad_svc: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "server",
+                            "secrets": ["*"]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(bad_svc.validate().unwrap_err().code, "CONFIG_INVALID");
+
+        let bad_task: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "api": { "environments": { "local": { "command": "server" } } }
+            },
+            "tasks": {
+                "seed": {
+                    "command": "seed-tool",
+                    "secrets": ["FOO*BAR"]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(bad_task.validate().unwrap_err().code, "CONFIG_INVALID");
+    }
 }

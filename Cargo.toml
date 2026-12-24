@@ -18,6 +18,7 @@ repository = "https://github.com/chandruscm/runtree"
 description = "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI"
 
 [workspace.dependencies]
+aho-corasick = "1.1"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -36,6 +37,7 @@ ratatui = "0.30"
 rcgen = { version = "0.13", features = ["crypto", "ring", "pem"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 schemars = "1"
@@ -52,6 +54,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
 vt100 = "0.16"
+vte = "0.15"
 
 runtree-protocol = { path = "crates/runtree-protocol" }
 runtree-core = { path = "crates/runtree-core" }

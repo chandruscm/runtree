@@ -139,6 +139,15 @@
             "templates": "no"
           }
         },
+        "sensitive": {
+          "default": true,
+          "description": "When `true` (default), treats all variables produced by this command as secrets for provenance-based redaction.",
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "shell": {
           "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
           "type": [
@@ -202,6 +211,15 @@
         "required": {
           "default": false,
           "description": "When `true`, missing file fails resolution with `REQUIRED_ENV_FILE_MISSING` instead of silently falling back (recommended for remote envs like `staging`/`production`).",
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "secret": {
+          "default": false,
+          "description": "When `true`, marks all variables loaded from this file as secrets for provenance-based redaction across previews, diffs, logs, and errors.",
           "type": "boolean",
           "x-runtree": {
             "phase": "config",
@@ -347,7 +365,7 @@
         },
         "envFiles": {
           "default": [],
-          "description": "Ordered `.env` files (plain path or `{ path, required: true }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.",
+          "description": "Ordered `.env` files (plain path or `{ path, required, secret }`). Resolved relative to `dir` first, falling back to the worktree root (or repo root for `scope: repository`). Paths can reference `{{ services.<id>.environment }}`.",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
@@ -582,6 +600,17 @@
           "$ref": "#/$defs/ServiceScope",
           "default": "run",
           "description": "`run` isolates each run; `worktree` shares within one checkout; `repository` reference-counts one compatible process per repository, service and environment.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "secrets": {
+          "description": "Environment variable or export key names (exact or trailing `*` prefix) whose resolved values must be redacted across previews, diffs, logs, and errors.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
           "x-runtree": {
             "phase": "config",
             "templates": "no"
@@ -2033,7 +2062,7 @@
         },
         "envFiles": {
           "default": [],
-          "description": "Optional `.env` files loaded for this task (plain path string or `{ path, required: true }`).",
+          "description": "Optional `.env` files loaded for this task (plain path string or `{ path, required, secret }`).",
           "items": {
             "$ref": "#/$defs/EnvFileEntry"
           },
@@ -2125,6 +2154,17 @@
           "$ref": "#/$defs/ServiceScope",
           "default": "run",
           "description": "Execution and sharing boundary. Repository tasks use the main checkout.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "secrets": {
+          "description": "Environment variable key names (exact or trailing `*` prefix) whose resolved values must be redacted across previews, logs, and errors.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
           "x-runtree": {
             "phase": "config",
             "templates": "no"
