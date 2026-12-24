@@ -6197,10 +6197,25 @@ async fn handle_doctor_cmd(
                 .as_ref()
                 .map(|r| r.detect_warnings.clone())
                 .unwrap_or_default();
-            let config_warns = target_resolved
+            let mut config_warns = target_resolved
                 .as_ref()
                 .map(|r| r.config_warnings.clone())
                 .unwrap_or_default();
+            if let Some(ref dep) = target_resolved {
+                let target_selections: runtree_protocol::Selections = dep
+                    .services
+                    .iter()
+                    .map(|s| (s.id.clone(), s.environment.clone()))
+                    .collect();
+                for obs in runtree_core::inspect::selection_sharing_hazards(
+                    &loaded.config,
+                    &target_selections,
+                ) {
+                    if !config_warns.contains(&obs.message) {
+                        config_warns.push(obs.message);
+                    }
+                }
+            }
             let target_missing_templates = target_resolved
                 .as_ref()
                 .map(|r| r.missing_env_templates.clone())

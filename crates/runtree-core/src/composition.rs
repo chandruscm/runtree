@@ -206,6 +206,12 @@ pub struct ServicePlan {
     /// Declaration sites for checking public names before any service inputs run.
     #[serde(skip)]
     export_reads: BTreeMap<(String, String), String>,
+    /// Declaration sites reading worktree-varying templates (`worktree.slug`, `dbSlug`, `slot`, `branch`, `path`).
+    #[serde(skip)]
+    worktree_read_sites: BTreeSet<String>,
+    /// Declaration sites reading `run.id`.
+    #[serde(skip)]
+    run_id_read_sites: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_reads: BTreeMap<String, BTreeSet<String>>,
     pub task_requires: BTreeSet<String>,
@@ -365,6 +371,14 @@ impl ServicePlan {
 
     pub fn optional_export_reads(&self) -> &BTreeMap<(String, String), String> {
         &self.optional_export_reads
+    }
+
+    pub fn worktree_read_sites(&self) -> &BTreeSet<String> {
+        &self.worktree_read_sites
+    }
+
+    pub fn run_id_read_sites(&self) -> &BTreeSet<String> {
+        &self.run_id_read_sites
     }
 
     /// Returns all unconditional and fallback-gated context reads declared by this plan.
@@ -530,6 +544,13 @@ impl ServicePlan {
                                 export_key: svc_ref.export_key().map(str::to_owned),
                                 before_launch,
                             });
+                        }
+                    }
+                    CoalesceTerm::Other(other) => {
+                        if crate::template::is_worktree_varying_builtin(other) {
+                            self.worktree_read_sites.insert(path.into());
+                        } else if crate::template::is_run_varying_builtin(other) {
+                            self.run_id_read_sites.insert(path.into());
                         }
                     }
                     _ => {}

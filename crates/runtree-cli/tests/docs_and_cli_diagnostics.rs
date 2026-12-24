@@ -461,3 +461,124 @@ fn prompt_setup_and_docs_sections_expose_new_guidance_via_cli() {
         }
     }
 }
+
+#[test]
+fn doctor_and_inspect_surface_shared_scope_worktree_and_fixed_port_hazards() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: hazard-audit
+defaultPreset: dev
+presets:
+  dev:
+    store: docker
+    web: local
+services:
+  store:
+    environments:
+      docker:
+        scope: repository
+        command: "sh -c 'echo store-{{ worktree.dbSlug }}'"
+        ports: [db]
+  web:
+    environments:
+      local:
+        command: "sh -c 'echo web'"
+        route:
+          mode: direct
+          host: 127.0.0.1
+          appPort: 4321
+"#,
+    )
+    .unwrap();
+
+    // 1. `runtree inspect --json` reports both sharedIdentityHazard and fixedPortWorktreeHazard.
+    let inspect_out = run_runtree(&repo, &state, &["inspect", "--json"]);
+    assert!(
+        inspect_out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let inspect_v: Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    let observations = inspect_v["observations"].as_array().unwrap();
+    assert!(
+        observations.iter().any(|o| {
+            o["kind"] == "sharedIdentityHazard"
+                && o["subject"] == "store=docker"
+                && o["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("worktree.* templates")
+        }),
+        "expected sharedIdentityHazard in inspect: {inspect_v}"
+    );
+    assert!(
+        observations.iter().any(|o| {
+            o["kind"] == "fixedPortWorktreeHazard"
+                && o["subject"] == "web=local"
+                && o["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("route.appPort=4321")
+        }),
+        "expected fixedPortWorktreeHazard in inspect: {inspect_v}"
+    );
+
+    // 2. `runtree doctor --services --json` surfaces both advisories in `checks.configWarnings`
+    //    while remaining healthy (non-blocking warnings).
+    let doctor_out = run_runtree(&repo, &state, &["doctor", "--services", "--json"]);
+    assert!(
+        doctor_out.status.success(),
+        "doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_v: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doctor_v["healthy"], true);
+    let warns = doctor_v["checks"]["configWarnings"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or_default().contains("SERVICE_CONFIG_CHANGED")),
+        "expected sharedIdentityHazard warning in doctor configWarnings: {doctor_v}"
+    );
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or_default().contains("PORT_IN_USE")),
+        "expected fixedPortWorktreeHazard warning in doctor configWarnings: {doctor_v}"
+    );
+
+    // 3. `runtree doctor --services --compact --json` also emits both warnings as CONFIG issues.
+    let compact_out = run_runtree(&repo, &state, &["doctor", "--services", "--compact", "--json"]);
+    assert!(compact_out.status.success());
+    let compact_v: Value = serde_json::from_slice(&compact_out.stdout).unwrap();
+    let warnings = compact_v["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "CONFIG"
+                && w["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("SERVICE_CONFIG_CHANGED")),
+        "expected compact CONFIG warning for sharedIdentityHazard: {compact_v}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "CONFIG"
+                && w["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("PORT_IN_USE")),
+        "expected compact CONFIG warning for fixedPortWorktreeHazard: {compact_v}"
+    );
+}

@@ -209,18 +209,37 @@ pub fn exact_standalone_expr(raw: &str) -> Option<&str> {
     }
 }
 
+/// Built-in templates whose value varies across linked worktrees of the same repository.
+/// Excludes `worktree.mainPath`, which is constant across all checkouts.
+pub fn is_worktree_varying_builtin(other: &str) -> bool {
+    if matches!(
+        other,
+        "worktree.slug" | "worktree.dbSlug" | "worktree.slot" | "worktree.branch" | "worktree.path"
+    ) {
+        return true;
+    }
+    other
+        .strip_prefix("worktree.slot")
+        .and_then(|rest| rest.trim().strip_prefix('%'))
+        .and_then(|div| div.trim().parse::<u64>().ok())
+        .is_some_and(|divisor| divisor > 0)
+}
+
+/// Built-in templates whose value varies across runs within the same checkout.
+pub fn is_run_varying_builtin(other: &str) -> bool {
+    other == "run.id"
+}
+
 /// Returns true when `other` names a built-in runtree template variable (as opposed to an
 /// unrecognized identifier or unquoted literal).
 pub fn is_known_builtin_term(other: &str) -> bool {
+    if is_worktree_varying_builtin(other) || is_run_varying_builtin(other) {
+        return true;
+    }
     if matches!(
         other,
         "project"
-            | "worktree.slug"
-            | "worktree.dbSlug"
-            | "worktree.slot"
-            | "worktree.branch"
-            | "worktree.path"
-            | "run.id"
+            | "worktree.mainPath"
             | "environment"
             | "origin"
             | "wsOrigin"
@@ -232,15 +251,6 @@ pub fn is_known_builtin_term(other: &str) -> bool {
             | "internalUrl"
     ) {
         return true;
-    }
-    if let Some(rest_slot) = other.strip_prefix("worktree.slot") {
-        let trimmed = rest_slot.trim();
-        if let Some(div_str) = trimmed.strip_prefix('%')
-            && let Ok(divisor) = div_str.trim().parse::<u64>()
-            && divisor > 0
-        {
-            return true;
-        }
     }
     if let Some(port_name) = other.strip_prefix("ports.")
         && is_valid_identifier(port_name)

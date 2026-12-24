@@ -222,7 +222,19 @@ fn fixed_ports_for_env(env: &EnvironmentConfig) -> BTreeSet<u16> {
     ports
 }
 
-fn shared_launch_variance_fields(svc_id: &str, plan: &ServicePlan, prefix: &str) -> Vec<String> {
+struct SharedLaunchVariance {
+    fields: Vec<String>,
+    context_or_peer: bool,
+    worktree: bool,
+    run_id: bool,
+}
+
+fn shared_launch_variance(
+    svc_id: &str,
+    scope: ServiceScope,
+    plan: &ServicePlan,
+    prefix: &str,
+) -> SharedLaunchVariance {
     let launch_prefixes = [
         format!("{prefix}.command"),
         format!("{prefix}.envFiles"),
@@ -237,10 +249,15 @@ fn shared_launch_variance_fields(svc_id: &str, plan: &ServicePlan, prefix: &str)
             .any(|p| path == p.trim_end_matches('.') || path.starts_with(p))
     };
     let mut fields = BTreeSet::new();
+    let mut context_or_peer = false;
+    let mut worktree = false;
+    let mut run_id = false;
+
     for paths in plan.all_context_reads().values() {
         for path in paths {
             if matches_launch(path) {
                 fields.insert(path.clone());
+                context_or_peer = true;
             }
         }
     }
@@ -251,6 +268,7 @@ fn shared_launch_variance_fields(svc_id: &str, plan: &ServicePlan, prefix: &str)
         for path in &req.reads_from {
             if matches_launch(path) {
                 fields.insert(path.clone());
+                context_or_peer = true;
             }
         }
     }
@@ -261,10 +279,149 @@ fn shared_launch_variance_fields(svc_id: &str, plan: &ServicePlan, prefix: &str)
         for path in paths {
             if matches_launch(path) {
                 fields.insert(path.clone());
+                context_or_peer = true;
             }
         }
     }
-    fields.into_iter().collect()
+    if scope == ServiceScope::Repository {
+        for path in plan.worktree_read_sites() {
+            if matches_launch(path) {
+                fields.insert(path.clone());
+                worktree = true;
+            }
+        }
+    }
+    if scope != ServiceScope::Run {
+        for path in plan.run_id_read_sites() {
+            if matches_launch(path) {
+                fields.insert(path.clone());
+                run_id = true;
+            }
+        }
+    }
+    SharedLaunchVariance {
+        fields: fields.into_iter().collect(),
+        context_or_peer,
+        worktree,
+        run_id,
+    }
+}
+
+fn environment_sharing_observations(
+    svc_id: &str,
+    env_name: &str,
+    env_cfg: &EnvironmentConfig,
+    plan: &ServicePlan,
+) -> (Vec<DesignObservation>, Option<SharedIdentityHazard>) {
+    if env_kind(env_cfg) != "managed" {
+        return (Vec::new(), None);
+    }
+    let pair = format!("{svc_id}={env_name}");
+    let mut observations = Vec::new();
+    let mut hazard = None;
+
+    if matches!(env_cfg.scope, ServiceScope::Run | ServiceScope::Worktree) {
+        let declared_fixed = fixed_declared_ports_for_env(env_cfg);
+        if !declared_fixed.is_empty() {
+            let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
+            let has_route_port = declared_fixed
+                .iter()
+                .any(|(source, _)| source == "route.appPort");
+            let has_named_port = declared_fixed
+                .iter()
+                .any(|(source, _)| source.starts_with("ports."));
+            let port_desc = declared_fixed
+                .iter()
+                .map(|(source, port)| format!("{source}={port}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let guidance = match (has_route_port, has_named_port) {
+                (true, true) => {
+                    "Omit `route.appPort` and use dynamic `auto` entries in `ports`, or set `scope: repository` if the service is shared."
+                }
+                (true, false) => {
+                    "Omit `route.appPort` to allocate a dynamic port per run, or set `scope: repository` if the service is shared."
+                }
+                (false, true) => {
+                    "Use dynamic `auto` entries in `ports` (e.g. `ports: [name]`), or set `scope: repository` if the service is shared."
+                }
+                (false, false) => unreachable!(),
+            };
+            observations.push(DesignObservation {
+                kind: "fixedPortWorktreeHazard",
+                subject: pair.clone(),
+                message: format!(
+                    "`{pair}` is {scope_str}-scoped and declares fixed port(s) ({port_desc}); concurrent linked worktrees will fail with PORT_IN_USE. {guidance}"
+                ),
+            });
+        }
+    }
+
+    if env_cfg.scope != ServiceScope::Run {
+        let prefix = format!("services.{svc_id}.environments.{env_name}");
+        let variance = shared_launch_variance(svc_id, env_cfg.scope, plan, &prefix);
+        if !variance.fields.is_empty() {
+            let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
+            let mut causes = Vec::new();
+            if variance.worktree {
+                causes.push("worktree.* templates");
+            }
+            if variance.run_id {
+                causes.push("run.id");
+            }
+            if variance.context_or_peer {
+                causes.push("context or peer selection");
+            }
+            let guidance = if variance.worktree && !variance.run_id {
+                " Switch to `scope: worktree` or remove worktree-varying templates from repository-shared launch inputs."
+            } else if variance.run_id {
+                " Switch to `scope: run` or remove `run.id` from shared launch inputs."
+            } else {
+                ""
+            };
+            let msg = format!(
+                "`{pair}` is {scope_str}-scoped, but its launch inputs vary by {} ({}); concurrent runs with different values will conflict with SERVICE_CONFIG_CHANGED.{guidance}",
+                causes.join(" and "),
+                variance.fields.join(", ")
+            );
+            observations.push(DesignObservation {
+                kind: "sharedIdentityHazard",
+                subject: pair.clone(),
+                message: msg.clone(),
+            });
+            hazard = Some(SharedIdentityHazard {
+                pair,
+                scope: env_cfg.scope,
+                fields: variance.fields,
+                message: msg,
+            });
+        }
+    }
+
+    (observations, hazard)
+}
+
+/// Computes `fixedPortWorktreeHazard` and `sharedIdentityHazard` advisories for a specific
+/// resolved selection without running a full exhaustive composition search.
+pub fn selection_sharing_hazards(
+    config: &RuntreeConfig,
+    selections: &Selections,
+) -> Vec<DesignObservation> {
+    let cat = catalog(config);
+    let mut observations = Vec::new();
+    for (svc_id, env_name) in selections {
+        let Some(env_cfg) = config
+            .services
+            .get(svc_id)
+            .and_then(|s| s.environments.get(env_name))
+        else {
+            continue;
+        };
+        let plan = cat.service_plan(svc_id, env_name, env_cfg);
+        let (env_obs, _) = environment_sharing_observations(svc_id, env_name, env_cfg, &plan);
+        observations.extend(env_obs);
+    }
+    observations
 }
 
 struct SearchOutcome {
@@ -867,63 +1024,11 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                     ServiceScope::Repository => sharing.repository_scoped.push(pair.clone()),
                     ServiceScope::Run => {}
                 }
-                if matches!(env_cfg.scope, ServiceScope::Run | ServiceScope::Worktree) {
-                    let declared_fixed = fixed_declared_ports_for_env(env_cfg);
-                    if !declared_fixed.is_empty() {
-                        let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
-                        let has_route_port = declared_fixed
-                            .iter()
-                            .any(|(source, _)| source == "route.appPort");
-                        let has_named_port = declared_fixed
-                            .iter()
-                            .any(|(source, _)| source.starts_with("ports."));
-                        let port_desc = declared_fixed
-                            .iter()
-                            .map(|(source, port)| format!("{source}={port}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let guidance = match (has_route_port, has_named_port) {
-                            (true, true) => {
-                                "Omit `route.appPort` and use dynamic `auto` entries in `ports`, or set `scope: repository` if the service is shared."
-                            }
-                            (true, false) => {
-                                "Omit `route.appPort` to allocate a dynamic port per run, or set `scope: repository` if the service is shared."
-                            }
-                            (false, true) => {
-                                "Use dynamic `auto` entries in `ports` (e.g. `ports: [name]`), or set `scope: repository` if the service is shared."
-                            }
-                            (false, false) => unreachable!(),
-                        };
-                        observations.push(DesignObservation {
-                            kind: "fixedPortWorktreeHazard",
-                            subject: pair.clone(),
-                            message: format!(
-                                "`{pair}` is {scope_str}-scoped and declares fixed port(s) ({port_desc}); concurrent linked worktrees will fail with PORT_IN_USE. {guidance}"
-                            ),
-                        });
-                    }
-                }
-                if env_cfg.scope != ServiceScope::Run {
-                    let prefix = format!("services.{svc_id}.environments.{env_name}");
-                    let variance = shared_launch_variance_fields(svc_id, plan, &prefix);
-                    if !variance.is_empty() {
-                        let scope_str = format!("{:?}", env_cfg.scope).to_lowercase();
-                        let msg = format!(
-                            "`{pair}` is {scope_str}-scoped, but its launch inputs vary by context or peer selection ({}); concurrent runs with different values will conflict with SERVICE_CONFIG_CHANGED.",
-                            variance.join(", ")
-                        );
-                        observations.push(DesignObservation {
-                            kind: "sharedIdentityHazard",
-                            subject: pair.clone(),
-                            message: msg.clone(),
-                        });
-                        sharing.shared_identity_hazards.push(SharedIdentityHazard {
-                            pair: pair.clone(),
-                            scope: env_cfg.scope,
-                            fields: variance,
-                            message: msg,
-                        });
-                    }
+                let (env_obs, hazard) =
+                    environment_sharing_observations(svc_id, env_name, env_cfg, plan);
+                observations.extend(env_obs);
+                if let Some(h) = hazard {
+                    sharing.shared_identity_hazards.push(h);
                 }
             }
             if env_cfg.detect.is_some() {
@@ -1782,5 +1887,96 @@ services:
         let both_obs = hazards.iter().find(|o| o.subject == "both=local").unwrap();
         assert!(both_obs.message.contains("route.appPort=4000"));
         assert!(both_obs.message.contains("ports.admin=4001"));
+    }
+
+    #[test]
+    fn flags_worktree_and_run_id_templates_on_shared_scope_launch_inputs() {
+        let cfg: RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: shared-scope-vars
+services:
+  db_bad_cmd:
+    environments:
+      docker:
+        scope: repository
+        command: "./run-db --name {{ project }}-{{ worktree.dbSlug }}"
+        ports: [pg]
+  db_bad_env:
+    environments:
+      docker:
+        scope: repository
+        command: "./run-db"
+        env:
+          SLOT_MOD: "{{ worktree.slot % 16 }}"
+          RUN_TAG: "{{ run.id }}"
+  db_ok_exports_and_main_path:
+    environments:
+      docker:
+        scope: repository
+        command: "./run-db --root {{ worktree.mainPath }}"
+        ports: [pg]
+        exports:
+          database: "app_{{ worktree.dbSlug }}"
+          slot: "{{ worktree.slot }}"
+  worker_bad_run_id:
+    environments:
+      local:
+        scope: worktree
+        command: "./worker --worktree {{ worktree.slug }} --run {{ run.id }}"
+  worker_ok_worktree:
+    environments:
+      local:
+        scope: worktree
+        command: "./worker --worktree {{ worktree.slug }} --db {{ worktree.dbSlug }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let report = inspect_design(&cfg);
+
+        let by_pair: BTreeMap<&str, &SharedIdentityHazard> = report
+            .sharing
+            .shared_identity_hazards
+            .iter()
+            .map(|h| (h.pair.as_str(), h))
+            .collect();
+
+        assert_eq!(
+            by_pair.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "db_bad_cmd=docker",
+                "db_bad_env=docker",
+                "worker_bad_run_id=local",
+            ]),
+            "unexpected sharedIdentityHazard set: {:?}",
+            report.sharing.shared_identity_hazards
+        );
+
+        let cmd_h = by_pair["db_bad_cmd=docker"];
+        assert!(cmd_h.fields.contains(&"services.db_bad_cmd.environments.docker.command".into()));
+        assert!(cmd_h.message.contains("worktree.* templates"));
+        assert!(cmd_h.message.contains("scope: worktree"));
+
+        let env_h = by_pair["db_bad_env=docker"];
+        assert!(env_h.fields.contains(&"services.db_bad_env.environments.docker.env.SLOT_MOD".into()));
+        assert!(env_h.fields.contains(&"services.db_bad_env.environments.docker.env.RUN_TAG".into()));
+        assert!(env_h.message.contains("worktree.* templates"));
+        assert!(env_h.message.contains("run.id"));
+
+        let wt_h = by_pair["worker_bad_run_id=local"];
+        assert!(wt_h.fields.contains(&"services.worker_bad_run_id.environments.local.command".into()));
+        assert!(wt_h.message.contains("run.id"));
+        assert!(wt_h.message.contains("scope: run"));
+
+        // selection_sharing_hazards matches targeted selection without exhaustive search
+        let sel = Selections::from([
+            ("db_bad_cmd".into(), "docker".into()),
+            ("db_ok_exports_and_main_path".into(), "docker".into()),
+        ]);
+        let targeted = selection_sharing_hazards(&cfg, &sel);
+        assert_eq!(targeted.len(), 1, "{targeted:?}");
+        assert_eq!(targeted[0].kind, "sharedIdentityHazard");
+        assert_eq!(targeted[0].subject, "db_bad_cmd=docker");
     }
 }
