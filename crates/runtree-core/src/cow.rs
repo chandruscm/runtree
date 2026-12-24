@@ -139,8 +139,12 @@ fn macos_clonefile(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
     let c_dst = CString::new(dst.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in dest path"))?;
 
+    // Do not follow a top-level symlink at `src` (mirrors Linux `linux_ficlone_tree` and prevents
+    // symlink-escape cloning on macOS APFS). Value matches `<sys/clonefile.h>` `CLONE_NOFOLLOW`.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+
     // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings for the duration of the syscall.
-    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
     if rc == 0 {
         return Ok(CowOutcome::Cloned);
     }

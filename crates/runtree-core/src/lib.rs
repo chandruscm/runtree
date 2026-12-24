@@ -4942,6 +4942,70 @@ services:
             )
             .unwrap_err();
             assert_eq!(err.code, "PATH_ESCAPE");
+
+            // worktree.clone must also reject source symlinks escaping main repo root.
+            let mut clone_escape_cfg = cfg.clone();
+            clone_escape_cfg.worktree.copy.clear();
+            clone_escape_cfg.worktree.clone = vec!["escape.txt".into()];
+            for dry_run in [true, false] {
+                let err = worktrees::hydrate_worktree(
+                    &ctx,
+                    &clone_escape_cfg,
+                    None,
+                    &wt_info,
+                    &worktrees::HydrateOptions {
+                        dry_run,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "PATH_ESCAPE");
+            }
+            assert!(!wt_dir.join("escape.txt").exists());
+
+            // Neither worktree.clone --force nor worktree.symlink --force may delete
+            // an outside-worktree file reachable through a symlinked destination parent.
+            let outside_dir = base.path().join("outside-target");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let victim = outside_dir.join("victim.txt");
+            fs::write(&victim, "DO-NOT-DELETE").unwrap();
+            fs::create_dir_all(main_dir.join("linkdir")).unwrap();
+            fs::write(main_dir.join("linkdir/victim.txt"), "from-main").unwrap();
+            std::os::unix::fs::symlink(&outside_dir, wt_dir.join("linkdir")).unwrap();
+
+            let mut dst_escape_clone_cfg = cfg.clone();
+            dst_escape_clone_cfg.worktree.copy.clear();
+            dst_escape_clone_cfg.worktree.clone = vec!["linkdir/victim.txt".into()];
+            let err = worktrees::hydrate_worktree(
+                &ctx,
+                &dst_escape_clone_cfg,
+                None,
+                &wt_info,
+                &worktrees::HydrateOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "PATH_ESCAPE");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "DO-NOT-DELETE");
+
+            let mut dst_escape_symlink_cfg = cfg.clone();
+            dst_escape_symlink_cfg.worktree.copy.clear();
+            dst_escape_symlink_cfg.worktree.symlink = vec!["linkdir/victim.txt".into()];
+            let err = worktrees::hydrate_worktree(
+                &ctx,
+                &dst_escape_symlink_cfg,
+                None,
+                &wt_info,
+                &worktrees::HydrateOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "PATH_ESCAPE");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "DO-NOT-DELETE");
         });
     }
 

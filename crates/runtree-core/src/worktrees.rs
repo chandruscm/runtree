@@ -1540,6 +1540,12 @@ pub fn hydrate_worktree(
                     missing_sources.push(rel.clone());
                     continue;
                 };
+                ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
+                    RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                })?;
+                ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                    RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                })?;
                 if dst.symlink_metadata().is_ok() && !opts.force {
                     skipped_existing.push(rel.clone());
                 } else if is_same_filesystem(&src, wt_dir) {
@@ -1705,6 +1711,12 @@ pub fn hydrate_worktree(
             let dst = resolve_confined_path(wt_dir, rel)?;
             match fs::symlink_metadata(&src) {
                 Ok(_) => {
+                    ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
                         if !opts.force {
                             skipped_existing.push(rel.clone());
@@ -1716,6 +1728,12 @@ pub fn hydrate_worktree(
                             let _ = fs::remove_file(&dst);
                         }
                     }
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     if opts.show_progress {
                         eprintln!("  Cloning {rel} from the main checkout...");
                     }
@@ -1781,6 +1799,12 @@ pub fn hydrate_worktree(
             let dst = resolve_confined_path(wt_dir, rel)?;
             match fs::metadata(&src) {
                 Ok(_) => {
+                    ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
+                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
+                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
+                    })?;
                     if let Ok(meta) = fs::symlink_metadata(&dst) {
                         if !opts.force {
                             skipped_existing.push(rel.clone());
@@ -1792,12 +1816,6 @@ pub fn hydrate_worktree(
                             let _ = fs::remove_file(&dst);
                         }
                     }
-                    ensure_canonical_within(main_repo_root, &src, rel).map_err(|e| {
-                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
-                    })?;
-                    ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
-                        RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
-                    })?;
                     if let Some(parent) = dst.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
