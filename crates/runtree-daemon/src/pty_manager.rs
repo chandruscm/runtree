@@ -2516,11 +2516,7 @@ mod tests {
         drop(ext);
 
         // 2. Active daemon pane holding named port `grpc` triggers `ports.grpc` hint for second worktree.
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let free = crate::tests::ephemeral_port();
         let first = pty
             .start_service(StartServiceRequest {
                 deployment_id: "dep-1".into(),

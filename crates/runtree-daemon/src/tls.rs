@@ -14,9 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use runtree_core::paths::{
-    ca_cert_path, ca_key_path, ensure_secure_dir, expand_tilde_path, tls_dir_path,
-};
+use runtree_core::paths::{ca_cert_path, ensure_secure_dir, expand_tilde_path, tls_dir_path};
 use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 
 pub struct LocalCa {
@@ -42,9 +40,13 @@ fn local_ca_params() -> CertificateParams {
 /// Ensures `~/.runtree/tls/ca.pem` & `ca-key.pem` exist, generating a persistent local Root CA once.
 pub fn ensure_local_ca() -> RuntreeResult<LocalCa> {
     let dir = tls_dir_path()?;
-    ensure_secure_dir(&dir)?;
-    let cert_p = ca_cert_path()?;
-    let key_p = ca_key_path()?;
+    ensure_local_ca_in(&dir)
+}
+
+pub(crate) fn ensure_local_ca_in(dir: &std::path::Path) -> RuntreeResult<LocalCa> {
+    ensure_secure_dir(dir)?;
+    let cert_p = dir.join("ca.pem");
+    let key_p = dir.join("ca-key.pem");
 
     if cert_p.is_file() && key_p.is_file() {
         let cert_pem = fs::read_to_string(&cert_p).map_err(|e| {
@@ -284,6 +286,14 @@ pub fn build_tls_server_config(
     custom_cert: Option<&str>,
     custom_key: Option<&str>,
 ) -> RuntreeResult<Arc<ServerConfig>> {
+    build_tls_server_config_in(custom_cert, custom_key, None)
+}
+
+pub(crate) fn build_tls_server_config_in(
+    custom_cert: Option<&str>,
+    custom_key: Option<&str>,
+    ca_dir: Option<&std::path::Path>,
+) -> RuntreeResult<Arc<ServerConfig>> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
@@ -341,7 +351,10 @@ pub fn build_tls_server_config(
                 RuntreeError::new("TLS_CONFIG_ERROR", e.to_string(), ExitCode::GeneralError)
             })?
     } else {
-        let ca = ensure_local_ca()?;
+        let ca = match ca_dir {
+            Some(dir) => ensure_local_ca_in(dir)?,
+            None => ensure_local_ca()?,
+        };
         let resolver = Arc::new(DynamicSniResolver::new(ca));
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

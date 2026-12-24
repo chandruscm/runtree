@@ -25,7 +25,7 @@ use runtree_protocol::{
 
 use crate::observation::{EventClock, LiveEvent, ObservationStore, StoredEvent};
 use crate::port_allocator::{PortLease, reserve_free_ports};
-use crate::tls::build_tls_server_config;
+use crate::tls::build_tls_server_config_in;
 
 const HOPS_HEADER: &str = "x-runtree-hops";
 pub const PROBE_HEADER: &str = "x-runtree-probe";
@@ -729,6 +729,7 @@ pub struct ProxyManager {
     reservations: Mutex<HashMap<u16, Reservation>>,
     traffic: Arc<TrafficStore>,
     listener: MutexState,
+    tls_dir_override: Option<std::path::PathBuf>,
 }
 
 type MutexState = Arc<tokio::sync::Mutex<Option<ActiveListener>>>;
@@ -741,7 +742,15 @@ impl ProxyManager {
             reservations: Mutex::default(),
             traffic: Arc::new(TrafficStore::new(Arc::new(EventClock::new()), None)),
             listener: Arc::new(tokio::sync::Mutex::new(None)),
+            tls_dir_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tls_dir(tls_dir: std::path::PathBuf) -> Self {
+        let mut mgr = Self::new();
+        mgr.tls_dir_override = Some(tls_dir);
+        mgr
     }
 
     pub fn with_observation(mut self, observation: Arc<ObservationStore>) -> Self {
@@ -990,7 +999,11 @@ impl ProxyManager {
         })?;
 
         let tls_acceptor = if req.https {
-            let cfg = build_tls_server_config(req.cert_path.as_deref(), req.key_path.as_deref())?;
+            let cfg = build_tls_server_config_in(
+                req.cert_path.as_deref(),
+                req.key_path.as_deref(),
+                self.tls_dir_override.as_deref(),
+            )?;
             Some(TlsAcceptor::from(cfg))
         } else {
             None

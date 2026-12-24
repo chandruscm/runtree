@@ -109,12 +109,25 @@ mod tests {
         port
     }
 
-    fn ephemeral_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// Allocates a collision-free loopback port outside the macOS/Linux OS ephemeral ranges
+    /// (`32768..=65535`) so parallel tests in this binary never race over dropped port-0 sockets.
+    pub(crate) fn ephemeral_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+        const BASE: u16 = 20_000;
+        const SPAN: u16 = 11_000;
+
+        let pid_seed = (std::process::id() as u16).wrapping_mul(137);
+        for _ in 0..SPAN {
+            let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed);
+            let candidate = BASE + (pid_seed.wrapping_add(offset) % SPAN);
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate)).is_ok()
+                && std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, candidate)).is_ok()
+            {
+                return candidate;
+            }
+        }
+        panic!("exhausted test loopback port range");
     }
 
     #[tokio::test]
@@ -552,12 +565,9 @@ mod tests {
     #[tokio::test]
     async fn builtin_proxy_serves_https_with_dynamic_sni_certs() {
         let tmp = tempfile::TempDir::new().unwrap();
-        // SAFETY: isolated test home for CA cert generation
-        unsafe {
-            std::env::set_var("RUNTREE_HOME", tmp.path());
-        }
+        let tls_dir = tmp.path().join("tls");
         let upstream = spawn_echo_http_server("hello-tls-sni").await;
-        let proxy = proxy::ProxyManager::new();
+        let proxy = proxy::ProxyManager::with_tls_dir(tls_dir.clone());
         let tls_port = ephemeral_port();
         proxy
             .ensure_listening(&EnsureProxyRequest {
@@ -588,7 +598,7 @@ mod tests {
             deployment_id: None,
         });
 
-        let ca_pem = std::fs::read(tmp.path().join("tls/ca.pem")).unwrap();
+        let ca_pem = std::fs::read(tls_dir.join("ca.pem")).unwrap();
         let ca_cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -609,10 +619,6 @@ mod tests {
         assert_eq!(resp.text().await.unwrap(), "hello-tls-sni");
 
         proxy.shutdown().await;
-        // SAFETY: cleans up the test-scoped `RUNTREE_HOME` set at the start of this test.
-        unsafe {
-            std::env::remove_var("RUNTREE_HOME");
-        }
     }
 
     #[tokio::test]
