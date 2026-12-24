@@ -970,7 +970,9 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    // Detach into its own session so closing the terminal/CLI never kills the background daemon
+    // Detach into its own session so closing the terminal/CLI never kills the background daemon.
+    // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes only the async-signal-safe
+    // `setsid(2)` syscall with no heap allocations or lock acquisitions.
     unsafe {
         cmd.pre_exec(|| {
             let _ = nix::unistd::setsid();

@@ -1,3 +1,5 @@
+#![warn(clippy::print_stdout)]
+
 pub mod clipboard;
 pub mod command;
 pub mod composition;
@@ -5267,6 +5269,7 @@ services:
         let resolved =
             resolver::resolve_preparation(&loaded.config, &wt.path, &wt, "app=local", "prep")
                 .unwrap();
+        // SAFETY: cleans up the unique env vars set earlier in this unit test.
         unsafe {
             std::env::remove_var("RUNTREE_TEST_TASK_PASS");
             std::env::remove_var("RUNTREE_TEST_TASK_TOKEN");

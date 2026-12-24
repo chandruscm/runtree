@@ -1,3 +1,5 @@
+#![warn(clippy::print_stdout)]
+
 pub mod app;
 pub mod composer;
 pub mod input;

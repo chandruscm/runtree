@@ -1,3 +1,5 @@
+#![warn(clippy::print_stdout)]
+
 pub mod client;
 pub mod diagnostics;
 pub mod live;
@@ -607,6 +609,7 @@ mod tests {
         assert_eq!(resp.text().await.unwrap(), "hello-tls-sni");
 
         proxy.shutdown().await;
+        // SAFETY: cleans up the test-scoped `RUNTREE_HOME` set at the start of this test.
         unsafe {
             std::env::remove_var("RUNTREE_HOME");
         }

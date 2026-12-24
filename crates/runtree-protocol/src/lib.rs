@@ -1,3 +1,5 @@
+#![warn(clippy::print_stdout)]
+
 pub mod config;
 pub mod exit_code;
 pub mod redact;

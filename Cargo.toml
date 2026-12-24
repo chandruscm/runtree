@@ -24,6 +24,9 @@ unsafe_op_in_unsafe_fn = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
 
 [workspace.dependencies]
 aho-corasick = "1.1"
