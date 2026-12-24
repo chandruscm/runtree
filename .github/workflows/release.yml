@@ -203,7 +203,7 @@ jobs:
 
       - name: Set up Node.js
         if: steps.gate.outputs.enabled == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           # Intentionally omit registry-url: setup-node writes a blank NODE_AUTH_TOKEN
