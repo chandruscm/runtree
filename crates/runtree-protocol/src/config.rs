@@ -311,6 +311,10 @@ fn default_env_command_timeout() -> String {
     "15s".to_string()
 }
 
+fn default_logs_command_timeout() -> String {
+    "30s".to_string()
+}
+
 fn is_default_route_mode(m: &RouteMode) -> bool {
     *m == RouteMode::Proxy
 }
@@ -667,6 +671,100 @@ impl EnvCommandConfig {
     }
 }
 
+/// On-demand log commands for a declared `url:` endpoint (never executed during `start`, `status`, `verify`, `logs --summary`, or `logs --all`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceLogsObject {
+    /// One-shot command or inline script that prints recent logs for this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Long-running command or inline script used when `runtree logs <service> -f` is run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    /// Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Working directory relative to the checkout root (defaults to this environment's `dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Timeout for one-shot `command` pulls (default `"30s"`). Ignored for `-f` `stream`.
+    #[serde(default = "default_logs_command_timeout")]
+    pub timeout: String,
+    /// When `false`, leaves `command` and `stream` literal without `{{ ... }}` or `${...}` expansion.
+    #[serde(default = "default_true")]
+    pub interpolate: bool,
+    /// Optional recovery hint shown when the log command exits non-zero or times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// On-demand logs configuration for a `url:` environment (plain command string or `{ command, stream, shell, dir, timeout, interpolate, hint }`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ServiceLogsConfig {
+    Command(String),
+    Object(ServiceLogsObject),
+}
+
+impl ServiceLogsConfig {
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::Command(s) => Some(s.as_str()),
+            Self::Object(o) => o.command.as_deref(),
+        }
+    }
+
+    pub fn stream(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.stream.as_deref(),
+        }
+    }
+
+    pub fn shell(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.shell.as_deref(),
+        }
+    }
+
+    pub fn dir(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.dir.as_deref(),
+        }
+    }
+
+    pub fn timeout(&self) -> &str {
+        match self {
+            Self::Command(_) => "30s",
+            Self::Object(o) => o.timeout.as_str(),
+        }
+    }
+
+    pub fn interpolate(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Object(o) => o.interpolate,
+        }
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Object(o) => o.hint.as_deref(),
+        }
+    }
+
+    pub fn has_pull(&self) -> bool {
+        self.command().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_stream(&self) -> bool {
+        self.stream().is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 /// Accepts either a single string or a list of strings in YAML/JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -922,6 +1020,9 @@ pub struct EnvironmentConfig {
     /// Accepts public string exports and bound context strings resolved before process environments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional on-demand log commands for a declared `url` endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<ServiceLogsConfig>,
     /// Values exposed through `{{ services.<id>.exports.<name> }}` (and dotted nested paths such as `{{ services.<id>.exports.urls.eu }}`) before startup.
     /// Supports strings, numbers, booleans, arrays, and nested objects; embedded natively in `envJson` / `envJsonPatch` and compact-JSON serialized in string `env`.
     /// Export names are literal. Nested object keys accept string templates; the last declaration of a resolved key wins.
@@ -1665,6 +1766,22 @@ impl RuntreeConfig {
                         .with_detail("field", format!("{path}.url").into()));
                     }
                 }
+                if let Some(logs) = &svc.logs {
+                    if svc.url.is_none() {
+                        return Err(RuntreeError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "{path}.logs is only supported on environments that declare `url`"
+                            ),
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_detail("field", format!("{path}.logs").into())
+                        .with_hint(
+                            "Keep `logs` only on `url:` environments; managed `command:` services stream logs automatically.",
+                        ));
+                    }
+                    validate_service_logs(logs, &format!("{path}.logs"))?;
+                }
                 if let Some(rule) = &svc.detect
                     && (rule.port == Some(0)
                         || rule.port.is_none()
@@ -2283,6 +2400,74 @@ fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()>
             ),
             ExitCode::InvalidArgs,
         ));
+    }
+    Ok(())
+}
+
+fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<()> {
+    if let Some(cmd) = cfg.command()
+        && cmd.trim().is_empty()
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.command cannot be empty"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", format!("{path}.command").into()));
+    }
+    if let Some(stream) = cfg.stream()
+        && stream.trim().is_empty()
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.stream cannot be empty"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", format!("{path}.stream").into()));
+    }
+    if !cfg.has_pull() && !cfg.has_stream() {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path} must declare at least one of `command` or `stream`"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", path.into())
+        .with_hint("Provide `command` for one-shot log pulls, `stream` for `-f` follow, or both."));
+    }
+    if let Some(shell) = cfg.shell()
+        && shell.trim().is_empty()
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.shell cannot be empty"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", format!("{path}.shell").into()));
+    }
+    if let Some(dir) = cfg.dir() {
+        let trimmed = dir.trim();
+        let p = std::path::Path::new(trimmed);
+        if trimmed.is_empty()
+            || p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("{path}.dir must be a relative path inside the checkout (no leading `/` or `..`)"),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", format!("{path}.dir").into()));
+        }
+    }
+    let timeout_ms = duration_at(cfg.timeout(), &format!("{path}.timeout"))?;
+    if timeout_ms == 0 {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.timeout must be greater than \"0s\" (got \"{}\")", cfg.timeout()),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", format!("{path}.timeout").into()));
     }
     Ok(())
 }
@@ -2907,9 +3092,10 @@ fn template_metadata(definition: &str, field: &str) -> Value {
             "dependsOn" | "requires" | "compatibleWith" | "bind" | "prepare" | "beforeStart"
             | "afterReady",
         ) => ("no", "selection"),
-        ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify") => {
+        ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify" | "logs") => {
             ("nested", "launch")
         }
+        ("ServiceLogsObject", "command" | "stream") => ("conditional", "launch"),
         ("EnvironmentConfig" | "TaskConfig", "envFiles") => ("paths", "environment"),
         ("EnvFileObject", "path") => ("yes", "environment"),
         ("EnvironmentConfig" | "TaskConfig", "env") => ("values", "environment"),
@@ -2962,6 +3148,9 @@ fn template_metadata(definition: &str, field: &str) -> Value {
             }
             (_, "EnvironmentConfig", "envJson" | "envJsonPatch") => {
                 "Run, selected services, own endpoints and earlier environment values. Variable names are literal. Nested keys use string templates."
+            }
+            ("conditional", "ServiceLogsObject", _) => {
+                "Service launch context when interpolate is true; otherwise literal. Runtime RUNTREE_LOGS_* variables are passed in the process environment."
             }
             ("conditional", ..) => "Check context when interpolate is true; otherwise literal.",
             _ => {

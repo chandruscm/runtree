@@ -479,6 +479,22 @@
             "templates": "nested"
           }
         },
+        "logs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceLogsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional on-demand log commands for a declared `url` endpoint.",
+          "x-runtree": {
+            "context": "See the referenced type for individual fields.",
+            "phase": "launch",
+            "templates": "nested"
+          }
+        },
         "maxRestarts": {
           "default": 5,
           "description": "Maximum consecutive auto-restart attempts before marking the service exited (resets after 30s uptime; default 5).",
@@ -1596,6 +1612,99 @@
         "timeout": {
           "default": "5s",
           "description": "Per-probe timeout before counting a failure (minimum `\"200ms\"`, default `\"5s\"`).",
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "ServiceLogsConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ServiceLogsObject"
+        }
+      ],
+      "description": "On-demand logs configuration for a `url:` environment (plain command string or `{ command, stream, shell, dir, timeout, interpolate, hint }`)."
+    },
+    "ServiceLogsObject": {
+      "additionalProperties": false,
+      "description": "On-demand log commands for a declared `url:` endpoint (never executed during `start`, `status`, `verify`, `logs --summary`, or `logs --all`).",
+      "properties": {
+        "command": {
+          "description": "One-shot command or inline script that prints recent logs for this endpoint.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "context": "Service launch context when interpolate is true; otherwise literal. Runtime RUNTREE_LOGS_* variables are passed in the process environment.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
+        },
+        "dir": {
+          "description": "Working directory relative to the checkout root (defaults to this environment's `dir`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "hint": {
+          "description": "Optional recovery hint shown when the log command exits non-zero or times out.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "interpolate": {
+          "default": true,
+          "description": "When `false`, leaves `command` and `stream` literal without `{{ ... }}` or `${...}` expansion.",
+          "type": "boolean",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "shell": {
+          "description": "Exact interpreter and arguments. Inline source is appended as one argument (default `/bin/sh -c`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "stream": {
+          "description": "Long-running command or inline script used when `runtree logs <service> -f` is run.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "context": "Service launch context when interpolate is true; otherwise literal. Runtime RUNTREE_LOGS_* variables are passed in the process environment.",
+            "phase": "launch",
+            "templates": "conditional"
+          }
+        },
+        "timeout": {
+          "default": "30s",
+          "description": "Timeout for one-shot `command` pulls (default `\"30s\"`). Ignored for `-f` `stream`.",
           "type": "string",
           "x-runtree": {
             "phase": "config",

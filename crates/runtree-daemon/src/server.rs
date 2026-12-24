@@ -1871,7 +1871,7 @@ async fn process_client_line(
             after_cursor,
         } => {
             let active_run = find_active_or_pending_run(ctx, &key, run_id.as_deref());
-            let (active_run_id, panes, proxy_summary) = match active_run {
+            let (active_run_id, panes, proxy_summary, on_demand_logs) = match active_run {
                 Some(run) => {
                     let svcs: std::collections::BTreeSet<String> =
                         run.selections.keys().cloned().collect();
@@ -1881,12 +1881,25 @@ async fn process_client_line(
                         Some(run.id.clone()),
                         ctx.pty.snapshot_observations_for_run(&run, None),
                         ps,
+                        run.on_demand_logs.clone(),
                     )
                 }
-                None => (None, Vec::new(), runtree_protocol::ProxySummary::default()),
+                None => (
+                    None,
+                    Vec::new(),
+                    runtree_protocol::ProxySummary::default(),
+                    std::collections::BTreeMap::new(),
+                ),
             };
             ctx.observation
-                .summarize_run(&key, run_id.as_deref(), active_run_id, panes, proxy_summary)
+                .summarize_run(
+                    &key,
+                    run_id.as_deref(),
+                    active_run_id,
+                    panes,
+                    proxy_summary,
+                    &on_demand_logs,
+                )
                 .map(|s| RpcResultData::LogSummary(Box::new(s)))
         }
         RpcMethod::CreateLogMark {

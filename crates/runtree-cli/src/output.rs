@@ -160,6 +160,16 @@ pub fn print_log_summary_text(summary: &runtree_protocol::LogSummaryResponse) {
     outln!("# run={} cursor={}{rb}", summary.run_id, summary.cursor);
     for svc in &summary.services {
         let state = format!("{:?}", svc.state).to_ascii_lowercase();
+        if let Some(cap) = svc.on_demand_logs {
+            let modes = match (cap.pull, cap.stream) {
+                (true, true) => "pull,stream",
+                (true, false) => "pull",
+                (false, true) => "stream",
+                (false, false) => "none",
+            };
+            outln!("{}  state={state}  logs=on-demand ({modes})", svc.service);
+            continue;
+        }
         let exit_part = svc
             .exit_code
             .map(|c| format!(" exit={c}"))
@@ -221,6 +231,9 @@ pub fn format_log_query_text_lines(
         header.push_str(&format!(" service={svc}"));
     }
     header.push_str(&format!(" base={}", resp.base_ts));
+    if let Some(ref src) = resp.source {
+        header.push_str(&format!(" source={src}"));
+    }
     if let Some([a, b]) = resp.seq_range {
         header.push_str(&format!(" showing={a}..{b}"));
     }

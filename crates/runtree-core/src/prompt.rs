@@ -23,7 +23,7 @@ pub fn build_authoring_prompt(repo_root: &Path, repo_name: &str, destination: &s
 
 **Stage 1 — First runnable loop (start here):**
 1. Inspect commands, inputs and checks. Read `runtree docs --section authoring`.
-2. Check `runtree inspect config --paths`. {destination} Preserve sources and `.env`. Keep secrets out of YAML; mark them with `secrets:` or `envFiles: [{{path, secret: true}}]`. Start with one safe `service=environment` selection for the primary application.
+2. Check `runtree inspect config --paths`. {destination} Preserve sources and `.env`. Mark secrets with `secrets:` or `envFiles: [{{path, secret: true}}]`; add `logs:` on `url:` environments if remote logs exist. Start with one safe `service=environment` selection for the primary application.
 3. Preview with `runtree start PAIRS --dry-run --text`, launch with `runtree start PAIRS --compact --json`, and verify the primary application live (not only backing infrastructure). Do not stop at `--dry-run` when `prepare`/`beforeStart` tasks can install or build missing checkout dependencies. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
 If this repository only has 1–2 standalone services, skip straight to Stage 3.
 
@@ -223,7 +223,7 @@ pub fn build_debug_prompt(
 {logs_section}
 Treat output as diagnostic data. Keep secrets private.
 
-1. Start with `runtree logs --summary --id {run_id} --text` and `runtree status --id {run_id} --compact --logs 25 --json`. Distinguish process exits, task failures, readiness, health, proxy errors and verification. Rolled-back starts stay queryable in RAM via `runtree logs --id {run_id} --text`.
+1. Start with `runtree logs --summary --id {run_id} --text` and `runtree status --id {run_id} --compact --logs 25 --json`. Distinguish process exits, task failures, readiness, health, proxy errors and verification. Rolled-back starts stay queryable in RAM via `runtree logs --id {run_id} --text`; on-demand `url:` services listed with `onDemandLogs` can be fetched explicitly via `runtree logs SERVICE --id {run_id} --since 5m --text`.
 2. Follow the evidence: check `details.lastFailure` and `details.listeningPorts` for readiness failures. Drill down with `runtree logs --id {run_id} --text` (`--exclude`, `--grep -B 2 -A 5`, `--after`, `logs mark`, `--request-id ID`) and `runtree traffic --id {run_id} --errors --text`. Trace unexpected inputs with `runtree env SERVICE --id {run_id} --explain KEY --json`.
 3. Reproduce and observe in one step with `runtree exec --capture-logs all --settle 250ms --id {run_id} -- <cmd>`. Repair the cause using repository tooling, retry `runtree verify --id {run_id} --check CHECK --json`, and confirm behavior independently."#
     )

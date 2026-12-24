@@ -1521,6 +1521,24 @@ impl Catalog<'_> {
                         plan.probe(split, &format!("{prefix}.splits[{i}]"), true);
                     }
                 }
+                "logs" => match field {
+                    Value::String(_) => plan.field("logs", field, &prefix, false),
+                    Value::Object(map) => {
+                        let interpolate = map
+                            .get("interpolate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if interpolate {
+                            let logs_prefix = format!("{prefix}.logs");
+                            for key in ["command", "stream"] {
+                                if let Some(val) = map.get(key) {
+                                    plan.field(key, val, &logs_prefix, false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 "command" | "env" | "envFiles" | "envJson" | "envJsonPatch" | "exports" | "url"
                 | "exportsPatch" | "links" => plan.field(name, field, &prefix, true),
                 _ => continue,

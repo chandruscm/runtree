@@ -95,6 +95,8 @@ pub struct RunRecord {
     pub starting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub on_demand_logs: BTreeMap<String, crate::OnDemandLogsCapability>,
 }
 
 impl RunRecord {
@@ -213,6 +215,21 @@ impl crate::ResolvedDeployment {
             verify_stale_reason: None,
             starting: false,
             cursor: None,
+            on_demand_logs: self
+                .services
+                .iter()
+                .filter_map(|s| {
+                    s.logs.as_ref().map(|l| {
+                        (
+                            s.id.clone(),
+                            crate::OnDemandLogsCapability {
+                                pull: l.command.is_some(),
+                                stream: l.stream.is_some(),
+                            },
+                        )
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -752,6 +769,7 @@ mod tests {
             verify_stale_reason: None,
             starting: false,
             cursor: None,
+            on_demand_logs: BTreeMap::new(),
         }
     }
 

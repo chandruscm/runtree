@@ -15114,3 +15114,605 @@ defaultPreset: dev
     cli_json(&repo, &state, &["stop", "--all"], 0);
 }
 
+#[cfg(unix)]
+fn write_executable_script(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_remote_logs_env_contract_framing_filtering_and_redaction() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    let secret = "sibling-secret-tok/99+abc";
+    let secret_b64 = B64.encode(secret.as_bytes());
+    let secret_url = "sibling-secret-tok%2F99%2Babc";
+
+    fs::write(repo.join(".env.web"), format!("SIBLING_SECRET={secret}\n")).unwrap();
+    write_executable_script(
+        &repo.join("fetch-logs"),
+        &format!(
+            r#"#!/bin/sh
+echo "ENV_SVC=$RUNTREE_LOGS_SERVICE ENV_NAME=$RUNTREE_LOGS_ENVIRONMENT MODE=$RUNTREE_LOGS_MODE"
+echo "SINCE=$RUNTREE_LOGS_SINCE EXPLICIT=${{RUNTREE_LOGS_SINCE_EXPLICIT:-UNSET}} SECS=$RUNTREE_LOGS_SINCE_SECONDS MS=$RUNTREE_LOGS_SINCE_MS LINES=$RUNTREE_LOGS_LINES"
+echo "CUTOFF_RFC=$RUNTREE_LOGS_SINCE_RFC3339 EPOCH_S=$RUNTREE_LOGS_SINCE_EPOCH_S EPOCH_MS=$RUNTREE_LOGS_SINCE_EPOCH_MS"
+echo "REQ=${{RUNTREE_LOGS_REQUEST_ID:-UNSET}} TRACE=${{RUNTREE_LOGS_TRACE_ID:-UNSET}}"
+printf '\033[32mprogress 10%%\rprogress 100%% settled\033[0m\n'
+echo "noise health-ping"
+echo "context-before-error"
+echo '{{"level":"error","reqId":"rt_123","raw":"{secret}","b64":"{secret_b64}","url":"https://x.test/?k={secret_url}"}}'
+echo "context-after-error"
+echo "repeated-remote-line"
+echo "repeated-remote-line"
+"#
+        ),
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remote-contract
+routing:
+  enabled: false
+services:
+  web:
+    environments:
+      local:
+        command: "sh -c 'echo web-ready; sleep 60'"
+        envFiles:
+          - path: .env.web
+            secret: true
+  api:
+    environments:
+      remote:
+        url: "https://api.example.test"
+        logs: ./fetch-logs
+"#,
+    )
+    .unwrap();
+
+    let started = cli_json(&repo, &state, &["start", "web=local", "api=remote", "--compact"], 0);
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // 1. Default `--since` (`5m`, `RUNTREE_LOGS_SINCE_EXPLICIT` unset), ANSI/`\r` framing, native JSON,
+    //    collapse, and run-wide multi-encoding redaction of sibling secret.
+    let default_pull = cli_json(&repo, &state, &["logs", "api", "--id", &run_id, "--compact"], 0);
+    assert_eq!(default_pull["source"], "on-demand");
+    assert_eq!(default_pull["nextCursor"], 0);
+    let raw_default = default_pull.to_string();
+    assert!(raw_default.contains("ENV_SVC=api ENV_NAME=remote MODE=pull"), "{raw_default}");
+    assert!(raw_default.contains("SINCE=5m EXPLICIT=UNSET SECS=300 MS=300000 LINES=200"), "{raw_default}");
+    assert!(raw_default.contains("progress 100% settled"), "{raw_default}");
+    assert!(!raw_default.contains("progress 10%"), "{raw_default}");
+    assert!(!raw_default.contains(secret), "raw secret leaked: {raw_default}");
+    assert!(!raw_default.contains(&secret_b64), "base64 secret leaked: {raw_default}");
+    assert!(!raw_default.contains(secret_url), "url-encoded secret leaked: {raw_default}");
+    assert!(raw_default.contains("***REDACTED***"), "{raw_default}");
+
+    // Native JSON event decoded and redacted; consecutive duplicate collapsed with repeat=2.
+    let events = default_pull["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.get("json").is_some_and(|j| j["reqId"] == "rt_123" && j["raw"] == "***REDACTED***")),
+        "{default_pull}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.get("text").and_then(Value::as_str) == Some("repeated-remote-line") && e["repeat"] == 2),
+        "{default_pull}"
+    );
+
+    // 2. Explicit `--since 2m`, `-n 40`, and `--request-id rt_123`.
+    let explicit_pull = cli_json(
+        &repo,
+        &state,
+        &[
+            "logs",
+            "api",
+            "--id",
+            &run_id,
+            "--since",
+            "2m",
+            "-n",
+            "40",
+            "--request-id",
+            "rt_123",
+            "--compact",
+        ],
+        0,
+    );
+    assert_eq!(explicit_pull["source"], "on-demand");
+    assert_eq!(explicit_pull["events"].as_array().unwrap().len(), 2);
+    assert!(explicit_pull.to_string().contains("REQ=rt_123"), "{explicit_pull}");
+
+    // Verify `RUNTREE_LOGS_SINCE_EXPLICIT=1` and `SECS=120` when `--since 2m` is passed.
+    let since_check = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--id", &run_id, "--since", "2m", "-n", "40", "--grep", "SINCE="],
+        0,
+    );
+    assert!(
+        since_check
+            .to_string()
+            .contains("SINCE=2m EXPLICIT=1 SECS=120 MS=120000 LINES=40"),
+        "{since_check}"
+    );
+
+    // 3. `--exclude`, `--grep -C 1`, `--count`, `--max-bytes`, and `--plain`.
+    let grep_ctx = cli_json(
+        &repo,
+        &state,
+        &[
+            "logs",
+            "api",
+            "--id",
+            &run_id,
+            "--exclude",
+            "health-ping",
+            "--grep",
+            "rt_123",
+            "-C",
+            "1",
+        ],
+        0,
+    );
+    assert_eq!(grep_ctx["excludedCount"], 1);
+    let ctx_str = grep_ctx.to_string();
+    assert!(ctx_str.contains("context-before-error") && ctx_str.contains("context-after-error"), "{ctx_str}");
+
+    let count_out = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--id", &run_id, "--grep", "repeated-remote-line", "--count"],
+        0,
+    );
+    assert_eq!(count_out["counts"][0]["count"], 2);
+
+    let tiny_bytes = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--id", &run_id, "--max-bytes", "160"],
+        0,
+    );
+    assert_eq!(tiny_bytes["truncated"], true);
+
+    let plain_out = state_command(&state)
+        .current_dir(&repo)
+        .args(["logs", "api", "--id", &run_id, "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(plain_out.status.code(), Some(0));
+    let plain_str = String::from_utf8_lossy(&plain_out.stdout);
+    assert_eq!(plain_str.matches("repeated-remote-line").count(), 2, "{plain_str}");
+    assert!(!plain_str.contains(secret), "{plain_str}");
+
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_remote_logs_offline_select_without_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+
+    fs::write(repo.join(".env.remote"), "REMOTE_KEY=offline-secret-777\n").unwrap();
+    write_executable_script(
+        &repo.join("fetch-logs"),
+        r#"#!/bin/sh
+echo "offline ok since=$RUNTREE_LOGS_SINCE explicit=${RUNTREE_LOGS_SINCE_EXPLICIT:-0} secret=$REMOTE_KEY"
+"#,
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remote-offline
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      remote:
+        url: "https://api.example.test"
+        envFiles:
+          - path: .env.remote
+            secret: true
+        logs: ./fetch-logs
+"#,
+    )
+    .unwrap();
+
+    // No daemon started: offline `--select` succeeds and redacts secrets.
+    let pull = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--select", "api=remote", "--since", "1m", "--compact"],
+        0,
+    );
+    assert_eq!(pull["ok"], true);
+    assert_eq!(pull["source"], "on-demand");
+    let text = pull.to_string();
+    assert!(text.contains("offline ok since=1m explicit=1"), "{text}");
+    assert!(!text.contains("offline-secret-777"), "{text}");
+    assert!(text.contains("***REDACTED***"), "{text}");
+
+    // `logs --summary` without a daemon still returns `DAEMON_NOT_RUNNING`.
+    let summary_err = cli_json(&repo, &state, &["logs", "--summary"], 3);
+    assert_eq!(summary_err["error"]["code"], "DAEMON_NOT_RUNNING");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_remote_logs_stream_ndjson_and_killpg_orphan_reaping() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    let pid_file = tmp.path().join("descendant.pid");
+
+    write_executable_script(
+        &repo.join("tail-logs"),
+        &format!(
+            r#"#!/bin/sh
+sleep 30 &
+echo $! > "{}"
+i=1
+while true; do
+  echo "stream-event-$i mode=$RUNTREE_LOGS_MODE"
+  i=$((i + 1))
+  sleep 0.05
+done
+"#,
+            pid_file.display()
+        ),
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remote-stream
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      remote:
+        url: "https://api.example.test"
+        logs:
+          stream: ./tail-logs
+"#,
+    )
+    .unwrap();
+
+    let mut child = state_command(&state)
+        .current_dir(&repo)
+        .args(["--json", "logs", "api", "--select", "api=remote", "-f"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let mut second_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    reader.read_line(&mut second_line).unwrap();
+
+    let meta: Value = serde_json::from_str(first_line.trim()).unwrap();
+    assert_eq!(meta["kind"], "meta");
+    assert_eq!(meta["source"], "on-demand");
+    let ev: Value = serde_json::from_str(second_line.trim()).unwrap();
+    assert_eq!(ev["service"], "api");
+    assert!(ev["text"].as_str().unwrap().contains("stream-event-1 mode=stream"), "{ev}");
+
+    // Read descendant PID written by `./tail-logs`, then close stdout pipe to trigger BrokenPipe + killpg.
+    let child_pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    drop(reader);
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "expected clean BrokenPipe exit, got {status:?}");
+
+    // Verify the spawned descendant `sleep 30` was reaped via killpg (zero orphan processes).
+    let mut reaped = false;
+    for _ in 0..30 {
+        let alive = Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(reaped, "descendant PID {child_pid} survived after remote stream closed");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_remote_logs_failure_isolation_timeout_and_redacted_errors() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let slow_pid_file = tmp.path().join("slow-descendant.pid");
+
+    fs::write(repo.join(".env.secret"), "API_TOKEN=super-secret-err-888\n").unwrap();
+    write_executable_script(
+        &repo.join("fail-logs"),
+        r#"#!/bin/sh
+echo "auth rejected for token=super-secret-err-888" >&2
+exit 1
+"#,
+    );
+    write_executable_script(
+        &repo.join("slow-logs"),
+        &format!(
+            r#"#!/bin/sh
+sleep 30 &
+echo $! > "{}"
+echo "still waiting with super-secret-err-888" >&2
+sleep 30
+"#,
+            slow_pid_file.display()
+        ),
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remote-errors
+routing:
+  enabled: false
+services:
+  web:
+    environments:
+      local:
+        command: "sh -c 'echo web-healthy; sleep 60'"
+  failapi:
+    environments:
+      remote:
+        url: "https://fail.example.test"
+        envFiles:
+          - path: .env.secret
+            secret: true
+        logs:
+          command: ./fail-logs
+          hint: "Re-authenticate and retry."
+  slowapi:
+    environments:
+      remote:
+        url: "https://slow.example.test"
+        envFiles:
+          - path: .env.secret
+            secret: true
+        logs:
+          command: ./slow-logs
+          timeout: 200ms
+          hint: "Narrow --since or raise logs.timeout."
+"#,
+    )
+    .unwrap();
+
+    let started = cli_json(
+        &repo,
+        &state,
+        &["start", "web=local", "failapi=remote", "slowapi=remote", "--compact"],
+        0,
+    );
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // 1. Failing `logs.command` returns LOG_COMMAND_FAILED (ExitCode::ServiceExited = 7),
+    //    redacts secret in `details.output`, surfaces configured `hint`, and keeps active stack healthy.
+    let fail = cli_json(&repo, &state, &["logs", "failapi", "--id", &run_id], 7);
+    assert_eq!(fail["ok"], false);
+    assert_eq!(fail["error"]["code"], "LOG_COMMAND_FAILED");
+    assert_eq!(fail["error"]["details"]["exitCode"], 1);
+    assert_eq!(fail["error"]["hint"], "Re-authenticate and retry.");
+    let fail_output = fail["error"]["details"]["output"].as_str().unwrap();
+    assert!(!fail_output.contains("super-secret-err-888"), "{fail}");
+    assert!(fail_output.contains("***REDACTED***"), "{fail}");
+
+    let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+    assert_eq!(status["activeDeploymentCount"], 1);
+    assert_eq!(status["deployments"][0]["services"]["web"]["state"], "running");
+
+    // 2. Timed-out `logs.command` returns LOG_COMMAND_TIMEOUT (ExitCode::ReadyTimeout = 6) and reaps PGID.
+    let timed = cli_json(&repo, &state, &["logs", "slowapi", "--id", &run_id], 6);
+    assert_eq!(timed["ok"], false);
+    assert_eq!(timed["error"]["code"], "LOG_COMMAND_TIMEOUT");
+    assert_eq!(timed["error"]["details"]["timeoutMs"], 200);
+    assert_eq!(timed["error"]["hint"], "Narrow --since or raise logs.timeout.");
+    assert!(!timed.to_string().contains("super-secret-err-888"), "{timed}");
+
+    if let Ok(pid_str) = fs::read_to_string(&slow_pid_file)
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    {
+        let mut reaped = false;
+        for _ in 0..30 {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(reaped, "timed-out descendant PID {pid} survived");
+    }
+
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_remote_logs_summary_all_purity_and_flag_mode_guards() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let marker = tmp.path().join("ran-remote.marker");
+
+    write_executable_script(
+        &repo.join("fetch-logs"),
+        &format!(
+            r#"#!/bin/sh
+touch "{}"
+echo "fetched-ok"
+"#,
+            marker.display()
+        ),
+    );
+    write_executable_script(&repo.join("tail-logs"), "#!/bin/sh\necho stream-ok\n");
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remote-guards
+routing:
+  enabled: false
+services:
+  web:
+    environments:
+      local:
+        command: "sh -c 'echo web-line; sleep 60'"
+  pullonly:
+    environments:
+      remote:
+        url: "https://pull.example.test"
+        logs:
+          command: ./fetch-logs
+  streamonly:
+    environments:
+      remote:
+        url: "https://stream.example.test"
+        logs:
+          stream: ./tail-logs
+  both:
+    environments:
+      remote:
+        url: "https://both.example.test"
+        logs:
+          command: ./fetch-logs
+          stream: ./tail-logs
+  nologs:
+    environments:
+      remote:
+        url: "https://nologs.example.test"
+"#,
+    )
+    .unwrap();
+
+    let started = cli_json(
+        &repo,
+        &state,
+        &[
+            "start",
+            "web=local",
+            "pullonly=remote",
+            "streamonly=remote",
+            "both=remote",
+            "nologs=remote",
+            "--compact",
+        ],
+        0,
+    );
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // 1. `logs --summary` exposes `onDemandLogs` capabilities and NEVER runs `logs.command`.
+    let summary = cli_json(&repo, &state, &["logs", "--summary", "--id", &run_id], 0);
+    let svcs = summary["services"].as_array().unwrap();
+    let both_row = svcs.iter().find(|s| s["service"] == "both").unwrap();
+    assert_eq!(both_row["state"], "configured");
+    assert_eq!(both_row["onDemandLogs"], serde_json::json!({"pull": true, "stream": true}));
+    let pull_row = svcs.iter().find(|s| s["service"] == "pullonly").unwrap();
+    assert_eq!(pull_row["onDemandLogs"], serde_json::json!({"pull": true, "stream": false}));
+    assert!(!marker.exists(), "`logs --summary` must never run logs.command");
+
+    // Text summary renders clean on-demand notation without local ring counters.
+    let summary_text = state_command(&state)
+        .current_dir(&repo)
+        .args(["--text", "logs", "--summary", "--id", &run_id])
+        .output()
+        .unwrap();
+    assert_eq!(summary_text.status.code(), Some(0));
+    let summary_str = String::from_utf8_lossy(&summary_text.stdout);
+    assert!(summary_str.contains("both  state=configured  logs=on-demand (pull,stream)"), "{summary_str}");
+
+    // 2. `logs --all` and implicit `logs` NEVER run `logs.command`.
+    let _ = cli_json(&repo, &state, &["logs", "--all", "--id", &run_id], 0);
+    let _ = cli_json(&repo, &state, &["logs", "--id", &run_id], 0);
+    assert!(!marker.exists(), "`logs --all` / bare `logs` must never run logs.command");
+
+    // 3. Ring-only flags fail with `INVALID_ARGS` and `unsupportedFlags`.
+    let ring_err = cli_json(
+        &repo,
+        &state,
+        &["logs", "both", "--id", &run_id, "--after", "1", "--since-mark", "m", "--between", "1..2"],
+        2,
+    );
+    assert_eq!(ring_err["error"]["code"], "INVALID_ARGS");
+    let unsupported = ring_err["error"]["details"]["unsupportedFlags"].as_array().unwrap();
+    assert!(unsupported.contains(&serde_json::json!("--after")));
+    assert!(unsupported.contains(&serde_json::json!("--since-mark")));
+    assert!(unsupported.contains(&serde_json::json!("--between")));
+    assert!(!marker.exists());
+
+    // 4. Mode mismatches fail with `UNSUPPORTED_LOG_MODE` (ExitCode::InvalidArgs = 2).
+    let no_stream = cli_json(&repo, &state, &["logs", "pullonly", "--id", &run_id, "-f"], 2);
+    assert_eq!(no_stream["error"]["code"], "UNSUPPORTED_LOG_MODE");
+    let no_pull = cli_json(&repo, &state, &["logs", "streamonly", "--id", &run_id], 2);
+    assert_eq!(no_pull["error"]["code"], "UNSUPPORTED_LOG_MODE");
+
+    // 5. `url:` service without `logs:` fails with `LOGS_NOT_CONFIGURED` (ExitCode::NotFound = 3).
+    let not_cfg = cli_json(&repo, &state, &["logs", "nologs", "--id", &run_id], 3);
+    assert_eq!(not_cfg["error"]["code"], "LOGS_NOT_CONFIGURED");
+
+    // 6. Mixing managed and on-demand `url:` services fails with `INVALID_ARGS` (2).
+    let mixed = cli_json(&repo, &state, &["logs", "web", "both", "--id", &run_id], 2);
+    assert_eq!(mixed["error"]["code"], "INVALID_ARGS");
+    assert!(!marker.exists());
+
+    // 7. Managed ring `-f --request-id` still fails cleanly with `INVALID_ARGS`, and `docs --schema logs` resolves `ServiceLogsConfig`.
+    let managed_follow_rid = cli_json(
+        &repo,
+        &state,
+        &["logs", "web", "--id", &run_id, "-f", "--request-id", "rt_123"],
+        2,
+    );
+    assert_eq!(managed_follow_rid["error"]["code"], "INVALID_ARGS");
+    let schema_alias = cli_json(&repo, &state, &["docs", "--schema", "logs"], 0);
+    assert_eq!(schema_alias["definition"], "ServiceLogsConfig");
+
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+

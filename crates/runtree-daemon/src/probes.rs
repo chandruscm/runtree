@@ -2123,6 +2123,32 @@ pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
     }
 }
 
+/// Signals an entire Unix process group spawned with `.process_group(0)` (`SIGTERM` or `SIGKILL`).
+pub fn kill_process_group(pid: u32, force: bool) {
+    kill_child_process_group(pid, if force { Signal::SIGKILL } else { Signal::SIGTERM });
+}
+
+/// Gracefully terminates a child process group (`SIGTERM`, brief grace window, then `SIGKILL` + reap).
+pub async fn terminate_child_process_group(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(pgid) = pid {
+        kill_child_process_group(pgid, Signal::SIGTERM);
+    }
+    let exited_gracefully = matches!(
+        tokio::time::timeout(Duration::from_millis(200), child.wait()).await,
+        Ok(Ok(_))
+    );
+    if !exited_gracefully {
+        if let Some(pgid) = pid {
+            kill_child_process_group(pgid, Signal::SIGKILL);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    } else if let Some(pgid) = pid {
+        // Ensure detached descendants in the same process group are also reaped.
+        kill_child_process_group(pgid, Signal::SIGKILL);
+    }
+}
+
 /// Builds a `tokio::process::Command` for an ad-hoc `runtree exec` invocation:
 /// - Uses direct argv execution when `exec.shell` is `None`, or `build_interpreter_command` when set.
 /// - Sets `cwd`, strips host-shell vars matching `exec.env_exclude`, and applies `exec.env` on top.

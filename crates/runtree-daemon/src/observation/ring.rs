@@ -133,6 +133,7 @@ impl PaneEventRing {
             lines_last_10s,
             last_output_ago_ms,
             health,
+            on_demand_logs: None,
         }
     }
 }

@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:11\n{}",
+        "guide:12\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -203,7 +203,12 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
                             name.as_ref().map(|name| format!(", binds {id}: {name}"))
                         })
                         .collect::<String>();
-                    format!("`{id}={name}` ({kind}{protected}{preparation}{bindings})")
+                    let remote_logs = if env.logs.is_some() {
+                        ", on-demand logs"
+                    } else {
+                        ""
+                    };
+                    format!("`{id}={name}` ({kind}{protected}{preparation}{bindings}{remote_logs})")
                 })
                 .collect::<Vec<_>>();
             format!("- {}", names.join(", "))
@@ -274,7 +279,7 @@ In a terminal, use `runtree start -i <service>=<environment>` to complete a sele
 
 Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
 
-Observe and debug with `runtree logs --summary --id ID --text`, then narrow with `runtree logs [SERVICES...] --id ID --text` (`--after`, `logs mark`, `--since-mark`, `--between`, `--exclude`, `--grep -B/-A`, `--request-id`, `--plain`), bracket repro commands with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`, and inspect proxied HTTP failures with `runtree traffic --id ID --errors --text` (passing HTTP `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` headers directly into `runtree logs --request-id`).
+Observe and debug with `runtree logs --summary --id ID --text` (which also lists on-demand remote log providers under `onDemandLogs`), then narrow with `runtree logs [SERVICES...] --id ID --text` (`--after`, `logs mark`, `--since-mark`, `--between`, `--exclude`, `--grep -B/-A`, `--request-id`, `--plain`), fetch on-demand `url:` service logs explicitly via `runtree logs SERVICE --since 5m --text` (online or offline with `--select`), bracket repro commands with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`, and inspect proxied HTTP failures with `runtree traffic --id ID --errors --text` (passing HTTP `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` headers directly into `runtree logs --request-id`).
 
 For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {

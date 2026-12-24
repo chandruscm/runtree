@@ -455,6 +455,28 @@ pub struct ResolvedDetectRule {
     pub match_cwd: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnDemandLogsCapability {
+    pub pull: bool,
+    pub stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedServiceLogs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    pub cwd: String,
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedService {
@@ -462,6 +484,8 @@ pub struct ResolvedService {
     pub endpoint: Option<String>,
     /// Based on the declaration, even during observation before envCommand runs.
     pub managed: bool,
+    #[serde(skip)]
+    pub logs: Option<ResolvedServiceLogs>,
     #[serde(skip)]
     pub exports: BTreeMap<String, serde_json::Value>,
     /// Per-export provenance taint tree mirroring `exports`.
@@ -1065,6 +1089,8 @@ pub struct LogQueryResponse {
     pub settled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1084,6 +1110,8 @@ pub struct ServiceLogSummary {
     pub last_output_ago_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<ServiceHealthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_demand_logs: Option<OnDemandLogsCapability>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

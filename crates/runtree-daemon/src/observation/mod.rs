@@ -11,14 +11,15 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 use runtree_protocol::{
-    DeploymentKey, ExitCode, LogMark, LogSummaryResponse, ObservationEvent, ProxySummary,
-    RuntreeError, RuntreeResult, ServiceHealthState, ServiceLogSummary, ServiceState,
-    TrafficRecord,
+    DeploymentKey, ExitCode, LogMark, LogSummaryResponse, ObservationEvent,
+    OnDemandLogsCapability, ProxySummary, RuntreeError, RuntreeResult, ServiceHealthState,
+    ServiceLogSummary, ServiceState, TrafficRecord,
 };
 
 pub use framing::LineFramingProcessor;
 pub use query::{
-    compile_regexes, event_searchable_text, extract_traceparent_trace_id, wait_for_observation,
+    compile_regexes, current_utc_timestamp, event_searchable_text, extract_traceparent_trace_id,
+    lookback_utc_timestamps, query_ephemeral_logs, wait_for_observation,
 };
 pub use ring::{MAX_RING_BYTES, MAX_RING_ENTRIES, PaneEventRing};
 
@@ -165,7 +166,7 @@ impl StoredEvent {
                     dt_ms: e.ts_ms - base_ts_ms,
                     service,
                     pane,
-                    generation: Some(e.generation),
+                    generation: (e.generation > 0).then_some(e.generation),
                     text,
                     json,
                     repeat: None,
@@ -488,10 +489,30 @@ impl ObservationStore {
         active_run_id: Option<String>,
         panes: Vec<PaneObservationSnapshot>,
         proxy: ProxySummary,
+        on_demand_logs: &BTreeMap<String, OnDemandLogsCapability>,
     ) -> RuntreeResult<LogSummaryResponse> {
         if let Some(rid) = active_run_id {
             let mut services: Vec<ServiceLogSummary> =
                 panes.into_iter().map(|p| p.summary).collect();
+            let existing: std::collections::BTreeSet<String> =
+                services.iter().map(|s| s.service.clone()).collect();
+            for (svc_id, cap) in on_demand_logs {
+                if !existing.contains(svc_id) {
+                    services.push(ServiceLogSummary {
+                        service: svc_id.clone(),
+                        state: ServiceState::Configured,
+                        exit_code: None,
+                        generation: 0,
+                        buffered_lines: 0,
+                        seq_range: None,
+                        evicted_lines: 0,
+                        lines_last_10s: 0,
+                        last_output_ago_ms: None,
+                        health: None,
+                        on_demand_logs: Some(*cap),
+                    });
+                }
+            }
             services.sort_by(|a, b| a.service.cmp(&b.service));
             return Ok(LogSummaryResponse {
                 run_id: rid,
@@ -813,6 +834,7 @@ mod tests {
                 None,
                 vec![],
                 ProxySummary::default(),
+                &BTreeMap::new(),
             )
             .unwrap();
         assert!(archived_summary.retained_after_rollback);
@@ -1078,5 +1100,133 @@ mod tests {
             waited_ms >= 90 && waited_ms < 1_000,
             "unexpected wait duration: {waited_ms}ms"
         );
+    }
+
+    #[test]
+    fn summarize_run_and_query_ephemeral_logs_handle_on_demand_providers() {
+        let store = ObservationStore::new();
+        let key = DeploymentKey::new(
+            "/repo",
+            "api=remote,web=local",
+            "/repo",
+            runtree_protocol::ServiceScope::Run,
+        );
+        let on_demand = BTreeMap::from([(
+            "api".to_string(),
+            OnDemandLogsCapability {
+                pull: true,
+                stream: true,
+            },
+        )]);
+        let web_snap = PaneObservationSnapshot {
+            service_id: "web".into(),
+            pane_name: "runner".into(),
+            state: ServiceState::Running,
+            exit_code: None,
+            health: None,
+            generation: 1,
+            min_seq: Some(1),
+            last_evicted_seq: None,
+            evicted_lines: 0,
+            entries: vec![],
+            summary: ServiceLogSummary {
+                service: "web".into(),
+                state: ServiceState::Running,
+                exit_code: None,
+                generation: 1,
+                buffered_lines: 3,
+                seq_range: Some([1, 3]),
+                evicted_lines: 0,
+                lines_last_10s: 3,
+                last_output_ago_ms: Some(10),
+                health: None,
+                on_demand_logs: None,
+            },
+        };
+        let summary = store
+            .summarize_run(
+                &key,
+                Some("run-mix"),
+                Some("run-mix".into()),
+                vec![web_snap],
+                ProxySummary::default(),
+                &on_demand,
+            )
+            .unwrap();
+        assert_eq!(summary.services.len(), 2);
+        assert_eq!(summary.services[0].service, "api");
+        assert_eq!(summary.services[0].state, ServiceState::Configured);
+        assert_eq!(
+            summary.services[0].on_demand_logs,
+            Some(OnDemandLogsCapability {
+                pull: true,
+                stream: true,
+            })
+        );
+        assert_eq!(summary.services[1].service, "web");
+        assert!(summary.services[1].on_demand_logs.is_none());
+
+        // `query_ephemeral_logs`: filtering, collapse, context, count, traceparent, and source tagging.
+        let clock = EventClock::new();
+        let mut framer = LineFramingProcessor::new(
+            SensitiveValues::default(),
+            "api".into(),
+            "runner".into(),
+            "remote:api".into(),
+            0,
+        );
+        let raw = concat!(
+            "noise heartbeat\n",
+            "before context line\n",
+            "ERR trace=4bf92f3577b34da6a3ce929d0e0e4736 boom\n",
+            "after context line\n",
+            "dup line\n",
+            "dup line\n",
+        );
+        let mut entries = framer.push(raw.as_bytes(), &clock);
+        entries.extend(framer.finish(&clock));
+
+        let req_grep = LogQueryRequest {
+            key: key.clone(),
+            run_id: Some("run-mix".into()),
+            services: vec!["api".into()],
+            exclude: vec!["heartbeat".into()],
+            grep: vec!["ERR".into()],
+            before_context: 1,
+            after_context: 1,
+            ..Default::default()
+        };
+        let resp =
+            query_ephemeral_logs(&req_grep, "run-mix".into(), entries.clone(), &[], false).unwrap();
+        assert_eq!(resp.source.as_deref(), Some("on-demand"));
+        assert_eq!(resp.next_cursor, 0);
+        assert_eq!(resp.excluded_count, Some(1));
+        assert_eq!(resp.events.len(), 3);
+
+        let req_tp = LogQueryRequest {
+            key: key.clone(),
+            run_id: Some("run-mix".into()),
+            services: vec!["api".into()],
+            request_id: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+            ..Default::default()
+        };
+        let resp_tp =
+            query_ephemeral_logs(&req_tp, "run-mix".into(), entries.clone(), &[], false).unwrap();
+        assert_eq!(resp_tp.events.len(), 1);
+        assert_eq!(resp_tp.source.as_deref(), Some("on-demand"));
+
+        let req_count = LogQueryRequest {
+            key,
+            run_id: Some("run-mix".into()),
+            services: vec!["api".into()],
+            grep: vec!["dup".into()],
+            count_only: true,
+            ..Default::default()
+        };
+        let resp_count =
+            query_ephemeral_logs(&req_count, "run-mix".into(), entries, &[], false).unwrap();
+        assert_eq!(resp_count.source.as_deref(), Some("on-demand"));
+        assert_eq!(resp_count.counts.len(), 1);
+        assert_eq!(resp_count.counts[0].count, 2);
     }
 }

@@ -3,7 +3,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::Subcommand;
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 
+use runtree_core::config::load_config;
+use runtree_core::resolver::get_default_env_name;
 use runtree_daemon::client::DaemonClient;
 use runtree_protocol::{
     DeploymentKey, EventStreamRequest, ExitCode, LogQueryRequest, RepoContext, RpcPushEvent,
@@ -12,8 +15,7 @@ use runtree_protocol::{
 };
 
 use crate::output::{self, outln, should_emit_json};
-use crate::prompts;
-use crate::{find_target_pane_id, is_tty_interactive};
+use crate::{find_target_pane_id, is_tty_interactive, prompts, remote_logs};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum LogsAction {
@@ -149,10 +151,19 @@ fn pick_log_services(
         .map(|(id, _)| id.clone())
         .collect();
     if managed.is_empty() {
-        outln!(
-            "# run {} has no runtree-managed services with log streams",
-            run.id
-        );
+        if !run.on_demand_logs.is_empty() {
+            let names: Vec<&str> = run.on_demand_logs.keys().map(String::as_str).collect();
+            outln!(
+                "# run {} has no managed log streams; fetch on-demand remote logs explicitly with `runtree logs <service>` (available: {})",
+                run.id,
+                names.join(", ")
+            );
+        } else {
+            outln!(
+                "# run {} has no runtree-managed services with log streams",
+                run.id
+            );
+        }
         return Ok(None);
     }
     if managed.len() > 1 && is_tty_interactive(json_flag) {
@@ -193,23 +204,175 @@ fn pick_log_services(
     Ok(Some(managed))
 }
 
+fn daemon_not_running_err() -> RuntreeError {
+    RuntreeError::new(
+        "DAEMON_NOT_RUNNING",
+        "No services are currently running in runtree daemon",
+        ExitCode::NotFound,
+    )
+    .with_hint(
+        "Start a selection first with `runtree start -i` or `runtree start service=environment`.",
+    )
+}
+
+fn is_remote_service_in_config(
+    wt: &WorktreeInfo,
+    ctx: &RepoContext,
+    g_cfg: Option<&Path>,
+    selections: &std::collections::BTreeMap<String, String>,
+    svc_id: &str,
+) -> bool {
+    let Some(env_name) = selections.get(svc_id) else {
+        return false;
+    };
+    load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), g_cfg)
+        .ok()
+        .and_then(|loaded| {
+            loaded
+                .config
+                .services
+                .get(svc_id)
+                .and_then(|s| s.environments.get(env_name))
+                .map(|e| e.url.is_some())
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) async fn handle_logs_cmd(
     ctx: &RepoContext,
     wt: &WorktreeInfo,
+    g_cfg: Option<&Path>,
     active_run: Option<&RunRecord>,
     g_env: Option<&str>,
     opts: LogsCmdOptions,
 ) -> RuntreeResult<ExitCode> {
-    let mut client = DaemonClient::try_connect().await?.ok_or_else(|| {
-        RuntreeError::new(
-            "DAEMON_NOT_RUNNING",
-            "No services are currently running in runtree daemon",
-            ExitCode::NotFound,
-        )
-        .with_hint(
-            "Start a selection first with `runtree start -i` or `runtree start service=environment`.",
-        )
-    })?;
+    let mut client_opt = DaemonClient::try_connect().await?;
+
+    // On-demand `url:` service logs only execute when the caller explicitly names that service
+    // (never during `mark`/`marks`, `--summary`, `--all`, or implicit multi-service queries).
+    if opts.action.is_none() && !opts.summary && !opts.all && !opts.services.is_empty() {
+        if let Some(run) = active_run {
+            for svc_id in &opts.services {
+                if !run.selections.contains_key(svc_id) {
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_FOUND",
+                        format!("Service \"{svc_id}\" not found in run {}", run.id),
+                        ExitCode::NotFound,
+                    ));
+                }
+            }
+            let any_remote = opts.services.iter().any(|svc_id| {
+                run.origins.get(svc_id) == Some(&ServiceOrigin::Remote)
+                    || run.on_demand_logs.contains_key(svc_id)
+                    || (run.starting
+                        && is_remote_service_in_config(wt, ctx, g_cfg, &run.selections, svc_id))
+            });
+            if any_remote {
+                if opts.services.len() > 1 {
+                    let remote_name = opts
+                        .services
+                        .iter()
+                        .find(|svc_id| {
+                            run.origins.get(*svc_id) == Some(&ServiceOrigin::Remote)
+                                || run.on_demand_logs.contains_key(*svc_id)
+                                || is_remote_service_in_config(
+                                    wt,
+                                    ctx,
+                                    g_cfg,
+                                    &run.selections,
+                                    svc_id,
+                                )
+                        })
+                        .map(String::as_str)
+                        .unwrap_or("<service>");
+                    return Err(RuntreeError::new(
+                        "INVALID_ARGS",
+                        "Cannot combine an on-demand remote `url:` service with other services in one `runtree logs` command",
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_hint(format!(
+                        "Query the on-demand service by itself: `runtree logs {remote_name}`."
+                    )));
+                }
+                let service_id = opts.services[0].clone();
+                return remote_logs::handle_remote_logs(
+                    ctx,
+                    wt,
+                    g_cfg,
+                    &run.key.env_name,
+                    Some(run),
+                    client_opt.as_mut(),
+                    &service_id,
+                    opts,
+                )
+                .await;
+            }
+        } else if opts.explicit_id.is_none()
+            && let Ok(loaded) = load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), g_cfg)
+        {
+            let raw_selector = g_env
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            if !raw_selector.is_empty()
+                && let Ok(plan) =
+                    runtree_core::composition::catalog(&loaded.config).resolve(&raw_selector)
+            {
+                let any_remote = opts.services.iter().any(|svc_id| {
+                    plan.selections.get(svc_id).is_some_and(|env_name| {
+                        loaded
+                            .config
+                            .services
+                            .get(svc_id)
+                            .and_then(|s| s.environments.get(env_name))
+                            .is_some_and(|e| e.url.is_some())
+                    })
+                });
+                if any_remote {
+                    if opts.services.len() > 1 {
+                        let remote_name = opts
+                            .services
+                            .iter()
+                            .find(|svc_id| {
+                                plan.selections.get(*svc_id).is_some_and(|env_name| {
+                                    loaded
+                                        .config
+                                        .services
+                                        .get(*svc_id)
+                                        .and_then(|s| s.environments.get(env_name))
+                                        .is_some_and(|e| e.url.is_some())
+                                })
+                            })
+                            .map(String::as_str)
+                            .unwrap_or("<service>");
+                        return Err(RuntreeError::new(
+                            "INVALID_ARGS",
+                            "Cannot combine an on-demand remote `url:` service with other services in one `runtree logs` command",
+                            ExitCode::InvalidArgs,
+                        )
+                        .with_hint(format!(
+                            "Query the on-demand service by itself: `runtree logs {remote_name}`."
+                        )));
+                    }
+                    let service_id = opts.services[0].clone();
+                    let selector_key = plan.key();
+                    return remote_logs::handle_remote_logs(
+                        ctx,
+                        wt,
+                        g_cfg,
+                        &selector_key,
+                        None,
+                        client_opt.as_mut(),
+                        &service_id,
+                        opts,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    let mut client = client_opt.ok_or_else(daemon_not_running_err)?;
 
     let key = match active_run {
         Some(run) => run.key.clone(),
@@ -379,6 +542,16 @@ pub(crate) async fn handle_logs_cmd(
 
     // 4. Live follow mode (`-f / --follow`)
     if opts.follow {
+        if opts.request_id.is_some() {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`--request-id` cannot be combined with `-f` for managed log rings",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Omit `-f` to correlate a request ID across managed service logs and proxy records.",
+            ));
+        }
         // Pure interactive single-service ANSI follow (human TTY with no structured filters)
         let is_managed_single = active_run.is_some_and(|run| {
             selected_services.len() == 1

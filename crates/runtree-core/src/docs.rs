@@ -1184,8 +1184,8 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 | Command | Purpose |
 |---|---|
 | `runtree url SERVICE --id ID` | Print a live URL. Use `open --list` to inspect links. |
-| `runtree logs --summary --id ID --text` | One-call factual overview of service states, log rates, and proxy errors. |
-| `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). |
+| `runtree logs --summary --id ID --text` | One-call factual overview of service states, log rates, on-demand remote log providers (`onDemandLogs`), and proxy errors. |
+| `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). Explicitly naming a `url:` service runs its on-demand `logs:` hook. |
 | `runtree logs mark [NAME] --id ID` | Stamp a named checkpoint cursor (`logs marks` lists explicit and automatic marks). |
 | `runtree traffic [SERVICE] --id ID --errors --text` | Inspect or stream (`-f`) proxied HTTP requests (`X-Request-Id`, W3C `traceparent`/`Server-Timing`), excluding background probes unless `--include-probes` is passed. |
 | `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live or planned route bindings. |
@@ -1194,6 +1194,46 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 | `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check; HTTP failures include echoed `requestId`). |
 | `runtree restart SERVICE --id ID --compact --json` | Restart a managed service. Omit SERVICE for a full restart (`tasks`). |
 | `runtree stop --id ID --compact --json` | Release one run. `stop --all` uses recorded ownership across this repository. |
+
+### On-demand logs for `url:` environments
+
+A declared `url:` environment can configure `logs:` as a shorthand command (`logs: ./fetch-logs`)
+or an object (`{ command, stream, shell, dir, timeout, interpolate, hint }`; `timeout` defaults to
+`30s`, `interpolate` defaults to `true`, and `dir` defaults to the environment's `dir`). `logs:` is
+only valid on `url:` environments (managed `command:` services stream logs automatically).
+
+On-demand log commands never execute during `start`, `start --dry-run`, `status`, `verify`,
+`logs --summary`, `logs --all`, or implicit multi-service `runtree logs`. They run client-side in
+an isolated process group only when the caller explicitly names that service (`runtree logs api`),
+against an active run or offline via `--select` / `-p` / `defaultPreset`. Output passes through
+runtree's ANSI/CR framing, native JSON line detection, run-wide provenance redaction, and filtering
+(`--since`, `-n`, `--request-id`, `--grep -B/-A/-C`, `--exclude`, `--collapse`, `--no-collapse`,
+`--count`, `--max-bytes`, `--no-truncate-lines`, `-f`, `--plain`, `--json`).
+
+runtree layers the following variables on top of the service's resolved environment:
+
+| Variable | Value |
+|---|---|
+| `RUNTREE_LOGS_SERVICE`, `RUNTREE_LOGS_ENVIRONMENT` | Selected service ID and environment name. |
+| `RUNTREE_LOGS_MODE` | `pull` (`logs.command`) or `stream` (`logs.stream` under `-f`). |
+| `RUNTREE_LOGS_SINCE`, `RUNTREE_LOGS_SINCE_EXPLICIT` | Normalized `--since` duration (default `5m`); `RUNTREE_LOGS_SINCE_EXPLICIT=1` is set only when `--since` was passed. |
+| `RUNTREE_LOGS_SINCE_SECONDS`, `RUNTREE_LOGS_SINCE_MS` | Lookback duration in seconds (minimum `1` when `> 0`) and milliseconds. |
+| `RUNTREE_LOGS_SINCE_RFC3339`, `RUNTREE_LOGS_SINCE_EPOCH_S`, `RUNTREE_LOGS_SINCE_EPOCH_MS` | Consistent `now - since` cutoff in UTC RFC3339 (`Z`), Unix seconds, and Unix milliseconds. |
+| `RUNTREE_LOGS_LINES` | Requested `-n` line count (default `200` when omitted). |
+| `RUNTREE_LOGS_REQUEST_ID`, `RUNTREE_LOGS_TRACE_ID` | Set only when `--request-id` was passed (and when a W3C `traceId` is extracted or matched from proxy traffic). |
+
+```yaml
+api:
+  environments:
+    hosted:
+      url: https://api.example.test
+      logs:
+        command: ./fetch-logs --since "$RUNTREE_LOGS_SINCE" --limit "$RUNTREE_LOGS_LINES"
+        stream: ./tail-logs
+        interpolate: false
+        timeout: 30s
+        hint: "Verify credentials and retry `runtree logs api --since 5m`."
+```
 
 ### Recover
 

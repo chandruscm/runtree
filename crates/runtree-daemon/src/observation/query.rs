@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,10 @@ use runtree_protocol::{
     ObservationEvent, RuntreeError, RuntreeResult, TrafficRecord,
 };
 
-use super::{LiveEvent, ObservationStore, PaneObservationSnapshot, StoredEvent, StoredMarkEvent};
+use super::{
+    LiveEvent, ObservationStore, PaneObservationSnapshot, StoredEvent, StoredLogEntry,
+    StoredMarkEvent,
+};
 
 const DEFAULT_QUERY_LINES: u32 = 200;
 const DEFAULT_MAX_BYTES: usize = 16 * 1024;
@@ -23,6 +26,23 @@ struct TruncationResult {
     omitted_seq_range: Option<[u64; 2]>,
     omitted_count: Option<u64>,
     hint: Option<String>,
+}
+
+/// Returns the current UTC timestamp as `(epoch_ms, rfc3339)`.
+pub fn current_utc_timestamp() -> (i64, String) {
+    let now = Utc::now();
+    (now.timestamp_millis(), now.to_rfc3339())
+}
+
+/// Computes consistent lookback cutoff timestamps (`now - since_ms`) as `(rfc3339_z, epoch_s, epoch_ms)`.
+pub fn lookback_utc_timestamps(since_ms: u64) -> (String, i64, i64) {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::milliseconds(since_ms as i64);
+    (
+        cutoff.to_rfc3339_opts(SecondsFormat::Secs, true),
+        cutoff.timestamp(),
+        cutoff.timestamp_millis(),
+    )
 }
 
 /// If `raw` is a W3C `traceparent` (`version-traceId-parentId-flags`, e.g. from `Server-Timing: trace;desc`),
@@ -423,73 +443,110 @@ impl ObservationStore {
             });
         }
 
-        // Step 3: Repeatable `--exclude` applied BEFORE `-n` tail cap
-        let mut excluded_count: u64 = 0;
-        if !exclude_regexes.is_empty() {
-            let before_len = events.len();
-            events.retain(|ev| {
-                let text = event_searchable_text(ev);
-                !exclude_regexes.iter().any(|re| re.is_match(&text))
-            });
-            excluded_count = (before_len - events.len()) as u64;
-        }
+        finalize_log_query(
+            req,
+            run_id,
+            events,
+            &grep_regexes,
+            &exclude_regexes,
+            no_hoist_service,
+            current_cursor,
+            dropped_before_cursor,
+            retained_after_rollback,
+            None,
+        )
+    }
+}
 
-        // Step 4: Repeatable `--grep` (OR semantics) + `-B`/`-A`/`-C` context OR `--count`
-        if !grep_regexes.is_empty() {
-            let mut matched_indices = Vec::new();
-            for (idx, ev) in events.iter().enumerate() {
-                let text = event_searchable_text(ev);
-                if grep_regexes.iter().any(|re| re.is_match(&text)) {
-                    matched_indices.push(idx);
-                }
+/// Applies the shared observation filter, collapse, and smart-truncation pipeline to
+/// ephemeral on-demand log entries fetched from a declared `url:` service's `logs.command`.
+pub fn query_ephemeral_logs(
+    req: &LogQueryRequest,
+    run_id: String,
+    entries: Vec<StoredLogEntry>,
+    proxy_records: &[TrafficRecord],
+    no_hoist_service: bool,
+) -> RuntreeResult<LogQueryResponse> {
+    let grep_regexes = compile_regexes(&req.grep, "--grep")?;
+    let exclude_regexes = compile_regexes(&req.exclude, "--exclude")?;
+
+    let mut events: Vec<StoredEvent> = entries.into_iter().map(StoredEvent::Log).collect();
+    events.sort_by_key(StoredEvent::seq);
+
+    if let Some(ref rid) = req.request_id {
+        let extracted_tid = extract_traceparent_trace_id(rid);
+        let mut trace_ids: BTreeSet<&str> = proxy_records
+            .iter()
+            .filter(|r| {
+                r.request_id == *rid
+                    || r.trace_id == *rid
+                    || extracted_tid.as_deref() == Some(r.trace_id.as_str())
+            })
+            .map(|r| r.trace_id.as_str())
+            .collect();
+        if let Some(ref tid) = extracted_tid {
+            trace_ids.insert(tid.as_str());
+        }
+        events.retain(|ev| match ev {
+            StoredEvent::Log(l) => {
+                let text = l.payload.as_searchable_string();
+                text.contains(rid.as_str()) || trace_ids.iter().any(|tid| text.contains(*tid))
             }
-            if req.count_only {
-                let counts = aggregate_counts(matched_indices.iter().map(|&i| &events[i]));
-                let next_cursor = events
-                    .last()
-                    .map(StoredEvent::seq)
-                    .unwrap_or(current_cursor)
-                    .max(req.after_cursor.unwrap_or(0));
-                return Ok(LogQueryResponse {
-                    run_id,
-                    service: (req.services.len() == 1).then(|| req.services[0].clone()),
-                    base_ts: Utc::now().to_rfc3339(),
-                    seq_range: match (events.first(), events.last()) {
-                        (Some(f), Some(l)) => Some([f.seq(), l.seq()]),
-                        _ => None,
-                    },
-                    events: Vec::new(),
-                    counts,
-                    next_cursor,
-                    has_more: false,
-                    truncated: false,
-                    omitted_seq_range: None,
-                    omitted_count: None,
-                    excluded_count: (excluded_count > 0).then_some(excluded_count),
-                    hint: None,
-                    dropped_before_cursor,
-                    retained_after_rollback,
-                    settled: None,
-                    settle_wait_ms: None,
-                });
+            _ => false,
+        });
+    }
+
+    let mut resp = finalize_log_query(
+        req,
+        run_id,
+        events,
+        &grep_regexes,
+        &exclude_regexes,
+        no_hoist_service,
+        0,
+        false,
+        false,
+        Some("on-demand".to_string()),
+    )?;
+    resp.next_cursor = 0;
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_log_query(
+    req: &LogQueryRequest,
+    run_id: String,
+    mut events: Vec<StoredEvent>,
+    grep_regexes: &[Regex],
+    exclude_regexes: &[Regex],
+    no_hoist_service: bool,
+    current_cursor: u64,
+    dropped_before_cursor: bool,
+    retained_after_rollback: bool,
+    source: Option<String>,
+) -> RuntreeResult<LogQueryResponse> {
+    // Step 3: Repeatable `--exclude` applied BEFORE `-n` tail cap
+    let mut excluded_count: u64 = 0;
+    if !exclude_regexes.is_empty() {
+        let before_len = events.len();
+        events.retain(|ev| {
+            let text = event_searchable_text(ev);
+            !exclude_regexes.iter().any(|re| re.is_match(&text))
+        });
+        excluded_count = (before_len - events.len()) as u64;
+    }
+
+    // Step 4: Repeatable `--grep` (OR semantics) + `-B`/`-A`/`-C` context OR `--count`
+    if !grep_regexes.is_empty() {
+        let mut matched_indices = Vec::new();
+        for (idx, ev) in events.iter().enumerate() {
+            let text = event_searchable_text(ev);
+            if grep_regexes.iter().any(|re| re.is_match(&text)) {
+                matched_indices.push(idx);
             }
-            let before = req.before_context as usize;
-            let after = req.after_context as usize;
-            let mut keep = vec![false; events.len()];
-            for &idx in &matched_indices {
-                let start = idx.saturating_sub(before);
-                let end = (idx + after + 1).min(events.len());
-                for slot in &mut keep[start..end] {
-                    *slot = true;
-                }
-            }
-            events = events
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, e)| keep[i].then_some(e))
-                .collect();
-        } else if req.count_only {
-            let counts = aggregate_counts(events.iter());
+        }
+        if req.count_only {
+            let counts = aggregate_counts(matched_indices.iter().map(|&i| &events[i]));
             let next_cursor = events
                 .last()
                 .map(StoredEvent::seq)
@@ -516,148 +573,195 @@ impl ObservationStore {
                 retained_after_rollback,
                 settled: None,
                 settle_wait_ms: None,
+                source,
             });
         }
-
-        // Determine single-service hoisting
-        let distinct_services: BTreeSet<&str> =
-            events.iter().filter_map(StoredEvent::service).collect();
-        let hoisted_service: Option<String> = if no_hoist_service {
-            None
-        } else if req.services.len() == 1 && !req.include_proxy && distinct_services.len() <= 1 {
-            Some(req.services[0].clone())
-        } else if distinct_services.len() == 1 && !req.include_proxy {
-            distinct_services.into_iter().next().map(str::to_string)
-        } else {
-            None
-        };
-
-        let base_ts_ms = events
-            .first()
-            .map(StoredEvent::ts_ms)
-            .unwrap_or_else(|| Utc::now().timestamp_millis());
-        let base_ts = Utc
-            .timestamp_millis_opt(base_ts_ms)
-            .single()
-            .unwrap_or_else(Utc::now)
-            .to_rfc3339();
-
-        let effective_line_cap = match req.max_line_bytes {
-            Some(0) => None,
-            Some(n) => Some(n),
-            None => Some(DEFAULT_MAX_LINE_BYTES),
-        };
-
-        // Step 5 & 6: Convert to ObservationEvent, cap long lines, and optionally collapse consecutive duplicates.
-        // Track `(event, last_seq)` per entry so collapsed spans advance `next_cursor` and `seq_range[1]` to the last seq.
-        let mut obs: Vec<(ObservationEvent, u64)> = Vec::with_capacity(events.len());
-        type CollapseKey = (
-            Option<String>,
-            Option<String>,
-            Option<u32>,
-            Option<String>,
-            Option<Map<String, Value>>,
-        );
-        let mut last_log_key: Option<CollapseKey> = None;
-        for ev in &events {
-            let ev_seq = ev.seq();
-            let item =
-                ev.to_observation_event(base_ts_ms, hoisted_service.as_deref(), effective_line_cap);
-            if req.collapse {
-                if let ObservationEvent::Log {
-                    dt_ms,
-                    ref service,
-                    ref pane,
-                    generation,
-                    ref text,
-                    ref json,
-                    ..
-                } = item
-                {
-                    let key = (
-                        service.clone(),
-                        pane.clone(),
-                        generation,
-                        text.clone(),
-                        json.clone(),
-                    );
-                    if last_log_key.as_ref() == Some(&key)
-                        && let Some((
-                            ObservationEvent::Log {
-                                repeat,
-                                last_dt_ms,
-                                ..
-                            },
-                            last_seq,
-                        )) = obs.last_mut()
-                    {
-                        *repeat = Some(repeat.unwrap_or(1).saturating_add(1));
-                        *last_dt_ms = Some(dt_ms);
-                        *last_seq = ev_seq;
-                        continue;
-                    }
-                    last_log_key = Some(key);
-                } else {
-                    last_log_key = None;
-                }
+        let before = req.before_context as usize;
+        let after = req.after_context as usize;
+        let mut keep = vec![false; events.len()];
+        for &idx in &matched_indices {
+            let start = idx.saturating_sub(before);
+            let end = (idx + after + 1).min(events.len());
+            for slot in &mut keep[start..end] {
+                *slot = true;
             }
-            obs.push((item, ev_seq));
         }
-
-        // Step 7: Smart truncation against `lines` and `max_bytes`
-        let max_lines = if req.lines == 0 {
-            DEFAULT_QUERY_LINES as usize
-        } else {
-            req.lines as usize
-        };
-        let max_bytes = if req.max_bytes == 0 {
-            DEFAULT_MAX_BYTES
-        } else {
-            req.max_bytes
-        };
-        let is_bounded_window = req.between.is_some()
-            || req.around_seq.is_some()
-            || req.around_ts.is_some()
-            || req.request_id.is_some()
-            || !req.grep.is_empty()
-            || (req.after_cursor.is_some() && req.before_cursor.is_some())
-            || (req.since_mark.is_some() && req.until_mark.is_some());
-
-        let trunc = apply_truncation(obs, max_lines, max_bytes, is_bounded_window);
-
-        let seq_range = match (trunc.events.first(), trunc.events.last()) {
-            (Some((f, _)), Some((_, last_seq))) => Some([f.seq(), *last_seq]),
-            _ => None,
-        };
-        let next_cursor = trunc
-            .events
+        events = events
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, e)| keep[i].then_some(e))
+            .collect();
+    } else if req.count_only {
+        let counts = aggregate_counts(events.iter());
+        let next_cursor = events
             .last()
-            .map(|(_, last_seq)| *last_seq)
+            .map(StoredEvent::seq)
             .unwrap_or(current_cursor)
             .max(req.after_cursor.unwrap_or(0));
-        let final_events: Vec<ObservationEvent> =
-            trunc.events.into_iter().map(|(ev, _)| ev).collect();
-
-        Ok(LogQueryResponse {
+        return Ok(LogQueryResponse {
             run_id,
-            service: hoisted_service,
-            base_ts,
-            seq_range,
-            events: final_events,
-            counts: Vec::new(),
+            service: (req.services.len() == 1).then(|| req.services[0].clone()),
+            base_ts: Utc::now().to_rfc3339(),
+            seq_range: match (events.first(), events.last()) {
+                (Some(f), Some(l)) => Some([f.seq(), l.seq()]),
+                _ => None,
+            },
+            events: Vec::new(),
+            counts,
             next_cursor,
-            has_more: trunc.has_more,
-            truncated: trunc.truncated,
-            omitted_seq_range: trunc.omitted_seq_range,
-            omitted_count: trunc.omitted_count,
+            has_more: false,
+            truncated: false,
+            omitted_seq_range: None,
+            omitted_count: None,
             excluded_count: (excluded_count > 0).then_some(excluded_count),
-            hint: trunc.hint,
+            hint: None,
             dropped_before_cursor,
             retained_after_rollback,
             settled: None,
             settle_wait_ms: None,
-        })
+            source,
+        });
     }
+
+    // Determine single-service hoisting
+    let distinct_services: BTreeSet<&str> =
+        events.iter().filter_map(StoredEvent::service).collect();
+    let hoisted_service: Option<String> = if no_hoist_service {
+        None
+    } else if req.services.len() == 1 && !req.include_proxy && distinct_services.len() <= 1 {
+        Some(req.services[0].clone())
+    } else if distinct_services.len() == 1 && !req.include_proxy {
+        distinct_services.into_iter().next().map(str::to_string)
+    } else {
+        None
+    };
+
+    let base_ts_ms = events
+        .first()
+        .map(StoredEvent::ts_ms)
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    let base_ts = Utc
+        .timestamp_millis_opt(base_ts_ms)
+        .single()
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+
+    let effective_line_cap = match req.max_line_bytes {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(DEFAULT_MAX_LINE_BYTES),
+    };
+
+    // Step 5 & 6: Convert to ObservationEvent, cap long lines, and optionally collapse consecutive duplicates.
+    // Track `(event, last_seq)` per entry so collapsed spans advance `next_cursor` and `seq_range[1]` to the last seq.
+    let mut obs: Vec<(ObservationEvent, u64)> = Vec::with_capacity(events.len());
+    type CollapseKey = (
+        Option<String>,
+        Option<String>,
+        Option<u32>,
+        Option<String>,
+        Option<Map<String, Value>>,
+    );
+    let mut last_log_key: Option<CollapseKey> = None;
+    for ev in &events {
+        let ev_seq = ev.seq();
+        let item =
+            ev.to_observation_event(base_ts_ms, hoisted_service.as_deref(), effective_line_cap);
+        if req.collapse {
+            if let ObservationEvent::Log {
+                dt_ms,
+                ref service,
+                ref pane,
+                generation,
+                ref text,
+                ref json,
+                ..
+            } = item
+            {
+                let key = (
+                    service.clone(),
+                    pane.clone(),
+                    generation,
+                    text.clone(),
+                    json.clone(),
+                );
+                if last_log_key.as_ref() == Some(&key)
+                    && let Some((
+                        ObservationEvent::Log {
+                            repeat,
+                            last_dt_ms,
+                            ..
+                        },
+                        last_seq,
+                    )) = obs.last_mut()
+                {
+                    *repeat = Some(repeat.unwrap_or(1).saturating_add(1));
+                    *last_dt_ms = Some(dt_ms);
+                    *last_seq = ev_seq;
+                    continue;
+                }
+                last_log_key = Some(key);
+            } else {
+                last_log_key = None;
+            }
+        }
+        obs.push((item, ev_seq));
+    }
+
+    // Step 7: Smart truncation against `lines` and `max_bytes`
+    let max_lines = if req.lines == 0 {
+        DEFAULT_QUERY_LINES as usize
+    } else {
+        req.lines as usize
+    };
+    let max_bytes = if req.max_bytes == 0 {
+        DEFAULT_MAX_BYTES
+    } else {
+        req.max_bytes
+    };
+    let is_bounded_window = req.between.is_some()
+        || req.around_seq.is_some()
+        || req.around_ts.is_some()
+        || req.request_id.is_some()
+        || !req.grep.is_empty()
+        || (req.after_cursor.is_some() && req.before_cursor.is_some())
+        || (req.since_mark.is_some() && req.until_mark.is_some());
+
+    let trunc = apply_truncation(obs, max_lines, max_bytes, is_bounded_window);
+
+    let seq_range = match (trunc.events.first(), trunc.events.last()) {
+        (Some((f, _)), Some((_, last_seq))) => Some([f.seq(), *last_seq]),
+        _ => None,
+    };
+    let next_cursor = trunc
+        .events
+        .last()
+        .map(|(_, last_seq)| *last_seq)
+        .unwrap_or(current_cursor)
+        .max(req.after_cursor.unwrap_or(0));
+    let final_events: Vec<ObservationEvent> =
+        trunc.events.into_iter().map(|(ev, _)| ev).collect();
+
+    Ok(LogQueryResponse {
+        run_id,
+        service: hoisted_service,
+        base_ts,
+        seq_range,
+        events: final_events,
+        counts: Vec::new(),
+        next_cursor,
+        has_more: trunc.has_more,
+        truncated: trunc.truncated,
+        omitted_seq_range: trunc.omitted_seq_range,
+        omitted_count: trunc.omitted_count,
+        excluded_count: (excluded_count > 0).then_some(excluded_count),
+        hint: trunc.hint,
+        dropped_before_cursor,
+        retained_after_rollback,
+        settled: None,
+        settle_wait_ms: None,
+        source,
+    })
 }
 
 fn aggregate_counts<'a>(events: impl Iterator<Item = &'a StoredEvent>) -> Vec<LogMatchCount> {

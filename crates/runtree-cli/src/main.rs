@@ -3,6 +3,7 @@ mod init;
 mod logs;
 mod output;
 mod prompts;
+mod remote_logs;
 mod target;
 mod traffic;
 
@@ -406,7 +407,7 @@ enum Commands {
     Logs {
         #[command(subcommand)]
         action: Option<logs::LogsAction>,
-        /// Service ID(s) (defaults to all managed services in non-TTY; omit in a TTY to choose)
+        /// Service ID(s) (defaults to all managed services in non-TTY; omit in a TTY to choose; explicitly naming a `url:` service runs its on-demand `logs:` hook)
         services: Vec<String>,
         /// Compact factual overview of all services and reverse-proxy traffic
         #[arg(long, conflicts_with = "follow")]
@@ -445,7 +446,7 @@ enum Commands {
         #[arg(long, value_name = "DUR")]
         since: Option<String>,
         /// Correlate logs matching a proxy X-Request-Id, W3C traceId, or traceparent (plus factual time window)
-        #[arg(long, value_name = "ID", conflicts_with = "follow")]
+        #[arg(long, value_name = "ID")]
         request_id: Option<String>,
         /// Maximum lines to return (default 80; pass `-n 0` with `-f` for live-only with no backfill)
         #[arg(short = 'n', long, alias = "tail")]
@@ -979,6 +980,7 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "health" | "healthconfig" | "healthcheck" | "servicehealthconfig" => "ServiceHealthConfig",
         "verify" | "verifyconfig" | "verifycheck" => "VerifyCheckConfig",
         "link" | "linkconfig" | "links" => "LinkTarget",
+        "logs" | "servicelogs" | "servicelogsconfig" | "servicelogsobject" => "ServiceLogsConfig",
         "envfile" | "envfiles" | "envfileconfig" => "EnvFileEntry",
         "envcommand" | "envcommandconfig" => "EnvCommandConfig",
         "proxy" => "ProxyConfig",
@@ -4603,7 +4605,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     Err(err)
                         if matches!(
                             err.code.as_str(),
-                            "RUN_NOT_FOUND" | "CONFIG_NOT_FOUND" | "SELECTION_REQUIRED"
+                            "RUN_NOT_FOUND"
+                                | "DAEMON_NOT_RUNNING"
+                                | "CONFIG_NOT_FOUND"
+                                | "SELECTION_REQUIRED"
                         ) =>
                     {
                         None
@@ -4667,8 +4672,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 json_flag: g_json,
                 explicit_id: g_id,
             };
-            logs::handle_logs_cmd(&ctx, &wt, active_run.as_ref(), fallback_env.as_deref(), opts)
-                .await
+            logs::handle_logs_cmd(
+                &ctx,
+                &wt,
+                g_cfg,
+                active_run.as_ref(),
+                fallback_env.as_deref(),
+                opts,
+            )
+            .await
         }
         Some(Commands::Traffic {
             service,

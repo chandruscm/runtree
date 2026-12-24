@@ -923,4 +923,103 @@ mod tests {
         .unwrap();
         assert_eq!(bad_task.validate().unwrap_err().code, "CONFIG_INVALID");
     }
+
+    #[test]
+    fn validates_on_demand_service_logs_config_and_schema() {
+        // Shorthand, pull-only, stream-only, and full object forms on `url:` environments succeed.
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "remotelogs",
+            "services": {
+                "api": {
+                    "environments": {
+                        "shorthand": {
+                            "url": "https://api.example.test",
+                            "logs": "./fetch-logs"
+                        },
+                        "pullOnly": {
+                            "url": "https://api.example.test",
+                            "logs": { "command": "./fetch-logs --since $RUNTREE_LOGS_SINCE" }
+                        },
+                        "streamOnly": {
+                            "url": "https://api.example.test",
+                            "logs": { "stream": "./tail-logs" }
+                        },
+                        "full": {
+                            "url": "https://api.example.test",
+                            "logs": {
+                                "command": "./fetch-logs",
+                                "stream": "./tail-logs",
+                                "shell": "/bin/sh -c",
+                                "dir": "scripts",
+                                "timeout": "45s",
+                                "interpolate": false,
+                                "hint": "Verify credentials and retry."
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        let envs = &valid.services["api"].environments;
+        assert!(envs["shorthand"].logs.as_ref().unwrap().has_pull());
+        assert!(!envs["shorthand"].logs.as_ref().unwrap().has_stream());
+        assert!(!envs["streamOnly"].logs.as_ref().unwrap().has_pull());
+        assert!(envs["streamOnly"].logs.as_ref().unwrap().has_stream());
+        assert!(!envs["full"].logs.as_ref().unwrap().interpolate());
+
+        // Reject `logs:` on `command:` environments, `exports`-only environments, empty objects,
+        // empty command/stream/shell, absolute/`..` dir, and invalid/zero timeout.
+        let bad_cases = vec![
+            serde_json::json!({ "command": "./serve", "logs": "./fetch-logs" }),
+            serde_json::json!({ "exports": { "region": "eu" }, "logs": "./fetch-logs" }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": {} }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": "   " }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "  " } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "stream": "" } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "./fetch-logs", "shell": " " } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "./fetch-logs", "dir": "/etc" } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "./fetch-logs", "dir": "../escape" } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "./fetch-logs", "timeout": "0s" } }),
+            serde_json::json!({ "url": "https://api.example.test", "logs": { "command": "./fetch-logs", "timeout": "nope" } }),
+        ];
+        for (idx, env_json) in bad_cases.into_iter().enumerate() {
+            let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "remotelogs",
+                "services": { "api": { "environments": { "bad": env_json } } }
+            }))
+            .unwrap();
+            let err = cfg
+                .validate()
+                .expect_err(&format!("case {idx} should fail validation"));
+            assert_eq!(err.code, "CONFIG_INVALID", "case {idx}: {err:?}");
+            assert_eq!(err.exit_code, ExitCode::InvalidArgs.as_i32());
+        }
+
+        // JSON schema exposes `ServiceLogsConfig`, `ServiceLogsObject`, and conditional template metadata.
+        let schema = build_runtree_json_schema();
+        assert_eq!(
+            schema["$defs"]["EnvironmentConfig"]["properties"]["logs"]["x-runtree"]["templates"],
+            "nested"
+        );
+        let obj = &schema["$defs"]["ServiceLogsObject"];
+        assert_eq!(obj["additionalProperties"], false);
+        assert_eq!(
+            obj["properties"]["command"]["x-runtree"]["templates"],
+            "conditional"
+        );
+        assert_eq!(
+            obj["properties"]["stream"]["x-runtree"]["templates"],
+            "conditional"
+        );
+        assert!(
+            obj["properties"]["command"]["x-runtree"]["context"]
+                .as_str()
+                .unwrap()
+                .contains("RUNTREE_LOGS_*")
+        );
+    }
 }

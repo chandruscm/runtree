@@ -5162,6 +5162,7 @@ services:
             verify_stale_reason: None,
             starting: true,
             cursor: None,
+            on_demand_logs: std::collections::BTreeMap::new(),
         };
         let daemon_info = runtree_protocol::DaemonInfo {
             runs: vec![pending_run],
@@ -5685,5 +5686,143 @@ tasks:
         let loaded = config::load_config(root, root, None).unwrap();
         let view = loaded.effective_config_view(Some("api"), Some("local")).unwrap();
         assert_eq!(view["envJson"]["PIN_NUM"], runtree_protocol::REDACTED);
+    }
+
+    #[test]
+    fn resolves_on_demand_service_logs_and_honors_interpolate_flag() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let marker = root.join("must-not-run.marker");
+
+        let yaml = format!(
+            r#"
+version: 1
+project: remote-logs-core
+contexts:
+  tier:
+    staging:
+      values:
+        region: eu-west
+services:
+  peer:
+    environments:
+      cfg:
+        exports:
+          targetId: svc-alpha
+  api:
+    environments:
+      templated:
+        url: "https://api.example.test"
+        bind: {{ tier: staging }}
+        logs:
+          command: "touch {marker} && ./fetch-logs --region {{{{ contexts.tier.values.region }}}} --target {{{{ services.peer.exports.targetId }}}}"
+          stream: "./tail-logs --target {{{{ services.peer.exports.targetId }}}}"
+          dir: scripts
+          timeout: 45s
+          hint: "Check remote access."
+      literal:
+        url: "https://api.example.test"
+        bind: {{ tier: null }}
+        logs:
+          command: './fetch-logs ${{RUNTREE_LOGS_REQUEST_ID:+--req=$RUNTREE_LOGS_REQUEST_ID}}'
+          interpolate: false
+"#,
+            marker = marker.display()
+        );
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        cfg.validate().unwrap();
+
+        // 1. `composition::compose`: `interpolate: true` registers peer/context requirements.
+        let catalog = composition::catalog(&cfg);
+        let explain_tpl = catalog
+            .compose(&composition::Request::explicit(["api=templated", "peer=cfg"]).unwrap())
+            .unwrap();
+        assert!(explain_tpl.services["api"].reads_from.contains("peer"));
+        assert!(explain_tpl.contexts.contains_key("tier"));
+
+        // `interpolate: false` leaves literal shell `${...}` syntax untouched with zero requirements.
+        let explain_lit = catalog
+            .compose(&composition::Request::explicit(["api=literal"]).unwrap())
+            .unwrap();
+        assert!(explain_lit.services["api"].reads_from.is_empty());
+
+        // 2. `resolve_deployment` expands templates and builds `RunRecord.on_demand_logs` WITHOUT executing `logs.command`.
+        let wt = runtree_protocol::WorktreeInfo {
+            path: root.to_string_lossy().to_string(),
+            head: "0000000".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let resolved_tpl = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "api=templated,peer=cfg",
+            &root.to_string_lossy(),
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !marker.exists(),
+            "resolve_deployment must never execute logs.command"
+        );
+        let api_tpl = resolved_tpl
+            .services
+            .iter()
+            .find(|s| s.id == "api")
+            .unwrap();
+        let logs_tpl = api_tpl.logs.as_ref().expect("resolved logs");
+        assert!(
+            logs_tpl
+                .command
+                .as_deref()
+                .unwrap()
+                .contains("--region eu-west --target svc-alpha"),
+            "{:?}",
+            logs_tpl.command
+        );
+        assert_eq!(
+            logs_tpl.stream.as_deref(),
+            Some("./tail-logs --target svc-alpha")
+        );
+        assert_eq!(logs_tpl.cwd, root.join("scripts").to_string_lossy());
+        assert_eq!(logs_tpl.timeout_ms, 45_000);
+        assert_eq!(logs_tpl.hint.as_deref(), Some("Check remote access."));
+
+        let record = resolved_tpl.run_record();
+        assert_eq!(
+            record.on_demand_logs.get("api"),
+            Some(&runtree_protocol::OnDemandLogsCapability {
+                pull: true,
+                stream: true,
+            })
+        );
+
+        let resolved_lit = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "api=literal",
+            &root.to_string_lossy(),
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+        let api_lit = resolved_lit
+            .services
+            .iter()
+            .find(|s| s.id == "api")
+            .unwrap();
+        assert_eq!(
+            api_lit.logs.as_ref().unwrap().command.as_deref(),
+            Some("./fetch-logs ${RUNTREE_LOGS_REQUEST_ID:+--req=$RUNTREE_LOGS_REQUEST_ID}")
+        );
+
+        // 3. Operating guide annotates remote environments with on-demand logs.
+        let guide = skill::render_operating_instructions(&cfg);
+        assert!(guide.contains("on-demand logs"), "{guide}");
+        assert!(guide.contains("onDemandLogs"), "{guide}");
     }
 }

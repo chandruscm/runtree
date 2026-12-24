@@ -10,8 +10,8 @@ pub use trace::EnvironmentTrace;
 use runtree_protocol::{
     EnvFileEntry, ExitCode, HealthAction, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
     ResolvedDeployment, ResolvedDetectRule, ResolvedExec, ResolvedHealthCheck, ResolvedLink,
-    ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService, ResolvedSplit, ResolvedTask,
-    ResolvedVerifyCheck, RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError,
+    ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService, ResolvedServiceLogs, ResolvedSplit,
+    ResolvedTask, ResolvedVerifyCheck, RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError,
     RuntreeResult, ServiceHealthConfig, ServiceRouteConfig, ServiceScope, VerifyCheckConfig,
     WorktreeInfo, parse_duration_ms,
 };
@@ -3134,6 +3134,44 @@ pub fn resolve_inputs(
             raw_links.push((svc_id.clone(), resolved));
         }
 
+        let logs = base_svc
+            .logs
+            .as_ref()
+            .map(|l| -> RuntreeResult<ResolvedServiceLogs> {
+                if !l.interpolate()
+                    && (l.command().unwrap_or("").contains("$${")
+                        || l.stream().unwrap_or("").contains("$${"))
+                {
+                    config_warnings.push(format!(
+                        "Service \"{svc_id}\" logs sets `interpolate: false` and contains `$${{` — use `${{...}}` directly (the `$${{` escape only applies when `interpolate: true`)."
+                    ));
+                }
+                let command = match l.command() {
+                    Some(s) if l.interpolate() => Some(interpolate_probe_string(s, &tctx)?),
+                    Some(s) => Some(s.to_string()),
+                    None => None,
+                };
+                let stream = match l.stream() {
+                    Some(s) if l.interpolate() => Some(interpolate_probe_string(s, &tctx)?),
+                    Some(s) => Some(s.to_string()),
+                    None => None,
+                };
+                let logs_cwd = match l.dir() {
+                    Some(d) if d.trim() == "." => service_base_root.to_string_lossy().to_string(),
+                    Some(d) => service_base_root.join(d.trim()).to_string_lossy().to_string(),
+                    None => svc_cwd.clone(),
+                };
+                Ok(ResolvedServiceLogs {
+                    command,
+                    stream,
+                    shell: l.shell().map(str::to_string),
+                    cwd: logs_cwd,
+                    timeout_ms: parse_duration_ms(l.timeout())?,
+                    hint: l.hint().map(str::to_string),
+                })
+            })
+            .transpose()?;
+
         let stop_timeout_ms = parse_duration_ms(&base_svc.stop_timeout)?;
         let restart = base_svc.restart;
         let max_restarts = base_svc.max_restarts;
@@ -3142,6 +3180,7 @@ pub fn resolve_inputs(
             environment: selected_env.clone(),
             endpoint: endpoint.cloned(),
             managed,
+            logs,
             exports,
             export_taint: service_export_taint.get(svc_id).cloned().unwrap_or_default(),
             dir: base_svc.dir.clone(),
