@@ -1694,7 +1694,9 @@ impl Catalog<'_> {
                         "INVALID_PREPARATION",
                         format!("tasks.{task_id} requires service values before resolution"),
                     )
-                    .with_hint("Use beforeStart to consume service endpoints or exports."));
+                    .with_hint(
+                        "`prepare` runs before service inputs resolve; move service-dependent tasks to `beforeStart`, or remove service templates, `envFrom`, and `dependsOn` from this task.",
+                    ));
                 }
             }
             let mut service = self.service_plan(id, name, env);

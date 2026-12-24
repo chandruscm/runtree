@@ -2067,6 +2067,17 @@
             "templates": "recursive"
           }
         },
+        "envPassthrough": {
+          "description": "Env var names forwarded from the invoking client's shell (in addition to `PATH`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "file": {
           "description": "Script relative to `dir`. Executes directly unless `shell` specifies an interpreter for the path.",
           "type": [
@@ -2531,6 +2542,11 @@
     "required": [
       "configMode"
     ]
+  },
+  "patternProperties": {
+    "^x-": {
+      "description": "Optional top-level extension fields (for reusable YAML anchors), ignored after anchor expansion."
+    }
   },
   "properties": {
     "configMode": {

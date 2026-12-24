@@ -539,6 +539,11 @@ impl Layers {
             self.deny_external |= runtime["allowExternalReuse"] == false;
         }
         diagnostics::check(&raw, current, false)?;
+        // Strip top-level `x-*` YAML extension keys after anchor expansion and validation so
+        // repo and personal layers can each define local anchors without colliding or leaking.
+        if let Some(obj) = raw.as_object_mut() {
+            obj.retain(|k, _| !k.starts_with("x-"));
+        }
         if let Some(value) = raw
             .get_mut("open")
             .and_then(Value::as_object_mut)
@@ -1416,5 +1421,71 @@ services:
         assert_eq!(env["CREDS_KEY"], runtree_protocol::REDACTED);
         assert_eq!(env["CREDS_IV"], runtree_protocol::REDACTED);
         assert_eq!(env["APP_KEY_PATH"], "/etc/app/key.txt");
+    }
+
+    #[test]
+    fn top_level_x_extension_anchors_expand_and_strip_in_repo_and_personal_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: anchor-demo
+x-shared-env: &shared_env
+  APP_MODE: local
+  LOG_LEVEL: debug
+x-shared-ready: &shared_ready
+  http: "{{ origin }}/health"
+services:
+  api:
+    environments:
+      local:
+        command: ./api
+        route: true
+        env:
+          <<: *shared_env
+          ROLE: api
+        ready: *shared_ready
+"#,
+        )
+        .unwrap();
+        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let env = &loaded.config.services["api"].environments["local"].env;
+        assert_eq!(env.get("APP_MODE").map(String::as_str), Some("local"));
+        assert_eq!(env.get("LOG_LEVEL").map(String::as_str), Some("debug"));
+        assert_eq!(env.get("ROLE").map(String::as_str), Some("api"));
+        let view = loaded.effective_config_view(None, None).unwrap();
+        assert!(view.get("x-shared-env").is_none());
+        assert!(view.get("x-shared-ready").is_none());
+
+        // Personal merge overlay can also define its own top-level `x-*` anchors.
+        crate::paths::with_test_home(home.path(), || {
+            let paths = ConfigPaths::discover(dir.path(), dir.path()).unwrap();
+            fs::create_dir_all(paths.personal.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.personal,
+                r#"
+configMode: merge
+x-personal-env: &personal_env
+  LOG_LEVEL: trace
+services:
+  api:
+    environments:
+      local:
+        env:
+          <<: *personal_env
+"#,
+            )
+            .unwrap();
+            let merged = load_config(dir.path(), dir.path(), None).unwrap();
+            assert_eq!(
+                merged.config.services["api"].environments["local"]
+                    .env
+                    .get("LOG_LEVEL")
+                    .map(String::as_str),
+                Some("trace")
+            );
+        });
     }
 }

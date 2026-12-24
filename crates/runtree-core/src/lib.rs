@@ -5186,4 +5186,164 @@ services:
         assert!(dep.starting);
         assert_eq!(dep.services[0].state, runtree_protocol::ServiceState::Starting);
     }
+
+    #[test]
+    fn task_env_passthrough_and_schema_validation_hints_work() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(
+            repo.join("runtree.yaml"),
+            r#"
+version: 1
+project: task-passthrough-demo
+tasks:
+  prep:
+    scope: worktree
+    envPassthrough: [RUNTREE_TEST_TASK_PASS, RUNTREE_TEST_TASK_TOKEN]
+    env:
+      EXPLICIT_OVERRIDE: from-config
+    command: echo ok
+services:
+  app:
+    environments:
+      local:
+        command: ./app
+        prepare: [prep]
+"#,
+        )
+        .unwrap();
+        let loaded = config::load_config(&repo, &repo, None).unwrap();
+        let wt = WorktreeInfo {
+            path: repo.to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        // SAFETY: unique test env var names scoped to this unit test.
+        unsafe {
+            std::env::set_var("RUNTREE_TEST_TASK_PASS", "passed-ns-42");
+            std::env::set_var("RUNTREE_TEST_TASK_TOKEN", "super-secret-task-token-999");
+        }
+        let resolved =
+            resolver::resolve_preparation(&loaded.config, &wt.path, &wt, "app=local", "prep")
+                .unwrap();
+        unsafe {
+            std::env::remove_var("RUNTREE_TEST_TASK_PASS");
+            std::env::remove_var("RUNTREE_TEST_TASK_TOKEN");
+        }
+        assert_eq!(
+            resolved.env.get("RUNTREE_TEST_TASK_PASS").map(String::as_str),
+            Some("passed-ns-42")
+        );
+        assert_eq!(
+            resolved.env.get("RUNTREE_TEST_TASK_TOKEN").map(String::as_str),
+            Some("super-secret-task-token-999")
+        );
+        assert!(
+            !resolved
+                .sensitive
+                .scrub("leak=super-secret-task-token-999")
+                .contains("super-secret-task-token-999")
+        );
+
+        // Invalid envPassthrough key fails validation.
+        let bad_key: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: bad-key
+tasks:
+  prep:
+    envPassthrough: ["BAD-KEY"]
+    command: echo hi
+services:
+  app:
+    environments:
+      local: { command: ./app }
+"#,
+        )
+        .unwrap();
+        let err = bad_key.validate().unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("envPassthrough"), "{err:?}");
+
+        // Port 0 emits `"auto"` hint.
+        let port_zero: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: port-zero
+services:
+  app:
+    environments:
+      local:
+        command: ./app
+        ports: { http: 0 }
+"#,
+        )
+        .unwrap();
+        let err = port_zero.validate().unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.hint.as_deref().unwrap_or_default().contains("\"auto\""));
+
+        // Inline shell command string in `beforeStart` emits named-task hint.
+        let inline_hook: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: inline-hook
+services:
+  app:
+    environments:
+      local:
+        command: ./app
+        beforeStart: ["./migrate --all"]
+"#,
+        )
+        .unwrap();
+        let err = inline_hook.validate().unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("named task"));
+
+        // `envFiles` with `..` emits checkout-root fallback hint on PATH_ESCAPE.
+        fs::write(
+            repo.join("runtree.yaml"),
+            r#"
+version: 1
+project: env-escape
+services:
+  app:
+    environments:
+      local:
+        dir: sub
+        envFiles: ["../../outside.env"]
+        command: ./app
+"#,
+        )
+        .unwrap();
+        let loaded_escape = config::load_config(&repo, &repo, None).unwrap();
+        let err = resolver::resolve_deployment(
+            &loaded_escape.config,
+            &wt,
+            "app=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "PATH_ESCAPE");
+        assert!(
+            err.hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("resolved relative to `dir` first"),
+            "{err:?}"
+        );
+    }
 }

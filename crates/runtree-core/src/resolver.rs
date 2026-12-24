@@ -1294,11 +1294,17 @@ fn ensure_confined_env_file(
         .iter()
         .any(|root| norm_candidate.starts_with(normalize_lexical_path(root)));
     if !lexically_inside {
-        return Err(RuntreeError::new(
+        let mut err = RuntreeError::new(
             "PATH_ESCAPE",
             format!("envFile \"{rel}\" escapes repository root"),
             ExitCode::InvalidArgs,
-        ));
+        );
+        if rel.contains("..") {
+            err = err.with_hint(
+                "`envFiles` paths are resolved relative to `dir` first and then the checkout root; reference repository-root files directly without `..` (e.g. `.env.example`).",
+            );
+        }
+        return Err(err);
     }
     if fs::symlink_metadata(candidate).is_ok() {
         let canon_candidate = fs::canonicalize(candidate).map_err(|e| {
@@ -3276,6 +3282,14 @@ fn resolve_task_context(
     let empty_task_env = BTreeMap::new();
     let sensitive =
         std::cell::RefCell::new(deployment.map(|d| d.sensitive.clone()).unwrap_or_default());
+    for key in &task_cfg.env_passthrough {
+        if !env_map.contains_key(key)
+            && let Ok(val) = std::env::var(key)
+        {
+            env_map.insert(key.clone(), val);
+        }
+    }
+    sensitive.borrow_mut().record_env(&env_map);
     let source = task_cfg
         .env_from
         .as_ref()

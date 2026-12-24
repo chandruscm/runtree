@@ -1118,6 +1118,9 @@ pub struct TaskConfig {
     /// Optional `.env` files loaded for this task (plain path string or `{ path, required: true }`).
     #[serde(default)]
     pub env_files: Vec<EnvFileEntry>,
+    /// Env var names forwarded from the invoking client's shell (in addition to `PATH`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_passthrough: Vec<String>,
     /// Maximum runtime allowed for this one-shot task before timing out.
     #[serde(default = "default_task_timeout")]
     pub timeout: String,
@@ -1700,6 +1703,13 @@ impl RuntreeConfig {
                                                 "Port \"{name}\" in {path}.ports must be >= 1 or \"auto\""
                                             ),
                                             ExitCode::InvalidArgs,
+                                        )
+                                        .with_detail(
+                                            "field",
+                                            format!("{path}.ports.{name}").into(),
+                                        )
+                                        .with_hint(
+                                            "Use \"auto\" for dynamic port allocation or a port number 1..=65535.",
                                         ));
                                     }
                                     PortSpec::Fixed(_) => {}
@@ -1711,6 +1721,13 @@ impl RuntreeConfig {
                                                 "Invalid port spec for {path}.ports.{name}: expected \"auto\" or a port number"
                                             ),
                                             ExitCode::InvalidArgs,
+                                        )
+                                        .with_detail(
+                                            "field",
+                                            format!("{path}.ports.{name}").into(),
+                                        )
+                                        .with_hint(
+                                            "Use \"auto\" for dynamic port allocation or a port number 1..=65535.",
                                         ));
                                     }
                                 }
@@ -1836,6 +1853,11 @@ impl RuntreeConfig {
                 }
                 for task_id in &svc.prepare {
                     let task = self.tasks.get(task_id).ok_or_else(|| {
+                        let hint = if task_id.contains(char::is_whitespace) {
+                            "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
+                        } else {
+                            "Use a task ID declared under top-level `tasks:`."
+                        };
                         invalid(format!(
                             "{path}.prepare references unknown task `{task_id}`"
                         ))
@@ -1844,34 +1866,60 @@ impl RuntreeConfig {
                             "available",
                             serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
                         )
-                        .with_hint("Use a task ID declared under tasks.")
+                        .with_hint(hint)
                     })?;
                     if task.env_from.is_some() || !task.depends_on.is_empty() {
                         return Err(invalid(format!(
                             "tasks.{task_id}: prepare runs before services; move envFrom or dependsOn work to beforeStart"
-                        )));
+                        ))
+                        .with_detail("field", format!("tasks.{task_id}").into())
+                        .with_hint(
+                            "`prepare` runs before service inputs resolve; move service-dependent tasks to `beforeStart`, or remove `envFrom` and `dependsOn` from this task.",
+                        ));
                     }
                 }
                 for task_id in &svc.before_start {
                     if !self.tasks.contains_key(task_id) {
+                        let hint = if task_id.contains(char::is_whitespace) {
+                            "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
+                        } else {
+                            "Use a task ID declared under top-level `tasks:`."
+                        };
                         return Err(RuntreeError::new(
                             "CONFIG_INVALID",
                             format!(
                                 "Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
                             ),
                             ExitCode::InvalidArgs,
-                        ));
+                        )
+                        .with_detail("field", format!("{path}.beforeStart").into())
+                        .with_detail(
+                            "available",
+                            serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint(hint));
                     }
                 }
                 for task_id in &svc.after_ready {
                     if !self.tasks.contains_key(task_id) {
+                        let hint = if task_id.contains(char::is_whitespace) {
+                            "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
+                        } else {
+                            "Use a task ID declared under top-level `tasks:`."
+                        };
                         return Err(RuntreeError::new(
                             "CONFIG_INVALID",
                             format!(
                                 "Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""
                             ),
                             ExitCode::InvalidArgs,
-                        ));
+                        )
+                        .with_detail("field", format!("{path}.afterReady").into())
+                        .with_detail(
+                            "available",
+                            serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
+                        )
+                        .with_hint(hint));
                     }
                 }
             }
@@ -1970,6 +2018,18 @@ impl RuntreeConfig {
                 &format!("tasks.{task_id}.envJsonPatch"),
             )?;
             validate_env_files(&task.env_files, &format!("tasks.{task_id}.envFiles"))?;
+            for key in &task.env_passthrough {
+                if !is_valid_env_key(key) {
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!(
+                            "Invalid envPassthrough variable name \"{key}\" at tasks.{task_id}.envPassthrough"
+                        ),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("field", format!("tasks.{task_id}.envPassthrough").into()));
+                }
+            }
             duration_at(&task.timeout, &format!("tasks.{task_id}.timeout"))?;
             if let Some(env_from) = &task.env_from {
                 if !self.services.contains_key(env_from) {
@@ -2648,6 +2708,11 @@ pub fn build_runtree_json_schema() -> Value {
             }
         }
     }
+    document["patternProperties"] = serde_json::json!({
+        "^x-": {
+            "description": "Optional top-level extension fields (for reusable YAML anchors), ignored after anchor expansion."
+        }
+    });
     // Schema output is canonical, independent of application data ordering.
     document.sort_all_objects();
     document

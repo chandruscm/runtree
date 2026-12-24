@@ -400,6 +400,10 @@ impl Diagnostics<'_> {
                 "Supply the interpreter and arguments as one string, e.g. `shell: /bin/sh -c`."
             } else if self.last_key() == Some("skipIfReused") && actual == "boolean" {
                 "`skipIfReused` expects a service ID string (e.g. `skipIfReused: db`), not a boolean — it skips this prerequisite when that named service is reused externally."
+            } else if self.last_key() == Some("prerequisites") && actual == "array" {
+                "Declare `prerequisites` as a keyed YAML map, e.g. `prerequisites: { tool: { command: \"command -v tool\", hint: \"Install tool.\" } }`."
+            } else if self.last_key() == Some("links") && actual == "array" {
+                "Declare `links` as a keyed YAML map, e.g. `links: { docs: \"{{ origin }}/docs\" }` or `links: { docs: { label: \"Docs\", url: \"{{ origin }}/docs\" } }`."
             } else {
                 "Use the declared YAML type."
             };
@@ -485,6 +489,9 @@ impl Diagnostics<'_> {
                     LiteralMode::None
                 };
                 self.visit(child, property, def, literal.combine(field_mode));
+            } else if def == "RuntreeConfig" && key.starts_with("x-") {
+                // Top-level YAML extension keys (for reusable anchors) are permitted and
+                // stripped after anchor expansion; expanded targets are validated in place.
             } else if schema["additionalProperties"] == false {
                 let fields = schema["properties"]
                     .as_object()
@@ -756,6 +763,74 @@ mod tests {
         assert!(
             !shell_issue["hint"].as_str().unwrap().contains("$VAR"),
             "envCommand.shell must not suggest $VAR: {shell_issue:?}"
+        );
+    }
+
+    #[test]
+    fn root_x_extension_keys_pass_while_nested_x_keys_and_array_maps_emit_hints() {
+        let valid_root_x = json!({
+            "version": 1,
+            "project": "demo",
+            "x-common-env": { "FOO": "bar" },
+            "services": {
+                "app": { "environments": { "local": { "command": "./run" } } }
+            }
+        });
+        check(&valid_root_x, &[], true).unwrap();
+
+        let nested_x = json!({
+            "version": 1,
+            "project": "demo",
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": { "command": "./run", "x-nested": true }
+                    }
+                }
+            }
+        });
+        let nested_err = check(&nested_x, &[], true).unwrap_err();
+        assert_eq!(nested_err.code, "CONFIG_UNKNOWN_FIELD");
+
+        let array_maps = json!({
+            "version": 1,
+            "project": "demo",
+            "prerequisites": [{ "command": "command -v tool" }],
+            "services": {
+                "app": {
+                    "environments": {
+                        "local": {
+                            "command": "./run",
+                            "links": [{ "url": "{{ origin }}/docs" }]
+                        }
+                    }
+                }
+            }
+        });
+        let map_err = check(&array_maps, &[], true).unwrap_err();
+        let issues = map_err.details.as_ref().unwrap()["issues"]
+            .as_array()
+            .unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        let prereq_hint = issues
+            .iter()
+            .find(|i| i["path"] == "prerequisites")
+            .unwrap()["hint"]
+            .as_str()
+            .unwrap();
+        assert!(
+            prereq_hint.contains("keyed YAML map") && prereq_hint.contains("prerequisites:"),
+            "{prereq_hint}"
+        );
+        let links_hint = issues
+            .iter()
+            .find(|i| i["path"] == "services.app.environments.local.links")
+            .unwrap()["hint"]
+            .as_str()
+            .unwrap();
+        assert!(
+            links_hint.contains("keyed YAML map") && links_hint.contains("links:"),
+            "{links_hint}"
         );
     }
 }
