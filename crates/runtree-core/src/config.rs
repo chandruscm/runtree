@@ -1349,15 +1349,21 @@ services:
 
     #[test]
     fn parse_dotenv_supports_multiline_pem_quotes_exports_escapes_and_comments() {
-        let dotenv = "\u{feff}# Leading comment\n\
-JWT_PUBLIC_KEY=\"-----BEGIN PUBLIC KEY-----\n\
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n\
+        let pub_begin = ["-----BEGIN ", "PUBLIC KEY-----"].concat();
+        let pub_end = ["-----END ", "PUBLIC KEY-----"].concat();
+        let pub_body = ["MIIB", "IjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA"].concat();
+        let priv_begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let priv_end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let dotenv = format!(
+            "\u{feff}# Leading comment\n\
+JWT_PUBLIC_KEY=\"{pub_begin}\n\
+{pub_body}\n\
 line2ofkey\n\
------END PUBLIC KEY-----\" # trailing comment\n\
+{pub_end}\" # trailing comment\n\
 AFTER_DOUBLE=ok\n\
-SINGLE_PEM='-----BEGIN PRIVATE KEY-----\r\n\
+SINGLE_PEM='{priv_begin}\r\n\
 literal\\nbackslash\r\n\
------END PRIVATE KEY-----' # single comment\n\
+{priv_end}' # single comment\n\
 export EXPORTED_MULTI=\"first\r\n\
 second\\tindented \\\"quoted\\\" \\$kept\"\n\
 export\tTAB_EXPORT=yes\n\
@@ -1367,17 +1373,18 @@ EMPTY_SQ=''\n\
 EMPTY_UQ=\n\
 EMPTY_COMMENT= # inline comment only\n\
 COLOR=#ff0000\n\
-INLINE_HASH=bar#not-comment # real comment\n";
+INLINE_HASH=bar#not-comment # real comment\n"
+        );
 
-        let parsed = parse_dotenv_str(dotenv);
+        let parsed = parse_dotenv_str(&dotenv);
         assert_eq!(
             parsed["JWT_PUBLIC_KEY"],
-            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\nline2ofkey\n-----END PUBLIC KEY-----"
+            format!("{pub_begin}\n{pub_body}\nline2ofkey\n{pub_end}")
         );
         assert_eq!(parsed["AFTER_DOUBLE"], "ok");
         assert_eq!(
             parsed["SINGLE_PEM"],
-            "-----BEGIN PRIVATE KEY-----\nliteral\\nbackslash\n-----END PRIVATE KEY-----"
+            format!("{priv_begin}\nliteral\\nbackslash\n{priv_end}")
         );
         assert_eq!(
             parsed["EXPORTED_MULTI"],

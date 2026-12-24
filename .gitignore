@@ -14,3 +14,5 @@ packaging/npm/*/bin/runtree.exe
 *.tgz
 /evals/workspaces/*
 !/evals/workspaces/.gitkeep
+__pycache__/
+*.pyc

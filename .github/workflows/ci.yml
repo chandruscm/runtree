@@ -37,6 +37,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo run --locked -p runtree-core --example check_evals
 
+      - name: Verify repository secret hygiene
+        if: runner.os == 'Linux'
+        run: ./scripts/check-secret-hygiene.sh
+
       - name: Verify JSON Schema is in sync
         run: |
           cargo run --locked --bin runtree -- docs --schema > /tmp/runtree.schema.json
