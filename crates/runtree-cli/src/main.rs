@@ -7961,8 +7961,20 @@ async fn handle_wt_cmd(
                 },
             )
             .await?;
-            let pre_remove_ran =
-                remove_worktree(ctx, loaded_cfg.as_ref().map(|l| &l.config), &target, force)?;
+            let ctx_c = ctx.clone();
+            let cfg_c = loaded_cfg.as_ref().map(|l| l.config.clone());
+            let target_c = target.clone();
+            let pre_remove_ran = tokio::task::spawn_blocking(move || {
+                remove_worktree(&ctx_c, cfg_c.as_ref(), &target_c, force)
+            })
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "WORKTREE_REMOVE_ERROR",
+                    format!("Worktree removal task failed: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
             if should_emit_json(json_flag) {
                 print_json_ok(
                     json!({
@@ -8141,14 +8153,29 @@ async fn handle_wt_cmd(
                     client.release_op_lock(&shared_lock).await?;
                 }
                 let post_remove_ran = if let Some(ref loaded) = loaded_cfg {
-                    run_post_remove_hooks(
-                        &loaded.config,
-                        &ctx.repo_root,
-                        &orphan.slug,
-                        &orphan.path,
-                        orphan.slot,
-                        show_progress,
-                    )?
+                    let cfg_c = loaded.config.clone();
+                    let repo_root_c = ctx.repo_root.clone();
+                    let slug_c = orphan.slug.clone();
+                    let path_c = orphan.path.clone();
+                    let slot = orphan.slot;
+                    tokio::task::spawn_blocking(move || {
+                        run_post_remove_hooks(
+                            &cfg_c,
+                            &repo_root_c,
+                            &slug_c,
+                            &path_c,
+                            slot,
+                            show_progress,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        RuntreeError::new(
+                            "HOOK_EXEC_ERROR",
+                            format!("postRemove hook task failed: {e}"),
+                            ExitCode::GeneralError,
+                        )
+                    })??
                 } else {
                     vec![]
                 };
@@ -8293,7 +8320,21 @@ async fn handle_wt_cmd(
                         close_res?;
                     }
 
-                    match remove_worktree(ctx, loaded_cfg.as_ref().map(|l| &l.config), wt, force) {
+                    let ctx_c = ctx.clone();
+                    let cfg_c = loaded_cfg.as_ref().map(|l| l.config.clone());
+                    let wt_c = wt.clone();
+                    let rm_res = tokio::task::spawn_blocking(move || {
+                        remove_worktree(&ctx_c, cfg_c.as_ref(), &wt_c, force)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(RuntreeError::new(
+                            "WORKTREE_REMOVE_ERROR",
+                            format!("Worktree removal task failed: {e}"),
+                            ExitCode::GeneralError,
+                        ))
+                    });
+                    match rm_res {
                         Ok(pre_remove_ran) => {
                             reclaimed_bytes = reclaimed_bytes.saturating_add(allocated_bytes);
                             reclaimed_apparent_bytes =

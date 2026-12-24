@@ -1594,8 +1594,8 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                     .with_detail("logsTruncated", logs.logs_truncated.into());
             }
             if let Some(expected_port) = ctx.allocated_port {
-                let (listening_ports, matching_bind_addrs) = known_pid
-                    .map(|pid| {
+                let (listening_ports, matching_bind_addrs) = if let Some(pid) = known_pid {
+                    tokio::task::spawn_blocking(move || {
                         let snap = SystemProcessSnapshot::capture();
                         let sockets = snap.find_listening_sockets_for_tree(pid);
                         let ports: std::collections::BTreeSet<u16> =
@@ -1610,7 +1610,11 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
                             binds.into_iter().collect::<Vec<_>>(),
                         )
                     })
-                    .unwrap_or_default();
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
                 err = err.with_detail("allocatedPort", serde_json::json!(expected_port));
                 if !listening_ports.is_empty() {
                     err = err.with_detail("listeningPorts", serde_json::json!(listening_ports));

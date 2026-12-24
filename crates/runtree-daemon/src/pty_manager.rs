@@ -614,16 +614,39 @@ impl PtyManager {
     /// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held by another
     /// active runtree pane or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`)
     /// conflict error.
-    fn check_fixed_port_available(
+    async fn check_fixed_port_available(
         &self,
         service_id: &str,
         fixed_port: u16,
         source: crate::port_allocator::FixedPortSource<'_>,
     ) -> RuntreeResult<()> {
         let panes = self.list_panes();
-        crate::port_allocator::check_fixed_port_available_against_panes(
-            &panes, None, service_id, fixed_port, source,
-        )
+        let service_id = service_id.to_string();
+        let named_port = match source {
+            crate::port_allocator::FixedPortSource::NamedPort(name) => Some(name.to_string()),
+            crate::port_allocator::FixedPortSource::RouteAppPort => None,
+        };
+        tokio::task::spawn_blocking(move || {
+            let owned_source = match named_port.as_deref() {
+                Some(name) => crate::port_allocator::FixedPortSource::NamedPort(name),
+                None => crate::port_allocator::FixedPortSource::RouteAppPort,
+            };
+            crate::port_allocator::check_fixed_port_available_against_panes(
+                &panes,
+                None,
+                &service_id,
+                fixed_port,
+                owned_source,
+            )
+        })
+        .await
+        .map_err(|e| {
+            RuntreeError::new(
+                "PORT_CHECK_ERROR",
+                format!("Port availability check task failed: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?
     }
 
     /// Serialize standalone preflight requests with launch through registration.
@@ -750,7 +773,8 @@ impl PtyManager {
                 &req.service_id,
                 *port,
                 crate::port_allocator::FixedPortSource::NamedPort(port_name),
-            )?;
+            )
+            .await?;
         }
 
         if let Some(ref route_spec) = req.route {
@@ -759,7 +783,8 @@ impl PtyManager {
                     &req.service_id,
                     fixed_port,
                     crate::port_allocator::FixedPortSource::RouteAppPort,
-                )?;
+                )
+                .await?;
             }
 
             let target_port = match route_spec.app_port.or(route_spec.allocated_port) {
@@ -823,41 +848,44 @@ impl PtyManager {
                 LaunchCommand::Shell(s) => req.sensitive.redact(s),
             };
 
-            let pane_info = match self.spawn_pty_pane(
-                &req.deployment_id,
-                &req.repo_root,
-                &req.worktree_slug,
-                &req.worktree_path,
-                &req.env_name,
-                &req.service_id,
-                req.scope,
-                &split.name,
-                split.kind,
-                &split.cwd,
-                &display_cmd,
-                &launch,
-                req.caller_path.as_deref(),
-                &req.caller_env,
-                &svc_env,
-                req.sensitive.clone(),
-                req.stop_signal,
-                req.stop_timeout_ms,
-                if is_runner {
-                    req.restart
-                } else {
-                    RestartPolicy::Never
-                },
-                if is_runner { req.max_restarts } else { 0 },
-                if is_runner { allocated_port } else { None },
-                if is_runner {
-                    req.allocated_ports.clone()
-                } else {
-                    BTreeMap::new()
-                },
-                cols,
-                rows,
-                split.size_pct,
-            ) {
+            let pane_info = match self
+                .spawn_pty_pane(
+                    &req.deployment_id,
+                    &req.repo_root,
+                    &req.worktree_slug,
+                    &req.worktree_path,
+                    &req.env_name,
+                    &req.service_id,
+                    req.scope,
+                    &split.name,
+                    split.kind,
+                    &split.cwd,
+                    &display_cmd,
+                    &launch,
+                    req.caller_path.as_deref(),
+                    &req.caller_env,
+                    &svc_env,
+                    req.sensitive.clone(),
+                    req.stop_signal,
+                    req.stop_timeout_ms,
+                    if is_runner {
+                        req.restart
+                    } else {
+                        RestartPolicy::Never
+                    },
+                    if is_runner { req.max_restarts } else { 0 },
+                    if is_runner { allocated_port } else { None },
+                    if is_runner {
+                        req.allocated_ports.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    cols,
+                    rows,
+                    split.size_pct,
+                )
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     for spawned in spawned_panes {
@@ -1219,7 +1247,7 @@ impl PtyManager {
     }
 
     /// Spawns an additional dynamic split pane (typically an interactive `$SHELL`) inside an active service.
-    pub fn create_split(&self, req: CreateSplitRequest) -> RuntreeResult<PaneInfo> {
+    pub async fn create_split(&self, req: CreateSplitRequest) -> RuntreeResult<PaneInfo> {
         let key = runtree_protocol::DeploymentKey::new(
             &req.repo_root,
             &req.env_name,
@@ -1277,10 +1305,11 @@ impl PtyManager {
             req.rows.max(12),
             None,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_pty_pane(
+    async fn spawn_pty_pane(
         &self,
         deployment_id: &str,
         repo_root: &str,
@@ -1308,18 +1337,36 @@ impl PtyManager {
         rows: u16,
         size_pct: Option<u8>,
     ) -> RuntreeResult<PaneInfo> {
-        let (master, writer, reader, child, child_pid) = spawn_child_pty(
-            launch,
-            cwd,
-            caller_path,
-            caller_env,
-            env,
-            cols,
-            rows,
-            service_id,
-            name,
-            display_cmd,
-        )?;
+        let launch_owned = launch.clone();
+        let cwd_owned = cwd.to_string();
+        let caller_path_owned = caller_path.map(str::to_owned);
+        let caller_env_owned = caller_env.clone();
+        let env_owned = env.clone();
+        let service_id_owned = service_id.to_string();
+        let name_owned = name.to_string();
+        let display_cmd_owned = display_cmd.to_string();
+        let (master, writer, reader, child, child_pid) = tokio::task::spawn_blocking(move || {
+            spawn_child_pty(
+                &launch_owned,
+                &cwd_owned,
+                caller_path_owned.as_deref(),
+                &caller_env_owned,
+                &env_owned,
+                cols,
+                rows,
+                &service_id_owned,
+                &name_owned,
+                &display_cmd_owned,
+            )
+        })
+        .await
+        .map_err(|e| {
+            RuntreeError::new(
+                "PTY_SPAWN_ERROR",
+                format!("PTY spawn task failed for service \"{service_id}\" ({name}): {e}"),
+                ExitCode::GeneralError,
+            )
+        })??;
 
         let pane_id = self.alloc_pane_id(deployment_id, service_id, name);
         let info = PaneInfo {

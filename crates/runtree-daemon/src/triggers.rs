@@ -108,6 +108,45 @@ impl Drop for Worker {
     }
 }
 
+pub struct PreparedSubscription {
+    spec: TaskSubscription,
+    events: Arc<Events>,
+    watcher: Option<RecommendedWatcher>,
+}
+
+pub async fn prepare_subscriptions(
+    specs: Vec<TaskSubscription>,
+    need_watcher: Vec<bool>,
+) -> RuntreeResult<Vec<PreparedSubscription>> {
+    tokio::task::spawn_blocking(move || {
+        let mut prepared = Vec::with_capacity(specs.len());
+        for (mut spec, needs) in specs.into_iter().zip(need_watcher) {
+            // Rehydrate ResolvedTask.sensitive (skipped by serde on ResolvedTask) for daemon scrubbing.
+            spec.task.sensitive = spec.sensitive.clone();
+            let events = Arc::new(Events::default());
+            let watcher = if needs {
+                subscribe(&spec, &events)?
+            } else {
+                None
+            };
+            prepared.push(PreparedSubscription {
+                spec,
+                events,
+                watcher,
+            });
+        }
+        Ok(prepared)
+    })
+    .await
+    .map_err(|e| {
+        RuntreeError::new(
+            "TASK_WATCH_FAILED",
+            format!("Failed preparing task file watcher: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?
+}
+
 impl Workers {
     /// Compare effective inputs, ignoring presentation and ownership metadata.
     /// Only stable field names may leave the daemon, never environment values.
@@ -214,10 +253,22 @@ impl Workers {
         });
     }
 
-    pub fn update(
+    pub fn plan_updates(
+        &self,
+        run_id: &str,
+        specs: &[TaskSubscription],
+    ) -> RuntreeResult<Vec<bool>> {
+        let mut need_watcher = Vec::with_capacity(specs.len());
+        for spec in specs {
+            need_watcher.push(self.check(run_id, spec, true)?);
+        }
+        Ok(need_watcher)
+    }
+
+    pub fn apply_prepared(
         &mut self,
         run: &RunRecord,
-        specs: Option<Vec<TaskSubscription>>,
+        specs: Option<Vec<PreparedSubscription>>,
     ) -> RuntreeResult<()> {
         let Some(specs) = specs else {
             // Partial stop: use recorded consumers, even if the config disappeared.
@@ -232,18 +283,19 @@ impl Workers {
             });
             return Ok(());
         };
-        // Validate every claim and open all native watches before touching prior claims.
+        // Validate every claim before touching prior claims; watchers were opened off-lock.
         let mut pending = Vec::new();
         let mut claims = BTreeMap::new();
-        for mut spec in specs {
-            // Rehydrate ResolvedTask.sensitive (skipped by serde on ResolvedTask) for daemon scrubbing.
-            spec.task.sensitive = spec.sensitive.clone();
-            let key = spec.task.lock_key.clone();
-            claims.insert(key.clone(), std::mem::take(&mut spec.consumers));
-            if self.check(&run.id, &spec, true)? {
-                let events = Arc::new(Events::default());
-                let watcher = subscribe(&spec, &events)?;
-                pending.push((key, spec, events, watcher));
+        for mut item in specs {
+            let key = item.spec.task.lock_key.clone();
+            claims.insert(key.clone(), std::mem::take(&mut item.spec.consumers));
+            if self.check(&run.id, &item.spec, true)? {
+                let watcher = match item.watcher {
+                    Some(w) => Some(w),
+                    None if !item.spec.paths.is_empty() => subscribe(&item.spec, &item.events)?,
+                    None => None,
+                };
+                pending.push((key, item.spec, item.events, watcher));
             }
         }
         for (key, spec, events, watcher) in pending {
@@ -408,7 +460,18 @@ async fn drive(
             .rearm
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            match subscribe(&spec, &events) {
+            let spec_c = Arc::clone(&spec);
+            let events_c = Arc::clone(&events);
+            let rearm_res = tokio::task::spawn_blocking(move || subscribe(&spec_c, &events_c))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(RuntreeError::new(
+                        "TASK_WATCH_FAILED",
+                        format!("Failed re-arming task file watcher: {e}"),
+                        ExitCode::GeneralError,
+                    ))
+                });
+            match rearm_res {
                 Ok(new) => watcher = new,
                 Err(e) => {
                     {

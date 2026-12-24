@@ -1111,20 +1111,34 @@ async fn bootstrap(
     init_from_example: bool,
 ) -> RuntreeResult<ExitCode> {
     let prefix = &commands.prefix;
-    let res = hydrate_worktree(
-        ctx,
-        &loaded.config,
-        Some(&loaded.config_path),
-        &ctx.current_worktree,
-        &HydrateOptions {
-            force: false,
-            only: None,
-            dry_run: false,
-            show_progress: true,
-            allow_main: true,
-            from_example: init_from_example,
-        },
-    )?;
+    let ctx_c = ctx.clone();
+    let cfg_c = loaded.config.clone();
+    let cfg_path_c = loaded.config_path.clone();
+    let wt_c = ctx.current_worktree.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        hydrate_worktree(
+            &ctx_c,
+            &cfg_c,
+            Some(&cfg_path_c),
+            &wt_c,
+            &HydrateOptions {
+                force: false,
+                only: None,
+                dry_run: false,
+                show_progress: true,
+                allow_main: true,
+                from_example: init_from_example,
+            },
+        )
+    })
+    .await
+    .map_err(|e| {
+        RuntreeError::new(
+            "WORKTREE_SETUP_ERROR",
+            format!("Worktree setup task failed: {e}"),
+            ExitCode::GeneralError,
+        )
+    })??;
     for warning in &res.warnings {
         outln!("Warning: {warning}");
     }
