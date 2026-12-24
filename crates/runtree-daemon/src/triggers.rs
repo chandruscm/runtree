@@ -143,7 +143,15 @@ impl Workers {
             .filter(|(k, _)| k.as_str() != "PATH")
             .ne(b.env.iter().filter(|(k, _)| k.as_str() != "PATH"));
         compare("env", env_changed);
-        compare("env.PATH", a.env.get("PATH") != b.env.get("PATH"));
+        let a_path = a
+            .env
+            .get("PATH")
+            .map(|p| crate::pty_manager::normalize_path_for_fingerprint(p));
+        let b_path = b
+            .env
+            .get("PATH")
+            .map(|p| crate::pty_manager::normalize_path_for_fingerprint(p));
+        compare("env.PATH", a_path != b_path);
         match (&a.check, &b.check) {
             (Some(x), Some(y)) => {
                 compare("check.command", x.command != y.command);

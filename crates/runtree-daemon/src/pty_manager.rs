@@ -46,6 +46,31 @@ struct ManagedPane {
 
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
 
+/// Normalizes a `PATH` string for launch-compatibility fingerprinting: removes empty
+/// entries, strips redundant trailing slashes, and deduplicates repeated entries while
+/// preserving first-seen search order (matching POSIX `PATH` lookup semantics).
+pub(crate) fn normalize_path_for_fingerprint(path: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in path.split(':') {
+        if raw.is_empty() {
+            continue;
+        }
+        let norm = if raw == "/" {
+            "/"
+        } else {
+            raw.trim_end_matches('/')
+        };
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm.to_string()) {
+            out.push(norm.to_string());
+        }
+    }
+    out
+}
+
 fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
     use std::hash::{Hash, Hasher};
     fn digest(data: impl serde::Serialize) -> u64 {
@@ -55,6 +80,13 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
             .hash(&mut hasher);
         hasher.finish()
     }
+    let effective_caller_path = if req.env.contains_key("PATH") {
+        None
+    } else {
+        req.caller_path
+            .as_deref()
+            .map(normalize_path_for_fingerprint)
+    };
     // Keep only hashes on the live pane. Expose categories, never values.
     BTreeMap::from([
         ("cwd", digest(&req.cwd)),
@@ -64,7 +96,7 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
         ("ports", digest(&req.allocated_ports)),
         ("env", digest(&req.env)),
         ("callerEnv", digest(&req.caller_env)),
-        ("callerPath", digest(&req.caller_path)),
+        ("callerPath", digest(&effective_caller_path)),
         ("stop", digest((req.stop_signal, req.stop_timeout_ms))),
         ("restart", digest((req.restart, req.max_restarts))),
         ("health", digest(&req.health)),
@@ -195,6 +227,9 @@ fn spawn_child_pty(
             "PTY_SPAWN_FAILED",
             format!("Failed spawning `{display_cmd}` in {cwd}: {e}"),
             ExitCode::GeneralError,
+        )
+        .with_hint(
+            "Check that the executable exists on PATH (or run `runtree doctor --services`) and verify the working directory and command syntax.",
         )
     })?;
     drop(pair.slave);
@@ -2263,5 +2298,69 @@ mod tests {
         for pane in first.panes {
             let _ = pty.stop_and_remove_pane(&pane.pane_id, true).await;
         }
+    }
+
+    #[test]
+    fn caller_path_fingerprint_normalizes_duplicates_and_respects_order_and_explicit_env_path() {
+        assert_eq!(
+            normalize_path_for_fingerprint("/a:/b:/a/:/c::/b"),
+            vec!["/a", "/b", "/c"]
+        );
+        assert_eq!(
+            normalize_path_for_fingerprint("/:/usr/bin/"),
+            vec!["/", "/usr/bin"]
+        );
+
+        let base = |caller_path: Option<&str>, env_path: Option<&str>| {
+            let mut env = BTreeMap::new();
+            if let Some(ep) = env_path {
+                env.insert("PATH".into(), ep.into());
+            }
+            launch_fingerprint(&StartServiceRequest {
+                deployment_id: "d".into(),
+                repo_root: "/repo".into(),
+                worktree_slug: "main".into(),
+                worktree_path: "/repo".into(),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Repository,
+                cwd: "/repo".into(),
+                command: "./svc".into(),
+                caller_path: caller_path.map(str::to_owned),
+                caller_env: BTreeMap::new(),
+                env,
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+        };
+
+        // Re-prepended duplicate prefix and trailing slash normalize identically.
+        assert_eq!(
+            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
+            base(Some("/shims/:/usr/bin:/shims:/bin:"), None)["callerPath"]
+        );
+        // Reordered or added directory changes the fingerprint.
+        assert_ne!(
+            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
+            base(Some("/usr/bin:/shims:/bin"), None)["callerPath"]
+        );
+        assert_ne!(
+            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
+            base(Some("/custom:/shims:/usr/bin:/bin"), None)["callerPath"]
+        );
+        // Explicit `env.PATH` makes caller_path irrelevant.
+        assert_eq!(
+            base(Some("/a:/b"), Some("/fixed"))["callerPath"],
+            base(Some("/c:/d"), Some("/fixed"))["callerPath"]
+        );
     }
 }

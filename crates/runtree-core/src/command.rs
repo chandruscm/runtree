@@ -95,12 +95,26 @@ impl LaunchCommand {
     }
 }
 
+const SHELL_BUILTINS: &[&str] = &[
+    "exec", "export", "cd", "set", "unset", "umask", "eval", "source", ".", "trap", "ulimit",
+    "shift", "command",
+];
+
 pub fn build_launch_command(command: &str) -> LaunchCommand {
     if !needs_shell_wrapper(command)
         && let Some(tokens) = tokenize_simple_command(command)
         && !tokens.is_empty()
     {
-        return LaunchCommand::Direct(tokens);
+        if tokens[0] == "exec"
+            && tokens.len() >= 2
+            && !tokens[1].starts_with('-')
+            && !SHELL_BUILTINS.contains(&tokens[1].as_str())
+        {
+            return LaunchCommand::Direct(tokens[1..].to_vec());
+        }
+        if !SHELL_BUILTINS.contains(&tokens[0].as_str()) {
+            return LaunchCommand::Direct(tokens);
+        }
     }
     LaunchCommand::Shell(command.trim().to_owned())
 }
@@ -453,5 +467,42 @@ pub fn check_service_binary_preflight_with_external(
         hint: matches!(launch, LaunchCommand::Shell(_)).then(||
             "Checked the shell interpreter only. Commands inside the script were not inspected or executed.".into()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_launch_command_strips_leading_exec_and_routes_shell_builtins() {
+        assert_eq!(
+            build_launch_command("exec ./serve --port 8080"),
+            LaunchCommand::Direct(vec!["./serve".into(), "--port".into(), "8080".into()])
+        );
+        assert_eq!(
+            build_launch_command("./serve --port 8080"),
+            LaunchCommand::Direct(vec!["./serve".into(), "--port".into(), "8080".into()])
+        );
+        assert_eq!(
+            build_launch_command("exec -a alias ./serve"),
+            LaunchCommand::Shell("exec -a alias ./serve".into())
+        );
+        assert_eq!(
+            build_launch_command("exec"),
+            LaunchCommand::Shell("exec".into())
+        );
+        for builtin_cmd in ["cd subdir", "umask 077", "export FOO", "command -v tool", ". ./env.sh"]
+        {
+            assert_eq!(
+                build_launch_command(builtin_cmd),
+                LaunchCommand::Shell(builtin_cmd.into()),
+                "expected shell wrapper for `{builtin_cmd}`"
+            );
+        }
+        assert_eq!(
+            extract_primary_executable("exec ./serve --port 8080"),
+            Some("./serve".into())
+        );
     }
 }
