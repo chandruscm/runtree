@@ -61,6 +61,11 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 005 · Round 2 full 16-project catalog on `4aad905`](005-round-2-full-catalog.md) —
+  full 16-project fresh sweep (11/16 pass), matched `0f5206c` → `4aad905` deltas,
+  `scope: repository` + `worktree.*` identity hazard, pre-`prepare` port checks,
+  `x-*` YAML anchor & `prerequisites`/`links` schema ergonomics, and cold-compile
+  verify timeouts.
 - [Review 004 · Cloud Antigravity batch across all four tiers](004-cloud-antigravity-batch.md) —
   IPv6 loopback TCP readiness, redaction false positives, pre-launch port checks,
   dotenv fidelity, link origins and setup verification discipline.
