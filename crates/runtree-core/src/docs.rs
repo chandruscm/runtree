@@ -94,8 +94,13 @@ pair would request compatible launches (`concepts`).
 - **Avoid redundant choices:** Avoid adding alias environments that resolve to identical behavior
   unless operators genuinely need separate choices, because extra options expand run identities
   and interactive menus.
-- Repeated literals can use YAML anchors. Keep the expanded environments self-contained and
-  review any expanded definition with `runtree inspect config --service SVC --env ENV --text`.
+- Repeated literals can use YAML anchors (including top-level `x-*` extension keys, which are
+  ignored after anchor expansion). Keep the expanded environments self-contained and review any
+  expanded definition with `runtree inspect config --service SVC --env ENV --text`.
+- `prerequisites` and `links` are keyed YAML maps, not sequences — for example
+  `prerequisites: {tool: {command: "command -v tool", hint: "Install tool."}}` and
+  `links: {docs: "{{ origin }}/docs"}`. Inline multiline commands run under POSIX `/bin/sh` by
+  default; avoid shell-specific options unless `shell:` specifies another interpreter.
 - Enumerate every operational variant present in repository scripts and docs (tiers, zones,
   modes, fixed ports). Either declare each independently addressable variant or state deliberate
   exclusions clearly.
@@ -329,8 +334,12 @@ Managed processes and tasks have three scopes:
 | `repository` | Compatible runs across linked checkouts | Main checkout |
 
 Sharing a process requires the same service and environment with compatible commands, bindings
-and process settings. Stopping a run releases its ownership. The last owner stops the process.
-`SERVICE_CONFIG_CHANGED` lists `changedFields` without values. For `callerPath`, check the
+and process settings. Keep `scope: repository` launch inputs invariant across worktrees (do not
+interpolate `worktree.*` other than `worktree.mainPath`, or `run.id`, into repository-shared
+commands or `env`; `runtree inspect` and `doctor` flag this as `sharedIdentityHazard`).
+Stopping a run releases its ownership. The last owner stops the process. If a launch script creates
+auxiliary resources that should be removed on `stop` even in `main`, see `worktrees` for cleanup
+traps. `SERVICE_CONFIG_CHANGED` lists `changedFields` without values. For `callerPath`, check the
 requesting shell's PATH. Restore compatible inputs or coordinate a restart with other owners.
 
 Managed processes run in daemon-owned PTYs. The default panes are the runner and a debug
@@ -487,7 +496,10 @@ Omit `ready` when there is no reliable signal. All configured probes must pass:
 - `command: ./check-ready` succeeds on exit 0. `dir` defaults to the service directory.
   Use `envFrom` for service inputs and `shell` for an explicit interpreter.
 
-Set `interval` and `timeout` as needed. On timeout (exit 6) inspect `error.details.lastFailure`
+Set `interval` and `timeout` as needed. Each `ready.http` attempt allows up to `max(interval, 5s)`
+(clamped to the remaining `timeout`); for endpoints that block while compiling lazily on the first
+request, prefer a fast readiness signal (`ready.tcp` or a lightweight health endpoint) paired with
+HTTP `verify` checks. On timeout (exit 6) inspect `error.details.lastFailure`
 and OS-observed `listeningPorts` where available. `portsMentionedInLogs` contains unverified clues.
 
 `health: true` repeats the ready probe on managed runners only. Defaults: `interval: 30s`,
@@ -518,8 +530,12 @@ to run them on demand.
   `{"$nonEmpty": true}`, `{"$ne": null}` and `{"$contains": "ok"}`.
   HTTP verification results include staged `timing` (`timeoutMs`, `totalMs`, `reachedPhase`,
   `dnsMs`, `tcpConnectMs`, `tlsHandshakeMs`, `ttfbMs`, `bodyReadMs`, `resolvedAddresses`,
-  `connectedAddress`, `alpn`). `runtree verify --compact --json` omits timing on passing checks
-  while preserving full timing on failures.
+  `connectedAddress`, `alpn`). `verify` checks default to `timeout: 30s`; set a longer explicit
+  `timeout` (or pre-build in a `prepare` task) for endpoints that compile lazily on first request.
+  When verifying cross-origin or allowlist headers, send the actual peer origin
+  (`{{ services.<ui>.origin }}`) rather than a hardcoded loopback hostname so `127.0.0.1` vs.
+  `localhost` mismatches fail loudly. `runtree verify --compact --json` omits timing on passing
+  checks while preserving full timing on failures.
 - `command` must exit 0. Use `command: |` with indented source for multiline scripts or YAML
   punctuation. Set `dir` relative to the checkout root, `shell` (for example `shell: /bin/sh -c`
   or an explicit interpreter) and `timeout` as needed.
@@ -587,7 +603,9 @@ services:
 - Full and targeted restarts evaluate preparation. A named managed restart keeps live ports and
   skips launch hooks and verification. A full restart runs the lifecycle again.
 - `runtree run sync --id ID --dry-run --json` previews a manual task. Omit `--dry-run` to run it.
-  Repeat `--set KEY=VALUE` for temporary overrides. Choices and tasks with `confirm: true` require confirmation.
+  Repeat `--set KEY=VALUE` for temporary overrides. Use `envPassthrough: [VAR]` on a task to
+  forward caller variables (including into daemon-run `watch`/`interval` tasks). Choices and tasks
+  with `confirm: true` require confirmation.
 - **Timeouts:** `TaskConfig.timeout` defaults to `2m`. Set a longer `timeout` explicitly for cold
   builds or dependency installs:
 
@@ -705,13 +723,22 @@ Review candidates carefully; `--force` can bypass safeguards including mounted-v
 
 - **Logical isolation over a shared store:** Run one `scope: repository` data store from the main
   checkout and isolate each worktree's database, schema or keyspace via `{{ worktree.dbSlug }}`
-  (SQL-safe identifier) or `{{ worktree.slot }}` (numeric index; main is `0`).
+  (SQL-safe identifier) or `{{ worktree.slot }}` (numeric index; main is `0`). Keep the shared
+  service's own `command` and `env` free of `worktree.*` (except `worktree.mainPath`) and
+  `run.id`, and pass worktree-specific logical names through `exports` or consumer `env`.
 - **Isolated containers, loopback binds and non-invasive overrides:** Derive container or
   orchestrator project names from scope (`{{ project }}_{{ worktree.dbSlug }}` or `{{ run.id }}`),
   publish ports on loopback (`127.0.0.1:{{ port }}` or `127.0.0.1:{{ ports.db }}`) rather than
   `0.0.0.0`, apply worktree-specific overrides via environment variables or separate override
-  arguments instead of modifying tracked definitions, and register `worktree.preRemove` commands
-  to clean up per-worktree containers, volumes or logical databases on `wt rm`.
+  arguments instead of modifying tracked definitions, audit *all* services in wrapped multi-service
+  orchestrator files (clearing fixed names, internal wildcard port publishes and host or socket
+  mounts across every enabled service), and register `worktree.preRemove` commands to clean up
+  per-worktree containers, volumes or logical databases on `wt rm`.
+- **Teardown on `stop` vs. `wt rm`:** `worktree.preRemove` runs only when removing a linked
+  worktree (never on `main`). If a service launch script creates auxiliary resources (such as
+  temporary networks, sub-stacks or lock files) that must be removed on `runtree stop`, trap
+  `INT`/`TERM` in a POSIX `/bin/sh` wrapper (`child=$!; trap cleanup INT TERM; wait "$child"`)
+  with `stopSignal`/`stopTimeout` instead of replacing the shell with `exec`.
 - **Checkout-local prerequisites:** Relative `file:` prerequisites look in the selected worktree
   first and fall back to the main checkout (`matchedIn: "main"`). When files in `main` must not
   satisfy a linked worktree, check the active checkout directly with `command: test -f <path>`."#;
@@ -1306,6 +1333,9 @@ mod tests {
             "Selection vs. startup order",
             "services.<id>?.<prop> ?? <fallback>",
             "Avoid redundant choices",
+            "top-level `x-*` extension keys",
+            "keyed YAML maps",
+            "POSIX `/bin/sh`",
         ] {
             assert!(authoring.contains(needle), "authoring missing {needle}");
         }
@@ -1337,8 +1367,20 @@ mod tests {
             "skipIfReused: <service-id>",
             "do not block `runtree start`",
             "command: test -f <path>",
+            "timeout: 30s",
+            "{{ services.<ui>.origin }}",
         ] {
             assert!(verify.contains(needle), "verify missing {needle}");
+        }
+
+        let ready = render_doc_section("ready").unwrap();
+        for needle in ["max(interval, 5s)", "ready.tcp"] {
+            assert!(ready.contains(needle), "ready missing {needle}");
+        }
+
+        let concepts = render_doc_section("concepts").unwrap();
+        for needle in ["sharedIdentityHazard", "worktree.mainPath", "cleanup\ntraps"] {
+            assert!(concepts.contains(needle), "concepts missing {needle}");
         }
 
         let tasks = render_doc_section("tasks").unwrap();
@@ -1347,6 +1389,7 @@ mod tests {
             "defaults to `2m`",
             "timeout: 10m",
             "scope: worktree",
+            "envPassthrough: [VAR]",
         ] {
             assert!(tasks.contains(needle), "tasks missing {needle}");
         }
@@ -1359,6 +1402,8 @@ mod tests {
             "127.0.0.1:{{ port }}",
             "worktree.preRemove",
             "command: test -f <path>",
+            "Teardown on `stop` vs. `wt rm`",
+            "trap cleanup INT TERM",
         ] {
             assert!(worktrees.contains(needle), "worktrees missing {needle}");
         }

@@ -426,6 +426,8 @@ fn prompt_setup_and_docs_sections_expose_new_guidance_via_cli() {
         "{{ run.id }}",
         "0.0.0.0",
         "host socket mounts",
+        "scope: repository",
+        "{{ services.<ui>.origin }}",
         "verify added presets live",
     ] {
         assert!(
@@ -435,9 +437,12 @@ fn prompt_setup_and_docs_sections_expose_new_guidance_via_cli() {
     }
 
     for (section, needles) in [
-        ("tasks", &["TaskConfig.timeout", "timeout: 10m", "scope: worktree"][..]),
-        ("verify", &["do not block `runtree start`", "command: test -f <path>"][..]),
-        ("worktrees", &["scope: repository", "{{ worktree.dbSlug }}", "worktree.preRemove"][..]),
+        ("authoring", &["top-level `x-*` extension keys", "keyed YAML maps", "POSIX `/bin/sh`"][..]),
+        ("tasks", &["TaskConfig.timeout", "timeout: 10m", "scope: worktree", "envPassthrough: [VAR]"][..]),
+        ("ready", &["max(interval, 5s)"][..]),
+        ("verify", &["do not block `runtree start`", "command: test -f <path>", "timeout: 30s", "{{ services.<ui>.origin }}"][..]),
+        ("worktrees", &["scope: repository", "{{ worktree.dbSlug }}", "worktree.preRemove", "Teardown on `stop` vs. `wt rm`", "trap cleanup INT TERM"][..]),
+        ("concepts", &["sharedIdentityHazard"][..]),
         ("env", &["literal `${VAR}` value"][..]),
         ("routing", &["ports: [broker]", "services.queue.ports.broker"][..]),
         (
