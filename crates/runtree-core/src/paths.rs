@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
@@ -185,7 +185,11 @@ pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir).map_err(|ce| map_state_dir_io_error(dir, ce))?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|ce| map_state_dir_io_error(dir, ce))?;
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             Ok(())
         }

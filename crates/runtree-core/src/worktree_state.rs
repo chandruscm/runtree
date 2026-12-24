@@ -1,7 +1,9 @@
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use runtree_protocol::{AgentOrigin, ExitCode, RuntreeError, RuntreeResult};
 
@@ -9,6 +11,8 @@ use crate::paths::{
     ensure_secure_dir, runtree_home_dir, worktree_lock_path, worktree_stamp_path,
     worktrees_state_dir,
 };
+
+static WORKTREE_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Computes a deterministic 64-bit FNV-1a hex digest (`16` lowercase hex chars).
 pub fn fnv1a64_hex(input: &str) -> String {
@@ -60,6 +64,7 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| {
             RuntreeError::new(
@@ -100,7 +105,8 @@ pub fn save_worktree_state(record: &WorktreeStateRecord) -> RuntreeResult<()> {
 
     let hash = fnv1a64_hex(&record.worktree_path);
     let path = worktree_stamp_path(&hash)?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = WORKTREE_STATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let json = serde_json::to_string_pretty(record).map_err(|e| {
         RuntreeError::new(
             "WORKTREE_STATE_ERROR",
@@ -108,14 +114,29 @@ pub fn save_worktree_state(record: &WorktreeStateRecord) -> RuntreeResult<()> {
             ExitCode::GeneralError,
         )
     })?;
-    fs::write(&tmp, json).map_err(|e| {
-        RuntreeError::new(
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| {
+            RuntreeError::new(
+                "WORKTREE_STATE_ERROR",
+                format!("Failed creating temp worktree state {}: {e}", tmp.display()),
+                ExitCode::GeneralError,
+            )
+        })?;
+    if let Err(e) = tmp_file.write_all(json.as_bytes()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntreeError::new(
             "WORKTREE_STATE_ERROR",
             format!("Failed writing temp worktree state {}: {e}", tmp.display()),
             ExitCode::GeneralError,
-        )
-    })?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        ));
+    }
+    let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+    drop(tmp_file);
     fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         RuntreeError::new(
@@ -165,4 +186,73 @@ pub fn list_worktree_states_for_repo(repo_root: &str) -> Vec<WorktreeStateRecord
         .into_iter()
         .filter(|r| r.repo_root == repo_root)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::with_test_home;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn concurrent_save_worktree_state_avoids_tmp_collision_and_sets_secure_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("runtree-home");
+
+        let mut handles = Vec::new();
+        for slot in 0..8u32 {
+            let home = home.clone();
+            handles.push(std::thread::spawn(move || {
+                with_test_home(&home, || {
+                    for _ in 0..10 {
+                        let rec = WorktreeStateRecord {
+                            worktree_path: "/tmp/repo/wt-shared".into(),
+                            repo_root: "/tmp/repo".into(),
+                            worktree_slug: "wt-shared".into(),
+                            db_slug: "wt_shared".into(),
+                            slot,
+                            config_path: None,
+                            origin: None,
+                        };
+                        save_worktree_state(&rec).expect("save_worktree_state");
+                    }
+                });
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+
+        with_test_home(&home, || {
+            let _lock = acquire_worktree_lock("/tmp/repo/wt-shared").expect("acquire lock");
+            let loaded = load_worktree_state("/tmp/repo/wt-shared").expect("loaded state");
+            assert_eq!(loaded.worktree_slug, "wt-shared");
+
+            let home_mode = fs::metadata(&home).expect("home meta").mode() & 0o777;
+            assert_eq!(home_mode, 0o700);
+            let wt_dir = worktrees_state_dir().expect("wt dir");
+            let wt_dir_mode = fs::metadata(&wt_dir).expect("wt dir meta").mode() & 0o777;
+            assert_eq!(wt_dir_mode, 0o700);
+
+            let hash = fnv1a64_hex("/tmp/repo/wt-shared");
+            let stamp_path = worktree_stamp_path(&hash).expect("stamp path");
+            let stamp_mode = fs::metadata(&stamp_path).expect("stamp meta").mode() & 0o777;
+            assert_eq!(stamp_mode, 0o600);
+
+            let lock_path = worktree_lock_path(&hash).expect("lock path");
+            let lock_mode = fs::metadata(&lock_path).expect("lock meta").mode() & 0o777;
+            assert_eq!(lock_mode, 0o600);
+
+            // Confirm no leftover `.tmp.*` files remain.
+            let leftovers: Vec<_> = fs::read_dir(&wt_dir)
+                .expect("read_dir")
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "expected no leftover temp files: {leftovers:?}"
+            );
+        });
+    }
 }

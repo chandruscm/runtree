@@ -101,16 +101,13 @@ pub fn cow_clone_tree_strict(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
         match linux_ficlone_tree(src, dst) {
             Ok(CowOutcome::Cloned) => Ok(CowOutcome::Cloned),
             Ok(CowOutcome::Unsupported) => {
-                if let Ok(m) = fs::symlink_metadata(dst) {
-                    if m.is_dir() && !m.file_type().is_symlink() {
-                        let _ = fs::remove_dir_all(dst);
-                    } else {
-                        let _ = fs::remove_file(dst);
-                    }
-                }
+                cleanup_partial_dst(dst);
                 Ok(CowOutcome::Unsupported)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                cleanup_partial_dst(dst);
+                Err(e)
+            }
         }
     }
 
@@ -163,14 +160,34 @@ fn macos_clonefile(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
 }
 
 #[cfg(target_os = "linux")]
+fn cleanup_partial_dst(dst: &Path) {
+    if let Ok(m) = fs::symlink_metadata(dst) {
+        if m.is_dir() && !m.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(dst);
+        } else {
+            let _ = fs::remove_file(dst);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn linux_ficlone_file(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
     use std::os::unix::io::AsRawFd;
 
     // Linux `_IOW(0x94, 9, int)` = 0x4004_9409
     const FICLONE: nix::libc::Ioctl = 0x4004_9409u32 as nix::libc::Ioctl;
 
+    // Avoid opening FIFOs (which block indefinitely) or non-regular special files (sockets/devices).
+    let pre_meta = fs::metadata(src)?;
+    if !pre_meta.is_file() {
+        return Ok(CowOutcome::Unsupported);
+    }
+
     let src_file = fs::File::open(src)?;
     let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() {
+        return Ok(CowOutcome::Unsupported);
+    }
     let dst_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -219,6 +236,10 @@ fn linux_ficlone_tree(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
             }
         }
         return Ok(CowOutcome::Cloned);
+    }
+    if !meta.is_file() {
+        // FIFOs block indefinitely on `File::open`, and sockets/devices cannot be FICLONE'd.
+        return Ok(CowOutcome::Unsupported);
     }
     linux_ficlone_file(src, dst)
 }

@@ -2,7 +2,8 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
@@ -24,6 +25,7 @@ fn acquire_state_lock() -> RuntreeResult<StateLockGuard> {
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| {
             RuntreeError::new(
@@ -97,14 +99,29 @@ pub fn save_shared_state(state: &SharedRefState) -> RuntreeResult<()> {
             ExitCode::GeneralError,
         )
     })?;
-    fs::write(&tmp, json).map_err(|e| {
-        RuntreeError::new(
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| {
+            RuntreeError::new(
+                "STATE_WRITE_ERROR",
+                format!("Failed to create temp state file: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+    if let Err(e) = tmp_file.write_all(json.as_bytes()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntreeError::new(
             "STATE_WRITE_ERROR",
             format!("Failed to write temp state file: {e}"),
             ExitCode::GeneralError,
-        )
-    })?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        ));
+    }
+    let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+    drop(tmp_file);
     fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         RuntreeError::new(
