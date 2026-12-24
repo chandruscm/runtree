@@ -511,6 +511,10 @@ pub struct ResolvedService {
     /// Keys whose resolved values originate from a declared secret source (provenance-only).
     #[serde(skip)]
     pub tainted_env_keys: BTreeSet<String>,
+    /// Structured taint trees for `envJson` / `envJsonPatch` keys so downstream consumers
+    /// (such as task `envFrom` + `envJsonPatch` or `{{ env.KEY }}`) preserve clean sibling leaves.
+    #[serde(skip)]
+    pub json_taints: BTreeMap<String, crate::ExportTaint>,
     /// Declared `secrets:` patterns for the selected environment (used for effective-view taint resolution).
     #[serde(skip)]
     pub secret_patterns: Vec<String>,

@@ -1379,6 +1379,15 @@ impl Catalog<'_> {
                 matches!(step, ValueStep::Export { name: true, .. }).then_some(path.clone())
             })
             .collect();
+        let secret_exports: BTreeMap<String, Vec<String>> = selections
+            .iter()
+            .filter_map(|(id, env_name)| {
+                self.environment(id, env_name)
+                    .ok()
+                    .filter(|e| !e.secrets.is_empty())
+                    .map(|e| (id.clone(), e.secrets.clone()))
+            })
+            .collect();
         'plan: loop {
             let (order, edges) = steps.order(selections, &buffers)?;
             let mut early: BTreeSet<_> = derived.values().cloned().collect();
@@ -1391,15 +1400,6 @@ impl Catalog<'_> {
                     candidates.extend(edges[path].iter().cloned());
                 }
             }
-            let secret_exports: BTreeMap<String, Vec<String>> = selections
-                .iter()
-                .filter_map(|(id, env_name)| {
-                    self.environment(id, env_name)
-                        .ok()
-                        .filter(|e| !e.secrets.is_empty())
-                        .map(|e| (id.clone(), e.secrets.clone()))
-                })
-                .collect();
             for path in &order {
                 let required = early.contains(path);
                 if done.contains(path)

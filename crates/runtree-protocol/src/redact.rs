@@ -170,7 +170,11 @@ impl ExportTaint {
                                 values.remove(k);
                             }
                         } else if pt.is_tainted() {
-                            values.insert(k.clone(), pt);
+                            let mut inserted = Self::Clean;
+                            inserted.merge_patch(&serde_json::Value::Null, pv, pt);
+                            if inserted.is_tainted() {
+                                values.insert(k.clone(), inserted);
+                            }
                         }
                     }
                 }
@@ -366,14 +370,22 @@ struct CompiledRedactor {
 }
 
 impl CompiledRedactor {
-    fn build(base_patterns: &[String], derived_patterns: &[String]) -> Option<Self> {
-        if base_patterns.is_empty() && derived_patterns.is_empty() {
+    fn build(
+        base_patterns: &[String],
+        light_derived: &[String],
+        heavy_derived: &[String],
+    ) -> Option<Self> {
+        if base_patterns.is_empty() && light_derived.is_empty() && heavy_derived.is_empty() {
             return None;
         }
 
         // Assign compact byte equivalence classes (`0` reserved for bytes absent from all patterns).
         let mut seen = [false; 256];
-        for pat in base_patterns.iter().chain(derived_patterns.iter()) {
+        for pat in base_patterns
+            .iter()
+            .chain(light_derived.iter())
+            .chain(heavy_derived.iter())
+        {
             for &b in pat.as_bytes() {
                 seen[b as usize] = true;
             }
@@ -396,24 +408,26 @@ impl CompiledRedactor {
             next_class
         };
 
-        // Build trie with exact per-state `depths` and `max_match_len`, enforcing a hard
-        // memory budget on derived patterns while always prioritizing raw base secrets.
+        // Build trie with exact per-state `depths` and `max_match_len`, prioritizing raw base
+        // secrets first, then lightweight derived encodings, then heavy derived encodings, with a
+        // dedicated derived-state reserve so one large PEM cannot starve other secrets' encodings.
         const MISSING: u32 = u32::MAX;
-        let max_derived_states = (MAX_DFA_TRANSITION_BYTES / (stride.max(1) * 4)).max(1024);
-        let max_total_states = max_derived_states.saturating_mul(2);
+        let max_derived_growth = (MAX_DFA_TRANSITION_BYTES / (stride.max(1) * 4)).max(1024);
+        let max_base_states = max_derived_growth.saturating_mul(2);
         let mut transitions = vec![MISSING; stride];
         let mut depths = vec![0u32];
         let mut max_match_len = vec![0u32];
         let mut max_pattern_len = 0usize;
-        let mut accepted: Vec<&str> = Vec::with_capacity(base_patterns.len() + derived_patterns.len());
+        let mut accepted: Vec<&str> =
+            Vec::with_capacity(base_patterns.len() + light_derived.len() + heavy_derived.len());
 
-        let mut insert_pattern = |pat: &str, state_cap: usize| -> bool {
+        let mut insert_pattern = |pat: &str, state_cap: usize| -> Option<usize> {
             let bytes = pat.as_bytes();
             if bytes.is_empty() {
-                return false;
+                return None;
             }
             if depths.len().saturating_add(bytes.len()) > state_cap {
-                return false;
+                return None;
             }
             max_pattern_len = max_pattern_len.max(bytes.len());
             let mut cur = 0usize;
@@ -433,16 +447,24 @@ impl CompiledRedactor {
                 }
             }
             max_match_len[cur] = max_match_len[cur].max(bytes.len() as u32);
-            true
+            Some(depths.len())
         };
 
+        let mut base_states = 1usize;
         for pat in base_patterns {
-            if insert_pattern(pat, max_total_states) {
+            if let Some(n) = insert_pattern(pat, max_base_states) {
+                base_states = n;
                 accepted.push(pat.as_str());
             }
         }
-        for pat in derived_patterns {
-            if insert_pattern(pat, max_derived_states) {
+        let derived_cap = base_states.saturating_add(max_derived_growth);
+        for pat in light_derived {
+            if insert_pattern(pat, derived_cap).is_some() {
+                accepted.push(pat.as_str());
+            }
+        }
+        for pat in heavy_derived {
+            if insert_pattern(pat, derived_cap).is_some() {
                 accepted.push(pat.as_str());
             }
         }
@@ -718,9 +740,22 @@ struct AnsiPerformer {
 
 impl AnsiPerformer {
     fn push_tag(&mut self, tag: AnsiTag) {
+        const MAX_PENDING_ANSI_TAGS: usize = 256;
         if !self.redactor.has_pending() && self.tags.is_empty() && self.utf8_len == 0 {
             self.out.push_str(&tag.seq);
         } else {
+            if self.tags.back().is_some_and(|prev| {
+                prev.is_sgr && tag.is_sgr && prev.clean_pos == tag.clean_pos && prev.seq == tag.seq
+            }) {
+                return;
+            }
+            if self.tags.len() >= MAX_PENDING_ANSI_TAGS {
+                if let Some(idx) = self.tags.iter().position(|t| !t.is_osc8_close) {
+                    self.tags.remove(idx);
+                } else {
+                    self.tags.pop_front();
+                }
+            }
             self.tags.push_back(tag);
         }
     }
@@ -897,7 +932,7 @@ impl vte::Perform for AnsiPerformer {
                 if j > 0 {
                     seq.push(':');
                 }
-                seq.push_str(&p.to_string());
+                let _ = std::fmt::Write::write_fmt(&mut seq, format_args!("{p}"));
             }
         }
         seq.push(action);
@@ -1047,6 +1082,12 @@ impl SensitiveValues {
             self.collect_secret_json_leaves(&json, depth + 1, changed);
         } else if value.contains('\n') || value.contains('\r') {
             self.collect_multiline_secret_parts(value, changed);
+        } else if value.contains("-----BEGIN ") && value.contains("\\n") {
+            let unescaped = value.replace("\\r\\n", "\n").replace("\\n", "\n");
+            if is_globally_redactable(&unescaped) && self.raw.insert(unescaped.clone()) {
+                *changed = true;
+            }
+            self.collect_multiline_secret_parts(&unescaped, changed);
         }
 
         // Reverse / unwrapped provenance: DSN password when the DSN itself is a secret.
@@ -1125,8 +1166,8 @@ impl SensitiveValues {
     fn collect_multiline_secret_parts(&mut self, value: &str, changed: &mut bool) {
         let is_pem = value.contains("-----BEGIN ");
         let mut pem_body = String::new();
-        for raw_line in value.split('\n') {
-            let line = raw_line.trim_end_matches('\r').trim();
+        for raw_line in value.split(['\n', '\r']) {
+            let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
@@ -1149,8 +1190,8 @@ impl SensitiveValues {
     fn compiled(&self) -> Option<Arc<CompiledRedactor>> {
         self.compiled
             .get_or_init(|| {
-                let (base, derived) = expand_all_patterns(&self.raw);
-                CompiledRedactor::build(&base, &derived).map(Arc::new)
+                let (base, light, heavy) = expand_all_patterns(&self.raw);
+                CompiledRedactor::build(&base, &light, &heavy).map(Arc::new)
             })
             .clone()
     }
@@ -1259,7 +1300,7 @@ impl SensitiveValues {
                     && self.redact_json_value_depth(&mut nested, depth + 1)
                     && let Ok(reserialized) = serde_json::to_string(&nested)
                 {
-                    *s = reserialized;
+                    *s = self.redact(&reserialized);
                     return true;
                 }
                 let redacted = self.redact(s);
@@ -1469,10 +1510,11 @@ impl SensitiveValues {
             }
             let mut single = BTreeSet::new();
             single.insert(secret.clone());
-            let (base, derived) = expand_all_patterns(&single);
+            let (base, light, heavy) = expand_all_patterns(&single);
             if base
                 .iter()
-                .chain(derived.iter())
+                .chain(light.iter())
+                .chain(heavy.iter())
                 .any(|p| text.contains(p.as_str()))
             {
                 out.record_secret(secret);
@@ -1527,35 +1569,51 @@ fn is_pem_boilerplate(line: &str) -> bool {
 /// 1. Base variants (raw, trimmed, LF/CRLF) for every secret so raw plaintext is never starved.
 /// 2. Lightweight derived variants (JSON, single URL, HTML, shell/debug) up to `MAX_EXPANDED_PATTERNS`.
 /// 3. Heavy derived variants (double-JSON, double-URL, ADR 0297 Base64/Base64URL, hex) up to remaining cap.
-fn expand_all_patterns(raw: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+fn expand_all_patterns(raw: &BTreeSet<String>) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut base_set = BTreeSet::new();
     for secret in raw {
         expand_base_variants(secret, &mut base_set);
     }
 
-    let mut derived_set = BTreeSet::new();
-    let cap = MAX_EXPANDED_PATTERNS.saturating_sub(base_set.len());
+    let total_derived_cap = MAX_EXPANDED_PATTERNS.saturating_sub(base_set.len());
+    let mut light_set = BTreeSet::new();
     for secret in raw {
-        if derived_set.len() >= cap {
+        if light_set.len() >= total_derived_cap {
             break;
         }
-        expand_light_derived(secret, &base_set, &mut derived_set, cap);
+        expand_light_derived(secret, &base_set, &mut light_set, total_derived_cap);
     }
+
+    let heavy_cap = total_derived_cap.saturating_sub(light_set.len());
+    let mut heavy_set = BTreeSet::new();
     for secret in raw {
-        if derived_set.len() >= cap {
+        if heavy_set.len() >= heavy_cap {
             break;
         }
-        expand_heavy_derived(secret, &base_set, &mut derived_set, cap);
+        expand_heavy_derived(secret, &base_set, &light_set, &mut heavy_set, heavy_cap);
     }
 
     (
         base_set.into_iter().collect(),
-        derived_set.into_iter().collect(),
+        light_set.into_iter().collect(),
+        heavy_set.into_iter().collect(),
     )
 }
 
 fn push_derived(base: &BTreeSet<String>, out: &mut BTreeSet<String>, cap: usize, p: String) {
     if out.len() < cap && !p.is_empty() && !base.contains(&p) {
+        out.insert(p);
+    }
+}
+
+fn push_heavy_derived(
+    base: &BTreeSet<String>,
+    light: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+    cap: usize,
+    p: String,
+) {
+    if out.len() < cap && !p.is_empty() && !base.contains(&p) && !light.contains(&p) {
         out.insert(p);
     }
 }
@@ -1649,6 +1707,7 @@ fn expand_light_derived(
 fn expand_heavy_derived(
     secret: &str,
     base: &BTreeSet<String>,
+    light: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
     cap: usize,
 ) {
@@ -1663,21 +1722,31 @@ fn expand_heavy_derived(
         if let Ok(double_quoted) = serde_json::to_string(json_inner) {
             let double_inner = &double_quoted[1..double_quoted.len() - 1];
             if double_inner != json_inner && double_inner != v {
-                push_derived(base, out, cap, double_inner.to_owned());
+                push_heavy_derived(base, light, out, cap, double_inner.to_owned());
             }
         }
     }
 
-    // Double URL percent-encoding (`%` -> `%25`).
+    // Double URL percent-encoding (`%` -> `%25`, plus form `+` -> `%2B`/`%2b`),
+    // lowercasing single-pass hex digits BEFORE double-encoding so `%253c` matches.
     let form_upper: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
     let rfc3986_upper = rfc3986_encode(v.as_bytes(), false);
     for enc in [&form_upper, &rfc3986_upper] {
-        if enc != v && enc.contains('%') {
-            let dbl = enc.replace('%', "%25");
-            push_derived(base, out, cap, dbl.clone());
-            let dbl_lower = lowercase_percent_hex(&dbl);
-            if dbl_lower != dbl {
-                push_derived(base, out, cap, dbl_lower);
+        if enc != v {
+            let enc_lower = lowercase_percent_hex(enc);
+            for single in [enc.as_str(), enc_lower.as_str()] {
+                if single.contains('%') || single.contains('+') {
+                    let dbl_upper = single.replace('%', "%25").replace('+', "%2B");
+                    if dbl_upper != single {
+                        push_heavy_derived(base, light, out, cap, dbl_upper);
+                    }
+                    if single.contains('+') {
+                        let dbl_lower = single.replace('%', "%25").replace('+', "%2b");
+                        if dbl_lower != single {
+                            push_heavy_derived(base, light, out, cap, dbl_lower);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1687,14 +1756,14 @@ fn expand_heavy_derived(
         &base64::engine::general_purpose::STANDARD,
         &base64::engine::general_purpose::URL_SAFE,
     ] {
-        add_adr0297_base64_variants(v.as_bytes(), engine, base, out, cap);
+        add_adr0297_base64_variants(v.as_bytes(), engine, base, light, out, cap);
     }
 
     // Hex encoding (lower & upper) strictly for `8..=256` bytes.
     if (8..=256).contains(&v.len()) {
         let (hex_lo, hex_hi) = encode_hex_pair(v.as_bytes());
-        push_derived(base, out, cap, hex_lo);
-        push_derived(base, out, cap, hex_hi);
+        push_heavy_derived(base, light, out, cap, hex_lo);
+        push_heavy_derived(base, light, out, cap, hex_hi);
     }
 }
 
@@ -1702,17 +1771,18 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
     bytes: &[u8],
     engine: &E,
     base: &BTreeSet<String>,
+    light: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
     cap: usize,
 ) {
     // Full padded and unpadded encodings
     let full = engine.encode(bytes);
     if full.len() >= 8 {
-        push_derived(base, out, cap, full.clone());
+        push_heavy_derived(base, light, out, cap, full.clone());
     }
     let unpadded = full.trim_end_matches('=');
     if unpadded.len() >= 8 && unpadded != full {
-        push_derived(base, out, cap, unpadded.to_owned());
+        push_heavy_derived(base, light, out, cap, unpadded.to_owned());
     }
 
     // Shift 0 invariant: strip `=` and 1 volatile trailing char if padded.
@@ -1723,7 +1793,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
         unpadded
     };
     if s0.len() >= 8 {
-        push_derived(base, out, cap, s0.to_owned());
+        push_heavy_derived(base, light, out, cap, s0.to_owned());
     }
 
     // Shift 1 invariant: prepend 1 dummy byte, drop first 2 chars, strip `=` (+1 if padded).
@@ -1736,7 +1806,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
     if t1.len() > 2 {
         let end1 = if had_pad1 { t1.len() - 1 } else { t1.len() };
         if end1 > 2 && end1 - 2 >= 8 {
-            push_derived(base, out, cap, t1[2..end1].to_owned());
+            push_heavy_derived(base, light, out, cap, t1[2..end1].to_owned());
         }
     }
 
@@ -1750,7 +1820,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
     if t2.len() > 3 {
         let end2 = if had_pad2 { t2.len() - 1 } else { t2.len() };
         if end2 > 3 && end2 - 3 >= 8 {
-            push_derived(base, out, cap, t2[3..end2].to_owned());
+            push_heavy_derived(base, light, out, cap, t2[3..end2].to_owned());
         }
     }
 }
@@ -1910,7 +1980,7 @@ fn encode_hex_pair(bytes: &[u8]) -> (String, String) {
 
 pub fn strip_ansi_escapes(text: &str) -> String {
     static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+        Regex::new(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
             .expect("valid ansi regex")
     });
     ANSI_RE.replace_all(text, "").into_owned()
@@ -2257,5 +2327,85 @@ mod tests {
 
         assert!(crate::LogQueryRequest::default().collapse);
         assert!(crate::EventStreamRequest::default().collapse);
+    }
+
+    #[test]
+    fn large_pem_does_not_starve_derived_encodings_and_edge_cases_redacted() {
+        let mut sv = SensitiveValues::default();
+        // Large PEM (~6 KiB) alongside a normal secret with percent-escapable chars
+        let mut pem = String::from("-----BEGIN TEST KEY-----\n");
+        for i in 0..80 {
+            pem.push_str(&format!("PEMLINE{:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH\n", i));
+        }
+        pem.push_str("-----END TEST KEY-----");
+        sv.record_secret(&pem);
+
+        let token = "tok/with+plus:and space99";
+        sv.record_secret(token);
+
+        // Literal \n-escaped PEM decomposition
+        let escaped_pem = "-----BEGIN TEST KEY-----\\nESCAPEDPEMBODYLINE1234567890\\n-----END TEST KEY-----";
+        sv.record_secret(escaped_pem);
+
+        // Normal secret's derived forms (URL, lowercase double-URL, form double-URL, Base64) are NOT starved by large PEM
+        let url_lower = "tok%2fwith%2bplus%3aand%20space99";
+        let dbl_url_lower = "tok%252fwith%252bplus%253aand%2520space99";
+        let form_dbl = "tok%252Fwith%252Bplus%253Aand%2Bspace99";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
+        assert_eq!(sv.redact(url_lower), REDACTED);
+        assert_eq!(sv.redact(dbl_url_lower), REDACTED);
+        assert_eq!(sv.redact(form_dbl), REDACTED);
+        assert_eq!(sv.redact(&b64), REDACTED);
+        assert_eq!(sv.redact("ESCAPEDPEMBODYLINE1234567890"), REDACTED);
+
+        // Colon-separated ECMA-48 SGR sequences are stripped cleanly
+        assert_eq!(
+            strip_ansi_escapes("\x1b[38:2:255:128:0mhello\x1b[0m"),
+            "hello"
+        );
+
+        // Consecutive SGR flood does not blow up AnsiStreamRedactor tag queue
+        let mut flood = String::new();
+        for i in 0..600 {
+            flood.push_str(&format!("\x1b[3{}m", i % 8));
+        }
+        flood.push_str(token);
+        flood.push_str("\x1b[0m");
+        let redacted_flood = sv.redact_preserving_ansi(&flood);
+        assert!(!redacted_flood.contains(token));
+        assert!(redacted_flood.contains(REDACTED));
+
+        // ExportTaint::merge_patch prunes RFC 7396 null leaves on newly inserted nested patch objects
+        let patch_val = serde_json::json!({ "nested": { "keep": "x", "drop": null } });
+        let mut nested_values = BTreeMap::new();
+        nested_values.insert("keep".to_string(), ExportTaint::Tainted);
+        nested_values.insert("drop".to_string(), ExportTaint::Tainted);
+        let mut root_values = BTreeMap::new();
+        root_values.insert(
+            "nested".to_string(),
+            ExportTaint::Object {
+                tainted_keys: BTreeSet::new(),
+                values: nested_values,
+            },
+        );
+        let patch_taint = ExportTaint::Object {
+            tainted_keys: BTreeSet::new(),
+            values: root_values,
+        };
+        let mut merged = ExportTaint::Object {
+            tainted_keys: BTreeSet::new(),
+            values: BTreeMap::new(),
+        };
+        merged.merge_patch(&serde_json::json!({}), &patch_val, patch_taint);
+        if let ExportTaint::Object { values: root, .. } = merged {
+            if let Some(ExportTaint::Object { values: nested, .. }) = root.get("nested") {
+                assert!(nested.contains_key("keep"));
+                assert!(!nested.contains_key("drop"));
+            } else {
+                panic!("expected nested Object taint");
+            }
+        } else {
+            panic!("expected root Object taint");
+        }
     }
 }

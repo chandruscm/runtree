@@ -404,7 +404,7 @@ impl ExportBuffers {
         exports: &mut BTreeMap<String, Value>,
         value: Value,
         taint: ExportTaint,
-        mut export_taints: Option<&mut BTreeMap<String, ExportTaint>>,
+        export_taints: Option<&mut BTreeMap<String, ExportTaint>>,
     ) {
         let ValueStep::Export { id, key, .. } = step else {
             unreachable!()
@@ -425,7 +425,7 @@ impl ExportBuffers {
             crate::resolver::json_merge_patch(&mut result, patch_val);
         }
         exports.insert(key.clone(), result);
-        if let Some(taints) = export_taints.as_deref_mut() {
+        if let Some(taints) = export_taints {
             if result_taint.is_tainted() {
                 taints.insert(key.clone(), result_taint);
             } else {

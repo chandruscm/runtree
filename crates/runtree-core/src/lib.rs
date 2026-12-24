@@ -5857,4 +5857,157 @@ services:
             "config without url logs: should omit onDemandLogs line: {proxy_guide}"
         );
     }
+
+    #[test]
+    fn mixed_taint_json_no_poisoning_short_command_secret_and_task_env_from_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join(".env.sec"),
+            "SECRET_TOKEN=tok-very-secret-42\nSHORT_TOK=s3cr\n",
+        )
+        .unwrap();
+
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: taint-audit
+routing:
+  enabled: false
+tasks:
+  migrate:
+    envFrom: auth
+    command: "./run-migrate --key {{ env.SHORT_TOK }}"
+    envJsonPatch:
+      BUNDLE:
+        extraPublic: "http://127.0.0.1:9191/public-path"
+services:
+  auth:
+    environments:
+      local:
+        command: "./serve-auth --tok={{ env.SHORT_TOK }}"
+        envFiles:
+          - path: .env.sec
+            secret: true
+        secrets: ["API_SECRET", "mapSecret"]
+        envJson:
+          BUNDLE:
+            publicUrl: "http://127.0.0.1:4010/health"
+            token: "{{ env.SECRET_TOKEN }}"
+        exports:
+          cfg:
+            publicUrl: "http://127.0.0.1:4010/health"
+            token: "{{ env.SECRET_TOKEN }}"
+          mapSecret:
+            publicKeyName: "{{ env.SECRET_TOKEN }}"
+  web:
+    environments:
+      local:
+        command: "./serve-web"
+        dependsOn: [auth]
+        env:
+          AUTH_CFG: "{{ services.auth.exports.cfg }}"
+          AUTH_CFG_COPY: "${AUTH_CFG}"
+          AUTH_URL: "{{ services.auth.exports.cfg.publicUrl }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let wt = runtree_protocol::WorktreeInfo {
+            path: root.to_string_lossy().to_string(),
+            head: "0000000".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: runtree_protocol::AgentOrigin::Main,
+        };
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "auth=local,web=local",
+            &root.to_string_lossy(),
+            &resolver::ResolveOptions::default(),
+        )
+        .unwrap();
+
+        // 1. Public sibling URL inside mixed-taint JSON exports/envJson MUST NOT be poisoned globally!
+        assert_eq!(
+            resolved.sensitive.redact("http://127.0.0.1:4010/health"),
+            "http://127.0.0.1:4010/health"
+        );
+        // 2. Actual secret leaf IS redacted.
+        assert_eq!(
+            resolved.sensitive.redact("tok-very-secret-42"),
+            runtree_protocol::REDACTED
+        );
+        // 3. Computed key name inside `secrets:`-declared map is NOT falsely tainted.
+        assert_eq!(
+            resolved.sensitive.redact("publicKeyName"),
+            "publicKeyName"
+        );
+        // 4. Short secret interpolated into `command` IS redacted (via `interpolate_probe_string`).
+        let auth_svc = resolved.services.iter().find(|s| s.id == "auth").unwrap();
+        assert!(
+            !resolved.sensitive.redact(&auth_svc.command).contains("s3cr"),
+            "short secret leaked in auth.command"
+        );
+        // 5. Task with `envFrom: auth` inherits `secret_patterns` (`API_SECRET`) for `--set` overrides
+        //    and preserves clean sibling URLs across `envJsonPatch`.
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("API_SECRET".to_string(), "override-secret-777".to_string());
+        let task = resolver::resolve_task_with_overrides(&cfg, &resolved, "migrate", &overrides)
+            .unwrap();
+        assert!(task.tainted_env_keys.contains("API_SECRET"));
+        assert_eq!(
+            task.sensitive.redact("override-secret-777"),
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(
+            task.sensitive.redact("http://127.0.0.1:4010/health"),
+            "http://127.0.0.1:4010/health"
+        );
+        assert_eq!(
+            task.sensitive.redact("http://127.0.0.1:9191/public-path"),
+            "http://127.0.0.1:9191/public-path"
+        );
+        assert!(
+            !task.sensitive.redact(&task.command).contains("s3cr"),
+            "short secret leaked in task.command"
+        );
+
+        // 6. Skill rendering matrix: (false, false) and (true, true) + disambiguated placeholders.
+        let bare_guide = skill::render_operating_instructions(&cfg);
+        assert!(!bare_guide.contains("runtree traffic"));
+        assert!(!bare_guide.contains("onDemandLogs"));
+
+        let both_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: both-guide
+routing:
+  enabled: true
+services:
+  web:
+    environments:
+      local:
+        command: ./web
+        route: true
+  api:
+    environments:
+      remote:
+        url: https://api.example.test
+        logs: ./fetch-logs
+"#,
+        )
+        .unwrap();
+        let both_guide = skill::render_operating_instructions(&both_cfg);
+        assert!(both_guide.contains("runtree traffic --id ID --errors --text"));
+        assert!(both_guide.contains("--request-id REQ_ID --id ID --text"));
+        assert!(both_guide.contains("onDemandLogs"));
+        assert!(both_guide.contains("runtree logs SERVICE --id ID --since 5m --text"));
+    }
 }

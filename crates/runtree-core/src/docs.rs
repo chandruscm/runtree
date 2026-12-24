@@ -788,17 +788,18 @@ local URL. Service values are unavailable to preparation tasks. Removal hooks ha
 environment, then the host shell. If neither supplies a value, the first expands to an empty string,
 the second uses the fallback and the third fails with `REQUIRED_ENV_MISSING`.
 Escape a literal `${NAME}` as `$${NAME}` when interpolation is active.
-`interpolate: false` leaves task and check commands, readiness and health TCP payloads and expectations,
-and verification request bodies literal. Use `${NAME}` directly there. Other fields, including HTTP
-URLs, headers, assertions and environment maps, retain their own template rules.
+`interpolate: false` leaves task and check commands, on-demand `logs.command` and `logs.stream`,
+readiness and health TCP payloads and expectations, and verification request bodies literal. Use
+`${NAME}` directly there. Other fields, including HTTP URLs, headers, assertions and environment
+maps, retain their own template rules.
 
 ### Declared URLs
 
 `url` accepts literal HTTP(S) endpoints, bound context strings and public string exports such as
 `https://{{ services.api.exports.host }}/docs`. References require selection. Nested or chained
 exports and patches must resolve offline from configuration alone. Use a narrow path when siblings
-need runtime values. Shell expansion, process inputs, allocated endpoints, credentials and sensitive
-parameters are unavailable here. Inspect with `explain`. `TEMPLATE_NOT_SUPPORTED` identifies
+need runtime values. Shell expansion, process inputs, allocated endpoints, embedded URL credentials
+and exports declared under `secrets:` are unavailable here. Inspect with `explain`. `TEMPLATE_NOT_SUPPORTED` identifies
 literal fields, `TEMPLATE_CONTEXT_UNAVAILABLE` an unavailable input and `INVALID_RESOLVED_URL`
 an invalid resulting endpoint.
 
@@ -1216,7 +1217,7 @@ runtree layers the following variables on top of the service's resolved environm
 |---|---|
 | `RUNTREE_LOGS_SERVICE`, `RUNTREE_LOGS_ENVIRONMENT` | Selected service ID and environment name. |
 | `RUNTREE_LOGS_MODE` | `pull` (`logs.command`) or `stream` (`logs.stream` under `-f`). |
-| `RUNTREE_LOGS_SINCE`, `RUNTREE_LOGS_SINCE_EXPLICIT` | Normalized `--since` duration (default `5m`); `RUNTREE_LOGS_SINCE_EXPLICIT=1` is set only when `--since` was passed. |
+| `RUNTREE_LOGS_SINCE`, `RUNTREE_LOGS_SINCE_EXPLICIT` | Trimmed `--since` duration (default `5m`); `RUNTREE_LOGS_SINCE_EXPLICIT=1` is set only when `--since` was passed. |
 | `RUNTREE_LOGS_SINCE_SECONDS`, `RUNTREE_LOGS_SINCE_MS` | Lookback duration in seconds (minimum `1` when `> 0`) and milliseconds. |
 | `RUNTREE_LOGS_SINCE_RFC3339`, `RUNTREE_LOGS_SINCE_EPOCH_S`, `RUNTREE_LOGS_SINCE_EPOCH_MS` | Consistent `now - since` cutoff in UTC RFC3339 (`Z`), Unix seconds, and Unix milliseconds. |
 | `RUNTREE_LOGS_LINES` | Requested `-n` line count (default `200` when omitted). |

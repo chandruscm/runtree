@@ -45,6 +45,17 @@ pub fn is_valid_secret_pattern(pattern: &str) -> bool {
     }
 }
 
+pub fn is_valid_env_secret_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || (pattern.contains('*') && !pattern.ends_with('*')) {
+        return false;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        !prefix.is_empty() && !prefix.contains('*') && is_valid_env_key(prefix)
+    } else {
+        is_valid_env_key(pattern)
+    }
+}
+
 /// Returns `true` if `key` matches any exact name or trailing `*` prefix in `patterns`.
 pub fn matches_secret_pattern(key: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| {
@@ -1777,7 +1788,7 @@ impl RuntreeConfig {
                         )
                         .with_detail("field", format!("{path}.logs").into())
                         .with_hint(
-                            "Keep `logs` only on `url:` environments; managed `command:` services stream logs automatically.",
+                            "Keep `logs` only on `url:` environments (managed `command:` services stream logs automatically, and `exports`-only environments have no endpoint logs).",
                         ));
                     }
                     validate_service_logs(logs, &format!("{path}.logs"))?;
@@ -2187,7 +2198,7 @@ impl RuntreeConfig {
                 &format!("tasks.{task_id}.envJsonPatch"),
             )?;
             validate_env_files(&task.env_files, &format!("tasks.{task_id}.envFiles"))?;
-            validate_secret_patterns(&task.secrets, &format!("tasks.{task_id}.secrets"))?;
+            validate_task_secret_patterns(&task.secrets, &format!("tasks.{task_id}.secrets"))?;
             for key in &task.env_passthrough {
                 if !is_valid_env_key(key) {
                     return Err(RuntreeError::new(
@@ -2381,6 +2392,23 @@ fn validate_secret_patterns(patterns: &[String], path: &str) -> RuntreeResult<()
     Ok(())
 }
 
+fn validate_task_secret_patterns(patterns: &[String], path: &str) -> RuntreeResult<()> {
+    for pattern in patterns {
+        if !is_valid_env_secret_pattern(pattern) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid task secret key pattern \"{pattern}\" at {path}: expected an exact environment variable name or trailing `*` prefix (e.g. `API_KEY` or `AUTH_*`)"
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", path.into())
+            .with_hint("Use exact uppercase/underscore environment variable names, or a non-empty trailing `*` prefix such as `AUTH_*`."));
+        }
+    }
+    Ok(())
+}
+
 fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()> {
     if cfg.command().trim().is_empty() {
         return Err(RuntreeError::new(
@@ -2413,7 +2441,8 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
             format!("{path}.command cannot be empty"),
             ExitCode::InvalidArgs,
         )
-        .with_detail("field", format!("{path}.command").into()));
+        .with_detail("field", format!("{path}.command").into())
+        .with_hint("Set a non-empty command for one-shot log pulls, or omit `command` if only `stream` is needed."));
     }
     if let Some(stream) = cfg.stream()
         && stream.trim().is_empty()
@@ -2423,7 +2452,8 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
             format!("{path}.stream cannot be empty"),
             ExitCode::InvalidArgs,
         )
-        .with_detail("field", format!("{path}.stream").into()));
+        .with_detail("field", format!("{path}.stream").into())
+        .with_hint("Set a non-empty command for `-f` streaming, or omit `stream` if only `command` is needed."));
     }
     if !cfg.has_pull() && !cfg.has_stream() {
         return Err(RuntreeError::new(
@@ -2442,7 +2472,8 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
             format!("{path}.shell cannot be empty"),
             ExitCode::InvalidArgs,
         )
-        .with_detail("field", format!("{path}.shell").into()));
+        .with_detail("field", format!("{path}.shell").into())
+        .with_hint("Provide an interpreter command such as `/bin/sh -c`, or omit `shell` to use the default."));
     }
     if let Some(dir) = cfg.dir() {
         let trimmed = dir.trim();
@@ -2457,7 +2488,8 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
                 format!("{path}.dir must be a relative path inside the checkout (no leading `/` or `..`)"),
                 ExitCode::InvalidArgs,
             )
-            .with_detail("field", format!("{path}.dir").into()));
+            .with_detail("field", format!("{path}.dir").into())
+            .with_hint("Use a relative subdirectory inside the checkout (for example `.` or `scripts`), or omit `dir`."));
         }
     }
     let timeout_ms = duration_at(cfg.timeout(), &format!("{path}.timeout"))?;
@@ -2467,7 +2499,8 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
             format!("{path}.timeout must be greater than \"0s\" (got \"{}\")", cfg.timeout()),
             ExitCode::InvalidArgs,
         )
-        .with_detail("field", format!("{path}.timeout").into()));
+        .with_detail("field", format!("{path}.timeout").into())
+        .with_hint("Set a positive duration such as `30s` or omit `timeout` to use the default (`30s`)."));
     }
     Ok(())
 }

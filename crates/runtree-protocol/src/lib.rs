@@ -1022,4 +1022,59 @@ mod tests {
                 .contains("RUNTREE_LOGS_*")
         );
     }
+
+    #[test]
+    fn validates_task_secret_patterns_and_service_logs_hints() {
+        let valid_task: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "tasksec",
+            "services": { "api": { "environments": { "local": { "command": "echo ok" } } } },
+            "tasks": {
+                "migrate": {
+                    "command": "echo ok",
+                    "secrets": ["API_KEY", "DB_*", "_PRIVATE"]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(valid_task.validate().is_ok());
+
+        for bad_pat in ["bad-key", "1NUMERIC", "nested.key", ""] {
+            let bad_task: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "tasksec",
+                "services": { "api": { "environments": { "local": { "command": "echo ok" } } } },
+                "tasks": {
+                    "migrate": {
+                        "command": "echo ok",
+                        "secrets": [bad_pat]
+                    }
+                }
+            }))
+            .unwrap();
+            let err = bad_task.validate().expect_err(bad_pat);
+            assert_eq!(err.code, "CONFIG_INVALID");
+            assert!(err.hint.is_some(), "missing hint for {bad_pat}");
+        }
+
+        // Every `validate_service_logs` failure must return a concrete recovery hint.
+        for env_json in [
+            serde_json::json!({ "command": "./serve", "logs": "./fetch" }),
+            serde_json::json!({ "url": "https://a.test", "logs": {} }),
+            serde_json::json!({ "url": "https://a.test", "logs": { "command": " " } }),
+            serde_json::json!({ "url": "https://a.test", "logs": { "stream": "" } }),
+            serde_json::json!({ "url": "https://a.test", "logs": { "command": "./f", "shell": " " } }),
+            serde_json::json!({ "url": "https://a.test", "logs": { "command": "./f", "dir": "../bad" } }),
+            serde_json::json!({ "url": "https://a.test", "logs": { "command": "./f", "timeout": "0s" } }),
+        ] {
+            let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "loghints",
+                "services": { "api": { "environments": { "bad": env_json } } }
+            }))
+            .unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert!(err.hint.as_deref().is_some_and(|h| !h.is_empty()), "{err:?}");
+        }
+    }
 }
