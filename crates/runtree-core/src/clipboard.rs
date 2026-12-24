@@ -7,6 +7,16 @@ use std::process::{Command, Stdio};
 /// `wl-copy`/`xclip`/`xsel` on Linux), falling back to an **OSC 52** terminal escape sequence
 /// over SSH / cloud terminals when attached to a TTY.
 pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    copy_to_clipboard_with_options(text, true)
+}
+
+/// Like [`copy_to_clipboard`], but lets callers disable the OSC 52 `stdout` fallback (for
+/// structured `--json` output or TUI background threads that must never write raw escape
+/// sequences to `stdout`).
+pub fn copy_to_clipboard_with_options(
+    text: &str,
+    allow_osc52: bool,
+) -> Result<&'static str, String> {
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
 
@@ -57,7 +67,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     }
 
     // OSC 52 fallback works seamlessly across SSH, cloud terminals, Ghostty, iTerm2, WezTerm, Kitty, Alacritty
-    if io::stdout().is_terminal() {
+    if allow_osc52 && io::stdout().is_terminal() {
         let encoded = B64.encode(text.as_bytes());
         let seq = format!("\x1b]52;c;{encoded}\x07");
         let mut stdout = io::stdout();

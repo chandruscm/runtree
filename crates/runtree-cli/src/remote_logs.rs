@@ -24,7 +24,7 @@ use runtree_protocol::{
 };
 
 use crate::logs::LogsCmdOptions;
-use crate::output::{self, outln, should_emit_json};
+use crate::output::{self, should_emit_json};
 
 const DEFAULT_SINCE_SPEC: &str = "5m";
 const DEFAULT_SINCE_MS: u64 = 5 * 60 * 1_000;
@@ -972,13 +972,10 @@ async fn run_remote_stream(
             });
             output::writeln_stdout(&meta.to_string())
         } else if !plain_mode {
-            outln!(
+            output::writeln_stdout(&format!(
                 "# run={} service={} base={} source=on-demand follow=true",
-                run_id,
-                svc.id,
-                base_ts
-            );
-            true
+                run_id, svc.id, base_ts
+            ))
         } else {
             true
         }
@@ -1159,14 +1156,15 @@ async fn run_remote_stream(
         }
         // Flush any remaining trailing line before reporting the failure to stderr so stdout NDJSON stays valid.
         let _ = process_entries(tail_entries, &mut header_emitted, &mut emitted_any);
-        eprintln!(
+        output::err_outln!(
             "error: on-demand log stream for \"{}\" ({}) exited with code {code}",
-            svc.id, svc.environment
+            svc.id,
+            svc.environment
         );
         if !excerpt.is_empty() {
-            eprintln!("{excerpt}");
+            output::err_outln!("{excerpt}");
         }
-        eprintln!("hint: {hint}");
+        output::err_outln!("hint: {hint}");
         return Ok(ExitCode::ServiceExited);
     }
 

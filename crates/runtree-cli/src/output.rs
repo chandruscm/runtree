@@ -316,9 +316,13 @@ pub fn print_log_query_text(resp: &runtree_protocol::LogQueryResponse, count_onl
 }
 
 pub fn print_log_query_stderr(resp: &runtree_protocol::LogQueryResponse) {
-    eprintln!("# captured-logs");
+    if !writeln_stderr("# captured-logs") {
+        return;
+    }
     for line in format_log_query_text_lines(resp, false) {
-        eprintln!("{line}");
+        if !writeln_stderr(&line) {
+            break;
+        }
     }
 }
 
@@ -408,6 +412,41 @@ macro_rules! outln {
     }};
 }
 
+/// Write to stderr without panicking when a downstream pipe reader (`2>&1 | head`) closes early.
+pub fn write_stderr(text: &str) -> bool {
+    let mut err = io::stderr().lock();
+    match err.write_all(text.as_bytes()).and_then(|_| err.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+pub fn writeln_stderr(text: &str) -> bool {
+    let mut err = io::stderr().lock();
+    match err
+        .write_all(text.as_bytes())
+        .and_then(|_| err.write_all(b"\n"))
+        .and_then(|_| err.flush())
+    {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+#[allow(unused_macros)]
+macro_rules! err_outln {
+    () => {{
+        let _ = crate::output::writeln_stderr("");
+    }};
+    ($($arg:tt)*) => {{
+        let _ = crate::output::writeln_stderr(&format!($($arg)*));
+    }};
+}
+
+#[allow(unused_imports)]
+pub(crate) use err_outln;
 #[allow(unused_imports)]
 pub(crate) use out;
 pub(crate) use outln;
@@ -1478,7 +1517,7 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
         );
         writeln_stdout(&serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default());
     } else {
-        eprintln!("Error [{}]: {}", err.code, err.message);
+        err_outln!("Error [{}]: {}", err.code, err.message);
         if let Some(field) = err
             .details
             .as_ref()
@@ -1486,14 +1525,14 @@ pub fn print_error(err: &RuntreeError, json_mode: bool) -> i32 {
             .and_then(|v| v.as_str())
             && !err.message.contains(field)
         {
-            eprintln!("Field: {field}");
+            err_outln!("Field: {field}");
         }
         if let Some(ref hint) = err.hint {
-            eprintln!("Hint: {hint}");
+            err_outln!("Hint: {hint}");
         }
         let context = err.diagnostic_output();
         if !context.is_empty() {
-            eprintln!("\n{context}");
+            err_outln!("\n{context}");
         }
     }
     if err.exit_code == 0 {

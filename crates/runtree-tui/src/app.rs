@@ -207,8 +207,10 @@ fn launch_action(
                         let copied = matches!(
                             outcome,
                             OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. }
-                        ) && runtree_core::clipboard::copy_to_clipboard(&raw_url)
-                            .is_ok();
+                        ) && runtree_core::clipboard::copy_to_clipboard_with_options(
+                            &raw_url, false,
+                        )
+                        .is_ok();
                         Ok::<_, RuntreeError>((outcome, copied))
                     })
                     .await

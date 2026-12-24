@@ -19,7 +19,7 @@ use std::net::{TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode as StdExitCode};
 
-use runtree_core::clipboard::copy_to_clipboard;
+use runtree_core::clipboard::copy_to_clipboard_with_options;
 use runtree_core::command::{
     ServicePreflightResult, inspect_service_executable, runner_command, shell_arg, worktree_arg,
 };
@@ -2082,9 +2082,9 @@ async fn handle_exec_cmd(
                 }
             }
             if !res.stderr.is_empty() {
-                eprint!("{}", res.stderr);
+                let _ = output::write_stderr(&res.stderr);
                 if !res.stderr.ends_with('\n') {
-                    eprintln!();
+                    output::err_outln!();
                 }
             }
             if let Some(ref logs) = captured_logs {
@@ -2510,7 +2510,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                 }
                 for warning in loaded.user_config_warnings {
-                    eprintln!("Warning: {warning}");
+                    output::err_outln!("Warning: {warning}");
                 }
             }
             Ok(ExitCode::Ok)
@@ -2571,7 +2571,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         print_json_ok(payload, &[]);
                     } else if !g_quiet {
                         for warning in &loaded.user_config_warnings {
-                            eprintln!("Warning: {warning}");
+                            output::err_outln!("Warning: {warning}");
                         }
                         output::writeln_stdout(&format!(
                             "# Effective configuration (layers: {})",
@@ -3013,7 +3013,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             && !g_quiet
                             && matches!(status, "checking" | "running")
                         {
-                            eprintln!("  {status} task {id}");
+                            output::err_outln!("  {status} task {id}");
                         }
                     },
                 )
@@ -3864,7 +3864,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             if !should_emit_json(g_json) && !g_quiet {
                 for warning in &loaded.user_config_warnings {
-                    eprintln!("Warning: {warning}");
+                    output::err_outln!("Warning: {warning}");
                 }
             }
             let res = match start_deployment(
@@ -4957,15 +4957,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 loaded.config.open.as_ref(),
             )
             .map_err(|e| resolved.sensitive.redact_error(e))?;
+            let allow_osc52 = !should_emit_json(g_json);
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
                 OpenOutcome::HeadlessFallback => (true, None, false, false),
                 OpenOutcome::PrintOnly => {
-                    let c = copy_to_clipboard(&link.url).is_ok();
+                    let c = copy_to_clipboard_with_options(&link.url, allow_osc52).is_ok();
                     (false, None, true, c)
                 }
                 OpenOutcome::AppFallback { reason, .. } => {
-                    let c = copy_to_clipboard(&link.url).is_ok();
+                    let c = copy_to_clipboard_with_options(&link.url, allow_osc52).is_ok();
                     (false, Some(resolved.sensitive.redact(reason)), false, c)
                 }
             };
@@ -6154,7 +6155,7 @@ async fn handle_prompt_cmd(
 
     let prompt_text = commands.prompt(prompt_text);
     let copied_via = if copy {
-        copy_to_clipboard(&prompt_text).ok()
+        copy_to_clipboard_with_options(&prompt_text, !should_emit_json(json_flag)).ok()
     } else {
         None
     };

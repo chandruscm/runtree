@@ -309,7 +309,7 @@ fn choose(
 }
 
 fn copy(prompt: &str) {
-    if copy_to_clipboard(prompt).is_ok() {
+    if copy_to_clipboard_with_options(prompt, true).is_ok() {
         outln!(
             "{} Prompt copied. Paste it into your coding agent.",
             symbol("✓", "[ok]")
@@ -339,7 +339,7 @@ async fn copy_existing(
     };
     let prompt = commands.prompt(prompt);
     if json_mode {
-        let tool = copy_to_clipboard(&prompt).ok();
+        let tool = copy_to_clipboard_with_options(&prompt, false).ok();
         print_json_ok(
             json!({"promptKind":kind,"prompt":prompt,"copied":tool.is_some(),"clipboardTool":tool}),
             &[],

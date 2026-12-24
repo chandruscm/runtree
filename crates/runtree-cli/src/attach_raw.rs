@@ -109,6 +109,6 @@ pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
     }
 
     drop(_guard);
-    println!("\n[runtree] Detached from pane {pane_id}.");
+    crate::output::outln!("\n[runtree] Detached from pane {pane_id}.");
     Ok(())
 }
