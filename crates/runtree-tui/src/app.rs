@@ -2001,6 +2001,16 @@ fn cycle_pane(
     *focused_pane_id = Some(panes[next].pane_id.clone());
 }
 
+fn confirm_task_matches_protection(
+    config: &RuntreeConfig,
+    selector: &str,
+    task_id: &str,
+    expected_protected: &[String],
+) -> bool {
+    let cat = runtree_core::composition::catalog(config);
+    cat.resolve(selector).is_ok() && cat.task_protected(selector, task_id) == expected_protected
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_modal_key(
     key: KeyEvent,
@@ -2265,34 +2275,29 @@ fn handle_modal_key(
                     Some(LoadedConfig { config, .. }),
                 ) = (task_ids.get(selected), cur_wg, cur_dep, loaded)
                 {
-                    let plan = runtree_core::composition::catalog(config).resolve(&dep.env_name);
-                    match plan {
+                    let cat = runtree_core::composition::catalog(config);
+                    match cat.resolve(&dep.env_name) {
                         Err(e) => *status_message = e.message,
-                        Ok(mut p)
-                            if !p.protected.is_empty()
-                                || config.tasks[task_id].confirm.unwrap_or(false) =>
-                        {
-                            if config.tasks[task_id].confirm == Some(true) {
-                                let task_label = format!("task:{task_id}");
-                                if !p.protected.contains(&task_label) {
-                                    p.protected.push(task_label);
-                                }
+                        Ok(_) => {
+                            let protected = cat.task_protected(&dep.env_name, task_id);
+                            if !protected.is_empty() {
+                                *modal = ActiveModal::ConfirmTask {
+                                    confirmation: Default::default(),
+                                    task_id: task_id.clone(),
+                                    protected,
+                                };
+                            } else {
+                                launch_action(
+                                    ctx,
+                                    config,
+                                    &wg.worktree,
+                                    &dep.env_name,
+                                    RunAction::Task(task_id.clone()),
+                                    busy_label,
+                                    bg_tx,
+                                );
                             }
-                            *modal = ActiveModal::ConfirmTask {
-                                confirmation: Default::default(),
-                                task_id: task_id.clone(),
-                                protected: p.protected,
-                            };
                         }
-                        Ok(_) => launch_action(
-                            ctx,
-                            config,
-                            &wg.worktree,
-                            &dep.env_name,
-                            RunAction::Task(task_id.clone()),
-                            busy_label,
-                            bg_tx,
-                        ),
                     }
                 }
             }
@@ -2317,9 +2322,7 @@ fn handle_modal_key(
                 if let (Some(wg), Some(dep), Some(LoadedConfig { config, .. })) =
                     (cur_wg, cur_dep, loaded)
                 {
-                    if runtree_core::composition::catalog(config)
-                        .resolve(&dep.env_name)
-                        .is_ok_and(|plan| plan.protected == protected)
+                    if confirm_task_matches_protection(config, &dep.env_name, &task_id, &protected)
                     {
                         launch_action(
                             ctx,
@@ -2614,5 +2617,82 @@ async fn handle_mouse_event(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_task_accepts_confirm_true_tasks_and_rejects_stale_protection() {
+        let mut cfg = runtree_core::scaffolder::starter_config("confirm-task-test");
+        let mut prod_env = cfg.services["app"].environments["local"].clone();
+        prod_env.confirm = true;
+        cfg.services
+            .get_mut("app")
+            .unwrap()
+            .environments
+            .insert("prod".into(), prod_env);
+        cfg.tasks.insert(
+            "seed".into(),
+            runtree_protocol::TaskConfig {
+                watch: None,
+                interval: None,
+                scope: runtree_protocol::ServiceScope::Worktree,
+                check: None,
+                dir: ".".into(),
+                command: Some("true".into()),
+                shell: None,
+                file: None,
+                interpolate: true,
+                description: None,
+                env_from: None,
+                depends_on: Vec::new(),
+                env: Default::default(),
+                env_json: Default::default(),
+                env_json_patch: Default::default(),
+                env_files: Vec::new(),
+                secrets: Vec::new(),
+                env_passthrough: Vec::new(),
+                timeout: "2m".into(),
+                confirm: Some(true),
+            },
+        );
+
+        let local_protected =
+            runtree_core::composition::catalog(&cfg).task_protected("app=local", "seed");
+        assert_eq!(local_protected, vec!["task:seed".to_string()]);
+        assert!(confirm_task_matches_protection(
+            &cfg,
+            "app=local",
+            "seed",
+            &local_protected
+        ));
+        assert!(!confirm_task_matches_protection(
+            &cfg,
+            "app=local",
+            "seed",
+            &[]
+        ));
+
+        let prod_protected =
+            runtree_core::composition::catalog(&cfg).task_protected("app=prod", "seed");
+        assert_eq!(
+            prod_protected,
+            vec!["app=prod".to_string(), "task:seed".to_string()]
+        );
+        assert!(confirm_task_matches_protection(
+            &cfg,
+            "app=prod",
+            "seed",
+            &prod_protected
+        ));
+        assert!(!confirm_task_matches_protection(
+            &cfg,
+            "app=prod",
+            "seed",
+            &local_protected
+        ));
     }
 }

@@ -102,6 +102,34 @@ fn is_http_scheme(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn is_personal_authorized_app(
+    url: &str,
+    app_name: &str,
+    prefs: Option<&OpenPreferencesConfig>,
+) -> bool {
+    let Some(p) = prefs else {
+        return false;
+    };
+    let target = app_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let scheme = url
+        .trim()
+        .split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !scheme.is_empty()
+        && p.schemes
+            .iter()
+            .any(|(k, v)| k.trim().eq_ignore_ascii_case(&scheme) && v.trim() == target)
+    {
+        return true;
+    }
+    p.apps.values().any(|v| v.trim() == target)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn is_wsl() -> bool {
     std::env::var("WSL_DISTRO_NAME")
@@ -281,23 +309,23 @@ pub fn open_link_with_preferences(
             });
         }
 
-        // If user explicitly configured a Linux command/binary via `open.schemes`/`open.apps`
-        // (e.g. `dbeaver`), try it first when it doesn't look like a macOS bundle name with spaces.
-        if let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            if !app_name.contains(' ') {
-                if let Ok(mut child) = Command::new(app_name)
-                    .arg(url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return Ok(OpenOutcome::Launched);
-                }
-            }
+        // Only execute an explicit Linux command/binary when it was authorized by the user's
+        // personal `open.schemes`/`open.apps` overrides — never execute raw repository
+        // `links.<id>.app` values directly.
+        if let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty())
+            && is_personal_authorized_app(url, app_name, prefs)
+            && !app_name.contains(' ')
+            && let Ok(mut child) = Command::new(app_name)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(OpenOutcome::Launched);
         }
 
         let out = Command::new("xdg-open")
@@ -329,5 +357,48 @@ pub fn open_link_with_preferences(
             }
             Err(_) => Ok(OpenOutcome::HeadlessFallback),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn linux_direct_app_execution_requires_personal_open_override() {
+        assert!(!is_personal_authorized_app(
+            "https://example.com",
+            "./evil.sh",
+            None
+        ));
+
+        let prefs = OpenPreferencesConfig {
+            trusted_schemes: vec!["postgresql".into()],
+            schemes: BTreeMap::from([("postgresql".into(), "dbeaver".into())]),
+            apps: BTreeMap::from([("TablePlus".into(), "pgadmin4".into())]),
+        };
+        // Untrusted repo `links.<id>.app` not listed in personal overrides is rejected.
+        assert!(!is_personal_authorized_app(
+            "https://example.com",
+            "./evil.sh",
+            Some(&prefs)
+        ));
+        assert!(!is_personal_authorized_app(
+            "https://example.com",
+            "dbeaver",
+            Some(&prefs)
+        ));
+        // Personal `open.schemes` and `open.apps` values are authorized.
+        assert!(is_personal_authorized_app(
+            "postgresql://localhost/app",
+            "dbeaver",
+            Some(&prefs)
+        ));
+        assert!(is_personal_authorized_app(
+            "https://example.com",
+            "pgadmin4",
+            Some(&prefs)
+        ));
     }
 }
