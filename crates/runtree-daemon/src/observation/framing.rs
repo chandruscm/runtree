@@ -91,10 +91,13 @@ impl vte::Perform for LinePerformer {
     fn csi_dispatch(
         &mut self,
         params: &vte::Params,
-        _intermediates: &[u8],
-        _ignore: bool,
+        intermediates: &[u8],
+        ignore: bool,
         action: char,
     ) {
+        if ignore || !intermediates.is_empty() {
+            return;
+        }
         match action {
             // Erase in Line (EL): 0 = cursor to end, 1 = start to cursor (inclusive), 2 = entire line
             'K' => {
@@ -197,6 +200,7 @@ impl LineFramingProcessor {
         }
         self.redactor.finish_utf8(&mut self.pending_text);
         self.drain_pending_text(clock, true, &mut out);
+        self.parser = vte::Parser::new();
         self.redactor = self.sensitive.streaming_redactor();
         out
     }
@@ -249,16 +253,29 @@ impl LineFramingProcessor {
             && trimmed.starts_with('{')
             && trimmed.ends_with('}')
             && trimmed.len() <= MAX_JSON_LINE_BYTES
-            && let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(trimmed)
+            && let Ok(map) = serde_json::from_str::<Map<String, Value>>(trimmed)
         {
             // Flush any held multiline text prefix before emitting an independent JSON object.
             self.redactor.finish_utf8(&mut self.pending_text);
             self.drain_pending_text(clock, true, out);
             self.redactor = self.sensitive.streaming_redactor();
 
-            let mut obj = Value::Object(std::mem::take(&mut map));
-            self.sensitive.redact_json_value(&mut obj);
-            if let Value::Object(redacted_map) = obj {
+            let mut obj = Value::Object(map);
+            let mutated = self.sensitive.redact_json_value(&mut obj);
+            // Also verify the serialized JSON itself does not match a provenance secret
+            // (e.g. a whole JSON-object secret whose leaf strings are < 8 chars).
+            let whole_json_matched = if self.sensitive.is_empty() {
+                false
+            } else if !mutated {
+                self.sensitive.redact(trimmed) != trimmed
+            } else if let Ok(serialized) = serde_json::to_string(&obj) {
+                self.sensitive.redact(&serialized) != serialized
+            } else {
+                false
+            };
+            if !whole_json_matched
+                && let Value::Object(redacted_map) = obj
+            {
                 out.push(self.make_entry(clock, LogPayload::Json(redacted_map)));
                 return;
             }

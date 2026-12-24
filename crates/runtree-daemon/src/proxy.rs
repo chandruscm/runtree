@@ -246,15 +246,42 @@ impl TrafficStore {
         }
     }
 
-    pub fn scrub_target(&self, pane_id: Option<&str>, raw_target: &str) -> String {
+    /// Snapshots the matched pane's secrets (plus the current proxy union) before an
+    /// upstream request begins so stopping or crashing a pane mid-request cannot drop its
+    /// redaction set before `record()` logs the failure.
+    pub fn snapshot_secrets(&self, pane_id: Option<&str>) -> SensitiveValues {
+        let mut merged = self
+            .union_secrets
+            .read()
+            .map(|u| u.clone())
+            .unwrap_or_default();
+        if let Some(pid) = pane_id
+            && let Ok(guard) = self.pane_secrets.read()
+            && let Some(sv) = guard.get(pid)
+        {
+            merged = merged.merge(sv);
+        }
+        merged
+    }
+
+    pub fn scrub_target(
+        &self,
+        pane_id: Option<&str>,
+        raw_target: &str,
+        extra_secrets: Option<&SensitiveValues>,
+    ) -> String {
         let mut scrubbed = raw_target.to_string();
+        if let Some(sv) = extra_secrets
+            && !sv.is_empty()
+        {
+            scrubbed = sv.redact_http_target(&scrubbed);
+        }
         if let Some(pid) = pane_id
             && let Ok(guard) = self.pane_secrets.read()
             && let Some(sv) = guard.get(pid)
         {
             scrubbed = sv.redact_http_target(&scrubbed);
-        }
-        if let Ok(union) = self.union_secrets.read()
+        } else if let Ok(union) = self.union_secrets.read()
             && !union.is_empty()
         {
             scrubbed = union.redact_http_target(&scrubbed);
@@ -262,15 +289,24 @@ impl TrafficStore {
         scrubbed
     }
 
-    pub fn scrub_text(&self, pane_id: Option<&str>, raw: &str) -> String {
+    pub fn scrub_text(
+        &self,
+        pane_id: Option<&str>,
+        raw: &str,
+        extra_secrets: Option<&SensitiveValues>,
+    ) -> String {
         let mut scrubbed = raw.to_string();
+        if let Some(sv) = extra_secrets
+            && !sv.is_empty()
+        {
+            scrubbed = sv.redact(&scrubbed);
+        }
         if let Some(pid) = pane_id
             && let Ok(guard) = self.pane_secrets.read()
             && let Some(sv) = guard.get(pid)
         {
             scrubbed = sv.redact(&scrubbed);
-        }
-        if let Ok(union) = self.union_secrets.read()
+        } else if let Ok(union) = self.union_secrets.read()
             && !union.is_empty()
         {
             scrubbed = union.redact(&scrubbed);
@@ -292,9 +328,40 @@ impl TrafficStore {
         route: Option<&RouteInfo>,
         upstream_error: Option<String>,
     ) -> TrafficRecord {
+        self.record_with_secrets(
+            request_id,
+            trace_id,
+            source,
+            method,
+            host,
+            raw_path_and_query,
+            status,
+            ttfb_ms,
+            route,
+            upstream_error,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_secrets(
+        &self,
+        request_id: String,
+        trace_id: String,
+        source: TrafficSource,
+        method: String,
+        host: String,
+        raw_path_and_query: &str,
+        status: u16,
+        ttfb_ms: u64,
+        route: Option<&RouteInfo>,
+        upstream_error: Option<String>,
+        extra_secrets: Option<&SensitiveValues>,
+    ) -> TrafficRecord {
         let pane_id = route.and_then(|r| r.pane_id.clone());
-        let path = self.scrub_target(pane_id.as_deref(), raw_path_and_query);
-        let upstream_error = upstream_error.map(|e| self.scrub_text(pane_id.as_deref(), &e));
+        let path = self.scrub_target(pane_id.as_deref(), raw_path_and_query, extra_secrets);
+        let upstream_error =
+            upstream_error.map(|e| self.scrub_text(pane_id.as_deref(), &e, extra_secrets));
         let rec = TrafficRecord {
             seq: self.clock.next(),
             ts: Utc::now().to_rfc3339(),
@@ -439,9 +506,12 @@ impl TrafficStore {
         if let Some(ref spec) = req.status_spec {
             validate_status_spec(spec)?;
         }
-        let cutoff_ms = req
-            .since_ms
-            .map(|ms| Utc::now().timestamp_millis() - ms as i64);
+        let snapshot_cursor = self.clock.current();
+        let cutoff_ms = req.since_ms.map(|ms| {
+            let delta = i64::try_from(ms).unwrap_or(i64::MAX);
+            Utc::now().timestamp_millis().saturating_sub(delta)
+        });
+        let is_archived = archived_records.is_some();
         let source_records: Vec<TrafficRecord> = match archived_records {
             Some(recs) => recs.to_vec(),
             None => self.collect_records(req.include_probes),
@@ -470,7 +540,13 @@ impl TrafficStore {
                 matches_traffic_filter(
                     r,
                     scope,
-                    req.deployment_id.as_deref(),
+                    // Archived records are already scoped to the rolled-back run (including its
+                    // shared services, whose `RouteInfo.deployment_id` may be a shared ID).
+                    if is_archived && scope.is_none() {
+                        None
+                    } else {
+                        req.deployment_id.as_deref()
+                    },
                     req.service.as_deref(),
                     req.status_spec.as_deref(),
                     req.errors_only,
@@ -482,11 +558,7 @@ impl TrafficStore {
             .collect();
 
         let total_matched = matched.len();
-        let limit = if req.limit == 0 {
-            DEFAULT_TRAFFIC_LIMIT as usize
-        } else {
-            req.limit as usize
-        };
+        let limit = req.limit.unwrap_or(DEFAULT_TRAFFIC_LIMIT) as usize;
         let truncated = matched.len() > limit;
         if truncated {
             let drop_n = matched.len() - limit;
@@ -495,7 +567,7 @@ impl TrafficStore {
         let next_cursor = matched
             .last()
             .map(|r| r.seq)
-            .unwrap_or_else(|| self.clock.current())
+            .unwrap_or(snapshot_cursor)
             .max(req.after_cursor.unwrap_or(0));
         Ok(TrafficQueryResponse {
             records: matched,
@@ -1468,7 +1540,12 @@ pub(crate) fn decorate_proxy_response(
     traceparent: &str,
     ttfb_ms: u64,
 ) {
-    if !headers.contains_key("x-request-id")
+    let has_valid_req_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_valid_request_id)
+        .is_some();
+    if !has_valid_req_id
         && let Ok(hv) = HeaderValue::from_str(request_id)
     {
         headers.insert(HeaderName::from_static("x-request-id"), hv);
@@ -1558,9 +1635,10 @@ async fn handle_proxy_request(
                         body: String,
                         host: String,
                         route: Option<&RouteInfo>,
-                        upstream_err: Option<String>| {
+                        upstream_err: Option<String>,
+                        extra_secrets: Option<&SensitiveValues>| {
         let ttfb_ms = req_started.elapsed().as_millis() as u64;
-        traffic.record(
+        traffic.record_with_secrets(
             request_id.clone(),
             trace_id.clone(),
             source,
@@ -1571,6 +1649,7 @@ async fn handle_proxy_request(
             ttfb_ms,
             route,
             upstream_err,
+            extra_secrets,
         );
         let mut resp = Response::builder()
             .status(status)
@@ -1603,6 +1682,7 @@ async fn handle_proxy_request(
             host_label,
             None,
             Some("loop detected".into()),
+            None,
         );
     }
 
@@ -1614,6 +1694,7 @@ async fn handle_proxy_request(
             "<missing>".into(),
             None,
             Some("missing Host header".into()),
+            None,
         );
     };
 
@@ -1632,6 +1713,7 @@ async fn handle_proxy_request(
                 host,
                 None,
                 Some("ambiguous fallback route".into()),
+                None,
             );
         }
         RouteLookup::RejectedDnsRebinding => {
@@ -1645,6 +1727,7 @@ async fn handle_proxy_request(
                 host,
                 None,
                 Some("untrusted Host header".into()),
+                None,
             );
         }
         RouteLookup::NotFound => {
@@ -1677,9 +1760,14 @@ async fn handle_proxy_request(
                 host,
                 None,
                 Some("no registered route".into()),
+                None,
             );
         }
     };
+
+    // Snapshot matched pane + proxy secrets before awaiting upstream so a pane crash/stop
+    // mid-request cannot drop its redaction set before `traffic.record` runs.
+    let route_secrets = traffic.snapshot_secrets(route.pane_id.as_deref());
 
     let upstream_addr = format!("127.0.0.1:{}", route.target_port);
     let upstream_stream = match tokio::time::timeout(
@@ -1714,6 +1802,7 @@ async fn handle_proxy_request(
                         host,
                         Some(&route),
                         Some(format!("upstream connect refused: {e}")),
+                        Some(&route_secrets),
                     );
                 }
             } else {
@@ -1727,6 +1816,7 @@ async fn handle_proxy_request(
                     host,
                     Some(&route),
                     Some(format!("upstream connect error: {e}")),
+                    Some(&route_secrets),
                 );
             }
         }
@@ -1741,6 +1831,7 @@ async fn handle_proxy_request(
                 host,
                 Some(&route),
                 Some("upstream connect timeout".into()),
+                Some(&route_secrets),
             );
         }
     };
@@ -1788,6 +1879,7 @@ async fn handle_proxy_request(
                 host,
                 Some(&route),
                 Some(format!("upstream handshake failed: {e}")),
+                Some(&route_secrets),
             );
         }
     };
@@ -1804,6 +1896,7 @@ async fn handle_proxy_request(
             host,
             Some(&route),
             Some("invalid request URI".into()),
+            Some(&route_secrets),
         );
     };
 
@@ -1864,6 +1957,7 @@ async fn handle_proxy_request(
                     host,
                     Some(&route),
                     Some(format!("upgrade failed: {e}")),
+                    Some(&route_secrets),
                 );
             }
         };
@@ -1875,7 +1969,7 @@ async fn handle_proxy_request(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_valid_request_id)
             .unwrap_or_else(|| request_id.clone());
-        traffic.record(
+        traffic.record_with_secrets(
             effective_request_id.clone(),
             trace_id.clone(),
             source,
@@ -1886,6 +1980,7 @@ async fn handle_proxy_request(
             ttfb_ms,
             Some(&route),
             None,
+            Some(&route_secrets),
         );
 
         if upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -1916,14 +2011,27 @@ async fn handle_proxy_request(
                 }
             });
             let mut built = client_res.body(full_body(Bytes::new())).unwrap();
-            decorate_proxy_response(built.headers_mut(), &request_id, &traceparent, ttfb_ms);
+            decorate_proxy_response(
+                built.headers_mut(),
+                &effective_request_id,
+                &traceparent,
+                ttfb_ms,
+            );
             return Ok(built);
         }
 
         // Upstream declined upgrade; stream its normal HTTP response
         let (mut parts, body) = upstream_res.into_parts();
+        parts.headers.remove("transfer-encoding");
+        parts.headers.remove("connection");
+        parts.headers.remove("keep-alive");
         rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
-        decorate_proxy_response(&mut parts.headers, &request_id, &traceparent, ttfb_ms);
+        decorate_proxy_response(
+            &mut parts.headers,
+            &effective_request_id,
+            &traceparent,
+            ttfb_ms,
+        );
         return Ok(Response::from_parts(parts, body.boxed()));
     }
 
@@ -1943,7 +2051,7 @@ async fn handle_proxy_request(
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_valid_request_id)
                 .unwrap_or_else(|| request_id.clone());
-            traffic.record(
+            traffic.record_with_secrets(
                 effective_request_id.clone(),
                 trace_id.clone(),
                 source,
@@ -1954,6 +2062,7 @@ async fn handle_proxy_request(
                 ttfb_ms,
                 Some(&route),
                 None,
+                Some(&route_secrets),
             );
             let (mut parts, body) = upstream_res.into_parts();
             parts.headers.remove("transfer-encoding");
@@ -1974,6 +2083,7 @@ async fn handle_proxy_request(
             host,
             Some(&route),
             Some(format!("upstream error: {e}")),
+            Some(&route_secrets),
         ),
     }
 }
@@ -2204,5 +2314,34 @@ mod tests {
         decorate_proxy_response(&mut hdrs, "rt_123", "00-11111111111111111111111111111111-1111111111111111-01", 5);
         let aceh = hdrs["access-control-expose-headers"].to_str().unwrap();
         assert!(aceh.contains("X-Request-Id") && aceh.contains("Server-Timing"), "{aceh}");
+
+        // Snapshot secrets before pane exit still scrubs in-flight proxy error paths.
+        let snap = store.snapshot_secrets(route.pane_id.as_deref());
+        store.remove_pane_secrets("pane-1");
+        let after_exit = store.record_with_secrets(
+            "rt_after_exit".into(),
+            "e".repeat(32),
+            TrafficSource::Traffic,
+            "GET".into(),
+            "api.localhost".into(),
+            "/v1/pay?k=secret-query-token-99",
+            502,
+            12,
+            Some(&route),
+            Some("upstream reset".into()),
+            Some(&snap),
+        );
+        assert_eq!(after_exit.path, "/v1/pay?k=***REDACTED***");
+
+        // Invalid/empty upstream `X-Request-Id` is overwritten with proxy `request_id`.
+        let mut bad_hdrs = http::HeaderMap::new();
+        bad_hdrs.insert("x-request-id", "   ".parse().unwrap());
+        decorate_proxy_response(
+            &mut bad_hdrs,
+            "rt_fixed_id",
+            "00-22222222222222222222222222222222-2222222222222222-01",
+            3,
+        );
+        assert_eq!(bad_hdrs["x-request-id"].to_str().unwrap(), "rt_fixed_id");
     }
 }

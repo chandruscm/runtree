@@ -2116,10 +2116,13 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
 }
 
 pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return;
+    };
     let my_pid = std::process::id();
     let my_pgid = getpgrp().as_raw().max(0) as u32;
-    if pid > 1 && pid != my_pid && pid != my_pgid {
-        let _ = killpg(Pid::from_raw(pid as i32), sig);
+    if raw_pid > 1 && pid != my_pid && pid != my_pgid {
+        let _ = killpg(Pid::from_raw(raw_pid), sig);
     }
 }
 

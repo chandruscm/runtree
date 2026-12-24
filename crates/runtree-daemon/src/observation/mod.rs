@@ -20,6 +20,7 @@ pub use framing::LineFramingProcessor;
 pub use query::{
     compile_regexes, current_utc_timestamp, event_searchable_text, extract_traceparent_trace_id,
     lookback_utc_timestamps, query_ephemeral_logs, wait_for_observation,
+    wait_for_observation_with_rescan,
 };
 pub use ring::{MAX_RING_BYTES, MAX_RING_ENTRIES, PaneEventRing};
 
@@ -389,11 +390,15 @@ impl ObservationStore {
             .is_some()
     }
 
-    pub fn archived_proxy_records(&self, run_id: &str) -> Option<Vec<TrafficRecord>> {
+    pub fn archived_proxy_records(
+        &self,
+        key: &DeploymentKey,
+        run_id: Option<&str>,
+    ) -> Option<Vec<TrafficRecord>> {
         self.rollback_archive
             .lock()
             .ok()
-            .and_then(|mut a| a.find(&DeploymentKey::default(), Some(run_id)))
+            .and_then(|mut a| a.find(key, run_id))
             .map(|archived| {
                 archived
                     .events
@@ -404,6 +409,12 @@ impl ObservationStore {
                     })
                     .collect()
             })
+    }
+
+    pub fn clear_rollback_archive(&self, key: &DeploymentKey, run_id: Option<&str>) {
+        if let Ok(mut archive) = self.rollback_archive.lock() {
+            archive.remove(key, run_id);
+        }
     }
 
     pub fn forget_timeline(&self, key: &DeploymentKey) {
@@ -421,7 +432,6 @@ impl ObservationStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn archive_rollback(
         &self,
         key: DeploymentKey,
@@ -434,12 +444,15 @@ impl ObservationStore {
         let seq = self.record_lifecycle(&key, None, None, "rolledBack".into(), None, reason);
         let mut events: Vec<StoredEvent> = Vec::new();
         let mut summaries = Vec::new();
+        let mut last_evicted_seqs = Vec::new();
         for p in panes {
+            last_evicted_seqs.push(p.last_evicted_seq);
             summaries.push(p.summary);
             for e in p.entries {
                 events.push(StoredEvent::Log(e));
             }
         }
+        summaries.sort_by(|a, b| a.service.cmp(&b.service));
         for rec in proxy_records {
             events.push(StoredEvent::Proxy(rec));
         }
@@ -477,11 +490,13 @@ impl ObservationStore {
                 service_summaries: summaries,
                 proxy_summary,
                 marks,
+                last_evicted_seqs,
                 cursor: seq,
             });
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn summarize_run(
         &self,
         key: &DeploymentKey,
@@ -490,8 +505,14 @@ impl ObservationStore {
         panes: Vec<PaneObservationSnapshot>,
         proxy: ProxySummary,
         on_demand_logs: &BTreeMap<String, OnDemandLogsCapability>,
+        snapshot_cursor: Option<u64>,
     ) -> RuntreeResult<LogSummaryResponse> {
         if let Some(rid) = active_run_id {
+            let max_pane_seq = panes
+                .iter()
+                .filter_map(|p| p.summary.seq_range.map(|r| r[1]))
+                .max()
+                .unwrap_or(0);
             let mut services: Vec<ServiceLogSummary> =
                 panes.into_iter().map(|p| p.summary).collect();
             let existing: std::collections::BTreeSet<String> =
@@ -514,9 +535,12 @@ impl ObservationStore {
                 }
             }
             services.sort_by(|a, b| a.service.cmp(&b.service));
+            let cursor = snapshot_cursor
+                .unwrap_or_else(|| self.current_cursor())
+                .max(max_pane_seq);
             return Ok(LogSummaryResponse {
                 run_id: rid,
-                cursor: self.current_cursor(),
+                cursor,
                 retained_after_rollback: false,
                 services,
                 proxy,
@@ -645,7 +669,7 @@ mod tests {
             key: key.clone(),
             services: vec!["api".into()],
             exclude: vec!["/health".into()],
-            lines: 5,
+            lines: Some(5),
             collapse: true,
             ..Default::default()
         };
@@ -670,7 +694,7 @@ mod tests {
             key,
             services: vec!["api".into()],
             between: Some(("1".into(), "20".into())),
-            lines: 6,
+            lines: Some(6),
             collapse: false,
             ..Default::default()
         };
@@ -835,6 +859,7 @@ mod tests {
                 vec![],
                 ProxySummary::default(),
                 &BTreeMap::new(),
+                None,
             )
             .unwrap();
         assert!(archived_summary.retained_after_rollback);
@@ -989,7 +1014,7 @@ mod tests {
                 &LogQueryRequest {
                     key: key.clone(),
                     around_seq: Some(125),
-                    lines: 20,
+                    lines: Some(20),
                     collapse: false,
                     ..Default::default()
                 },
@@ -1012,7 +1037,7 @@ mod tests {
                 &LogQueryRequest {
                     key: key.clone(),
                     between: Some(("1".into(), "250".into())),
-                    lines: 1,
+                    lines: Some(1),
                     collapse: false,
                     ..Default::default()
                 },
@@ -1097,7 +1122,7 @@ mod tests {
         .await;
         assert!(settled, "two-phase wait-for + wait-quiet should settle");
         assert!(
-            waited_ms >= 90 && waited_ms < 1_000,
+            (90..1_000).contains(&waited_ms),
             "unexpected wait duration: {waited_ms}ms"
         );
     }
@@ -1151,6 +1176,7 @@ mod tests {
                 vec![web_snap],
                 ProxySummary::default(),
                 &on_demand,
+                None,
             )
             .unwrap();
         assert_eq!(summary.services.len(), 2);
@@ -1228,5 +1254,231 @@ mod tests {
         assert_eq!(resp_count.source.as_deref(), Some("on-demand"));
         assert_eq!(resp_count.counts.len(), 1);
         assert_eq!(resp_count.counts[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn whole_json_secret_framing_around_seq_dual_id_zero_lines_and_wait_regressions() {
+        // 1. Whole-JSON-object secret with short leaves (< 8 chars) cannot bypass framing redaction!
+        let mut sv = SensitiveValues::default();
+        sv.record_secret(r#"{"k":"a","v":"b"}"#);
+        let clock = EventClock::new();
+        let mut framer = LineFramingProcessor::new(
+            sv,
+            "api".into(),
+            "runner".into(),
+            "pane-json".into(),
+            1,
+        );
+        let framed = framer.push(b"{\"k\":\"a\",\"v\":\"b\"}\n", &clock);
+        assert_eq!(framed.len(), 1);
+        let rendered = framed[0].payload.as_searchable_string();
+        assert!(
+            rendered.contains(runtree_protocol::REDACTED) && !rendered.contains(r#""k":"a""#),
+            "whole JSON secret bypassed framing: {rendered}"
+        );
+
+        // 2. `--around-seq` preserves the anchor under tight `--max-bytes`, `lines: Some(0)` returns 0,
+        //    and `--request-id <traceparent>` matches logs containing proxy `request_id`.
+        let store = ObservationStore::new();
+        let key = DeploymentKey::new("/repo", "dev", "/repo", runtree_protocol::ServiceScope::Run);
+        let mut ring = PaneEventRing::new(1);
+        let mut anchor_seq = 0u64;
+        for i in 1..=120 {
+            let seq = store.clock().next();
+            if i == 60 {
+                anchor_seq = seq;
+            }
+            let body = if i == 60 {
+                format!("ANCHOR_LINE req=rt_dual_99 {}", "x".repeat(120))
+            } else {
+                format!("line_{i} {}", "y".repeat(120))
+            };
+            ring.push(StoredLogEntry {
+                seq,
+                ts_ms: 1_700_000_000_000 + i as i64 * 10,
+                instant: Instant::now(),
+                service: "api".into(),
+                pane: "runner".into(),
+                pane_id: "p1".into(),
+                generation: 1,
+                approx_bytes: body.len(),
+                payload: LogPayload::Text(body),
+            });
+        }
+        let entries: Vec<StoredLogEntry> = ring.entries().iter().cloned().collect();
+        let snap = vec![PaneObservationSnapshot {
+            service_id: "api".into(),
+            pane_name: "runner".into(),
+            state: ServiceState::Running,
+            exit_code: None,
+            health: None,
+            generation: 1,
+            min_seq: entries.first().map(|e| e.seq),
+            last_evicted_seq: None,
+            evicted_lines: 0,
+            entries,
+            summary: ServiceLogSummary {
+                service: "api".into(),
+                state: ServiceState::Running,
+                exit_code: None,
+                generation: 1,
+                buffered_lines: 120,
+                seq_range: Some([1, 120]),
+                evicted_lines: 0,
+                lines_last_10s: 120,
+                last_output_ago_ms: Some(1),
+                health: None,
+                on_demand_logs: None,
+            },
+        }];
+        let req_around = LogQueryRequest {
+            key: key.clone(),
+            run_id: Some("run-1".into()),
+            around_seq: Some(anchor_seq),
+            lines: Some(200),
+            max_bytes: 900,
+            ..Default::default()
+        };
+        let resp_around = store
+            .query_logs(
+                &req_around,
+                Some("run-1".into()),
+                snap.clone(),
+                vec![],
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(
+            resp_around.events.iter().any(|ev| match ev {
+                ObservationEvent::Log { seq, .. } => *seq == anchor_seq,
+                _ => false,
+            }),
+            "anchor seq {anchor_seq} dropped under --around-seq truncation: {:?}",
+            resp_around.events
+        );
+
+        let req_zero = LogQueryRequest {
+            key: key.clone(),
+            run_id: Some("run-1".into()),
+            lines: Some(0),
+            ..Default::default()
+        };
+        let resp_zero = store
+            .query_logs(
+                &req_zero,
+                Some("run-1".into()),
+                snap.clone(),
+                vec![],
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(resp_zero.events.is_empty());
+
+        let proxy_rec = TrafficRecord {
+            seq: store.clock().next(),
+            ts: "2026-01-01T00:00:00Z".into(),
+            request_id: "rt_dual_99".into(),
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            source: runtree_protocol::TrafficSource::Traffic,
+            deployment_id: Some("run-1".into()),
+            service: Some("api".into()),
+            pane_id: Some("p1".into()),
+            method: "GET".into(),
+            host: "api.localhost".into(),
+            path: "/test".into(),
+            status: 500,
+            ttfb_ms: 5,
+            upstream_error: None,
+        };
+        let req_dual = LogQueryRequest {
+            key: key.clone(),
+            run_id: Some("run-1".into()),
+            request_id: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+            ..Default::default()
+        };
+        let resp_dual = store
+            .query_logs(
+                &req_dual,
+                Some("run-1".into()),
+                snap,
+                vec![proxy_rec],
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(
+            resp_dual.events.iter().any(|ev| match ev {
+                ObservationEvent::Log { text: Some(t), .. } => t.contains("ANCHOR_LINE"),
+                _ => false,
+            }),
+            "traceparent did not correlate to proxy request_id logs: {:?}",
+            resp_dual.events
+        );
+
+        // 3. `lookback_utc_timestamps(u64::MAX)` clamps safely without panicking.
+        let (rfc, epoch_s, epoch_ms) = lookback_utc_timestamps(u64::MAX);
+        assert_eq!(epoch_s, 0);
+        assert_eq!(epoch_ms, 0);
+        assert!(rfc.starts_with("1970-01-01T00:00:00"));
+
+        // 4. `clear_rollback_archive` removes archived runs cleanly.
+        store.archive_rollback(
+            key.clone(),
+            "run-rb".into(),
+            vec![],
+            vec![],
+            ProxySummary::default(),
+            None,
+        );
+        let no_remote = BTreeMap::new();
+        assert!(
+            store
+                .summarize_run(
+                    &key,
+                    Some("run-rb"),
+                    None,
+                    vec![],
+                    ProxySummary::default(),
+                    &no_remote,
+                    None,
+                )
+                .is_ok()
+        );
+        store.clear_rollback_archive(&key, Some("run-rb"));
+        assert!(
+            store
+                .summarize_run(
+                    &key,
+                    Some("run-rb"),
+                    None,
+                    vec![],
+                    ProxySummary::default(),
+                    &no_remote,
+                    None,
+                )
+                .is_err()
+        );
+
+        // 5. `wait_for_observation_with_rescan` returns settled=true when wait_for is None and no panes remain.
+        let rx = store.subscribe_live();
+        let empty_set = std::collections::BTreeSet::new();
+        let empty_map = BTreeMap::new();
+        let (settled, _waited) = wait_for_observation_with_rescan(
+            rx,
+            &empty_set,
+            &empty_set,
+            &empty_map,
+            std::collections::BTreeSet::new(),
+            None,
+            false,
+            Some(50),
+            200,
+            false,
+            || false,
+        )
+        .await;
+        assert!(settled);
     }
 }

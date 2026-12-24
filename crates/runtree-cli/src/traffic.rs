@@ -60,7 +60,7 @@ pub(crate) async fn handle_traffic_cmd(
             since_mark: opts.since_mark,
             since_ms,
             include_probes: opts.include_probes,
-            limit: opts.limit,
+            limit: Some(opts.limit),
         };
         let (initial, _next) = client.stream_traffic(req).await?;
         if !json_mode {
@@ -101,7 +101,7 @@ pub(crate) async fn handle_traffic_cmd(
         since_mark: opts.since_mark,
         since_ms,
         include_probes: opts.include_probes,
-        limit: opts.limit,
+        limit: Some(opts.limit),
     };
     let resp = client.query_traffic(req).await?;
     if json_mode {

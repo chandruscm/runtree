@@ -177,6 +177,7 @@ pub(super) struct ArchivedRun {
     pub(super) service_summaries: Vec<ServiceLogSummary>,
     pub(super) proxy_summary: ProxySummary,
     pub(super) marks: Vec<LogMark>,
+    pub(super) last_evicted_seqs: Vec<Option<u64>>,
     pub(super) cursor: u64,
 }
 
@@ -198,6 +199,12 @@ impl RollbackArchive {
             self.entries.pop_front();
         }
         self.entries.push_back(archived);
+    }
+
+    pub(super) fn remove(&mut self, key: &DeploymentKey, run_id: Option<&str>) {
+        self.prune();
+        self.entries
+            .retain(|e| &e.key != key && run_id.is_none_or(|id| e.run_id != id));
     }
 
     pub(super) fn find(&mut self, key: &DeploymentKey, run_id: Option<&str>) -> Option<ArchivedRun> {

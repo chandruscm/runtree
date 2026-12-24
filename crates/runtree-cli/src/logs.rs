@@ -117,7 +117,8 @@ fn parse_between_spec(raw: &str) -> RuntreeResult<(String, String)> {
             "INVALID_ARGS",
             format!("Invalid --between range \"{raw}\"; both endpoints are required"),
             ExitCode::InvalidArgs,
-        ));
+        )
+        .with_hint("Pass two mark names or sequence cursors separated by `..`, e.g. `--between 100..250`."));
     }
     Ok((a.to_string(), b.to_string()))
 }
@@ -136,7 +137,11 @@ fn pick_log_services(
                     "SERVICE_NOT_FOUND",
                     format!("Service \"{svc_id}\" not found in run {}", run.id),
                     ExitCode::NotFound,
-                ));
+                )
+                .with_hint(format!(
+                    "Run `runtree logs --summary --id {}` to see services in this run.",
+                    run.id
+                )));
             }
         }
         return Ok(Some(explicit.to_vec()));
@@ -329,6 +334,18 @@ pub(crate) async fn handle_logs_cmd(
                     })
                 });
                 if any_remote {
+                    for svc_id in &opts.services {
+                        if !plan.selections.contains_key(svc_id) {
+                            return Err(RuntreeError::new(
+                                "SERVICE_NOT_FOUND",
+                                format!("Service \"{svc_id}\" is not part of this selection"),
+                                ExitCode::NotFound,
+                            )
+                            .with_hint(
+                                "Check the selected services with `runtree explain` or pass `--select service=environment`.",
+                            ));
+                        }
+                    }
                     if opts.services.len() > 1 {
                         let remote_name = opts
                             .services
@@ -408,11 +425,11 @@ pub(crate) async fn handle_logs_cmd(
                 let mark_name = match name {
                     Some(raw) => validate_mark_name(&raw)?,
                     None => {
-                        let secs = std::time::SystemTime::now()
+                        let millis = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
+                            .map(|d| d.as_millis())
                             .unwrap_or(0);
-                        format!("mark-{secs}")
+                        format!("mark-{millis}")
                     }
                 };
                 let mark = client
@@ -525,14 +542,15 @@ pub(crate) async fn handle_logs_cmd(
         .transpose()?;
     let timeout_ms = opts.timeout.as_deref().map(parse_duration_ms).transpose()?;
     let between = opts.between.as_deref().map(parse_between_spec).transpose()?;
+    let plain_mode = opts.plain && !json_mode;
     let collapse = if opts.no_collapse {
         false
-    } else if opts.plain {
+    } else if plain_mode {
         opts.collapse_explicit
     } else {
         true
     };
-    let max_line_bytes = if opts.no_truncate_lines || opts.plain {
+    let max_line_bytes = if opts.no_truncate_lines || plain_mode {
         Some(0)
     } else {
         None
@@ -577,6 +595,7 @@ pub(crate) async fn handle_logs_cmd(
                 .await?;
             let snapshot = snapshots.pop().ok_or_else(|| {
                 RuntreeError::new("PANE_NOT_FOUND", "Missing log snapshot", ExitCode::NotFound)
+                    .with_hint("Run `runtree status --active` to verify the service pane is still running.")
             })?;
             let initial =
                 String::from_utf8_lossy(&B64.decode(snapshot.replay_b64).unwrap_or_default())
@@ -629,7 +648,7 @@ pub(crate) async fn handle_logs_cmd(
             after_cursor: opts.after,
             since_mark: opts.since_mark,
             since_ms,
-            lines: effective_lines as u32,
+            lines: Some(u32::try_from(effective_lines).unwrap_or(u32::MAX)),
             zero_backfill,
             no_hoist_service: json_mode,
             grep: opts.grep,
@@ -722,10 +741,10 @@ pub(crate) async fn handle_logs_cmd(
         collapse,
         include_proxy: opts.include_proxy,
         include_lifecycle: opts.include_lifecycle,
-        lines: effective_lines as u32,
+        lines: Some(u32::try_from(effective_lines).unwrap_or(u32::MAX)),
         max_bytes: opts
             .max_bytes
-            .unwrap_or(if opts.plain { 1024 * 1024 } else { 16 * 1024 }),
+            .unwrap_or(if plain_mode { 1024 * 1024 } else { 16 * 1024 }),
         max_line_bytes,
         wait_for: opts.wait_for,
         wait_quiet_ms,

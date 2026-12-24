@@ -1,4 +1,4 @@
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
@@ -9,18 +9,18 @@ use runtree_core::config::load_config;
 use runtree_daemon::client::DaemonClient;
 use runtree_daemon::live::resolve_service_context;
 use runtree_daemon::observation::{
-    EventClock, LineFramingProcessor, StoredEvent, compile_regexes, current_utc_timestamp,
-    event_searchable_text, extract_traceparent_trace_id, lookback_utc_timestamps,
-    query_ephemeral_logs,
+    EventClock, LineFramingProcessor, StoredEvent, StoredLogEntry, compile_regexes,
+    current_utc_timestamp, event_searchable_text, extract_traceparent_trace_id,
+    lookback_utc_timestamps, query_ephemeral_logs,
 };
 use runtree_daemon::orchestrator::collect_caller_env;
 use runtree_daemon::probes::{
     build_interpreter_command, kill_process_group, terminate_child_process_group,
 };
 use runtree_protocol::{
-    DeploymentKey, ExitCode, LogQueryRequest, ObservationEvent, RepoContext, ResolvedService,
-    ResolvedServiceLogs, RunRecord, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope,
-    TrafficQueryRequest, TrafficRecord, WorktreeInfo, parse_duration_ms, strip_ansi_escapes,
+    DeploymentKey, ExitCode, LogQueryRequest, RepoContext, ResolvedService, ResolvedServiceLogs,
+    RunRecord, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope, TrafficQueryRequest,
+    TrafficRecord, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::logs::LogsCmdOptions;
@@ -131,7 +131,7 @@ fn validate_remote_log_flags(service_id: &str, opts: &LogsCmdOptions) -> Runtree
         )
         .with_detail("unsupportedFlags", json!(unsupported))
         .with_hint(
-            "Supported flags for on-demand remote logs: --since, -n, --request-id, --grep, --exclude, -B/-A/-C, --collapse, --no-collapse, --count, --max-bytes, --no-truncate-lines, -f, --plain, --json.",
+            "Supported flags for on-demand remote logs: --since, -n, --request-id, --grep, --exclude, -B/-A/-C, --collapse, --no-collapse, --count, --max-bytes, --no-truncate-lines, -f, --plain, --compact, --text, --json.",
         ));
     }
     if opts.follow && (opts.before_context > 0 || opts.after_context > 0) {
@@ -145,48 +145,122 @@ fn validate_remote_log_flags(service_id: &str, opts: &LogsCmdOptions) -> Runtree
     Ok(())
 }
 
-fn push_tail_bytes(buf: &mut VecDeque<u8>, data: &[u8], cap: usize) {
-    if data.len() >= cap {
-        buf.clear();
-        buf.extend(&data[data.len() - cap..]);
-        return;
-    }
-    let overflow = (buf.len() + data.len()).saturating_sub(cap);
-    if overflow > 0 {
-        buf.drain(..overflow);
-    }
-    buf.extend(data);
+struct BoundedFramedRing {
+    framer: LineFramingProcessor,
+    entries: VecDeque<StoredLogEntry>,
+    approx_bytes: usize,
+    max_bytes: usize,
+    max_entries: Option<usize>,
+    dropped_entries: u64,
 }
 
-fn format_redacted_excerpt(
-    stderr_tail: &VecDeque<u8>,
-    stdout_tail: &VecDeque<u8>,
-    sensitive: &SensitiveValues,
-) -> String {
-    let raw_bytes: Vec<u8> = if !stderr_tail.is_empty() {
-        stderr_tail.iter().copied().collect()
-    } else {
-        stdout_tail.iter().copied().collect()
-    };
-    if raw_bytes.is_empty() {
-        return String::new();
-    }
-    let mut redactor = sensitive.streaming_redactor();
-    let mut redacted = String::new();
-    redactor.push_utf8(&raw_bytes, &mut redacted);
-    redactor.finish_utf8(&mut redacted);
-    let cleaned = strip_ansi_escapes(&redacted);
-    let all_lines: Vec<&str> = cleaned.lines().collect();
-    let start_line = all_lines.len().saturating_sub(MAX_ERROR_EXCERPT_LINES);
-    let mut joined = all_lines[start_line..].join("\n");
-    if joined.len() > MAX_ERROR_EXCERPT_BYTES {
-        let mut cut = joined.len() - MAX_ERROR_EXCERPT_BYTES;
-        while cut < joined.len() && !joined.is_char_boundary(cut) {
-            cut += 1;
+impl BoundedFramedRing {
+    fn new(
+        sensitive: SensitiveValues,
+        service: String,
+        max_bytes: usize,
+        max_entries: Option<usize>,
+    ) -> Self {
+        let pane_id = format!("remote:{service}");
+        Self {
+            framer: LineFramingProcessor::new(
+                sensitive,
+                service,
+                "runner".to_string(),
+                pane_id,
+                0,
+            ),
+            entries: VecDeque::new(),
+            approx_bytes: 0,
+            max_bytes,
+            max_entries,
+            dropped_entries: 0,
         }
-        joined = joined[cut..].to_string();
     }
-    joined.trim().to_string()
+
+    fn push_bytes(&mut self, data: &[u8], clock: &EventClock) {
+        let entries = self.framer.push(data, clock);
+        self.push_entries(entries);
+    }
+
+    fn finish(&mut self, clock: &EventClock) {
+        let entries = self.framer.finish(clock);
+        self.push_entries(entries);
+    }
+
+    fn push_entries(&mut self, entries: Vec<StoredLogEntry>) {
+        for entry in entries {
+            self.push_entry(entry);
+        }
+    }
+
+    fn push_entry(&mut self, entry: StoredLogEntry) {
+        let sz = entry.approx_bytes.max(1);
+        self.approx_bytes = self.approx_bytes.saturating_add(sz);
+        self.entries.push_back(entry);
+        while self.entries.len() > 1
+            && (self.approx_bytes > self.max_bytes
+                || self
+                    .max_entries
+                    .is_some_and(|max| self.entries.len() > max))
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.approx_bytes = self.approx_bytes.saturating_sub(evicted.approx_bytes.max(1));
+                self.dropped_entries = self.dropped_entries.saturating_add(1);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn format_excerpt(&self) -> String {
+        if self.entries.is_empty() {
+            return String::new();
+        }
+        let start = self.entries.len().saturating_sub(MAX_ERROR_EXCERPT_LINES);
+        let lines: Vec<String> = self
+            .entries
+            .iter()
+            .skip(start)
+            .map(|e| e.payload.as_searchable_string().into_owned())
+            .collect();
+        let mut joined = lines.join("\n");
+        if joined.len() > MAX_ERROR_EXCERPT_BYTES {
+            let mut cut = joined.len() - MAX_ERROR_EXCERPT_BYTES;
+            while cut < joined.len() && !joined.is_char_boundary(cut) {
+                cut += 1;
+            }
+            joined = joined[cut..].to_string();
+        }
+        joined.trim().to_string()
+    }
+}
+
+fn format_redacted_excerpt_rings(
+    stderr_ring: &BoundedFramedRing,
+    stdout_ring: &BoundedFramedRing,
+) -> String {
+    if !stderr_ring.is_empty() {
+        stderr_ring.format_excerpt()
+    } else {
+        stdout_ring.format_excerpt()
+    }
+}
+
+fn is_w3c_trace_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !trimmed.bytes().all(|b| b == b'0')
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
 }
 
 struct RemoteLogsEnvSpec<'a> {
@@ -259,7 +333,7 @@ async fn lookup_proxy_correlation(
     let Some(rid) = request_id else {
         return (Vec::new(), None);
     };
-    let extracted_tid = extract_traceparent_trace_id(rid);
+    let extracted_tid = extract_traceparent_trace_id(rid).or_else(|| is_w3c_trace_id(rid));
     let mut records = Vec::new();
     let mut matched_tid = None;
     if let (Some(c), Some(run)) = (client, active_run) {
@@ -275,7 +349,7 @@ async fn lookup_proxy_correlation(
             since_mark: None,
             since_ms: None,
             include_probes: true,
-            limit: 64,
+            limit: Some(64),
         };
         if let Ok(resp) = c.query_traffic(req).await {
             for rec in resp.records {
@@ -300,7 +374,7 @@ async fn lookup_proxy_correlation(
                 since_mark: None,
                 since_ms: None,
                 include_probes: true,
-                limit: 64,
+                limit: Some(64),
             };
             if let Ok(resp) = c.query_traffic(req).await {
                 for rec in resp.records {
@@ -352,6 +426,9 @@ pub(crate) async fn handle_remote_logs(
                 "SERVICE_NOT_FOUND",
                 format!("Service \"{service_id}\" is not part of this selection"),
                 ExitCode::NotFound,
+            )
+            .with_hint(
+                "Run `runtree logs --summary` or check `--select` to view the services in this selection.",
             )
         })?;
 
@@ -539,10 +616,19 @@ async fn run_remote_pull(
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut stdout_raw: Vec<u8> = Vec::new();
-    let mut stderr_raw: Vec<u8> = Vec::new();
-    let mut stdout_tail: VecDeque<u8> = VecDeque::new();
-    let mut stderr_tail: VecDeque<u8> = VecDeque::new();
+    let clock = EventClock::new();
+    let mut stdout_ring = BoundedFramedRing::new(
+        sensitive.clone(),
+        svc.id.clone(),
+        MAX_PULL_CAPTURE_BYTES,
+        None,
+    );
+    let mut stderr_ring = BoundedFramedRing::new(
+        sensitive.clone(),
+        svc.id.clone(),
+        MAX_PULL_CAPTURE_BYTES,
+        None,
+    );
     let mut out_buf = [0u8; 8192];
     let mut err_buf = [0u8; 8192];
 
@@ -551,6 +637,8 @@ async fn run_remote_pull(
     let mut post_exit_deadline: Option<tokio::time::Instant> = None;
     let mut timed_out = false;
     let mut interrupted = false;
+    let interrupt = wait_for_interrupt();
+    tokio::pin!(interrupt);
 
     loop {
         if stdout.is_none() && stderr.is_none() && exit_status.is_some() {
@@ -561,12 +649,14 @@ async fn run_remote_pull(
             _ => deadline,
         };
         tokio::select! {
-            _ = wait_for_interrupt() => {
+            _ = &mut interrupt => {
                 interrupted = true;
                 break;
             }
             _ = tokio::time::sleep_until(wake_at) => {
-                if post_exit_deadline.is_some_and(|pe| tokio::time::Instant::now() >= pe) {
+                if exit_status.is_some()
+                    || post_exit_deadline.is_some_and(|pe| tokio::time::Instant::now() >= pe)
+                {
                     // Child already exited; lingering descendant held a pipe open.
                     break;
                 }
@@ -582,10 +672,7 @@ async fn run_remote_pull(
                 match res {
                     Ok(0) | Err(_) => stdout = None,
                     Ok(n) => {
-                        let chunk = &out_buf[..n];
-                        let take = MAX_PULL_CAPTURE_BYTES.saturating_sub(stdout_raw.len()).min(n);
-                        stdout_raw.extend_from_slice(&chunk[..take]);
-                        push_tail_bytes(&mut stdout_tail, chunk, MAX_ERROR_TAIL_BYTES);
+                        stdout_ring.push_bytes(&out_buf[..n], &clock);
                     }
                 }
             }
@@ -598,10 +685,7 @@ async fn run_remote_pull(
                 match res {
                     Ok(0) | Err(_) => stderr = None,
                     Ok(n) => {
-                        let chunk = &err_buf[..n];
-                        let take = MAX_PULL_CAPTURE_BYTES.saturating_sub(stderr_raw.len()).min(n);
-                        stderr_raw.extend_from_slice(&chunk[..take]);
-                        push_tail_bytes(&mut stderr_tail, chunk, MAX_ERROR_TAIL_BYTES);
+                        stderr_ring.push_bytes(&err_buf[..n], &clock);
                     }
                 }
             }
@@ -628,13 +712,28 @@ async fn run_remote_pull(
     if interrupted {
         terminate_child_process_group(&mut child, child_pid).await;
         pgid_guard.disarm();
-        return Ok(ExitCode::Ok);
+        return Err(RuntreeError::new(
+            "INTERRUPTED",
+            format!(
+                "On-demand log pull for \"{}\" ({}) was interrupted",
+                svc.id, svc.environment
+            ),
+            ExitCode::GeneralError,
+        )
+        .with_detail("service", json!(svc.id))
+        .with_detail("environment", json!(svc.environment))
+        .with_hint(
+            "Re-run the command to fetch logs, or pass `-f` to stream until interrupted.",
+        ));
     }
+
+    stdout_ring.finish(&clock);
+    stderr_ring.finish(&clock);
 
     if timed_out {
         terminate_child_process_group(&mut child, child_pid).await;
         pgid_guard.disarm();
-        let excerpt = format_redacted_excerpt(&stderr_tail, &stdout_tail, sensitive);
+        let excerpt = format_redacted_excerpt_rings(&stderr_ring, &stdout_ring);
         let hint = logs_cfg.hint.clone().unwrap_or_else(|| {
             format!(
                 "Increase `services.{}.environments.{}.logs.timeout` or narrow the `--since` window.",
@@ -669,6 +768,12 @@ async fn run_remote_pull(
                 ),
                 ExitCode::ServiceExited,
             )
+            .with_hint(logs_cfg.hint.clone().unwrap_or_else(|| {
+                format!(
+                    "Verify `services.{}.environments.{}.logs.command` works directly from `{}`.",
+                    svc.id, svc.environment, logs_cfg.cwd
+                )
+            }))
         })?,
     };
     if let Some(pid) = child_pid {
@@ -678,7 +783,7 @@ async fn run_remote_pull(
 
     if !status.success() {
         let code = status.code().unwrap_or(-1);
-        let excerpt = format_redacted_excerpt(&stderr_tail, &stdout_tail, sensitive);
+        let excerpt = format_redacted_excerpt_rings(&stderr_ring, &stdout_ring);
         let hint = logs_cfg.hint.clone().unwrap_or_else(|| {
             format!(
                 "Verify `services.{}.environments.{}.logs.command` works directly from `{}`.",
@@ -700,30 +805,21 @@ async fn run_remote_pull(
         .with_hint(hint));
     }
 
-    let clock = EventClock::new();
-    let mut framer = LineFramingProcessor::new(
-        sensitive.clone(),
-        svc.id.clone(),
-        "runner".to_string(),
-        format!("remote:{}", svc.id),
-        0,
-    );
-    let raw_stream = if !stdout_raw.is_empty() {
-        &stdout_raw
+    let (entries, dropped_head) = if !stdout_ring.is_empty() || stdout_ring.dropped_entries > 0 {
+        (Vec::from(stdout_ring.entries), stdout_ring.dropped_entries)
     } else {
-        &stderr_raw
+        (Vec::from(stderr_ring.entries), stderr_ring.dropped_entries)
     };
-    let mut entries = framer.push(raw_stream, &clock);
-    entries.extend(framer.finish(&clock));
 
+    let plain_mode = opts.plain && !json_mode;
     let collapse = if opts.no_collapse {
         false
-    } else if opts.plain {
+    } else if plain_mode {
         opts.collapse_explicit
     } else {
         true
     };
-    let max_line_bytes = if opts.no_truncate_lines || opts.plain {
+    let max_line_bytes = if opts.no_truncate_lines || plain_mode {
         Some(0)
     } else {
         None
@@ -753,24 +849,35 @@ async fn run_remote_pull(
         collapse,
         include_proxy: false,
         include_lifecycle: false,
-        lines: effective_lines as u32,
+        lines: Some(u32::try_from(effective_lines).unwrap_or(u32::MAX)),
         max_bytes: opts
             .max_bytes
-            .unwrap_or(if opts.plain { 1024 * 1024 } else { 16 * 1024 }),
+            .unwrap_or(if plain_mode { 1024 * 1024 } else { 16 * 1024 }),
         max_line_bytes,
         wait_for: None,
         wait_quiet_ms: None,
         timeout_ms: None,
     };
 
-    let resp = query_ephemeral_logs(&req, run_id, entries, proxy_records, false)?;
+    let mut resp = query_ephemeral_logs(&req, run_id, entries, proxy_records, false)?;
+    if dropped_head > 0 {
+        resp.truncated = true;
+        resp.has_more = true;
+        resp.omitted_count = Some(resp.omitted_count.unwrap_or(0).saturating_add(dropped_head));
+        if resp.hint.is_none() {
+            resp.hint = Some(
+                "On-demand log output exceeded the 8 MiB capture buffer; narrow --since or filter with --grep / --exclude."
+                    .to_string(),
+            );
+        }
+    }
     if json_mode {
         output::print_json_ok_compact(
             serde_json::to_value(&resp).unwrap_or_else(|_| json!({})),
             &[],
             opts.compact,
         );
-    } else if opts.plain {
+    } else if plain_mode {
         'outer: for ev in &resp.events {
             for raw_line in output::format_observation_event_plain_lines(ev) {
                 if !output::writeln_stdout(&raw_line) {
@@ -803,10 +910,13 @@ async fn run_remote_stream(
     let mut request_needles: BTreeSet<String> = BTreeSet::new();
     if let Some(ref rid) = opts.request_id {
         request_needles.insert(rid.clone());
-        if let Some(tid) = extract_traceparent_trace_id(rid) {
+        if let Some(tid) = extract_traceparent_trace_id(rid).or_else(|| is_w3c_trace_id(rid)) {
             request_needles.insert(tid);
         }
         for rec in proxy_records {
+            if !rec.request_id.is_empty() {
+                request_needles.insert(rec.request_id.clone());
+            }
             if !rec.trace_id.is_empty() {
                 request_needles.insert(rec.trace_id.clone());
             }
@@ -816,14 +926,8 @@ async fn run_remote_stream(
         }
     }
 
-    let collapse = if opts.no_collapse {
-        false
-    } else if opts.plain {
-        opts.collapse_explicit
-    } else {
-        true
-    };
-    let effective_line_cap = if opts.no_truncate_lines || opts.plain {
+    let plain_mode = opts.plain && !json_mode;
+    let effective_line_cap = if opts.no_truncate_lines || plain_mode {
         None
     } else {
         Some(DEFAULT_MAX_LINE_BYTES)
@@ -835,11 +939,6 @@ async fn run_remote_stream(
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut stdout_tail: VecDeque<u8> = VecDeque::new();
-    let mut stderr_tail: VecDeque<u8> = VecDeque::new();
-    let mut out_buf = [0u8; 8192];
-    let mut err_buf = [0u8; 8192];
-
     let clock = EventClock::new();
     let mut framer = LineFramingProcessor::new(
         sensitive.clone(),
@@ -848,14 +947,26 @@ async fn run_remote_stream(
         format!("remote:{}", svc.id),
         0,
     );
+    let mut stdout_excerpt_ring = BoundedFramedRing::new(
+        sensitive.clone(),
+        svc.id.clone(),
+        MAX_ERROR_TAIL_BYTES,
+        Some(MAX_ERROR_EXCERPT_LINES),
+    );
+    let mut stderr_excerpt_ring = BoundedFramedRing::new(
+        sensitive.clone(),
+        svc.id.clone(),
+        MAX_ERROR_TAIL_BYTES,
+        Some(MAX_ERROR_EXCERPT_LINES),
+    );
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
 
     let (base_ts_ms, base_ts) = current_utc_timestamp();
     let mut header_emitted = false;
     let mut emitted_any = false;
     let mut broken_pipe = false;
     let mut interrupted = false;
-    type CollapseKey = (Option<String>, Option<Map<String, Value>>);
-    let mut last_key: Option<CollapseKey> = None;
 
     let emit_header = |emitted: &mut bool| -> bool {
         if *emitted {
@@ -870,7 +981,7 @@ async fn run_remote_stream(
                 "source": "on-demand",
             });
             output::writeln_stdout(&meta.to_string())
-        } else if !opts.plain {
+        } else if !plain_mode {
             outln!(
                 "# run={} service={} base={} source=on-demand follow=true",
                 run_id,
@@ -883,9 +994,9 @@ async fn run_remote_stream(
         }
     };
 
-    let mut process_entries = |entries: Vec<runtree_daemon::observation::StoredLogEntry>,
-                               header_emitted: &mut bool,
-                               emitted_any: &mut bool|
+    let process_entries = |entries: Vec<StoredLogEntry>,
+                           header_emitted: &mut bool,
+                           emitted_any: &mut bool|
      -> bool {
         for entry in entries {
             let stored = StoredEvent::Log(entry);
@@ -901,17 +1012,6 @@ async fn run_remote_stream(
             }
             let hoisted = if json_mode { None } else { Some(svc.id.as_str()) };
             let ev = stored.to_observation_event(base_ts_ms, hoisted, effective_line_cap);
-            if collapse
-                && let ObservationEvent::Log {
-                    ref text, ref json, ..
-                } = ev
-            {
-                let key = (text.clone(), json.clone());
-                if last_key.as_ref() == Some(&key) {
-                    continue;
-                }
-                last_key = Some(key);
-            }
             if !emit_header(header_emitted) {
                 return false;
             }
@@ -921,7 +1021,7 @@ async fn run_remote_stream(
                 if !output::writeln_stdout(&line) {
                     return false;
                 }
-            } else if opts.plain {
+            } else if plain_mode {
                 for raw_line in output::format_observation_event_plain_lines(&ev) {
                     if !output::writeln_stdout(&raw_line) {
                         return false;
@@ -936,13 +1036,15 @@ async fn run_remote_stream(
 
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+    let interrupt = wait_for_interrupt();
+    tokio::pin!(interrupt);
 
     loop {
         if stdout.is_none() && stderr.is_none() && exit_status.is_some() {
             break;
         }
         tokio::select! {
-            _ = wait_for_interrupt() => {
+            _ = &mut interrupt => {
                 interrupted = true;
                 break;
             }
@@ -964,8 +1066,10 @@ async fn run_remote_stream(
                     Ok(0) | Err(_) => stdout = None,
                     Ok(n) => {
                         let chunk = &out_buf[..n];
-                        push_tail_bytes(&mut stdout_tail, chunk, MAX_ERROR_TAIL_BYTES);
                         let entries = framer.push(chunk, &clock);
+                        for entry in &entries {
+                            stdout_excerpt_ring.push_entry(entry.clone());
+                        }
                         if !process_entries(entries, &mut header_emitted, &mut emitted_any) {
                             broken_pipe = true;
                             break;
@@ -982,8 +1086,7 @@ async fn run_remote_stream(
                 match res {
                     Ok(0) | Err(_) => stderr = None,
                     Ok(n) => {
-                        let chunk = &err_buf[..n];
-                        push_tail_bytes(&mut stderr_tail, chunk, MAX_ERROR_TAIL_BYTES);
+                        stderr_excerpt_ring.push_bytes(&err_buf[..n], &clock);
                     }
                 }
             }
@@ -1030,36 +1133,54 @@ async fn run_remote_stream(
     }
     pgid_guard.disarm();
 
-    if !status.success() && !emitted_any {
+    stderr_excerpt_ring.finish(&clock);
+    let tail_entries = framer.finish(&clock);
+    for entry in &tail_entries {
+        stdout_excerpt_ring.push_entry(entry.clone());
+    }
+
+    if !status.success() {
         let code = status.code().unwrap_or(-1);
-        let excerpt = format_redacted_excerpt(&stderr_tail, &stdout_tail, sensitive);
+        let excerpt = format_redacted_excerpt_rings(&stderr_excerpt_ring, &stdout_excerpt_ring);
         let hint = logs_cfg.hint.clone().unwrap_or_else(|| {
             format!(
                 "Verify `services.{}.environments.{}.logs.stream` works directly from `{}`.",
                 svc.id, svc.environment, logs_cfg.cwd
             )
         });
-        return Err(RuntreeError::new(
-            "LOG_COMMAND_FAILED",
-            format!(
-                "On-demand log stream for \"{}\" ({}) exited with code {code}",
-                svc.id, svc.environment
-            ),
-            ExitCode::ServiceExited,
-        )
-        .with_detail("service", json!(svc.id))
-        .with_detail("environment", json!(svc.environment))
-        .with_detail("exitCode", json!(code))
-        .with_detail("output", json!(excerpt))
-        .with_hint(hint));
+        if !emitted_any {
+            return Err(RuntreeError::new(
+                "LOG_COMMAND_FAILED",
+                format!(
+                    "On-demand log stream for \"{}\" ({}) exited with code {code}",
+                    svc.id, svc.environment
+                ),
+                ExitCode::ServiceExited,
+            )
+            .with_detail("service", json!(svc.id))
+            .with_detail("environment", json!(svc.environment))
+            .with_detail("exitCode", json!(code))
+            .with_detail("output", json!(excerpt))
+            .with_hint(hint));
+        }
+        // Flush any remaining trailing line before reporting the failure to stderr so stdout NDJSON stays valid.
+        let _ = process_entries(tail_entries, &mut header_emitted, &mut emitted_any);
+        eprintln!(
+            "error: on-demand log stream for \"{}\" ({}) exited with code {code}",
+            svc.id, svc.environment
+        );
+        if !excerpt.is_empty() {
+            eprintln!("{excerpt}");
+        }
+        eprintln!("hint: {hint}");
+        return Ok(ExitCode::ServiceExited);
     }
 
     // Flush any remaining trailing line without a newline.
-    let tail_entries = framer.finish(&clock);
     if !process_entries(tail_entries, &mut header_emitted, &mut emitted_any) {
         return Ok(ExitCode::Ok);
     }
-    if status.success() && !header_emitted && json_mode {
+    if !header_emitted && json_mode {
         let _ = emit_header(&mut header_emitted);
     }
     Ok(ExitCode::Ok)

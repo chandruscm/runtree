@@ -223,8 +223,8 @@ impl crate::ResolvedDeployment {
                         (
                             s.id.clone(),
                             crate::OnDemandLogsCapability {
-                                pull: l.command.is_some(),
-                                stream: l.stream.is_some(),
+                                pull: l.command.as_deref().is_some_and(|c| !c.trim().is_empty()),
+                                stream: l.stream.as_deref().is_some_and(|c| !c.trim().is_empty()),
                             },
                         )
                     })
@@ -463,6 +463,8 @@ pub enum RpcMethod {
         subscriptions: Option<Vec<TaskSubscription>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_token: Option<u64>,
+        #[serde(default)]
+        is_restart: bool,
     },
     RecordVerify {
         key: DeploymentKey,

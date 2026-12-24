@@ -1845,6 +1845,7 @@ async fn start_prepared(
                     run: record,
                     subscriptions,
                     start_token: Some(start_token),
+                    is_restart: false,
                 })
                 .await?;
             Ok(run_key)
@@ -2265,6 +2266,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                     run: record.clone(),
                     subscriptions,
                     start_token: None,
+                    is_restart: true,
                 })
                 .await?;
             Ok(())
@@ -2294,6 +2296,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                         run: prev_rec,
                         subscriptions: None,
                         start_token: None,
+                        is_restart: false,
                     })
                     .await;
             }

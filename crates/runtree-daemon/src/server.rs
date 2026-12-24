@@ -33,7 +33,7 @@ use runtree_protocol::{
 
 use crate::observation::{
     LiveEvent, ObservationStore, StoredEvent, compile_regexes, event_searchable_text,
-    wait_for_observation,
+    wait_for_observation_with_rescan,
 };
 use crate::proxy::{ProxyManager, TrafficRunScope, matches_traffic_filter, validate_status_spec};
 use crate::pty_manager::{LogStream, PtyManager};
@@ -1523,6 +1523,7 @@ async fn process_client_line(
             mut run,
             subscriptions,
             start_token,
+            is_restart,
         } => {
             if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
                 Err(RuntreeError::new(
@@ -1560,26 +1561,29 @@ async fn process_client_line(
                             if start_token.is_some() {
                                 pending.remove(&run.key);
                             }
-                            let is_restart = start_token.is_none() && runs.contains_key(&run.key);
-                            ctx.observation.record_lifecycle(
-                                &run.key,
-                                None,
-                                None,
-                                if is_restart { "restarted" } else { "started" }.into(),
-                                None,
-                                None,
-                            );
-                            ctx.observation.set_mark(
-                                &run.key,
-                                if is_restart {
-                                    "last-restart"
-                                } else {
-                                    "last-start"
-                                }
-                                .into(),
-                                None,
-                                true,
-                            );
+                            ctx.observation
+                                .clear_rollback_archive(&run.key, Some(&run.id));
+                            if start_token.is_some() || is_restart {
+                                ctx.observation.record_lifecycle(
+                                    &run.key,
+                                    None,
+                                    None,
+                                    if is_restart { "restarted" } else { "started" }.into(),
+                                    None,
+                                    None,
+                                );
+                                ctx.observation.set_mark(
+                                    &run.key,
+                                    if is_restart {
+                                        "last-restart"
+                                    } else {
+                                        "last-start"
+                                    }
+                                    .into(),
+                                    None,
+                                    true,
+                                );
+                            }
                             runs.insert(run.key.clone(), run);
                             RpcResultData::Ok
                         })
@@ -1646,10 +1650,15 @@ async fn process_client_line(
             Ok(RpcResultData::Ok)
         }
         RpcMethod::ForgetRun(key) => {
-            if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {
+            let removed_id = if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {
                 ctx.workers.lock().unwrap().forget(&run.id);
-            }
+                Some(run.id)
+            } else {
+                None
+            };
             ctx.observation.forget_timeline(&key);
+            ctx.observation
+                .clear_rollback_archive(&key, removed_id.as_deref());
             Ok(RpcResultData::Ok)
         }
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),
@@ -1749,7 +1758,7 @@ async fn process_client_line(
         RpcMethod::CurrentCursor => Ok(RpcResultData::Cursor {
             cursor: ctx.observation.current_cursor(),
         }),
-        RpcMethod::QueryLogs(req) => async {
+        RpcMethod::QueryLogs(mut req) => async {
             let mut settled = None;
             let mut settle_wait_ms = None;
             if req.wait_for.is_some() || req.wait_quiet_ms.is_some() {
@@ -1768,20 +1777,47 @@ async fn process_client_line(
                 if let Some(run) =
                     find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref())
                 {
+                    let mut check_req = (*req).clone();
+                    check_req.key = run.key.clone();
+                    check_req.grep = req.wait_for.clone().into_iter().collect();
+                    check_req.count_only = true;
+                    check_req.wait_for = None;
+                    check_req.wait_quiet_ms = None;
+                    let svcs: std::collections::BTreeSet<String> =
+                        if req.services.is_empty() || req.request_id.is_some() {
+                            run.selections.keys().cloned().collect()
+                        } else {
+                            req.services.iter().cloned().collect()
+                        };
+                    let scope = run_traffic_scope(ctx, &run);
+                    let svc_keys = run_service_keys(&run);
                     let panes = ctx
                         .pty
                         .snapshot_observations_for_run(&run, req.pane_name.as_deref());
                     let svc_filter: std::collections::BTreeSet<&str> =
                         req.services.iter().map(String::as_str).collect();
-                    let already_matched = wait_re.as_ref().is_some_and(|re| {
-                        panes.iter().any(|p| {
-                            (svc_filter.is_empty() || svc_filter.contains(p.service_id.as_str()))
-                                && p.entries.iter().any(|e| {
-                                    req.after_cursor.is_none_or(|c| e.seq > c)
-                                        && re.is_match(&e.payload.as_searchable_string())
-                                })
-                        })
-                    });
+                    let already_matched = if wait_re.is_some() {
+                        let recs = if req.include_proxy || req.request_id.is_some() {
+                            ctx.proxy
+                                .records_for_run(&scope, &svcs, req.request_id.is_some())
+                        } else {
+                            Vec::new()
+                        };
+                        ctx.observation
+                            .query_logs(
+                                &check_req,
+                                Some(run.id.clone()),
+                                panes.clone(),
+                                recs,
+                                &svc_keys,
+                                false,
+                            )?
+                            .counts
+                            .iter()
+                            .any(|c| c.count > 0)
+                    } else {
+                        false
+                    };
                     let running_services: std::collections::BTreeSet<String> = panes
                         .iter()
                         .filter(|p| {
@@ -1795,7 +1831,7 @@ async fn process_client_line(
                         settled = Some(true);
                         settle_wait_ms = Some(0);
                     } else if running_services.is_empty() {
-                        settled = Some(already_matched);
+                        settled = Some(wait_re.is_none() || already_matched);
                         settle_wait_ms = Some(0);
                     } else {
                         let allowed_panes = ctx.pty.pane_ids_for_run(
@@ -1805,9 +1841,15 @@ async fn process_client_line(
                         );
                         let allowed_services: std::collections::BTreeSet<String> =
                             req.services.iter().cloned().collect();
-                        let svc_keys = run_service_keys(&run);
                         let timeout_ms = req.timeout_ms.unwrap_or(10_000);
-                        let (ok, waited) = wait_for_observation(
+                        let rescan_run = run.clone();
+                        let rescan_req = check_req.clone();
+                        let rescan_svc_keys = svc_keys.clone();
+                        let rescan_scope = scope.clone();
+                        let rescan_svcs = svcs.clone();
+                        let rescan_include_proxy = req.include_proxy || req.request_id.is_some();
+                        let rescan_include_probes = req.request_id.is_some();
+                        let (ok, waited) = wait_for_observation_with_rescan(
                             rx,
                             &allowed_panes,
                             &allowed_services,
@@ -1817,6 +1859,32 @@ async fn process_client_line(
                             already_matched,
                             req.wait_quiet_ms,
                             timeout_ms,
+                            req.include_proxy,
+                            move || {
+                                let fresh_panes = ctx.pty.snapshot_observations_for_run(
+                                    &rescan_run,
+                                    rescan_req.pane_name.as_deref(),
+                                );
+                                let fresh_recs = if rescan_include_proxy {
+                                    ctx.proxy.records_for_run(
+                                        &rescan_scope,
+                                        &rescan_svcs,
+                                        rescan_include_probes,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                ctx.observation
+                                    .query_logs(
+                                        &rescan_req,
+                                        Some(rescan_run.id.clone()),
+                                        fresh_panes,
+                                        fresh_recs,
+                                        &rescan_svc_keys,
+                                        false,
+                                    )
+                                    .is_ok_and(|r| r.counts.iter().any(|c| c.count > 0))
+                            },
                         )
                         .await;
                         settled = Some(ok);
@@ -1825,8 +1893,10 @@ async fn process_client_line(
                 }
             }
             let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
+            let snapshot_cursor = ctx.observation.current_cursor();
             let (active_run_id, panes, proxy_records, service_keys) = match active_run {
                 Some(run) => {
+                    req.key = run.key.clone();
                     // When `--request-id` is supplied, include traffic from all services in the run
                     // so downstream service logs can correlate via the upstream route's `trace_id`.
                     let svcs: std::collections::BTreeSet<String> =
@@ -1850,13 +1920,14 @@ async fn process_client_line(
                 None => (None, Vec::new(), Vec::new(), BTreeMap::new()),
             };
             ctx.observation
-                .query_logs(
+                .query_logs_at_cursor(
                     &req,
                     active_run_id,
                     panes,
                     proxy_records,
                     &service_keys,
                     false,
+                    Some(snapshot_cursor),
                 )
                 .map(|mut resp| {
                     resp.settled = settled;
@@ -1871,17 +1942,24 @@ async fn process_client_line(
             after_cursor,
         } => {
             let active_run = find_active_or_pending_run(ctx, &key, run_id.as_deref());
+            let snapshot_cursor = ctx.observation.current_cursor();
             let (active_run_id, panes, proxy_summary, on_demand_logs) = match active_run {
                 Some(run) => {
                     let svcs: std::collections::BTreeSet<String> =
                         run.selections.keys().cloned().collect();
                     let scope = run_traffic_scope(ctx, &run);
                     let ps = ctx.proxy.summarize_traffic(&scope, &svcs, after_cursor);
+                    let active_on_demand: std::collections::BTreeMap<_, _> = run
+                        .on_demand_logs
+                        .iter()
+                        .filter(|(svc_id, _)| run.starting || run.origins.contains_key(*svc_id))
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect();
                     (
                         Some(run.id.clone()),
                         ctx.pty.snapshot_observations_for_run(&run, None),
                         ps,
-                        run.on_demand_logs.clone(),
+                        active_on_demand,
                     )
                 }
                 None => (
@@ -1899,6 +1977,7 @@ async fn process_client_line(
                     panes,
                     proxy_summary,
                     &on_demand_logs,
+                    Some(snapshot_cursor),
                 )
                 .map(|s| RpcResultData::LogSummary(Box::new(s)))
         }
@@ -1973,9 +2052,14 @@ async fn process_client_line(
         }
         RpcMethod::StreamEvents(req) => (|| -> RuntreeResult<RpcResultData> {
             let rx = ctx.observation.subscribe_live();
+            let snapshot_cursor = ctx.observation.current_cursor();
             let grep = compile_regexes(&req.grep, "--grep")?;
             let exclude = compile_regexes(&req.exclude, "--exclude")?;
             let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
+            let effective_key = active_run
+                .as_ref()
+                .map(|r| r.key.clone())
+                .unwrap_or_else(|| req.key.clone());
             let (active_run_id, panes, pane_ids, proxy_records, service_keys, traffic_scope) =
                 match active_run {
                     Some(run) => {
@@ -2012,7 +2096,7 @@ async fn process_client_line(
                     ),
                 };
             let init_query = runtree_protocol::LogQueryRequest {
-                key: req.key.clone(),
+                key: effective_key.clone(),
                 run_id: req.run_id.clone(),
                 services: req.services.clone(),
                 pane_name: req.pane_name.clone(),
@@ -2037,18 +2121,35 @@ async fn process_client_line(
                 })
                 .map(|p| p.service_id.clone())
                 .collect();
-            let mut init = ctx.observation.query_logs(
+            let distinct_target_services: std::collections::BTreeSet<&str> = panes
+                .iter()
+                .filter(|p| {
+                    req.services.is_empty() || req.services.iter().any(|s| s == &p.service_id)
+                })
+                .map(|p| p.service_id.as_str())
+                .collect();
+            let disable_hoist = req.no_hoist_service
+                || (req.services.len() != 1 && distinct_target_services.len() > 1);
+            let mut init = ctx.observation.query_logs_at_cursor(
                 &init_query,
                 active_run_id,
                 panes,
                 proxy_records,
                 &service_keys,
-                req.no_hoist_service,
+                disable_hoist,
+                Some(snapshot_cursor),
             )?;
-            if req.zero_backfill {
+            let stream_last_seq = if req.zero_backfill {
                 init.events.clear();
-                init.next_cursor = ctx.observation.current_cursor();
-            }
+                init.next_cursor = snapshot_cursor;
+                snapshot_cursor
+            } else {
+                init.events
+                    .last()
+                    .map(runtree_protocol::ObservationEvent::seq)
+                    .unwrap_or(snapshot_cursor)
+                    .min(snapshot_cursor)
+            };
             let base_ts_ms = chrono::DateTime::parse_from_rfc3339(&init.base_ts)
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|_| Utc::now().timestamp_millis());
@@ -2056,7 +2157,7 @@ async fn process_client_line(
             *event_rx = None;
             *log_streams = None;
             *traffic_stream = None;
-            let hoisted_service = if req.no_hoist_service {
+            let hoisted_service = if disable_hoist {
                 None
             } else {
                 init.service.clone()
@@ -2064,7 +2165,7 @@ async fn process_client_line(
             if !running_services.is_empty() {
                 *obs_stream = Some(EventStreamState {
                     rx,
-                    key: req.key,
+                    key: effective_key,
                     service_keys,
                     traffic_scope,
                     pane_ids,
@@ -2072,7 +2173,7 @@ async fn process_client_line(
                     running_services,
                     hoisted_service: hoisted_service.clone(),
                     base_ts_ms,
-                    last_seq: init.next_cursor,
+                    last_seq: stream_last_seq,
                     grep,
                     exclude,
                     include_proxy: req.include_proxy,
@@ -2104,6 +2205,10 @@ async fn process_client_line(
             } else {
                 None
             };
+            let mark_key = active_run
+                .as_ref()
+                .map(|r| r.key.clone())
+                .unwrap_or_else(|| lookup_key.clone());
             let min_seq_from_mark = if let Some(ref mark_name) = req.since_mark {
                 if let Ok(seq) = mark_name.trim().parse::<u64>() {
                     Some(seq)
@@ -2111,7 +2216,7 @@ async fn process_client_line(
                     let marks = ctx
                         .observation
                         .list_marks(
-                            &lookup_key,
+                            &mark_key,
                             req.deployment_id.as_deref(),
                             active_run.as_ref().map(|r| r.id.as_str()),
                         )
@@ -2135,16 +2240,18 @@ async fn process_client_line(
                         "MARK_NOT_FOUND",
                         format!("Log mark \"{mark_name}\" requires a target run"),
                         ExitCode::InvalidArgs,
-                    ));
+                    )
+                    .with_hint("Pass `--id <run-id>` or run from a checkout with an active run."));
                 }
             } else {
                 None
             };
             let scope = active_run.as_ref().map(|r| run_traffic_scope(ctx, r));
-            let archived_records = if active_run.is_none() {
-                req.deployment_id
-                    .as_deref()
-                    .and_then(|dep_id| ctx.observation.archived_proxy_records(dep_id))
+            let archived_records = if active_run.is_none()
+                && (req.key.is_some() || req.deployment_id.is_some())
+            {
+                ctx.observation
+                    .archived_proxy_records(&lookup_key, req.deployment_id.as_deref())
             } else {
                 None
             };
@@ -2167,6 +2274,10 @@ async fn process_client_line(
             } else {
                 None
             };
+            let mark_key = active_run
+                .as_ref()
+                .map(|r| r.key.clone())
+                .unwrap_or_else(|| lookup_key.clone());
             let min_seq_from_mark = if let Some(ref mark_name) = req.since_mark {
                 if let Ok(seq) = mark_name.trim().parse::<u64>() {
                     Some(seq)
@@ -2174,7 +2285,7 @@ async fn process_client_line(
                     let marks = ctx
                         .observation
                         .list_marks(
-                            &lookup_key,
+                            &mark_key,
                             req.deployment_id.as_deref(),
                             active_run.as_ref().map(|r| r.id.as_str()),
                         )
@@ -2198,7 +2309,8 @@ async fn process_client_line(
                         "MARK_NOT_FOUND",
                         format!("Log mark \"{mark_name}\" requires a target run"),
                         ExitCode::InvalidArgs,
-                    ));
+                    )
+                    .with_hint("Pass `--id <run-id>` or run from a checkout with an active run."));
                 }
             } else {
                 None

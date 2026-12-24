@@ -497,6 +497,7 @@ impl LogStream {
         }
         if self.line_buf.len() > MAX_REPLAY_BYTES {
             self.line_buf.clear();
+            self.redactor = self.sensitive.ansi_stream_redactor();
             self.discarding = !finish;
             output.push_str("[runtree] incomplete log line omitted\n");
         }
@@ -964,7 +965,11 @@ impl PtyManager {
                 }
                 health_env.extend(svc_env.clone());
                 let route_hostname = req.route.as_ref().map(|r| r.hostname.clone());
-                let proxy_port = req.route.as_ref().map(|r| r.proxy_port);
+                let proxy_port = req
+                    .route
+                    .as_ref()
+                    .filter(|r| r.mode == RouteMode::Proxy)
+                    .map(|r| r.proxy_port);
                 let proxy_https = req.route.as_ref().map(|r| r.https).unwrap_or(false);
                 let routing_tld = req
                     .route

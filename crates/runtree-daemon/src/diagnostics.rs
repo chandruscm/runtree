@@ -53,7 +53,7 @@ pub async fn verification_logs_since(
                     run_id: Some(run.id.clone()),
                     services: vec![id.clone()],
                     after_cursor: Some(cursor),
-                    lines: FAILURE_LINES as u32,
+                    lines: Some(FAILURE_LINES as u32),
                     collapse: true,
                     ..Default::default()
                 })

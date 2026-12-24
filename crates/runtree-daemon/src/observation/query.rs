@@ -37,7 +37,11 @@ pub fn current_utc_timestamp() -> (i64, String) {
 /// Computes consistent lookback cutoff timestamps (`now - since_ms`) as `(rfc3339_z, epoch_s, epoch_ms)`.
 pub fn lookback_utc_timestamps(since_ms: u64) -> (String, i64, i64) {
     let now = Utc::now();
-    let cutoff = now - chrono::Duration::milliseconds(since_ms as i64);
+    let delta_ms = i64::try_from(since_ms).unwrap_or(i64::MAX);
+    let cutoff = now
+        .checked_sub_signed(chrono::Duration::milliseconds(delta_ms))
+        .unwrap_or(DateTime::UNIX_EPOCH)
+        .max(DateTime::UNIX_EPOCH);
     (
         cutoff.to_rfc3339_opts(SecondsFormat::Secs, true),
         cutoff.timestamp(),
@@ -88,6 +92,28 @@ impl ObservationStore {
         proxy_records: Vec<TrafficRecord>,
         service_keys: &BTreeMap<String, DeploymentKey>,
         no_hoist_service: bool,
+    ) -> RuntreeResult<LogQueryResponse> {
+        self.query_logs_at_cursor(
+            req,
+            active_run_id,
+            panes,
+            proxy_records,
+            service_keys,
+            no_hoist_service,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_logs_at_cursor(
+        &self,
+        req: &LogQueryRequest,
+        active_run_id: Option<String>,
+        panes: Vec<PaneObservationSnapshot>,
+        proxy_records: Vec<TrafficRecord>,
+        service_keys: &BTreeMap<String, DeploymentKey>,
+        no_hoist_service: bool,
+        snapshot_cursor: Option<u64>,
     ) -> RuntreeResult<LogQueryResponse> {
         let mut pane_generations: BTreeMap<String, u32> = BTreeMap::new();
         let (
@@ -186,7 +212,15 @@ impl ObservationStore {
                     }
                 }
             }
-            (rid, false, all, marks, evicted_seqs, self.current_cursor(), Vec::new())
+            (
+                rid,
+                false,
+                all,
+                marks,
+                evicted_seqs,
+                snapshot_cursor.unwrap_or_else(|| self.current_cursor()),
+                Vec::new(),
+            )
         } else if let Some(archived) = self
             .rollback_archive
             .lock()
@@ -207,7 +241,11 @@ impl ObservationStore {
                             "SERVICE_NOT_FOUND",
                             format!("Service \"{want}\" not found in run {}", archived.run_id),
                             ExitCode::NotFound,
-                        ));
+                        )
+                        .with_hint(format!(
+                            "Run `runtree logs --summary --id {}` to list services captured in this run.",
+                            archived.run_id
+                        )));
                     }
                 }
             }
@@ -256,7 +294,7 @@ impl ObservationStore {
                 true,
                 filtered,
                 archived.marks,
-                Vec::new(),
+                archived.last_evicted_seqs,
                 archived.cursor,
                 archived_proxies,
             )
@@ -335,11 +373,16 @@ impl ObservationStore {
         }
 
         if let Some(since_ms) = req.since_ms {
-            let cutoff = Utc::now().timestamp_millis() - since_ms as i64;
+            let delta = i64::try_from(since_ms).unwrap_or(i64::MAX);
+            let cutoff = Utc::now().timestamp_millis().saturating_sub(delta);
             events.retain(|e| e.ts_ms() >= cutoff);
         }
 
+        let mut center_anchor_seq: Option<u64> = None;
+        let mut center_anchor_ts: Option<i64> = None;
+
         if let Some(around_seq) = req.around_seq {
+            center_anchor_seq = Some(around_seq);
             if let Some(win_ms) = req.window_ms {
                 let anchor_ts = events
                     .iter()
@@ -359,34 +402,23 @@ impl ObservationStore {
                             .map(StoredEvent::ts_ms)
                     });
                 if let Some(anchor_ts) = anchor_ts {
-                    let lo = anchor_ts - win_ms as i64;
-                    let hi = anchor_ts + win_ms as i64;
+                    let win = i64::try_from(win_ms).unwrap_or(i64::MAX);
+                    let lo = anchor_ts.saturating_sub(win);
+                    let hi = anchor_ts.saturating_add(win);
                     events.retain(|e| {
                         let t = e.ts_ms();
                         t >= lo && t <= hi
                     });
                 }
-            } else if !events.is_empty() {
-                let effective_lines = if req.lines == 0 {
-                    DEFAULT_QUERY_LINES as usize
-                } else {
-                    req.lines as usize
-                };
-                let idx = events
-                    .binary_search_by_key(&around_seq, StoredEvent::seq)
-                    .unwrap_or_else(|i| i.min(events.len().saturating_sub(1)));
-                let mut start = idx.saturating_sub(effective_lines / 2);
-                let end = (start + effective_lines).min(events.len());
-                start = end.saturating_sub(effective_lines);
-                events = events[start..end].to_vec();
             }
         }
 
         if let Some(ref around_ts_raw) = req.around_ts {
             let anchor_ms = parse_timestamp_ms(around_ts_raw)?;
-            let win_ms = req.window_ms.unwrap_or(2_000) as i64;
-            let lo = anchor_ms - win_ms;
-            let hi = anchor_ms + win_ms;
+            center_anchor_ts = Some(anchor_ms);
+            let win = i64::try_from(req.window_ms.unwrap_or(2_000)).unwrap_or(i64::MAX);
+            let lo = anchor_ms.saturating_sub(win);
+            let hi = anchor_ms.saturating_add(win);
             events.retain(|e| {
                 let t = e.ts_ms();
                 t >= lo && t <= hi
@@ -405,22 +437,32 @@ impl ObservationStore {
                 .iter()
                 .filter(|r| id_matches_proxy(r))
                 .collect();
-            let mut trace_ids: BTreeSet<&str> = matching_traffic
-                .iter()
-                .map(|r| r.trace_id.as_str())
-                .collect();
-            if let Some(ref tid) = extracted_tid {
-                trace_ids.insert(tid.as_str());
+            let mut correlated_ids: BTreeSet<&str> = BTreeSet::new();
+            for r in &matching_traffic {
+                if !r.trace_id.is_empty() {
+                    correlated_ids.insert(r.trace_id.as_str());
+                }
+                if !r.request_id.is_empty() {
+                    correlated_ids.insert(r.request_id.as_str());
+                }
             }
-            let win_ms = req.window_ms.unwrap_or(250) as i64;
+            if let Some(ref tid) = extracted_tid {
+                correlated_ids.insert(tid.as_str());
+            }
+            let win_ms = i64::try_from(req.window_ms.unwrap_or(250)).unwrap_or(i64::MAX);
             let windows: Vec<(Option<&str>, i64, i64)> = matching_traffic
                 .iter()
                 .filter_map(|r| {
                     let end_ms = DateTime::parse_from_rfc3339(&r.ts)
                         .ok()?
                         .timestamp_millis();
-                    let start_ms = end_ms - r.ttfb_ms as i64;
-                    Some((r.service.as_deref(), start_ms - win_ms, end_ms + win_ms))
+                    let ttfb = i64::try_from(r.ttfb_ms).unwrap_or(i64::MAX);
+                    let start_ms = end_ms.saturating_sub(ttfb);
+                    Some((
+                        r.service.as_deref(),
+                        start_ms.saturating_sub(win_ms),
+                        end_ms.saturating_add(win_ms),
+                    ))
                 })
                 .collect();
 
@@ -429,7 +471,7 @@ impl ObservationStore {
                 StoredEvent::Log(l) => {
                     let text = l.payload.as_searchable_string();
                     if text.contains(rid.as_str())
-                        || trace_ids.iter().any(|tid| text.contains(*tid))
+                        || correlated_ids.iter().any(|cid| text.contains(*cid))
                     {
                         return true;
                     }
@@ -454,6 +496,8 @@ impl ObservationStore {
             dropped_before_cursor,
             retained_after_rollback,
             None,
+            center_anchor_seq,
+            center_anchor_ts,
         )
     }
 }
@@ -475,22 +519,27 @@ pub fn query_ephemeral_logs(
 
     if let Some(ref rid) = req.request_id {
         let extracted_tid = extract_traceparent_trace_id(rid);
-        let mut trace_ids: BTreeSet<&str> = proxy_records
-            .iter()
-            .filter(|r| {
-                r.request_id == *rid
-                    || r.trace_id == *rid
-                    || extracted_tid.as_deref() == Some(r.trace_id.as_str())
-            })
-            .map(|r| r.trace_id.as_str())
-            .collect();
+        let mut correlated_ids: BTreeSet<&str> = BTreeSet::new();
+        for r in proxy_records.iter().filter(|r| {
+            r.request_id == *rid
+                || r.trace_id == *rid
+                || extracted_tid.as_deref() == Some(r.trace_id.as_str())
+        }) {
+            if !r.trace_id.is_empty() {
+                correlated_ids.insert(r.trace_id.as_str());
+            }
+            if !r.request_id.is_empty() {
+                correlated_ids.insert(r.request_id.as_str());
+            }
+        }
         if let Some(ref tid) = extracted_tid {
-            trace_ids.insert(tid.as_str());
+            correlated_ids.insert(tid.as_str());
         }
         events.retain(|ev| match ev {
             StoredEvent::Log(l) => {
                 let text = l.payload.as_searchable_string();
-                text.contains(rid.as_str()) || trace_ids.iter().any(|tid| text.contains(*tid))
+                text.contains(rid.as_str())
+                    || correlated_ids.iter().any(|cid| text.contains(*cid))
             }
             _ => false,
         });
@@ -507,6 +556,8 @@ pub fn query_ephemeral_logs(
         false,
         false,
         Some("on-demand".to_string()),
+        None,
+        None,
     )?;
     resp.next_cursor = 0;
     Ok(resp)
@@ -524,6 +575,8 @@ fn finalize_log_query(
     dropped_before_cursor: bool,
     retained_after_rollback: bool,
     source: Option<String>,
+    center_anchor_seq: Option<u64>,
+    center_anchor_ts: Option<i64>,
 ) -> RuntreeResult<LogQueryResponse> {
     // Step 3: Repeatable `--exclude` applied BEFORE `-n` tail cap
     let mut excluded_count: u64 = 0;
@@ -554,7 +607,8 @@ fn finalize_log_query(
                 .max(req.after_cursor.unwrap_or(0));
             return Ok(LogQueryResponse {
                 run_id,
-                service: (req.services.len() == 1).then(|| req.services[0].clone()),
+                service: (!no_hoist_service && req.services.len() == 1)
+                    .then(|| req.services[0].clone()),
                 base_ts: Utc::now().to_rfc3339(),
                 seq_range: match (events.first(), events.last()) {
                     (Some(f), Some(l)) => Some([f.seq(), l.seq()]),
@@ -653,8 +707,9 @@ fn finalize_log_query(
     };
 
     // Step 5 & 6: Convert to ObservationEvent, cap long lines, and optionally collapse consecutive duplicates.
-    // Track `(event, last_seq)` per entry so collapsed spans advance `next_cursor` and `seq_range[1]` to the last seq.
+    // Track `(event, last_seq, ts_ms)` per entry so collapsed spans advance `next_cursor` and `seq_range[1]` to the last seq.
     let mut obs: Vec<(ObservationEvent, u64)> = Vec::with_capacity(events.len());
+    let mut obs_ts: Vec<i64> = Vec::with_capacity(events.len());
     type CollapseKey = (
         Option<String>,
         Option<String>,
@@ -665,6 +720,7 @@ fn finalize_log_query(
     let mut last_log_key: Option<CollapseKey> = None;
     for ev in &events {
         let ev_seq = ev.seq();
+        let ev_ts = ev.ts_ms();
         let item =
             ev.to_observation_event(base_ts_ms, hoisted_service.as_deref(), effective_line_cap);
         if req.collapse {
@@ -706,14 +762,11 @@ fn finalize_log_query(
             }
         }
         obs.push((item, ev_seq));
+        obs_ts.push(ev_ts);
     }
 
     // Step 7: Smart truncation against `lines` and `max_bytes`
-    let max_lines = if req.lines == 0 {
-        DEFAULT_QUERY_LINES as usize
-    } else {
-        req.lines as usize
-    };
+    let max_lines = req.lines.unwrap_or(DEFAULT_QUERY_LINES) as usize;
     let max_bytes = if req.max_bytes == 0 {
         DEFAULT_MAX_BYTES
     } else {
@@ -727,7 +780,44 @@ fn finalize_log_query(
         || (req.after_cursor.is_some() && req.before_cursor.is_some())
         || (req.since_mark.is_some() && req.until_mark.is_some());
 
-    let trunc = apply_truncation(obs, max_lines, max_bytes, is_bounded_window);
+    let center_anchor_idx = if obs.is_empty() {
+        None
+    } else if let Some(target_seq) = center_anchor_seq {
+        // Prefer exact match (including collapsed spans `first_seq..=last_seq`), else nearest neighbor.
+        if let Some(pos) = obs
+            .iter()
+            .position(|(ev, last_seq)| ev.seq() <= target_seq && target_seq <= *last_seq)
+        {
+            Some(pos)
+        } else {
+            obs.iter()
+                .enumerate()
+                .min_by_key(|(_, (ev, last_seq))| {
+                    ev.seq()
+                        .abs_diff(target_seq)
+                        .min(last_seq.abs_diff(target_seq))
+                })
+                .map(|(idx, _)| idx)
+        }
+    } else if let Some(target_ts) = center_anchor_ts {
+        obs_ts
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, ts)| ts.abs_diff(target_ts))
+            .map(|(idx, _)| idx)
+    } else {
+        None
+    };
+
+    let is_on_demand = source.as_deref() == Some("on-demand");
+    let trunc = apply_truncation(
+        obs,
+        max_lines,
+        max_bytes,
+        is_bounded_window,
+        center_anchor_idx,
+        is_on_demand,
+    );
 
     let seq_range = match (trunc.events.first(), trunc.events.last()) {
         (Some((f, _)), Some((_, last_seq))) => Some([f.seq(), *last_seq]),
@@ -794,6 +884,34 @@ fn aggregate_counts<'a>(events: impl Iterator<Item = &'a StoredEvent>) -> Vec<Lo
 /// `wait_quiet_ms` of quiet output.
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_for_observation(
+    rx: broadcast::Receiver<LiveEvent>,
+    allowed_panes: &BTreeSet<String>,
+    allowed_services: &BTreeSet<String>,
+    service_keys: &BTreeMap<String, DeploymentKey>,
+    running_services: BTreeSet<String>,
+    wait_for: Option<&Regex>,
+    already_matched: bool,
+    wait_quiet_ms: Option<u64>,
+    timeout_ms: u64,
+) -> (bool, u64) {
+    wait_for_observation_with_rescan(
+        rx,
+        allowed_panes,
+        allowed_services,
+        service_keys,
+        running_services,
+        wait_for,
+        already_matched,
+        wait_quiet_ms,
+        timeout_ms,
+        false,
+        || false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn wait_for_observation_with_rescan<F>(
     mut rx: broadcast::Receiver<LiveEvent>,
     allowed_panes: &BTreeSet<String>,
     allowed_services: &BTreeSet<String>,
@@ -803,14 +921,19 @@ pub async fn wait_for_observation(
     already_matched: bool,
     wait_quiet_ms: Option<u64>,
     timeout_ms: u64,
-) -> (bool, u64) {
-    if allowed_panes.is_empty() {
-        return (already_matched && wait_quiet_ms.is_none(), 0);
+    include_proxy: bool,
+    rescan_on_lag: F,
+) -> (bool, u64)
+where
+    F: Fn() -> bool,
+{
+    let mut matched = wait_for.is_none() || already_matched;
+    if allowed_panes.is_empty() || running_services.is_empty() {
+        return (matched, 0);
     }
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let quiet_dur = wait_quiet_ms.map(Duration::from_millis);
-    let mut matched = wait_for.is_none() || already_matched;
     if matched && quiet_dur.is_none() {
         return (true, 0);
     }
@@ -838,9 +961,12 @@ pub async fn wait_for_observation(
                     && live.key.as_ref() == service_keys.get(svc)
                 {
                     running_services.remove(svc);
-                    if running_services.is_empty() && !matched {
-                        return (false, start.elapsed().as_millis() as u64);
+                    if running_services.is_empty() {
+                        return (matched, start.elapsed().as_millis() as u64);
                     }
+                    continue;
+                }
+                if matches!(live.event, StoredEvent::Proxy(_)) && !include_proxy {
                     continue;
                 }
                 let pane_ok = live
@@ -872,7 +998,14 @@ pub async fn wait_for_observation(
                 }
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                if matched
+                if !matched && rescan_on_lag() {
+                    matched = true;
+                    if let Some(qd) = quiet_dur {
+                        quiet_deadline = Some(tokio::time::Instant::now() + qd);
+                    } else {
+                        return (true, start.elapsed().as_millis() as u64);
+                    }
+                } else if matched
                     && let Some(qd) = quiet_dur
                 {
                     quiet_deadline = Some(tokio::time::Instant::now() + qd);
@@ -897,6 +1030,22 @@ pub async fn wait_for_observation(
     }
 }
 
+fn has_unescaped_slash(s: &str) -> bool {
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '/' {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn compile_regexes(patterns: &[String], flag: &str) -> RuntreeResult<Vec<Regex>> {
     let mut out = Vec::with_capacity(patterns.len());
     for pat in patterns {
@@ -908,14 +1057,18 @@ pub fn compile_regexes(patterns: &[String], flag: &str) -> RuntreeResult<Vec<Reg
         let body = if trimmed.len() >= 2
             && trimmed.starts_with('/')
             && let Some(last_slash) = trimmed[1..].rfind('/')
+            && last_slash > 0
         {
+            let candidate = &trimmed[1..=last_slash];
             let flags = &trimmed[last_slash + 2..];
-            if flags.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
+            if !has_unescaped_slash(candidate)
+                && flags.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x'))
+            {
                 case_insensitive = flags.contains('i');
                 multi_line = flags.contains('m');
                 dot_matches_new_line = flags.contains('s');
                 ignore_whitespace = flags.contains('x');
-                &trimmed[1..=last_slash]
+                candidate
             } else {
                 case_insensitive = !trimmed.contains("(?");
                 trimmed
@@ -1070,6 +1223,8 @@ fn apply_truncation(
     max_lines: usize,
     max_bytes: usize,
     bounded_window: bool,
+    center_anchor_idx: Option<usize>,
+    is_on_demand: bool,
 ) -> TruncationResult {
     if obs.is_empty() {
         return TruncationResult {
@@ -1079,6 +1234,26 @@ fn apply_truncation(
             omitted_seq_range: None,
             omitted_count: None,
             hint: None,
+        };
+    }
+    if max_lines == 0 {
+        let first_omitted = obs[0].0.seq();
+        let last_omitted = obs[obs.len() - 1].1;
+        let omitted_count = obs.len() as u64;
+        let hint = if is_on_demand {
+            "0 lines requested; omit `-n 0` or pass `-n <count>` to show lines".to_string()
+        } else {
+            format!(
+                "0 lines requested; inspect lines with `runtree logs --between {first_omitted}..{last_omitted}`"
+            )
+        };
+        return TruncationResult {
+            events: Vec::new(),
+            truncated: true,
+            has_more: false,
+            omitted_seq_range: Some([first_omitted, last_omitted]),
+            omitted_count: Some(omitted_count),
+            hint: Some(hint),
         };
     }
     let sizes: Vec<usize> = obs.iter().map(|(e, _)| estimate_event_bytes(e)).collect();
@@ -1091,6 +1266,69 @@ fn apply_truncation(
             omitted_seq_range: None,
             omitted_count: None,
             hint: None,
+        };
+    }
+
+    // Center-anchored truncation (`--around-seq` / `--around-ts`): expand outward from the
+    // anchor event within `max_lines` and `max_bytes` so the anchor itself is never dropped.
+    if let Some(anchor) = center_anchor_idx {
+        let anchor = anchor.min(obs.len() - 1);
+        let mut lo = anchor;
+        let mut hi = anchor;
+        let mut bytes = sizes[anchor];
+        loop {
+            let mut expanded = false;
+            if lo > 0 && (hi - lo + 1) < max_lines && bytes + sizes[lo - 1] <= max_bytes {
+                lo -= 1;
+                bytes += sizes[lo];
+                expanded = true;
+            }
+            if hi + 1 < obs.len()
+                && (hi - lo + 1) < max_lines
+                && bytes + sizes[hi + 1] <= max_bytes
+            {
+                hi += 1;
+                bytes += sizes[hi];
+                expanded = true;
+            }
+            if !expanded {
+                break;
+            }
+        }
+        let omitted_before = lo;
+        let omitted_after = obs.len().saturating_sub(hi + 1);
+        let omitted_total = omitted_before + omitted_after;
+        if omitted_total == 0 {
+            return TruncationResult {
+                events: obs,
+                truncated: false,
+                has_more: false,
+                omitted_seq_range: None,
+                omitted_count: None,
+                hint: None,
+            };
+        }
+        let (first_omitted, last_omitted) = if omitted_before > 0 {
+            (obs[0].0.seq(), obs[lo - 1].1)
+        } else {
+            (obs[hi + 1].0.seq(), obs[obs.len() - 1].1)
+        };
+        let kept = obs[lo..=hi].to_vec();
+        let hint = if is_on_demand {
+            "showing lines centered around target; increase `-n` or `--max-bytes` to see more"
+                .to_string()
+        } else {
+            format!(
+                "showing lines centered around anchor; inspect adjacent lines with `runtree logs --between {first_omitted}..{last_omitted}`"
+            )
+        };
+        return TruncationResult {
+            events: kept,
+            truncated: true,
+            has_more: omitted_after > 0,
+            omitted_seq_range: Some([first_omitted, last_omitted]),
+            omitted_count: Some(omitted_total as u64),
+            hint: Some(hint),
         };
     }
 
@@ -1122,9 +1360,14 @@ fn apply_truncation(
         let first_omitted = obs[0].0.seq();
         let last_omitted = obs[drop_count - 1].1;
         let kept = obs.into_iter().skip(drop_count).collect();
-        let hint = format!(
-            "showing newest lines; inspect earlier lines with `runtree logs --between {first_omitted}..{last_omitted}`"
-        );
+        let hint = if is_on_demand {
+            "showing newest lines; pass a larger `-n` / `--max-bytes`, or narrow with `--since`, `--grep`, or `--exclude`"
+                .to_string()
+        } else {
+            format!(
+                "showing newest lines; inspect earlier lines with `runtree logs --between {first_omitted}..{last_omitted}`"
+            )
+        };
         return TruncationResult {
             events: kept,
             truncated: true,
@@ -1192,9 +1435,12 @@ fn apply_truncation(
     kept.extend(obs[..head_count].iter().cloned());
     kept.extend(obs[omit_end..].iter().cloned());
 
-    let hint = format!(
-        "inspect omitted lines with `runtree logs --between {first_omitted}..{last_omitted}`"
-    );
+    let hint = if is_on_demand {
+        "middle lines omitted; pass a larger `-n` / `--max-bytes`, or narrow with `--since`, `--grep`, or `--exclude`"
+            .to_string()
+    } else {
+        format!("inspect omitted lines with `runtree logs --between {first_omitted}..{last_omitted}`")
+    };
     TruncationResult {
         events: kept,
         truncated: true,

@@ -133,9 +133,7 @@ pub fn format_observation_event_plain_lines(
     ev: &runtree_protocol::ObservationEvent,
 ) -> Vec<String> {
     match ev {
-        runtree_protocol::ObservationEvent::Log {
-            text, json, repeat, ..
-        } => {
+        runtree_protocol::ObservationEvent::Log { text, json, .. } => {
             let line = if let Some(t) = text {
                 Some(t.clone())
             } else {
@@ -143,7 +141,7 @@ pub fn format_observation_event_plain_lines(
                     .map(|m| serde_json::to_string(m).unwrap_or_default())
             };
             match line {
-                Some(l) => vec![l; repeat.unwrap_or(1).max(1) as usize],
+                Some(l) => vec![l],
                 None => Vec::new(),
             }
         }
@@ -290,9 +288,17 @@ pub fn format_log_query_text_lines(
             && ev.seq() > ob
         {
             let count = resp.omitted_count.unwrap_or(0);
-            lines.push(format!(
-                "# {count} lines omitted (seq {oa}..{ob}) -- inspect with: runtree logs --between {oa}..{ob}"
-            ));
+            if resp.source.as_deref() == Some("on-demand") {
+                let hint_part = resp
+                    .hint
+                    .as_deref()
+                    .unwrap_or("pass a larger `-n` / `--max-bytes`, or narrow `--since` / `--grep`");
+                lines.push(format!("# {count} lines omitted -- {hint_part}"));
+            } else {
+                lines.push(format!(
+                    "# {count} lines omitted (seq {oa}..{ob}) -- inspect with: runtree logs --between {oa}..{ob}"
+                ));
+            }
             emitted_omitted = true;
         }
         lines.push(format_observation_event_text(ev));

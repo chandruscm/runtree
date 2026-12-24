@@ -413,7 +413,7 @@ enum Commands {
         #[arg(long, conflicts_with = "follow")]
         summary: bool,
         /// Include all managed services in the run
-        #[arg(long)]
+        #[arg(long, conflicts_with = "services")]
         all: bool,
         /// Return events strictly after this sequence cursor
         #[arg(long, value_name = "CURSOR")]
@@ -464,13 +464,13 @@ enum Commands {
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
         /// Lines of context before each --grep match
-        #[arg(short = 'B', long = "before-context", value_name = "N")]
+        #[arg(short = 'B', long = "before-context", value_name = "N", conflicts_with = "follow")]
         before_context: Option<u32>,
         /// Lines of context after each --grep match
-        #[arg(short = 'A', long = "after-context", value_name = "N")]
+        #[arg(short = 'A', long = "after-context", value_name = "N", conflicts_with = "follow")]
         after_context: Option<u32>,
         /// Lines of context before and after each --grep match
-        #[arg(short = 'C', long = "context", value_name = "N")]
+        #[arg(short = 'C', long = "context", value_name = "N", conflicts_with = "follow")]
         context: Option<u32>,
         /// Return per-service match counts and sequence bounds instead of lines
         #[arg(long, conflicts_with = "follow")]
@@ -603,7 +603,7 @@ enum Commands {
         #[arg(long, value_name = "DUR", requires = "capture_logs")]
         settle: Option<String>,
         /// Maximum wait duration for --settle (default `2s`)
-        #[arg(long, value_name = "DUR", requires = "capture_logs")]
+        #[arg(long, value_name = "DUR", requires = "settle")]
         max_settle: Option<String>,
         /// Omit stdout from piped exec output (show only stderr)
         #[arg(long)]
@@ -1836,6 +1836,16 @@ async fn handle_exec_cmd(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
+            if svcs.is_empty() {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    "`--capture-logs` value cannot contain only commas",
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "Pass `--capture-logs all` or comma-separated service IDs from this selection.",
+                ));
+            }
             for s in &svcs {
                 if !resolved_dep.services.iter().any(|rs| rs.id == *s) {
                     return Err(RuntreeError::new(
@@ -1925,11 +1935,8 @@ async fn handle_exec_cmd(
                 "Start the target run first with `runtree start` or omit `--capture-logs`.",
             )
         })?;
-        let is_active = client
-            .ping()
-            .await
-            .ok()
-            .is_some_and(|info| info.runs.iter().any(|r| r.key == run_key));
+        let ping_info = client.ping().await?;
+        let is_active = ping_info.runs.iter().any(|r| r.key == run_key);
         if is_active {
             if let Ok(mark) = client
                 .create_log_mark(
@@ -1960,7 +1967,7 @@ async fn handle_exec_cmd(
     let json_mode = g_json;
     if json_mode || capture_services.is_some() || only_stderr {
         let effective_timeout = timeout_ms.unwrap_or(5 * 60 * 1_000);
-        let res = execute_adhoc_captured_raw(&resolved_exec, effective_timeout).await?;
+        let exec_result = execute_adhoc_captured_raw(&resolved_exec, effective_timeout).await;
 
         let mut captured_logs = None;
         let mut end_cursor = None;
@@ -1986,6 +1993,22 @@ async fn handle_exec_cmd(
                 end_cursor = client.current_cursor().await.ok();
             }
         }
+
+        let res = match exec_result {
+            Ok(res) => res,
+            Err(mut err) => {
+                if let Some(c) = end_cursor {
+                    err = err.with_detail("cursor", json!(c));
+                }
+                if let Some(ref logs) = captured_logs {
+                    err = err.with_detail(
+                        "capturedLogs",
+                        serde_json::to_value(logs).unwrap_or_else(|_| json!({})),
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         if json_mode {
             if res.exit_code != 0 {
@@ -3694,9 +3717,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 };
                                 match &ov.configured {
                                     Some(prev) => {
+                                        let redacted_prev = if s.tainted_env_keys.contains(key)
+                                            && !prev.trim().is_empty()
+                                        {
+                                            runtree_protocol::REDACTED.to_string()
+                                        } else {
+                                            resolved.sensitive.redact(prev)
+                                        };
                                         output::writeln_stdout(&format!(
-                                            "      launch override: {key}={} (configured) → {} ({suffix})",
-                                            resolved.sensitive.redact(prev),
+                                            "      launch override: {key}={redacted_prev} (configured) → {} ({suffix})",
                                             resolved.sensitive.redact(&ov.effective),
                                         ));
                                     }
@@ -3742,9 +3771,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                         eff_env.insert(k.clone(), ov.effective.clone());
                                     }
                                 }
+                                let effective_tainted =
+                                    s.effective_tainted_env_keys(configured || is_external);
                                 let redacted = resolved.sensitive.redact_env(
                                     &eff_env,
-                                    &s.tainted_env_keys,
+                                    &effective_tainted,
                                     false,
                                 );
                                 let mut injected_count = 0usize;
@@ -4704,8 +4735,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     Err(err)
                         if matches!(
                             err.code.as_str(),
-                            "RUN_NOT_FOUND" | "CONFIG_NOT_FOUND" | "SELECTION_REQUIRED"
-                        ) && g_id.is_some() =>
+                            "DAEMON_NOT_RUNNING"
+                                | "RUN_NOT_FOUND"
+                                | "CONFIG_NOT_FOUND"
+                                | "SELECTION_REQUIRED"
+                        ) =>
                     {
                         None
                     }
@@ -6025,6 +6059,17 @@ async fn handle_prompt_cmd(
                     )];
                     for s in &summary.services {
                         let state = format!("{:?}", s.state).to_ascii_lowercase();
+                        if let Some(cap) = s.on_demand_logs {
+                            let modes = match (cap.pull, cap.stream) {
+                                (true, true) => "pull,stream",
+                                (true, false) => "pull",
+                                (false, true) => "stream",
+                                (false, false) => "none",
+                            };
+                            sum_lines
+                                .push(format!("{} state={state} logs=on-demand ({modes})", s.service));
+                            continue;
+                        }
                         let exit_part = s
                             .exit_code
                             .map(|code| format!(" exit={code}"))
@@ -6057,7 +6102,7 @@ async fn handle_prompt_cmd(
                         key: run_key,
                         run_id: Some(run_id.clone()),
                         services: svcs,
-                        lines: 60,
+                        lines: Some(60),
                         include_proxy: true,
                         include_lifecycle: true,
                         collapse: true,

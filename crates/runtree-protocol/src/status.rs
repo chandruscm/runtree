@@ -1012,8 +1012,8 @@ pub struct LogQueryRequest {
     pub include_proxy: bool,
     #[serde(default)]
     pub include_lifecycle: bool,
-    #[serde(default)]
-    pub lines: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
     #[serde(default)]
     pub max_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1052,7 +1052,7 @@ impl Default for LogQueryRequest {
             collapse: true,
             include_proxy: false,
             include_lifecycle: false,
-            lines: 0,
+            lines: None,
             max_bytes: 0,
             max_line_bytes: None,
             wait_for: None,
@@ -1163,8 +1163,8 @@ pub struct EventStreamRequest {
     pub since_mark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
-    #[serde(default)]
-    pub lines: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zero_backfill: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1193,7 +1193,7 @@ impl Default for EventStreamRequest {
             after_cursor: None,
             since_mark: None,
             since_ms: None,
-            lines: 0,
+            lines: None,
             zero_backfill: false,
             no_hoist_service: false,
             grep: Vec::new(),
@@ -1231,8 +1231,8 @@ pub struct TrafficQueryRequest {
     pub since_ms: Option<u64>,
     #[serde(default)]
     pub include_probes: bool,
-    #[serde(default)]
-    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1269,6 +1269,6 @@ pub struct TrafficStreamRequest {
     pub since_ms: Option<u64>,
     #[serde(default)]
     pub include_probes: bool,
-    #[serde(default)]
-    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }

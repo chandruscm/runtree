@@ -14817,21 +14817,22 @@ services:
     assert!(err_str.contains("# captured-logs"), "{err_str}");
 
     // 7. `logs -f --json` emits leading `kind: "meta"` frame + explicit `service` on events!
-    let mut follow_child = Command::new(runtree_bin())
-        .current_dir(&repo)
-        .env_remove("RUNTREE_DAEMON_SOCKET")
-        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "-f", "--json"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut reader = std::io::BufReader::new(follow_child.stdout.take().unwrap());
+    let mut follow_child = ChildGuard::new(
+        Command::new(runtree_bin())
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "-f", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut reader = std::io::BufReader::new(follow_child.0.as_mut().unwrap().stdout.take().unwrap());
     let mut first_line = String::new();
     let mut second_line = String::new();
     use std::io::BufRead as _;
     reader.read_line(&mut first_line).unwrap();
     reader.read_line(&mut second_line).unwrap();
-    let _ = follow_child.kill();
-    let _ = follow_child.wait();
+    drop(follow_child);
     let meta_val: serde_json::Value = serde_json::from_str(first_line.trim()).unwrap();
     assert_eq!(meta_val["kind"], "meta");
     assert_eq!(meta_val["runId"], run_a_id);
@@ -15403,15 +15404,17 @@ services:
     )
     .unwrap();
 
-    let mut child = state_command(&state)
-        .current_dir(&repo)
-        .args(["--json", "logs", "api", "--select", "api=remote", "-f"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard::new(
+        state_command(&state)
+            .current_dir(&repo)
+            .args(["--json", "logs", "api", "--select", "api=remote", "-f"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
-    let stdout = child.stdout.take().unwrap();
+    let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut first_line = String::new();
     let mut second_line = String::new();
@@ -15429,7 +15432,7 @@ services:
     let child_pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
     drop(reader);
 
-    let status = child.wait().unwrap();
+    let status = child.take().wait().unwrap();
     assert!(status.success(), "expected clean BrokenPipe exit, got {status:?}");
 
     // Verify the spawned descendant `sleep 30` was reaped via killpg (zero orphan processes).
@@ -15511,7 +15514,7 @@ services:
             secret: true
         logs:
           command: ./slow-logs
-          timeout: 200ms
+          timeout: 600ms
           hint: "Narrow --since or raise logs.timeout."
 "#,
     )
@@ -15544,29 +15547,28 @@ services:
     let timed = cli_json(&repo, &state, &["logs", "slowapi", "--id", &run_id], 6);
     assert_eq!(timed["ok"], false);
     assert_eq!(timed["error"]["code"], "LOG_COMMAND_TIMEOUT");
-    assert_eq!(timed["error"]["details"]["timeoutMs"], 200);
+    assert_eq!(timed["error"]["details"]["timeoutMs"], 600);
     assert_eq!(timed["error"]["hint"], "Narrow --since or raise logs.timeout.");
     assert!(!timed.to_string().contains("super-secret-err-888"), "{timed}");
 
-    if let Ok(pid_str) = fs::read_to_string(&slow_pid_file)
-        && let Ok(pid) = pid_str.trim().parse::<i32>()
-    {
-        let mut reaped = false;
-        for _ in 0..30 {
-            let alive = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !alive {
-                reaped = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let pid_str = fs::read_to_string(&slow_pid_file)
+        .expect("slow-logs script should have written descendant PID before timing out");
+    let pid: i32 = pid_str.trim().parse().expect("valid descendant PID");
+    let mut reaped = false;
+    for _ in 0..30 {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            reaped = true;
+            break;
         }
-        assert!(reaped, "timed-out descendant PID {pid} survived");
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert!(reaped, "timed-out descendant PID {pid} survived");
 
     cli_json(&repo, &state, &["stop", "--all"], 0);
 }
@@ -15713,6 +15715,205 @@ services:
     assert_eq!(schema_alias["definition"], "ServiceLogsConfig");
 
     cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn review_remediation_remote_logs_traffic_plain_and_dry_run_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    fs::write(
+        repo.join(".env.secret"),
+        "ANSI_SECRET=super-secret-ansi-99\nPORT=s3cr\n",
+    )
+    .unwrap();
+    write_executable_script(
+        &repo.join("ansi-fail-logs"),
+        "#!/bin/sh\nprintf '\\033[31msuper-sec\\033[0mret-ansi-99\\n' >&2\nexit 1\n",
+    );
+    write_executable_script(
+        &repo.join("partial-fail-stream"),
+        "#!/bin/sh\necho dup-live\necho dup-live\necho 'stream err super-secret-ansi-99' >&2\nexit 9\n",
+    );
+    write_executable_script(
+        &repo.join("big-pull"),
+        "#!/bin/sh\ni=1\nwhile [ $i -le 30 ]; do\n  echo \"row-$i payload-$(printf '%0*d' 120 0)\"\n  i=$((i + 1))\ndone\n",
+    );
+    write_executable_script(
+        &repo.join("dup-pull"),
+        "#!/bin/sh\necho same-line\necho same-line\necho same-line\necho tail-line\n",
+    );
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: remediation-cli
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  web:
+    environments:
+      local:
+        command: "sh -c 'echo web-ok; sleep 60'"
+        route: true
+        envFiles:
+          - path: .env.secret
+            secret: true
+  ansifail:
+    environments:
+      remote:
+        url: "https://ansi.example.test"
+        envFiles:
+          - path: .env.secret
+            secret: true
+        logs:
+          command: ./ansi-fail-logs
+          stream: ./partial-fail-stream
+  bigpull:
+    environments:
+      remote:
+        url: "https://big.example.test"
+        logs:
+          command: ./big-pull
+  duppull:
+    environments:
+      remote:
+        url: "https://dup.example.test"
+        logs:
+          command: ./dup-pull
+"#,
+    )
+    .unwrap();
+
+    // 1. `runtree traffic` with no daemon running on a config without `defaultPreset`
+    //    returns `DAEMON_NOT_RUNNING` (exit 3), not `SELECTION_REQUIRED` (exit 2).
+    let no_daemon_traffic = cli_json(&repo, &state, &["traffic"], 3);
+    assert_eq!(no_daemon_traffic["error"]["code"], "DAEMON_NOT_RUNNING");
+
+    // 2. ANSI-split secret in failing `logs.command` stderr is redacted in `details.output`.
+    let ansi_err = cli_json(
+        &repo,
+        &state,
+        &["logs", "ansifail", "--select", "ansifail=remote"],
+        7,
+    );
+    assert_eq!(ansi_err["error"]["code"], "LOG_COMMAND_FAILED");
+    let err_out = ansi_err["error"]["details"]["output"].as_str().unwrap();
+    assert!(!err_out.contains("super-secret-ansi-99"), "{ansi_err}");
+    assert!(err_out.contains("***REDACTED***"), "{ansi_err}");
+
+    // 3. `logs.stream` (`-f`) exiting non-zero AFTER partial output returns ExitCode::ServiceExited (7),
+    //    preserves consecutive duplicate lines in live NDJSON, and redacts stderr diagnostic.
+    let partial_out = state_command(&state)
+        .current_dir(&repo)
+        .args([
+            "--json",
+            "logs",
+            "ansifail",
+            "--select",
+            "ansifail=remote",
+            "-f",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial_out.status.code(),
+        Some(7),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&partial_out.stdout),
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&partial_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON line"))
+        .collect();
+    let dup_count = ndjson_lines
+        .iter()
+        .filter(|v| v["text"].as_str() == Some("dup-live"))
+        .count();
+    assert_eq!(dup_count, 2, "live -f must not drop consecutive duplicates: {ndjson_lines:?}");
+    let stderr_str = String::from_utf8_lossy(&partial_out.stderr);
+    assert!(!stderr_str.contains("super-secret-ansi-99"), "{stderr_str}");
+    assert!(stderr_str.contains("***REDACTED***"), "{stderr_str}");
+
+    // 4. Truncated on-demand remote pull never emits a `--between` hint (JSON or text).
+    let trunc_json = cli_json(
+        &repo,
+        &state,
+        &[
+            "logs",
+            "bigpull",
+            "--select",
+            "bigpull=remote",
+            "--max-bytes",
+            "500",
+        ],
+        0,
+    );
+    assert_eq!(trunc_json["truncated"], true);
+    let json_hint = trunc_json["hint"].as_str().unwrap_or("");
+    assert!(!json_hint.contains("--between"), "{trunc_json}");
+    let trunc_text = state_command(&state)
+        .current_dir(&repo)
+        .args([
+            "--text",
+            "logs",
+            "bigpull",
+            "--select",
+            "bigpull=remote",
+            "--max-bytes",
+            "500",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trunc_text.status.code(), Some(0));
+    let trunc_text_str = String::from_utf8_lossy(&trunc_text.stdout);
+    assert!(!trunc_text_str.contains("--between"), "{trunc_text_str}");
+
+    // 5. `--plain --collapse` collapses consecutive duplicates instead of re-expanding `repeat`.
+    let plain_collapsed = state_command(&state)
+        .current_dir(&repo)
+        .args([
+            "logs",
+            "duppull",
+            "--select",
+            "duppull=remote",
+            "--plain",
+            "--collapse",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(plain_collapsed.status.code(), Some(0));
+    let stdout_owned = String::from_utf8_lossy(&plain_collapsed.stdout).into_owned();
+    let collapsed_lines: Vec<&str> = stdout_owned.lines().collect();
+    assert_eq!(collapsed_lines, vec!["same-line", "tail-line"]);
+
+    // 6. `logs <svc> --all` fails argument validation (conflicts_with).
+    let conflict = state_command(&state)
+        .current_dir(&repo)
+        .args(["logs", "web", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // 7. Text `start --dry-run` redacts short tainted secret in `launch override` (`PORT=s3cr`) just like JSON.
+    let dry_text = state_command(&state)
+        .current_dir(&repo)
+        .args(["--text", "start", "web=local", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_text.status.code(), Some(0));
+    let dry_str = String::from_utf8_lossy(&dry_text.stdout);
+    assert!(
+        dry_str.contains("launch override: PORT=***REDACTED*** (configured)"),
+        "expected redacted launch override in dry-run text: {dry_str}"
+    );
+    assert!(!dry_str.contains("s3cr"), "short secret leaked in dry-run text: {dry_str}");
 }
 
 

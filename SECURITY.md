@@ -28,11 +28,11 @@ Reports are reviewed on a best-effort basis by the maintainer, typically with an
 
 ## Scope
 
-runtree is a local development orchestrator that intentionally executes commands, scripts, checks, and `envCommand` hooks configured by the user in this project's `runtree.yaml` and your personal `runtree.local.yaml`. Because running configured local commands is runtree's core function, arbitrary command execution via a repository's own `runtree.yaml` when the user invokes runtree is expected behavior—treat `runtree.yaml` with the same trust level as a repository build file or shell script.
+runtree is a local development orchestrator that intentionally executes commands, scripts, checks, `envCommand` hooks, and on-demand `logs:` commands configured by the user in this project's `runtree.yaml` and your personal `runtree.local.yaml`. Because running configured local commands is runtree's core function, arbitrary command execution via a repository's own `runtree.yaml` when the user invokes runtree is expected behavior—treat `runtree.yaml` with the same trust level as a repository build file or shell script.
 
 Examples of **in-scope** vulnerabilities include:
 
-- **Secret redaction leaks:** Secret values from `envCommand`, redacted exports, or sensitive env vars leaking into logs, `--json` output, dry-run previews, or error messages.
+- **Secret redaction leaks:** Secret values from `envCommand`, `envFiles` marked `secret: true`, `secrets:` patterns, redacted exports, or sensitive env vars leaking into logs (managed or on-demand `logs:`), proxy traffic records, `--json` output, dry-run previews, or error messages.
 - **Trust boundary bypasses:** Repository configuration bypassing personal security controls (for example, authorizing `open.trustedSchemes` outside an active personal `runtree.local.yaml`, or bypassing `runtime.allowExternalReuse: false`).
 - **Reverse proxy, TLS, and cookie isolation flaws:** Request smuggling, cross-origin/cookie leakage outside configured scopes, or mishandling of local CA certificates/keys.
 - **Daemon & IPC boundary issues:** Overly permissive Unix socket / state directory permissions or unintended local privilege escalation.

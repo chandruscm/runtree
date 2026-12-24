@@ -439,6 +439,7 @@ pub(crate) async fn stop_locked(
                 run: run.clone(),
                 subscriptions: None,
                 start_token: None,
+                is_restart: false,
             })
             .await?;
     }
