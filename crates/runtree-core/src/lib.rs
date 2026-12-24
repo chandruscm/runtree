@@ -390,6 +390,76 @@ defaultPreset: local
     }
 
     #[test]
+    fn only_personal_layers_authorize_linux_link_apps() {
+        let repo = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        fs::write(
+            repo.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: link-apps
+open:
+  schemes:
+    https: ./repo-script.sh
+  apps:
+    ExternalClient: ./repo-script.sh
+services:
+  worker:
+    environments:
+      local:
+        command: sleep
+"#,
+        )
+        .unwrap();
+        paths::with_test_home(home.path(), || {
+            let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
+            let open = loaded.config.open.as_ref().unwrap();
+            assert!(open.personal_schemes.is_empty());
+            assert!(open.personal_apps.is_empty());
+
+            let personal = paths::personal_config_path(repo.path()).unwrap();
+            fs::create_dir_all(personal.parent().unwrap()).unwrap();
+            fs::write(
+                &personal,
+                r#"
+configMode: merge
+open:
+  schemes:
+    custom-scheme: custom-viewer
+  apps:
+    ExternalClient: personal-viewer
+"#,
+            )
+            .unwrap();
+            let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
+            let open = loaded.config.open.as_ref().unwrap();
+            assert_eq!(
+                open.personal_schemes
+                    .get("custom-scheme")
+                    .map(String::as_str),
+                Some("custom-viewer")
+            );
+            assert!(!open.personal_schemes.contains_key("https"));
+            assert_eq!(open.personal_apps, vec!["personal-viewer".to_string()]);
+        });
+
+        let inside = repo.path().join("state");
+        paths::with_test_home(&inside, || {
+            let personal = paths::personal_config_path(repo.path()).unwrap();
+            fs::create_dir_all(personal.parent().unwrap()).unwrap();
+            fs::write(
+                personal,
+                "configMode: merge\nopen: { apps: { ExternalClient: inside-viewer } }",
+            )
+            .unwrap();
+            let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
+            let open = loaded.config.open.as_ref().unwrap();
+            assert!(open.personal_schemes.is_empty());
+            assert!(open.personal_apps.is_empty());
+        });
+    }
+
+    #[test]
     fn starter_is_minimal_and_preset_free_even_with_manifests() {
         let dir = TempDir::new().unwrap();
         fs::write(
@@ -2389,6 +2459,7 @@ defaultPreset: local
             trusted_schemes: vec!["redis".into()],
             schemes: std::collections::BTreeMap::from([("redis".into(), "none".into())]),
             apps: std::collections::BTreeMap::from([("TablePlus".into(), "DBeaver".into())]),
+            ..Default::default()
         };
         assert_eq!(
             opener::resolve_preferred_app(

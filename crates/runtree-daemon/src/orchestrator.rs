@@ -1861,16 +1861,15 @@ async fn start_prepared(
         Ok(key) => key,
         Err(error) => {
             // If `launch_fut` was cancelled mid-RPC, `client`'s socket stream may contain a
-            // partial frame; drop it (which also releases its connection-scoped locks/pending
-            // start on the daemon) and perform rollback over a fresh connection.
-            let mut rollback_client = if error.code == "START_CANCELLED" {
-                drop(client);
+            // partial frame; keep it alive until rollback finishes so its connection-scoped
+            // op locks keep `stop` serialized behind rollback, then drop it to release them.
+            let (mut rollback_client, aborted_client) = if error.code == "START_CANCELLED" {
                 match DaemonClient::connect_or_spawn().await {
-                    Ok(fresh) => fresh,
+                    Ok(fresh) => (fresh, Some(client)),
                     Err(_) => return Err(error),
                 }
             } else {
-                client
+                (client, None)
             };
             batch
                 .rollback(
@@ -1883,10 +1882,14 @@ async fn start_prepared(
             let _ = rollback_client
                 .forget_pending_start(pending_key, start_token)
                 .await;
-            if has_shared {
-                let _ = rollback_client.release_op_lock(&shared_lock).await;
+            if let Some(aborted) = aborted_client {
+                drop(aborted);
+            } else {
+                if has_shared {
+                    let _ = rollback_client.release_op_lock(&shared_lock).await;
+                }
+                let _ = rollback_client.release_op_lock(&dep_lock).await;
             }
-            let _ = rollback_client.release_op_lock(&dep_lock).await;
             return Err(launch_error(&mut rollback_client, &resolved, error).await);
         }
     };
@@ -2617,16 +2620,42 @@ async fn check_service_fixed_ports_available(
     }
     let panes = client.list_panes().await?;
     let own_key = resolved.service_key(svc);
-    for (port, source) in fixed_ports {
-        crate::port_allocator::check_fixed_port_available_against_panes(
-            &panes,
-            Some((&own_key, svc.id.as_str())),
-            &svc.id,
-            port,
-            source,
+    let service_id = svc.id.clone();
+    let owned_ports: Vec<(u16, Option<String>)> = fixed_ports
+        .into_iter()
+        .map(|(port, source)| {
+            let named = match source {
+                crate::port_allocator::FixedPortSource::NamedPort(name) => Some(name.to_string()),
+                crate::port_allocator::FixedPortSource::RouteAppPort => None,
+            };
+            (port, named)
+        })
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        for (port, named) in owned_ports {
+            let source = match named.as_deref() {
+                Some(name) => crate::port_allocator::FixedPortSource::NamedPort(name),
+                None => crate::port_allocator::FixedPortSource::RouteAppPort,
+            };
+            crate::port_allocator::check_fixed_port_available_against_panes(
+                &panes,
+                Some((&own_key, service_id.as_str())),
+                &service_id,
+                port,
+                source,
+            )
+            .map_err(|err| err.with_detail("phase", "launch".into()))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        RuntreeError::new(
+            "PORT_CHECK_ERROR",
+            format!("Port availability check task failed: {e}"),
+            ExitCode::GeneralError,
         )
-        .map_err(|err| err.with_detail("phase", "launch".into()))?;
-    }
+    })??;
     Ok(())
 }
 

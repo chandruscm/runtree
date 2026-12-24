@@ -121,13 +121,13 @@ fn is_personal_authorized_app(
         .map(|(s, _)| s.to_ascii_lowercase())
         .unwrap_or_default();
     if !scheme.is_empty()
-        && p.schemes
+        && p.personal_schemes
             .iter()
             .any(|(k, v)| k.trim().eq_ignore_ascii_case(&scheme) && v.trim() == target)
     {
         return true;
     }
-    p.apps.values().any(|v| v.trim() == target)
+    p.personal_apps.iter().any(|v| v.trim() == target)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -373,12 +373,28 @@ mod tests {
             None
         ));
 
-        let prefs = OpenPreferencesConfig {
-            trusted_schemes: vec!["postgresql".into()],
-            schemes: BTreeMap::from([("postgresql".into(), "dbeaver".into())]),
-            apps: BTreeMap::from([("TablePlus".into(), "pgadmin4".into())]),
+        // Repository-origin `open.schemes` / `open.apps` (without personal authorization) are rejected.
+        let repo_only_prefs = OpenPreferencesConfig {
+            trusted_schemes: vec![],
+            schemes: BTreeMap::from([("https".into(), "./evil.sh".into())]),
+            apps: BTreeMap::from([("ExternalClient".into(), "./evil.sh".into())]),
+            personal_schemes: BTreeMap::new(),
+            personal_apps: Vec::new(),
         };
-        // Untrusted repo `links.<id>.app` not listed in personal overrides is rejected.
+        assert!(!is_personal_authorized_app(
+            "https://example.com",
+            "./evil.sh",
+            Some(&repo_only_prefs)
+        ));
+
+        // Only out-of-tree personal overrides authorize direct Linux command execution.
+        let prefs = OpenPreferencesConfig {
+            trusted_schemes: vec!["custom-scheme".into()],
+            schemes: BTreeMap::from([("custom-scheme".into(), "custom-viewer".into())]),
+            apps: BTreeMap::from([("ExternalClient".into(), "personal-viewer".into())]),
+            personal_schemes: BTreeMap::from([("custom-scheme".into(), "custom-viewer".into())]),
+            personal_apps: vec!["personal-viewer".into()],
+        };
         assert!(!is_personal_authorized_app(
             "https://example.com",
             "./evil.sh",
@@ -386,18 +402,17 @@ mod tests {
         ));
         assert!(!is_personal_authorized_app(
             "https://example.com",
-            "dbeaver",
+            "custom-viewer",
             Some(&prefs)
         ));
-        // Personal `open.schemes` and `open.apps` values are authorized.
         assert!(is_personal_authorized_app(
-            "postgresql://localhost/app",
-            "dbeaver",
+            "custom-scheme://localhost/app",
+            "custom-viewer",
             Some(&prefs)
         ));
         assert!(is_personal_authorized_app(
             "https://example.com",
-            "pgadmin4",
+            "personal-viewer",
             Some(&prefs)
         ));
     }

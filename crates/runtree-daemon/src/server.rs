@@ -1531,81 +1531,118 @@ async fn process_client_line(
                     ExitCode::InvalidArgs,
                 ))
             } else {
-                // Prepare native `notify` watchers off-lock inside `spawn_blocking` so recursive
-                // directory watches never block Tokio workers or hold daemon state mutexes.
-                let prepared_subs = match subscriptions {
-                    Some(specs) => {
-                        let need_watcher = {
-                            let workers = ctx.workers.lock().unwrap();
-                            workers.plan_updates(&run.id, &specs)
-                        };
-                        match need_watcher {
-                            Ok(flags) => crate::triggers::prepare_subscriptions(specs, flags)
-                                .await
-                                .map(Some),
-                            Err(e) => Err(e),
-                        }
+                // Fail fast on cancelled start or run-ID conflict before opening OS file watchers.
+                let precheck = {
+                    let runs = ctx.runs.lock().unwrap();
+                    let pending = ctx.pending_starts.lock().unwrap();
+                    if let Some(tok) = start_token
+                        && !pending
+                            .get(&run.key)
+                            .is_some_and(|entry| entry.token == tok && !entry.cancelled)
+                    {
+                        Err(RuntreeError::new(
+                            "START_CANCELLED",
+                            "Start operation was cancelled",
+                            ExitCode::Conflict,
+                        ))
+                    } else if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                        Err(RuntreeError::new(
+                            "RUN_ID_CONFLICT",
+                            "The run ID is already in use",
+                            ExitCode::Conflict,
+                        ))
+                    } else {
+                        Ok(())
                     }
-                    None => Ok(None),
                 };
-                match prepared_subs {
+                match precheck {
                     Err(e) => Err(e),
-                    Ok(prepared_subs) => {
-                        let mut runs = ctx.runs.lock().unwrap();
-                        let mut pending = ctx.pending_starts.lock().unwrap();
-                        if let Some(tok) = start_token
-                            && !pending
-                                .get(&run.key)
-                                .is_some_and(|entry| entry.token == tok && !entry.cancelled)
-                        {
-                            Err(RuntreeError::new(
-                                "START_CANCELLED",
-                                "Start operation was cancelled",
-                                ExitCode::Conflict,
-                            ))
-                        } else if runs.values().any(|r| r.id == run.id && r.key != run.key) {
-                            Err(RuntreeError::new(
-                                "RUN_ID_CONFLICT",
-                                "The run ID is already in use",
-                                ExitCode::Conflict,
-                            ))
-                        } else {
-                            run.starting = false;
-                            run.tasks.clear();
-                            ctx.workers
-                                .lock()
-                                .unwrap()
-                                .apply_prepared(&run, prepared_subs)
-                                .map(|()| {
-                                    if start_token.is_some() {
-                                        pending.remove(&run.key);
+                    Ok(()) => {
+                        // Prepare native `notify` watchers off-lock inside `spawn_blocking` so recursive
+                        // directory watches never block Tokio workers or hold daemon state mutexes.
+                        let prepared_subs = match subscriptions {
+                            Some(specs) => {
+                                let need_watcher = {
+                                    let workers = ctx.workers.lock().unwrap();
+                                    workers.plan_updates(&run.id, &specs)
+                                };
+                                match need_watcher {
+                                    Ok(flags) => {
+                                        crate::triggers::prepare_subscriptions(specs, flags)
+                                            .await
+                                            .map(Some)
                                     }
-                                    ctx.observation
-                                        .clear_rollback_archive(&run.key, Some(&run.id));
-                                    if start_token.is_some() || is_restart {
-                                        ctx.observation.record_lifecycle(
-                                            &run.key,
-                                            None,
-                                            None,
-                                            if is_restart { "restarted" } else { "started" }.into(),
-                                            None,
-                                            None,
-                                        );
-                                        ctx.observation.set_mark(
-                                            &run.key,
-                                            if is_restart {
-                                                "last-restart"
-                                            } else {
-                                                "last-start"
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            None => Ok(None),
+                        };
+                        match prepared_subs {
+                            Err(e) => Err(e),
+                            Ok(prepared_subs) => {
+                                let mut runs = ctx.runs.lock().unwrap();
+                                let mut pending = ctx.pending_starts.lock().unwrap();
+                                if let Some(tok) = start_token
+                                    && !pending
+                                        .get(&run.key)
+                                        .is_some_and(|entry| entry.token == tok && !entry.cancelled)
+                                {
+                                    Err(RuntreeError::new(
+                                        "START_CANCELLED",
+                                        "Start operation was cancelled",
+                                        ExitCode::Conflict,
+                                    ))
+                                } else if runs.values().any(|r| r.id == run.id && r.key != run.key)
+                                {
+                                    Err(RuntreeError::new(
+                                        "RUN_ID_CONFLICT",
+                                        "The run ID is already in use",
+                                        ExitCode::Conflict,
+                                    ))
+                                } else {
+                                    run.starting = false;
+                                    run.tasks.clear();
+                                    ctx.workers
+                                        .lock()
+                                        .unwrap()
+                                        .apply_prepared(&run, prepared_subs)
+                                        .map(|()| {
+                                            if start_token.is_some() {
+                                                pending.remove(&run.key);
                                             }
-                                            .into(),
-                                            None,
-                                            true,
-                                        );
-                                    }
-                                    runs.insert(run.key.clone(), run);
-                                    RpcResultData::Ok
-                                })
+                                            ctx.observation
+                                                .clear_rollback_archive(&run.key, Some(&run.id));
+                                            if start_token.is_some() || is_restart {
+                                                ctx.observation.record_lifecycle(
+                                                    &run.key,
+                                                    None,
+                                                    None,
+                                                    if is_restart {
+                                                        "restarted"
+                                                    } else {
+                                                        "started"
+                                                    }
+                                                    .into(),
+                                                    None,
+                                                    None,
+                                                );
+                                                ctx.observation.set_mark(
+                                                    &run.key,
+                                                    if is_restart {
+                                                        "last-restart"
+                                                    } else {
+                                                        "last-start"
+                                                    }
+                                                    .into(),
+                                                    None,
+                                                    true,
+                                                );
+                                            }
+                                            runs.insert(run.key.clone(), run);
+                                            RpcResultData::Ok
+                                        })
+                                }
+                            }
                         }
                     }
                 }

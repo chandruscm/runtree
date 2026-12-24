@@ -1323,6 +1323,12 @@ pub struct OpenPreferencesConfig {
     /// Remap a native application name referenced by a repo's `links.<id>.app`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, String>,
+    /// Scheme-scoped applications explicitly authorized by an out-of-tree personal layer.
+    #[serde(skip)]
+    pub personal_schemes: BTreeMap<String, String>,
+    /// Application names explicitly authorized by an out-of-tree personal layer.
+    #[serde(skip)]
+    pub personal_apps: Vec<String>,
 }
 
 pub fn is_trustable_uri_scheme(name: &str) -> bool {

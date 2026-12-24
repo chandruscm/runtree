@@ -93,6 +93,11 @@ enum BgOutcome {
         pane_id: String,
         replay: Vec<u8>,
     },
+    Subscribed {
+        sub: Box<DaemonClient>,
+        subscribed_pane_ids: Vec<String>,
+    },
+    SubscribeFailed,
     Reconnected {
         sub: Box<DaemonClient>,
         subscribed_pane_ids: Vec<String>,
@@ -587,28 +592,25 @@ pub async fn run_tui(
         );
         visible_pane_ids.sort();
         if subscribed_pane_ids.as_ref() != Some(&visible_pane_ids)
-            && let Some(ref mut sub) = sub_client
+            && let Some(mut sub) = sub_client.take()
         {
-            let status_only = visible_pane_ids.is_empty();
-            if sub
-                .subscribe_with_options(visible_pane_ids.clone(), true, status_only)
-                .await
-                .is_ok()
-            {
-                subscribed_pane_ids = Some(visible_pane_ids.clone());
-            } else {
-                sub_client = None;
-                let _ = rpc_tx.try_send(DaemonRpcCmd::Reset);
-                subscribed_pane_ids = None;
-                if !reconnect_in_flight {
-                    reconnect_at = Some(
-                        tokio::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms),
-                    );
-                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+            let pane_ids = visible_pane_ids.clone();
+            let status_only = pane_ids.is_empty();
+            let tx = bg_tx.clone();
+            tokio::spawn(async move {
+                if sub
+                    .subscribe_with_options(pane_ids.clone(), true, status_only)
+                    .await
+                    .is_ok()
+                {
+                    let _ = tx.send(BgOutcome::Subscribed {
+                        sub: Box::new(sub),
+                        subscribed_pane_ids: pane_ids,
+                    });
+                } else {
+                    let _ = tx.send(BgOutcome::SubscribeFailed);
                 }
-                status_message = "Daemon disconnected — reconnecting...".into();
-                dirty = true;
-            }
+            });
         }
 
         // 2. Hydrate any visible panes that haven't loaded their daemon snapshot yet
@@ -1071,6 +1073,29 @@ pub async fn run_tui(
                             render_deadline = None;
                         }
                     }
+                    BgOutcome::Subscribed {
+                        sub,
+                        subscribed_pane_ids: sub_ids,
+                    } => {
+                        sub_client = Some(*sub);
+                        subscribed_pane_ids = Some(sub_ids);
+                    }
+                    BgOutcome::SubscribeFailed => {
+                        sub_client = None;
+                        let _ = rpc_tx.try_send(DaemonRpcCmd::Reset);
+                        subscribed_pane_ids = None;
+                        if !reconnect_in_flight {
+                            reconnect_at = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_millis(reconnect_backoff_ms),
+                            );
+                            reconnect_backoff_ms =
+                                (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                        }
+                        status_message = "Daemon disconnected — reconnecting...".into();
+                        dirty = true;
+                        render_deadline = None;
+                    }
                     BgOutcome::Reconnected {
                         sub,
                         subscribed_pane_ids: sub_ids,
@@ -1121,6 +1146,8 @@ fn spawn_rpc_writer(mut rpc_client: Option<DaemonClient>, mut rx: mpsc::Receiver
                 match cmd {
                     DaemonRpcCmd::Reset => {
                         rpc_client = None;
+                        pending_resizes.clear();
+                        inputs.clear();
                     }
                     DaemonRpcCmd::ResizePane {
                         pane_id,

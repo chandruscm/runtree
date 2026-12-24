@@ -435,7 +435,6 @@ pub fn writeln_stderr(text: &str) -> bool {
     }
 }
 
-#[allow(unused_macros)]
 macro_rules! err_outln {
     () => {{
         let _ = crate::output::writeln_stderr("");
@@ -445,7 +444,6 @@ macro_rules! err_outln {
     }};
 }
 
-#[allow(unused_imports)]
 pub(crate) use err_outln;
 #[allow(unused_imports)]
 pub(crate) use out;

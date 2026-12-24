@@ -530,6 +530,8 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
 struct Layers {
     sources: Vec<Source>,
     grants: Vec<String>,
+    personal_open_schemes: BTreeMap<String, String>,
+    personal_open_apps: Vec<String>,
     warnings: Vec<String>,
     deny_external: bool,
 }
@@ -565,26 +567,46 @@ impl Layers {
         if let Some(obj) = raw.as_object_mut() {
             obj.retain(|k, _| !k.starts_with("x-"));
         }
-        if let Some(value) = raw
-            .get_mut("open")
-            .and_then(Value::as_object_mut)
-            .and_then(|open| open.remove("trustedSchemes"))
-        {
-            let personal = personal_roots
-                .is_some_and(|roots| crate::paths::check_outside_checkouts(path, roots).is_ok());
+        let personal = personal_roots
+            .is_some_and(|roots| crate::paths::check_outside_checkouts(path, roots).is_ok());
+        if let Some(open) = raw.get_mut("open").and_then(Value::as_object_mut) {
             if personal {
-                self.grants = serde_json::from_value(value).map_err(|_| {
-                    RuntreeError::new(
-                        "CONFIG_INVALID",
-                        "Expected a list in open.trustedSchemes",
-                        ExitCode::InvalidArgs,
-                    )
-                })?;
-            } else {
-                self.warnings.push(format!(
-                    "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
-                    path.display()
-                ));
+                if let Some(schemes) = open.get("schemes").and_then(Value::as_object) {
+                    for (k, v) in schemes {
+                        if let Some(app) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.personal_open_schemes
+                                .insert(k.trim().to_ascii_lowercase(), app.to_string());
+                        }
+                    }
+                }
+                if let Some(apps) = open.get("apps").and_then(Value::as_object) {
+                    for v in apps.values() {
+                        if let Some(app) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            && !self
+                                .personal_open_apps
+                                .iter()
+                                .any(|existing| existing == app)
+                        {
+                            self.personal_open_apps.push(app.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(value) = open.remove("trustedSchemes") {
+                if personal {
+                    self.grants = serde_json::from_value(value).map_err(|_| {
+                        RuntreeError::new(
+                            "CONFIG_INVALID",
+                            "Expected a list in open.trustedSchemes",
+                            ExitCode::InvalidArgs,
+                        )
+                    })?;
+                } else {
+                    self.warnings.push(format!(
+                        "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
+                        path.display()
+                    ));
+                }
             }
         }
         self.sources.push(source);
@@ -631,6 +653,8 @@ fn load_selected(
     let Layers {
         sources,
         grants,
+        personal_open_schemes,
+        personal_open_apps,
         warnings: mut user_config_warnings,
         deny_external,
     } = layers;
@@ -651,6 +675,11 @@ fn load_selected(
             .open
             .get_or_insert_with(Default::default)
             .trusted_schemes = grants;
+    }
+    if !personal_open_schemes.is_empty() || !personal_open_apps.is_empty() {
+        let open = config.open.get_or_insert_with(Default::default);
+        open.personal_schemes = personal_open_schemes;
+        open.personal_apps = personal_open_apps;
     }
     config
         .validate()
