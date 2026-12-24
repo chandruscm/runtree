@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+set -eu
+
+cargo fmt --all -- --check
+./scripts/check-secret-hygiene.sh
+cargo clippy --locked --workspace --all-targets -- -D warnings

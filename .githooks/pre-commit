@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+set -eu
+
+# Check Rust formatting when Rust or rustfmt config files are staged.
+if git diff --cached --name-only --diff-filter=ACMR | grep -Eq '(\.rs$|^rustfmt\.toml$)'; then
+  cargo fmt --all -- --check
+fi
+
+./scripts/check-secret-hygiene.sh

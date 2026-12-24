@@ -6,10 +6,60 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Format & Hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify repository secret hygiene
+        run: ./scripts/check-secret-hygiene.sh
+
+      - name: Lint shell scripts (ShellCheck)
+        run: |
+          shellcheck --severity=warning \
+            .githooks/pre-commit \
+            .githooks/pre-push \
+            scripts/build-release.sh \
+            scripts/check-secret-hygiene.sh \
+            scripts/eval-env-setup.sh \
+            evals/debug/fixtures/synth-remote-logs/fetch-logs \
+            evals/debug/fixtures/synth-remote-logs/tail-logs
+
+      - name: Syntax-check Node packaging scripts
+        run: |
+          node --check scripts/stage-npm.mjs
+          node --check packaging/npm/runtree/bin/runtree.js
+
+      - name: Syntax-check Python eval scripts
+        run: |
+          python3 -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding="utf-8"), filename=p) for p in sys.argv[1:]]' \
+            evals/debug/scripts/*.py \
+            evals/debug/patches/*.py \
+            evals/debug/fixtures/*/*.py
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        shell: bash
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /tmp
+          /tmp/actionlint -color
+
   test:
     name: Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -27,8 +77,10 @@ jobs:
         with:
           components: clippy
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Typecheck & Clippy
-        run: cargo clippy --locked --workspace --all-targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run full workspace test suite
         run: cargo test --locked --workspace
@@ -37,13 +89,24 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo run --locked -p runtree-core --example check_evals
 
-      - name: Verify repository secret hygiene
-        if: runner.os == 'Linux'
-        run: ./scripts/check-secret-hygiene.sh
-
       - name: Verify JSON Schema is in sync
+        if: runner.os == 'Linux'
         run: |
           cargo run --locked --bin runtree -- docs --schema > /tmp/runtree.schema.json
           diff -u schema/runtree.schema.json /tmp/runtree.schema.json
           cargo run --locked --bin runtree -- docs --schema personal > /tmp/runtree.local.schema.json
           diff -u schema/runtree.local.schema.json /tmp/runtree.local.schema.json
+
+  msrv:
+    name: MSRV Check (Rust 1.88)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MSRV Rust toolchain
+        uses: dtolnay/rust-toolchain@1.88
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify workspace compiles on MSRV 1.88
+        run: cargo check --locked --workspace --tests
