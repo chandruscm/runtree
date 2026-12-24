@@ -61,7 +61,7 @@ tui-term = "0.3.4"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
-vt100 = "0.16"
+vt100 = "0.18"
 vte = "0.15"
 
 runtree-protocol = { path = "crates/runtree-protocol" }
