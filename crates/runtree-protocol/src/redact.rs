@@ -574,14 +574,37 @@ impl StreamingRedactor {
             return;
         };
 
+        const PLAIN_FLUSH_THRESHOLD: usize = 4096;
         let max_pat = compiled.max_pattern_len as u64;
+        let mut direct_start: Option<usize> = None;
 
-        for &b in bytes {
-            self.sid = compiled.next_state(self.sid, b);
+        for (idx, &b) in bytes.iter().enumerate() {
+            let next_sid = compiled.next_state(self.sid, b);
+            let sid_idx = next_sid as usize;
+            if self.pending.is_empty()
+                && self.active_matches.is_empty()
+                && compiled.max_match_len[sid_idx] == 0
+                && compiled.depths[sid_idx] == 0
+            {
+                self.sid = next_sid;
+                self.stream_pos += 1;
+                self.pending_base += 1;
+                direct_start.get_or_insert(idx);
+                continue;
+            }
+
+            if let Some(start_idx) = direct_start.take() {
+                let len = idx - start_idx;
+                emit(RedactSegment::Plain {
+                    start: self.pending_base - len as u64,
+                    bytes: &bytes[start_idx..idx],
+                });
+            }
+
+            self.sid = next_sid;
             self.pending.push(b);
             self.stream_pos += 1;
 
-            let sid_idx = self.sid as usize;
             let match_len = compiled.max_match_len[sid_idx];
             if match_len > 0 {
                 let mut s = self.stream_pos - match_len as u64;
@@ -611,7 +634,10 @@ impl StreamingRedactor {
             }
 
             if let Some(&(ms, me)) = self.active_matches.front() {
-                if safe_frontier >= ms && ms > self.pending_base {
+                if safe_frontier >= ms
+                    && ms > self.pending_base
+                    && self.pending.len() >= PLAIN_FLUSH_THRESHOLD
+                {
                     self.flush_plain_up_to(ms, &mut emit);
                 }
                 // Keep `pending` strictly bounded even under adversarial continuous overlaps.
@@ -619,6 +645,27 @@ impl StreamingRedactor {
                     let drop_n = ((me - self.pending_base) as usize).min(self.pending.len());
                     self.pending.drain(..drop_n);
                     self.pending_base += drop_n as u64;
+                }
+            } else if safe_frontier > self.pending_base
+                && self.pending.len() >= PLAIN_FLUSH_THRESHOLD
+            {
+                self.flush_plain_up_to(safe_frontier, &mut emit);
+            }
+        }
+
+        if let Some(start_idx) = direct_start.take() {
+            let len = bytes.len() - start_idx;
+            emit(RedactSegment::Plain {
+                start: self.pending_base - len as u64,
+                bytes: &bytes[start_idx..],
+            });
+        } else {
+            let safe_frontier = self
+                .stream_pos
+                .saturating_sub(compiled.depths[self.sid as usize] as u64);
+            if let Some(&(ms, _)) = self.active_matches.front() {
+                if safe_frontier >= ms && ms > self.pending_base {
+                    self.flush_plain_up_to(ms, &mut emit);
                 }
             } else if safe_frontier > self.pending_base {
                 self.flush_plain_up_to(safe_frontier, &mut emit);
@@ -2422,6 +2469,101 @@ mod tests {
             }
         } else {
             panic!("expected root Object taint");
+        }
+    }
+
+    #[test]
+    fn streaming_batches_plain_bytes_and_preserves_monotonic_segment_offsets() {
+        let mut sv = SensitiveValues::default();
+        sv.record_secret("alpha-secret-token-99");
+        sv.record_secret("secret-token-99-overlap");
+
+        // 1a. A 4 KiB depth-0 non-matching plain chunk must emit in a single zero-copy callback.
+        let mut redactor = sv.streaming_redactor();
+        let plain_zero_depth = vec![b'.'; 4096];
+        let mut plain_calls = 0usize;
+        let mut collected = Vec::new();
+        redactor.push_segments(&plain_zero_depth, |seg| match seg {
+            RedactSegment::Plain { start, bytes } => {
+                assert_eq!(start, collected.len() as u64);
+                plain_calls += 1;
+                collected.extend_from_slice(bytes);
+            }
+            RedactSegment::Redacted { .. } => panic!("unexpected redaction in plain chunk"),
+        });
+        assert_eq!(plain_calls, 1);
+        assert_eq!(collected, plain_zero_depth);
+
+        // 1b. Even a 4 KiB run of a byte that starts a derived pattern (`z`) batches into <= 2
+        //     callbacks instead of draining 1 byte per input byte.
+        let mut redactor_z = sv.streaming_redactor();
+        let plain_z = vec![b'z'; 4096];
+        let mut z_calls = 0usize;
+        let mut z_collected = Vec::new();
+        redactor_z.push_segments(&plain_z, |seg| match seg {
+            RedactSegment::Plain { start, bytes } => {
+                assert_eq!(start, z_collected.len() as u64);
+                z_calls += 1;
+                z_collected.extend_from_slice(bytes);
+            }
+            RedactSegment::Redacted { .. } => panic!("unexpected redaction in plain chunk"),
+        });
+        redactor_z.finish_segments(|seg| match seg {
+            RedactSegment::Plain { start, bytes } => {
+                assert_eq!(start, z_collected.len() as u64);
+                z_calls += 1;
+                z_collected.extend_from_slice(bytes);
+            }
+            RedactSegment::Redacted { .. } => panic!("unexpected redaction in plain chunk"),
+        });
+        assert!(z_calls <= 3, "expected batched callbacks, got {z_calls}");
+        assert_eq!(z_collected, plain_z);
+
+        // 2. Mixed plain runs, false-start prefixes (`alpha-nope`), overlapping matches,
+        //    and multi-byte UTF-8 match single-pass redaction byte-for-byte across arbitrary splits.
+        let payload = concat!(
+            "zzzzzz alpha-nope zzzz ",
+            "alpha-secret-token-99-overlap",
+            " tail 🚀 alpha-secret-token-99 end"
+        );
+        let expected = sv.redact(payload);
+        for chunk_size in [1usize, 2, 3, 5, 13, 64, payload.len()] {
+            let mut stream = sv.streaming_redactor();
+            let mut out = Vec::new();
+            let mut last_end = 0u64;
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push_segments(chunk, |seg| match seg {
+                    RedactSegment::Plain { start, bytes } => {
+                        assert!(start >= last_end, "non-monotonic plain start");
+                        last_end = start + bytes.len() as u64;
+                        out.extend_from_slice(bytes);
+                    }
+                    RedactSegment::Redacted { start, end } => {
+                        assert!(start >= last_end, "non-monotonic redacted start");
+                        assert!(end > start);
+                        last_end = end;
+                        out.extend_from_slice(REDACTED.as_bytes());
+                    }
+                });
+            }
+            stream.finish_segments(|seg| match seg {
+                RedactSegment::Plain { start, bytes } => {
+                    assert!(start >= last_end);
+                    last_end = start + bytes.len() as u64;
+                    out.extend_from_slice(bytes);
+                }
+                RedactSegment::Redacted { start, end } => {
+                    assert!(start >= last_end);
+                    assert!(end > start);
+                    last_end = end;
+                    out.extend_from_slice(REDACTED.as_bytes());
+                }
+            });
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected,
+                "mismatch for chunk_size={chunk_size}"
+            );
         }
     }
 }
