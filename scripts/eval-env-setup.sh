@@ -148,7 +148,7 @@ run_check() {
     echo "Checking Tier 3 toolchains (kafbat, qdrant, plausible, polar)..."
     check_cmd "node 22.x (via mise)" bash -c 'mise exec node@22.24.0 -- node -v | grep -q "^v22\."'
     check_cmd "JDK 25 (Temurin, JAVA_HOME matches)" bash -c 'java -version 2>&1 | grep -qE "version \"25\.|openjdk 25\." && [ -x "${JAVA_HOME:-}/bin/java" ] && "$JAVA_HOME/bin/java" -version 2>&1 | grep -qE "version \"25\.|openjdk 25\."'
-    check_cmd "protoc & grpcurl" bash -c 'command -v protoc && command -v grpcurl'
+    check_cmd "protoc, libprotobuf-dev headers & grpcurl" bash -c 'command -v protoc && test -f /usr/include/google/protobuf/empty.proto && command -v grpcurl'
     check_cmd "erlang 28 & elixir 1.20" bash -c 'elixir -v | grep -q "Elixir 1\.20\." && elixir -v | grep -q "OTP 28"'
     check_cmd "python 3.14 (uv)" uv python find 3.14
     check_cmd "inotifywait (inotify-tools)" command -v inotifywait
@@ -157,6 +157,7 @@ run_check() {
   if [ "$TIER4" = true ]; then
     echo "Checking Tier 4 readiness (langfuse, librechat, immich, opentelemetry-demo)..."
     check_cmd "uv & rustc & node 24/26" bash -c 'command -v uv && command -v rustc && node -v | grep -q "^v24\." && mise exec node@26.15.1 -- node -v | grep -q "^v26\."'
+    check_cmd "golang-migrate (ClickHouse)" bash -c 'command -v migrate && migrate -version'
   fi
 
   if [ "$failures" -gt 0 ]; then
@@ -239,7 +240,8 @@ install_apt_packages() {
   fi
 
   if [ "$TIER3" = true ]; then
-    pkgs+=(protobuf-compiler libclang-dev inotify-tools libncurses-dev)
+    # libprotobuf-dev provides /usr/include/google/protobuf/*.proto required by qdrant builds.
+    pkgs+=(protobuf-compiler libprotobuf-dev libclang-dev inotify-tools libncurses-dev)
   fi
 
   local missing=()
@@ -309,6 +311,9 @@ install_tier_toolchains() {
 
   if [ "$TIER3" = true ]; then
     mise install node@22.24.0
+    # Note: on cloud VMs behind an HTTPS egress proxy or shared egress IP, Maven Central may
+    # rate-limit Gradle source builds (HTTP 429) and Temurin JDK cacerts may not automatically
+    # trust custom root CAs under /usr/local/share/ca-certificates/ unless imported via keytool.
     mise use -g java@temurin-25.0.5.1+2.0.LTS erlang@28.5.0.9 elixir@1.20.5-otp-28
     mix local.hex --force >/dev/null
     mix local.rebar --force >/dev/null
@@ -324,6 +329,12 @@ install_tier_toolchains() {
   if [ "$TIER4" = true ]; then
     mise install node@26.15.1
     uv python install 3.12
+    if ! command -v migrate >/dev/null 2>&1; then
+      # Required by langfuse's ClickHouse migration task (`migrate-clickhouse`).
+      command -v go >/dev/null 2>&1 || mise use -g go@1.27.5
+      mkdir -p "$HOME/go/bin"
+      go install -tags 'clickhouse' github.com/golang-migrate/migrate/v4/cmd/migrate@v4.18.3
+    fi
   fi
 
   mise reshim
@@ -507,7 +518,7 @@ def main():
             runtree_cli_calls += max(len(matches), 1)
             out_txt = str(ti.get("output") or "")
             err_obj = ti.get("error")
-            if err_obj or (re.search(r"exited with code\s+[1-9]", out_txt) is not None):
+            if err_obj or (re.search(r"(?m)^Command exited with code\s+[1-9]", out_txt) is not None):
                 runtree_cli_errors += 1
 
     u1 = (r1 or {}).get("usage") if isinstance((r1 or {}).get("usage"), dict) else None
