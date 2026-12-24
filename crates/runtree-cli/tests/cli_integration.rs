@@ -92,12 +92,25 @@ fn state_command(state: &Path) -> Command {
     cmd
 }
 
+/// Allocates a collision-free loopback port outside the macOS/Linux OS ephemeral ranges
+/// (`32768..=65535`) so parallel integration tests never race over dropped port-0 sockets.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 11_000;
+
+    let pid_seed = (std::process::id() as u16).wrapping_mul(137);
+    for _ in 0..SPAN {
+        let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed);
+        let candidate = BASE + (pid_seed.wrapping_add(offset) % SPAN);
+        if TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate)).is_ok()
+            && TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, candidate)).is_ok()
+        {
+            return candidate;
+        }
+    }
+    panic!("exhausted test loopback port range");
 }
 
 // HTTPServer (including `python3 -m http.server`) calls getfqdn between bind

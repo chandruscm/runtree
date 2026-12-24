@@ -933,11 +933,23 @@ fn main() -> StdExitCode {
     output::set_force_text(cli.text);
 
     // Static musl Linux builds default pthread stacks to 128 KiB; give Tokio workers 2 MiB stacks.
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(2 * 1024 * 1024)
         .build()
-        .expect("failed to initialize tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let err = RuntreeError::new(
+                "RUNTIME_INIT_ERROR",
+                format!("Failed to initialize async runtime: {e}"),
+                ExitCode::GeneralError,
+            );
+            return StdExitCode::from(
+                (print_error(&err, should_emit_json(json_flag)) & 0xff) as u8,
+            );
+        }
+    };
     let code = rt.block_on(async move {
         match Box::pin(run_cli(cli)).await {
             Ok(exit_code) => exit_code,
@@ -5213,7 +5225,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                     outln!("{key}={value}");
                     for node in sources {
-                        outln!("  {}", node["source"].as_str().unwrap());
+                        if let Some(src) = node["source"].as_str() {
+                            outln!("  {src}");
+                        }
                         if let Some(opt_note) = node["optionalNote"].as_str() {
                             outln!("    optional: {opt_note}");
                         }
@@ -5224,7 +5238,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             outln!("    previous: {prior}");
                         }
                         for input in node["inputs"].as_array().into_iter().flatten() {
-                            outln!("    reads: {}", input.as_str().unwrap());
+                            if let Some(input_str) = input.as_str() {
+                                outln!("    reads: {input_str}");
+                            }
                         }
                         for change in node["changes"].as_array().into_iter().flatten() {
                             outln!("    change: {change}");
@@ -8564,6 +8580,7 @@ async fn run_foreground_log_stream(
 
     // Register SIGTERM handler BEFORE emitting any initial output so fast callers / CI tests
     // sending SIGTERM as soon as a boot line appears always trigger graceful shutdown.
+    #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
@@ -8574,7 +8591,9 @@ async fn run_foreground_log_stream(
     let mut stdout = io::stdout();
     for snap in sub.follow_logs(pane_ids, 40).await? {
         let pid = &snap.pane.pane_id;
-        let (svc_name, color) = &pane_to_label[pid];
+        let Some((svc_name, color)) = pane_to_label.get(pid) else {
+            continue;
+        };
         if let Ok(bytes) = B64.decode(snap.replay_b64) {
             for line in String::from_utf8_lossy(&bytes).lines() {
                 let clean = strip_ansi_escapes(line);
@@ -8637,11 +8656,14 @@ async fn run_foreground_log_stream(
                 return Ok(ExitCode::Ok);
             }
             _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+                #[cfg(unix)]
+                {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                        return;
+                    }
                 }
+                std::future::pending::<()>().await;
             } => {
                 if !quiet {
                     outln!("\n[runtree] Received SIGTERM — stopping {} ({})...", wt.slug, env_name);
@@ -8709,6 +8731,15 @@ async fn run_foreground_log_stream(
                             }
                         }
                         if active_panes.is_empty() {
+                            return Ok(if any_nonzero_exit {
+                                ExitCode::ServiceExited
+                            } else {
+                                ExitCode::Ok
+                            });
+                        }
+                    }
+                    Ok(Some(RpcPushEvent::PaneRemoved { pane_id })) => {
+                        if active_panes.remove(&pane_id) && active_panes.is_empty() {
                             return Ok(if any_nonzero_exit {
                                 ExitCode::ServiceExited
                             } else {

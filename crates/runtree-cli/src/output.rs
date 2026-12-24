@@ -1292,7 +1292,9 @@ pub fn compact_service_fields(
 // Project full runtime records at the CLI boundary. Keep ordered vectors and
 // internal field names in the daemon, but let clients address services by ID.
 pub fn deployment_json(mut deployment: Value) -> Value {
-    let fields = deployment.as_object_mut().unwrap();
+    let Some(fields) = deployment.as_object_mut() else {
+        return deployment;
+    };
     for (from, to) in [
         ("deploymentId", "id"),
         ("worktreeSlug", "worktree"),
@@ -1302,19 +1304,27 @@ pub fn deployment_json(mut deployment: Value) -> Value {
             fields.insert(to.into(), value);
         }
     }
+    let Some(rows) = fields.get_mut("services").and_then(Value::as_array_mut) else {
+        return deployment;
+    };
     let mut services = Map::new();
-    for mut row in std::mem::take(fields["services"].as_array_mut().unwrap()) {
-        let svc = row.as_object_mut().unwrap();
-        let id = svc
+    for mut row in std::mem::take(rows) {
+        let Some(svc) = row.as_object_mut() else {
+            continue;
+        };
+        let Some(id_str) = svc
             .remove("serviceId")
             .or_else(|| svc.remove("id"))
-            .unwrap();
+            .and_then(|v| v.as_str().map(str::to_owned))
+        else {
+            continue;
+        };
         for (from, to) in [("allocatedPort", "port"), ("allocatedPorts", "ports")] {
             if let Some(value) = svc.remove(from) {
                 svc.insert(to.into(), value);
             }
         }
-        services.insert(id.as_str().unwrap().into(), row);
+        services.insert(id_str, row);
     }
     fields.insert("services".into(), services.into());
     deployment

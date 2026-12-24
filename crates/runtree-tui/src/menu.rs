@@ -596,8 +596,24 @@ pub struct Inline<W: Write> {
     showing_menu: bool,
 }
 
+static INLINE_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
 impl<W: Write> Inline<W> {
     pub fn enter(out: W) -> io::Result<Self> {
+        INLINE_PANIC_HOOK.call_once(|| {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !TERMINAL.plain {
+                    let mut stdout = io::stdout();
+                    if TERMINAL.color {
+                        let _ = queue!(stdout, SetAttribute(Attribute::Reset));
+                    }
+                    let _ = execute!(stdout, Show);
+                }
+                let _ = terminal::disable_raw_mode();
+                prev_hook(info);
+            }));
+        });
         terminal::enable_raw_mode()?;
         // Prime crossterm's lazy SIGWINCH handler before querying terminal size
         // and flushing the first frame so immediate resizes are never missed.

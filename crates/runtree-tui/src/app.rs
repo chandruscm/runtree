@@ -311,8 +311,25 @@ struct TerminalGuard {
     mouse_enabled: bool,
 }
 
+static TERMINAL_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
 impl TerminalGuard {
     fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+        TERMINAL_PANIC_HOOK.call_once(|| {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = disable_raw_mode();
+                let mut stdout = io::stdout();
+                let _ = execute!(
+                    stdout,
+                    Show,
+                    DisableBracketedPaste,
+                    DisableMouseCapture,
+                    LeaveAlternateScreen
+                );
+                prev_hook(info);
+            }));
+        });
         enable_raw_mode()?;
         let guard = Self {
             mouse_enabled: true,
@@ -391,20 +408,6 @@ pub async fn run_tui(
             "Use `runtree status` to see runs or `runtree logs <service>` to read output.",
         ));
     }
-    // Ensure terminal restores cleanly even on panic
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let mut stdout = io::stdout();
-        let _ = execute!(
-            stdout,
-            Show,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        prev_hook(info);
-    }));
 
     // Connect/auto-spawn daemon and subscribe to live PTY push events
     let mut initial_sub = DaemonClient::connect_or_spawn().await?;
