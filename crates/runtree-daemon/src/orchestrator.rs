@@ -1264,13 +1264,20 @@ impl<'a> LaunchBatch<'a> {
         pending: Option<(&mut RunRecord, u64)>,
     ) -> RuntreeResult<ServiceActionResult> {
         let request = build_start_service_request(resolved, svc, passthrough);
-        let started = client.start_service(request).await.map_err(|err| {
-            err.with_detail("service", svc.id.clone().into())
-                .with_detail("phase", "launch".into())
-        })?;
         if !replacing_owned {
             self.launched.push(svc);
         }
+        let started = match client.start_service(request).await {
+            Ok(started) => started,
+            Err(err) => {
+                if !replacing_owned {
+                    self.launched.pop();
+                }
+                return Err(err
+                    .with_detail("service", svc.id.clone().into())
+                    .with_detail("phase", "launch".into()));
+            }
+        };
         self.launched_panes
             .push((svc.id.clone(), started.runner_pane_id.clone()));
         self.claim(resolved, svc)?;
@@ -1853,15 +1860,34 @@ async fn start_prepared(
     let run_key = match launch_res {
         Ok(key) => key,
         Err(error) => {
+            // If `launch_fut` was cancelled mid-RPC, `client`'s socket stream may contain a
+            // partial frame; drop it (which also releases its connection-scoped locks/pending
+            // start on the daemon) and perform rollback over a fresh connection.
+            let mut rollback_client = if error.code == "START_CANCELLED" {
+                drop(client);
+                match DaemonClient::connect_or_spawn().await {
+                    Ok(fresh) => fresh,
+                    Err(_) => return Err(error),
+                }
+            } else {
+                client
+            };
             batch
-                .rollback(&mut client, &resolved, Some(error.message.clone()), true)
+                .rollback(
+                    &mut rollback_client,
+                    &resolved,
+                    Some(error.message.clone()),
+                    true,
+                )
                 .await;
-            let _ = client.forget_pending_start(pending_key, start_token).await;
+            let _ = rollback_client
+                .forget_pending_start(pending_key, start_token)
+                .await;
             if has_shared {
-                let _ = client.release_op_lock(&shared_lock).await;
+                let _ = rollback_client.release_op_lock(&shared_lock).await;
             }
-            let _ = client.release_op_lock(&dep_lock).await;
-            return Err(launch_error(&mut client, &resolved, error).await);
+            let _ = rollback_client.release_op_lock(&dep_lock).await;
+            return Err(launch_error(&mut rollback_client, &resolved, error).await);
         }
     };
     if has_shared {

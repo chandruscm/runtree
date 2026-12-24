@@ -906,14 +906,14 @@ impl ProxyManager {
 
     pub fn remove_route_by_pane(&self, pane_id: &str) {
         {
-            let mut guard = self.routes.write().expect("routes lock");
+            let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
             for bucket in guard.values_mut() {
                 bucket.retain(|r| r.pane_id.as_deref() != Some(pane_id));
             }
             guard.retain(|_, bucket| !bucket.is_empty());
         }
         {
-            let mut dp = self.direct_ports.write().expect("direct_ports lock");
+            let mut dp = self.direct_ports.write().unwrap_or_else(|e| e.into_inner());
             dp.remove(pane_id);
         }
         self.traffic.remove_pane_secrets(pane_id);

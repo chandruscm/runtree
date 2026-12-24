@@ -1723,7 +1723,7 @@ impl PtyManager {
 
     pub async fn stop_all_panes(&self) {
         let all_ids: Vec<String> = {
-            let map = self.panes.lock().expect("panes map lock");
+            let map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             map.keys().cloned().collect()
         };
         let mut join_set = tokio::task::JoinSet::new();
@@ -2177,7 +2177,7 @@ async fn stop_and_remove_pane_inner(
     force: bool,
 ) -> RuntreeResult<()> {
     let pane_arc = {
-        let map = panes.lock().expect("panes map lock");
+        let map = panes.lock().unwrap_or_else(|e| e.into_inner());
         map.get(pane_id).cloned()
     };
     let Some(pane_arc) = pane_arc else {
@@ -2185,7 +2185,7 @@ async fn stop_and_remove_pane_inner(
     };
 
     let (pid_opt, stop_signal, stop_timeout_ms, was_running, kind, deployment, service_id) = {
-        let mut g = pane_arc.lock().expect("pane lock");
+        let mut g = pane_arc.lock().unwrap_or_else(|e| e.into_inner());
         // Prevent crash auto-restart loop & health monitor from firing while stopping intentionally
         g.stop_requested.store(true, Ordering::SeqCst);
         if let Some(h) = g.health_task.take() {
@@ -2321,13 +2321,14 @@ async fn stop_and_remove_pane_inner(
     }
 
     // Explicitly close PTY master/writer FDs so reader threads exit cleanly with zero leaked FDs/RAM
-    if let Ok(mut g) = pane_arc.lock() {
+    {
+        let mut g = pane_arc.lock().unwrap_or_else(|e| e.into_inner());
         g.master = None;
         g.writer = None;
     }
 
     {
-        let mut map = panes.lock().expect("panes map lock");
+        let mut map = panes.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(pane_id);
     }
     let _ = events_tx.send(RpcPushEvent::PaneRemoved {

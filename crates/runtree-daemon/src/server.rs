@@ -295,7 +295,7 @@ impl Drop for ActiveConnGuard {
         self.ctx
             .pending_starts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.conn_id != self.conn_id);
         self.ctx.locks.release_all_for_conn(self.conn_id);
         self.ctx.active_connections.fetch_sub(1, Ordering::Relaxed);
@@ -725,8 +725,8 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     // Graceful teardown: stop all child PTYs, clear ephemeral state, close reverse proxy, remove socket + meta
     drop(listener);
     ctx.pty.stop_all_panes().await;
-    *ctx.workers.lock().unwrap() = Default::default();
-    ctx.runs.lock().unwrap().clear();
+    *ctx.workers.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    ctx.runs.lock().unwrap_or_else(|e| e.into_inner()).clear();
     ctx.observation.clear_all();
     ctx.proxy.clear_traffic();
     ctx.env_cache.clear();

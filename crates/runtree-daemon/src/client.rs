@@ -211,19 +211,9 @@ impl DaemonClient {
             DaemonConnectProbe::NotRunning => {}
         }
 
-        // Clean stale socket / dead PID metadata
+        // Ensure state dir exists and let the spawned daemon clean up any stale socket
+        // while holding exclusive `daemon.lock` (avoids unlinking a racing daemon's live socket).
         ensure_secure_dir(&home)?;
-        let meta_path = daemon_meta_path()?;
-        if let Ok(raw) = fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<DaemonMetaFile>(&raw)
-                && !pid_is_alive(meta.pid)
-            {
-                let _ = fs::remove_file(&sock_path);
-                let _ = fs::remove_file(&meta_path);
-            }
-        } else if sock_path.exists() {
-            let _ = fs::remove_file(&sock_path);
-        }
 
         let spawned_pid = spawn_detached_daemon(&sock_path)?;
 
