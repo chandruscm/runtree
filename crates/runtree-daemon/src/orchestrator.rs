@@ -146,8 +146,8 @@ pub struct StartOptions {
     pub preset: Option<String>,
     /// Additional invoking-shell env variable names to forward (`--env-passthrough`).
     pub env_passthrough: Vec<String>,
-    /// Emit concise progress notes on stderr when waiting on locks (interactive human mode).
-    pub show_progress: bool,
+    /// Optional progress sink for lock-wait notices (interactive human mode).
+    pub progress: runtree_core::worktrees::ProgressSink,
     /// Force bypassing daemon RAM cache for `envCommand:` entries (`--refresh-env`).
     pub refresh_env: bool,
 }
@@ -283,8 +283,8 @@ pub struct StopOptions {
     pub force: bool,
     /// Optional subset of service IDs to stop (empty stops the entire deployment).
     pub services: Vec<String>,
-    /// Emit concise per-service stopping progress on stderr (interactive human mode).
-    pub show_progress: bool,
+    /// Optional progress sink for per-service stopping notices (interactive human mode).
+    pub progress: runtree_core::worktrees::ProgressSink,
 }
 
 const START_LOCK_WAIT_MS: u64 = 30_000;
@@ -298,7 +298,7 @@ async fn acquire_op_lock_with_notice(
     key: &str,
     op: &str,
     wait_ms: u64,
-    show_progress: bool,
+    progress: &runtree_core::worktrees::ProgressSink,
 ) -> RuntreeResult<()> {
     if wait_ms == 0 {
         return client.acquire_op_lock(key, op, 0).await;
@@ -306,14 +306,14 @@ async fn acquire_op_lock_with_notice(
     match client.acquire_op_lock(key, op, 0).await {
         Ok(()) => Ok(()),
         Err(err) if err.code == "DEPLOYMENT_BUSY" => {
-            if show_progress {
+            if progress.is_enabled() {
                 let holding = err
                     .details
                     .as_ref()
                     .and_then(|d| d.get("holdingOp"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("operation");
-                eprintln!("  waiting for in-flight `{holding}` on {key}...");
+                progress.emit_line(&format!("  waiting for in-flight `{holding}` on {key}..."));
             }
             client.acquire_op_lock(key, op, wait_ms).await
         }
@@ -1443,7 +1443,7 @@ async fn start_prepared(
         &dep_lock,
         "start",
         START_LOCK_WAIT_MS,
-        opts.show_progress,
+        &opts.progress,
     )
     .await?;
 
@@ -1459,7 +1459,7 @@ async fn start_prepared(
             &shared_lock,
             "start",
             START_LOCK_WAIT_MS,
-            opts.show_progress,
+            &opts.progress,
         )
         .await?;
     }
@@ -2091,8 +2091,15 @@ pub async fn restart_service_or_deployment_with_refresh(
         }
         let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
         let dep_lock = deployment_key(&initial, ServiceScope::Run).lock_key();
-        acquire_op_lock_with_notice(&mut client, &dep_lock, "restart", START_LOCK_WAIT_MS, false)
-            .await?;
+        let silent = runtree_core::worktrees::ProgressSink::default();
+        acquire_op_lock_with_notice(
+            &mut client,
+            &dep_lock,
+            "restart",
+            START_LOCK_WAIT_MS,
+            &silent,
+        )
+        .await?;
         let previous = check_ownership(&mut client, &initial).await?;
         // Hold the repository lock from snapshot through replacement, including
         // when a local restart consumes a shared endpoint.
@@ -2102,7 +2109,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             .any(|s| s.scope != ServiceScope::Run)
         {
             let key = deployment_key(&initial, ServiceScope::Repository).operation_lock();
-            acquire_op_lock_with_notice(&mut client, &key, "restart", START_LOCK_WAIT_MS, false)
+            acquire_op_lock_with_notice(&mut client, &key, "restart", START_LOCK_WAIT_MS, &silent)
                 .await?;
             Some(key)
         } else {
@@ -2360,12 +2367,13 @@ pub async fn restart_service_or_deployment_with_refresh(
     };
     let validated = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
     let key = validated.run_record().key;
+    let silent = runtree_core::worktrees::ProgressSink::default();
     acquire_op_lock_with_notice(
         &mut client,
         &key.lock_key(),
         "restart",
         START_LOCK_WAIT_MS,
-        false,
+        &silent,
     )
     .await?;
     if let Some(record) = client.ping().await?.runs.into_iter().find(|r| r.key == key) {
@@ -2375,8 +2383,14 @@ pub async fn restart_service_or_deployment_with_refresh(
             .any(|scope| *scope != ServiceScope::Run)
         {
             let shared = deployment_key(&validated, ServiceScope::Repository).operation_lock();
-            acquire_op_lock_with_notice(&mut client, &shared, "restart", START_LOCK_WAIT_MS, false)
-                .await?;
+            acquire_op_lock_with_notice(
+                &mut client,
+                &shared,
+                "restart",
+                START_LOCK_WAIT_MS,
+                &silent,
+            )
+            .await?;
         }
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
@@ -2393,7 +2407,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             proxy_override: None,
             preset: initial.preset.clone(),
             env_passthrough: vec![],
-            show_progress: false,
+            progress: Default::default(),
             refresh_env,
         },
         prepared,

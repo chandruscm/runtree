@@ -394,8 +394,8 @@ pub(crate) async fn stop_locked(
                 cleaned_panes += owned.len();
                 action.action = "cleaned".into();
             }
-            if opts.show_progress {
-                eprintln!("  stopping {id}...");
+            if opts.progress.is_enabled() {
+                opts.progress.emit_line(&format!("  stopping {id}..."));
             }
             let request = StopServiceRequest {
                 deployment,
@@ -418,8 +418,9 @@ pub(crate) async fn stop_locked(
             let action = joined.map_err(|e| {
                 RuntreeError::new("STOP_TASK_ERROR", e.to_string(), ExitCode::GeneralError)
             })??;
-            if opts.show_progress {
-                eprintln!("  ✓ {} {}", action.action, action.service_id);
+            if opts.progress.is_enabled() {
+                opts.progress
+                    .emit_line(&format!("  ✓ {} {}", action.action, action.service_id));
             }
             actions.push(action);
         }

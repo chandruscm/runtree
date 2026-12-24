@@ -2631,7 +2631,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 force: false,
                                 only: None,
                                 dry_run: true,
-                                show_progress: false,
+                                progress: Default::default(),
                                 allow_main: false,
                                 from_example: false,
                             },
@@ -2968,7 +2968,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         force: false,
                         only: None,
                         dry_run,
-                        show_progress: !dry_run && !should_emit_json(g_json) && !g_quiet,
+                        progress: output::stderr_progress_sink(
+                            !dry_run && !should_emit_json(g_json) && !g_quiet,
+                        ),
                         allow_main: false,
                         from_example: false,
                     },
@@ -3881,7 +3883,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     proxy_override: if proxy { Some(true) } else { None },
                     preset: plan.preset.clone(),
                     env_passthrough: env_passthrough.clone(),
-                    show_progress: !should_emit_json(g_json) && !g_quiet,
+                    progress: output::stderr_progress_sink(!should_emit_json(g_json) && !g_quiet),
                     refresh_env,
                 },
             )
@@ -4014,7 +4016,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             let opts = StopOptions {
                 force,
                 services,
-                show_progress: !should_emit_json(g_json) && !g_quiet,
+                progress: output::stderr_progress_sink(!should_emit_json(g_json) && !g_quiet),
             };
             if all {
                 let list = stop_all_deployments(&ctx, None, &opts).await?;
@@ -4142,7 +4144,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         force: false,
                         only: None,
                         dry_run: false,
-                        show_progress: !should_emit_json(g_json) && !g_quiet,
+                        progress: output::stderr_progress_sink(
+                            !should_emit_json(g_json) && !g_quiet,
+                        ),
                         allow_main: false,
                         from_example: false,
                     },
@@ -7736,7 +7740,7 @@ async fn handle_wt_cmd(
                     force,
                     only: step_filter,
                     dry_run,
-                    show_progress: !should_emit_json(json_flag) && !quiet,
+                    progress: output::stderr_progress_sink(!should_emit_json(json_flag) && !quiet),
                     allow_main: true,
                     from_example,
                 },
@@ -8091,7 +8095,8 @@ async fn handle_wt_cmd(
             }
 
             let mut cleaned_reports: Vec<serde_json::Value> = Vec::new();
-            let show_progress = !should_emit_json(json_flag) && !quiet;
+            let post_remove_progress =
+                output::stderr_progress_sink(!should_emit_json(json_flag) && !quiet);
 
             let shared_lock =
                 runtree_protocol::DeploymentKey::shared_operation_lock(&ctx.repo_root);
@@ -8159,6 +8164,7 @@ async fn handle_wt_cmd(
                     let slug_c = orphan.slug.clone();
                     let path_c = orphan.path.clone();
                     let slot = orphan.slot;
+                    let progress_c = post_remove_progress.clone();
                     tokio::task::spawn_blocking(move || {
                         run_post_remove_hooks(
                             &cfg_c,
@@ -8166,7 +8172,7 @@ async fn handle_wt_cmd(
                             &slug_c,
                             &path_c,
                             slot,
-                            show_progress,
+                            &progress_c,
                         )
                     })
                     .await
@@ -8624,7 +8630,7 @@ async fn run_foreground_log_stream(
                     &StopOptions {
                         force: false,
                         services: services_filter.to_vec(),
-                        show_progress: false,
+                        progress: Default::default(),
                     },
                 )
                 .await;
@@ -8649,7 +8655,7 @@ async fn run_foreground_log_stream(
                     &StopOptions {
                         force: false,
                         services: services_filter.to_vec(),
-                        show_progress: false,
+                        progress: Default::default(),
                     },
                 )
                 .await;

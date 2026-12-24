@@ -449,6 +449,23 @@ pub(crate) use err_outln;
 pub(crate) use out;
 pub(crate) use outln;
 
+/// Builds a `ProgressSink` that forwards library progress lines and hook output to `stderr`
+/// using `BrokenPipe`-safe writers when `enabled` is true, or a silent no-op sink otherwise.
+pub fn stderr_progress_sink(enabled: bool) -> runtree_core::worktrees::ProgressSink {
+    if !enabled {
+        return runtree_core::worktrees::ProgressSink::default();
+    }
+    runtree_core::worktrees::ProgressSink::new(
+        |line| {
+            let _ = writeln_stderr(line);
+        },
+        |chunk| {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(chunk).and_then(|_| err.flush());
+        },
+    )
+}
+
 pub fn print_json_status(ok: bool, mut payload: Value, next_actions: &[String]) {
     if let Value::Object(ref mut map) = payload {
         map.insert("ok".to_string(), Value::Bool(ok));

@@ -966,7 +966,7 @@ fn append_bounded(buf: &Arc<Mutex<Vec<u8>>>, chunk: &[u8]) {
 fn spawn_pipe_drainer(
     mut reader: impl Read + Send + 'static,
     buf: Arc<Mutex<Vec<u8>>>,
-    echo_stderr: bool,
+    progress: ProgressSink,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut tmp = [0u8; 4096];
@@ -976,9 +976,7 @@ fn spawn_pipe_drainer(
                 Ok(n) => {
                     let slice = &tmp[..n];
                     append_bounded(&buf, slice);
-                    if echo_stderr {
-                        let _ = std::io::stderr().write_all(slice);
-                    }
+                    progress.emit_bytes(slice);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -996,7 +994,7 @@ fn run_shell_hook_with_timeout(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout_ms: u64,
-    stream_stderr: bool,
+    progress: &ProgressSink,
 ) -> RuntreeResult<(i32, String)> {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", cmd_str])
@@ -1020,11 +1018,11 @@ fn run_shell_hook_with_timeout(
     let h_out = child
         .stdout
         .take()
-        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), stream_stderr));
+        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), progress.clone()));
     let h_err = child
         .stderr
         .take()
-        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), stream_stderr));
+        .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), progress.clone()));
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
     let exit_code = loop {
@@ -1104,12 +1102,60 @@ impl HydrateStepFilter {
     }
 }
 
+type LineCallback = Arc<dyn Fn(&str) + Send + Sync>;
+type BytesCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Optional caller-supplied sink for human progress lines and hook output.
+/// Library crates emit through this sink instead of writing directly to `stderr`.
+#[derive(Clone, Default)]
+pub struct ProgressSink {
+    on_line: Option<LineCallback>,
+    on_bytes: Option<BytesCallback>,
+}
+
+impl std::fmt::Debug for ProgressSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgressSink")
+            .field("has_line_sink", &self.on_line.is_some())
+            .field("has_bytes_sink", &self.on_bytes.is_some())
+            .finish()
+    }
+}
+
+impl ProgressSink {
+    pub fn new(
+        on_line: impl Fn(&str) + Send + Sync + 'static,
+        on_bytes: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            on_line: Some(Arc::new(on_line)),
+            on_bytes: Some(Arc::new(on_bytes)),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.on_line.is_some() || self.on_bytes.is_some()
+    }
+
+    pub fn emit_line(&self, line: &str) {
+        if let Some(ref f) = self.on_line {
+            f(line);
+        }
+    }
+
+    pub fn emit_bytes(&self, bytes: &[u8]) {
+        if let Some(ref f) = self.on_bytes {
+            f(bytes);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HydrateOptions {
     pub force: bool,
     pub only: Option<HydrateStepFilter>,
     pub dry_run: bool,
-    pub show_progress: bool,
+    pub progress: ProgressSink,
     /// Marks explicit `runtree wt setup` / `runtree init` invocation on `main` (distinguishes
     /// `"not-configured"` from `"skipped-main"`).
     pub allow_main: bool,
@@ -1642,8 +1688,9 @@ pub fn hydrate_worktree(
                         skipped_existing.push(rel.clone());
                         continue;
                     }
-                    if opts.show_progress {
-                        eprintln!("  Copying {rel} from the main checkout...");
+                    if opts.progress.is_enabled() {
+                        opts.progress
+                            .emit_line(&format!("  Copying {rel} from the main checkout..."));
                     }
                     copy_recursive(main_repo_root, wt_dir, &src, &dst).map_err(|e| {
                         RuntreeError::new(
@@ -1687,8 +1734,9 @@ pub fn hydrate_worktree(
                 skipped_existing.push(target_rel.clone());
                 continue;
             }
-            if opts.show_progress {
-                eprintln!("  Creating {target_rel} from {tpl_rel}...");
+            if opts.progress.is_enabled() {
+                opts.progress
+                    .emit_line(&format!("  Creating {target_rel} from {tpl_rel}..."));
             }
             copy_recursive(wt_dir, wt_dir, &src, &dst).map_err(|e| {
                 RuntreeError::new(
@@ -1734,8 +1782,9 @@ pub fn hydrate_worktree(
                     ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
                         RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
                     })?;
-                    if opts.show_progress {
-                        eprintln!("  Cloning {rel} from the main checkout...");
+                    if opts.progress.is_enabled() {
+                        opts.progress
+                            .emit_line(&format!("  Cloning {rel} from the main checkout..."));
                     }
                     match cow_clone_tree_strict(&src, &dst) {
                         Ok(CowOutcome::Cloned) => {
@@ -1822,8 +1871,9 @@ pub fn hydrate_worktree(
                     ensure_dst_parent_confined(wt_dir, &dst, rel).map_err(|e| {
                         RuntreeError::new("PATH_ESCAPE", e.to_string(), ExitCode::InvalidArgs)
                     })?;
-                    if opts.show_progress {
-                        eprintln!("  Linking {rel} to the main checkout...");
+                    if opts.progress.is_enabled() {
+                        opts.progress
+                            .emit_line(&format!("  Linking {rel} to the main checkout..."));
                     }
                     std::os::unix::fs::symlink(&src, &dst).map_err(|e| {
                         RuntreeError::new(
@@ -1901,7 +1951,7 @@ pub fn run_post_remove_hooks(
     deleted_slug: &str,
     deleted_path: &str,
     deleted_slot: u32,
-    show_progress: bool,
+    progress: &ProgressSink,
 ) -> RuntreeResult<Vec<String>> {
     if config.worktree.post_remove.is_empty() {
         return Ok(Vec::new());
@@ -1927,8 +1977,10 @@ pub fn run_post_remove_hooks(
             deleted_slot,
             Some(repo_root),
         );
-        if show_progress {
-            eprintln!("  running postRemove for `{deleted_slug}`: `{cmd}`...");
+        if progress.is_enabled() {
+            progress.emit_line(&format!(
+                "  running postRemove for `{deleted_slug}`: `{cmd}`..."
+            ));
         }
         let (code, output) = run_shell_hook_with_timeout(
             "POST_REMOVE",
@@ -1936,7 +1988,7 @@ pub fn run_post_remove_hooks(
             Path::new(repo_root),
             &hook_env,
             timeout_ms,
-            show_progress,
+            progress,
         )?;
         if code != 0 {
             let mut err = RuntreeError::new(
@@ -2095,7 +2147,7 @@ pub fn create_worktree(
             force: false,
             only: None,
             dry_run: false,
-            show_progress: false,
+            progress: ProgressSink::default(),
             allow_main: false,
             from_example: false,
         },
@@ -2172,7 +2224,7 @@ pub fn remove_worktree(
                 Path::new(&target.path),
                 &hook_env,
                 timeout_ms,
-                false,
+                &ProgressSink::default(),
             )?;
             if code != 0 && !force {
                 let mut err = RuntreeError::new(

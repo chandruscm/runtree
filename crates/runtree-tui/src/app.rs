@@ -1689,7 +1689,7 @@ fn launch_start(
                 proxy_override: None,
                 preset: plan.preset,
                 env_passthrough: vec![],
-                show_progress: false,
+                progress: Default::default(),
                 refresh_env: false,
             },
         )

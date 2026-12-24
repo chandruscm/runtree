@@ -17,12 +17,11 @@ behavioral fixes separate from structural refactors.
 Run these read-only checks from the workspace root to collect objective signals:
 
 ```sh
-# Baseline CI lint check (must be 0 warnings)
+# Baseline CI lint check (must be 0 warnings; includes library print_stdout & print_stderr)
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 
 # Deep audit pass: stack-heavy futures, suspicious patterns, panic/allocation smells
 cargo clippy --locked --offline --workspace --all-targets --message-format=short -- \
-  -W clippy::large_futures \
   -W clippy::await_holding_lock \
   -W clippy::unwrap_used \
   -W clippy::expect_used \
@@ -31,11 +30,6 @@ cargo clippy --locked --offline --workspace --all-targets --message-format=short
   -W clippy::cloned_instead_of_copied \
   -W clippy::manual_assert \
   -W clippy::exit
-
-# Library stderr audit (check for prints that could corrupt TUI raw mode or --json)
-cargo clippy --locked --offline \
-  -p runtree-protocol -p runtree-core -p runtree-daemon -p runtree-tui \
-  --lib --message-format=short -- -W clippy::print_stderr
 ```
 
 Run targeted pattern scans over production code (`src/`, excluding `#[cfg(test)]`):

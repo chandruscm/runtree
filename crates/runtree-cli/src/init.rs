@@ -1125,7 +1125,7 @@ async fn bootstrap(
                 force: false,
                 only: None,
                 dry_run: false,
-                show_progress: true,
+                progress: crate::output::stderr_progress_sink(true),
                 allow_main: true,
                 from_example: init_from_example,
             },

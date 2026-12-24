@@ -22,11 +22,11 @@ For systematic crate-by-crate audits, also read
 - Target **Rust Edition 2024** and **MSRV `1.88`** (`rust-version.workspace = true`).
   Prefer crates already locked in `Cargo.lock`; avoid adding dependencies when
   `std` or existing workspace crates already cover the need.
-- Never write to stdout (`print!`/`println!`) from library crates
-  (`runtree-protocol`, `runtree-core`, `runtree-daemon`, `runtree-tui`; enforced
-  by `#![warn(clippy::print_stdout)]`). Stray output corrupts CLI `--json`
-  envelopes and TUI raw-mode screens. Avoid `eprintln!` in library crates too;
-  return structured diagnostics or emit events instead.
+- Never write to stdout or stderr (`print!`/`println!`/`eprint!`/`eprintln!`)
+  from library crates (`runtree-protocol`, `runtree-core`, `runtree-daemon`,
+  `runtree-tui`; enforced by `#![warn(clippy::print_stdout, clippy::print_stderr)]`).
+  Stray output corrupts CLI `--json` envelopes and TUI raw-mode screens; return
+  structured diagnostics or emit through a caller-supplied progress sink instead.
 - Never leave `dbg!`, `todo!`, `unimplemented!`, `std::mem::forget`, or
   `Rc<Mutex<_>>` in production code (enforced via `[workspace.lints.clippy]`).
 - Fix Clippy warnings properly rather than silencing them. Use narrow
