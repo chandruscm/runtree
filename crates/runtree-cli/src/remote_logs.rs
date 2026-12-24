@@ -621,8 +621,8 @@ async fn run_remote_pull(
         MAX_PULL_CAPTURE_BYTES,
         None,
     );
-    let mut out_buf = [0u8; 8192];
-    let mut err_buf = [0u8; 8192];
+    let mut out_buf = vec![0u8; 8192];
+    let mut err_buf = vec![0u8; 8192];
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(logs_cfg.timeout_ms.max(1));
     let mut exit_status: Option<std::process::ExitStatus> = None;
@@ -949,8 +949,8 @@ async fn run_remote_stream(
         MAX_ERROR_TAIL_BYTES,
         Some(MAX_ERROR_EXCERPT_LINES),
     );
-    let mut out_buf = [0u8; 8192];
-    let mut err_buf = [0u8; 8192];
+    let mut out_buf = vec![0u8; 8192];
+    let mut err_buf = vec![0u8; 8192];
 
     let (base_ts_ms, base_ts) = current_utc_timestamp();
     let mut header_emitted = false;

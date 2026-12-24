@@ -932,9 +932,14 @@ fn main() -> StdExitCode {
     let json_flag = cli.json;
     output::set_force_text(cli.text);
 
-    let rt = tokio::runtime::Runtime::new().expect("failed to initialize tokio runtime");
+    // Static musl Linux builds default pthread stacks to 128 KiB; give Tokio workers 2 MiB stacks.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(2 * 1024 * 1024)
+        .build()
+        .expect("failed to initialize tokio runtime");
     let code = rt.block_on(async move {
-        match run_cli(cli).await {
+        match Box::pin(run_cli(cli)).await {
             Ok(exit_code) => exit_code,
             Err(err) => print_error(&err, should_emit_json(json_flag)),
         }
@@ -1732,7 +1737,7 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
         )
         .await;
     }
-    run_cli_semantic(cli, selector.as_deref())
+    Box::pin(run_cli_semantic(cli, selector.as_deref()))
         .await
         .map(ExitCode::as_i32)
 }
@@ -4146,7 +4151,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else {
                 None
             };
-            let res = restart_service_or_deployment_with_refresh(
+            let res = Box::pin(restart_service_or_deployment_with_refresh(
                 &ctx,
                 &loaded.config,
                 &loaded.config_path,
@@ -4155,7 +4160,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 &services,
                 !no_wait,
                 refresh_env,
-            )
+            ))
             .await?;
             if should_emit_json(g_json) {
                 let mut val =

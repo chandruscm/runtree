@@ -1404,7 +1404,7 @@ pub async fn start_deployment(
         },
     )?;
 
-    start_prepared(
+    Box::pin(start_prepared(
         ctx,
         config,
         &initial,
@@ -1412,7 +1412,7 @@ pub async fn start_deployment(
         prepared,
         None,
         DaemonClient::connect_or_spawn().await?,
-    )
+    ))
     .await
 }
 
@@ -1986,7 +1986,7 @@ pub async fn restart_service_or_deployment(
         .await
         .map_err(|e| RuntreeError::new("SETUP_FAILED", e.to_string(), ExitCode::GeneralError))??;
     }
-    restart_service_or_deployment_with_refresh(
+    Box::pin(restart_service_or_deployment_with_refresh(
         ctx,
         config,
         config_path,
@@ -1995,7 +1995,7 @@ pub async fn restart_service_or_deployment(
         services,
         wait_ready,
         false,
-    )
+    ))
     .await
 }
 
@@ -2352,7 +2352,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
 
-    start_prepared(
+    Box::pin(start_prepared(
         ctx,
         config,
         &validated,
@@ -2370,7 +2370,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         prepared,
         Some(inputs),
         client,
-    )
+    ))
     .await
 }
 
