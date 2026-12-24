@@ -182,13 +182,12 @@ pub fn inspect_worktree_activity_age_secs(wt_path: &Path) -> Option<u64> {
     let mut latest_unix: Option<u64> = None;
 
     for probe in [wt_path.join(".git"), wt_path.to_path_buf()] {
-        if let Ok(meta) = fs::metadata(&probe) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(d) = modified.duration_since(SystemTime::UNIX_EPOCH) {
-                    let secs = d.as_secs();
-                    latest_unix = Some(latest_unix.map_or(secs, |cur| cur.max(secs)));
-                }
-            }
+        if let Ok(meta) = fs::metadata(&probe)
+            && let Ok(modified) = meta.modified()
+            && let Ok(d) = modified.duration_since(SystemTime::UNIX_EPOCH)
+        {
+            let secs = d.as_secs();
+            latest_unix = Some(latest_unix.map_or(secs, |cur| cur.max(secs)));
         }
     }
 
@@ -455,77 +454,47 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                 .to_string();
 
             if meta.is_file() {
-                if let Ok(content) = fs::read_to_string(&dot_git) {
-                    if let Some(raw_gitdir) = content
+                if let Ok(content) = fs::read_to_string(&dot_git)
+                    && let Some(raw_gitdir) = content
                         .lines()
                         .find_map(|line| line.trim().strip_prefix("gitdir:"))
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                {
+                    let resolved_gitdir = if Path::new(raw_gitdir).is_absolute() {
+                        PathBuf::from(raw_gitdir)
+                    } else {
+                        cur.join(raw_gitdir)
+                    };
+                    let gitdir_norm = resolved_gitdir.to_string_lossy().replace('\\', "/");
+
+                    if let Some((main_raw, leaf_raw)) = gitdir_norm.rsplit_once("/.git/worktrees/")
                     {
-                        let resolved_gitdir = if Path::new(raw_gitdir).is_absolute() {
-                            PathBuf::from(raw_gitdir)
-                        } else {
-                            cur.join(raw_gitdir)
-                        };
-                        let gitdir_norm = resolved_gitdir.to_string_lossy().replace('\\', "/");
-
-                        if let Some((main_raw, leaf_raw)) =
-                            gitdir_norm.rsplit_once("/.git/worktrees/")
-                        {
-                            let main_repo_root = canonical_string(Path::new(main_raw));
-                            let (repo_name, repo_name_source) =
-                                infer_repo_name(Path::new(&main_repo_root), None);
-                            let (head, branch, is_detached) =
-                                read_head_file_best_effort(&resolved_gitdir);
-                            let leaf = leaf_raw.trim_matches('/');
-                            let slug_src = branch
-                                .as_deref()
-                                .or(if !leaf.is_empty() { Some(leaf) } else { None })
-                                .unwrap_or(&wt_folder_name);
-                            let slug = slugify(slug_src);
-                            let origin = classify_agent_origin(&wt_path, false);
-                            let wt = WorktreeInfo {
-                                path: wt_path.clone(),
-                                head,
-                                branch,
-                                slug,
-                                is_main: false,
-                                is_detached,
-                                is_locked: false,
-                                is_prunable: false,
-                                origin,
-                            };
-                            return Some(RepoContext {
-                                repo_root: main_repo_root,
-                                repo_name,
-                                repo_name_source,
-                                current_worktree_path: wt_path,
-                                worktrees: vec![wt.clone()],
-                                current_worktree: wt,
-                                is_git_repo: true,
-                                git_sandbox_restricted: true,
-                            });
-                        }
-
-                        // Submodule or non-worktree `.git` file
+                        let main_repo_root = canonical_string(Path::new(main_raw));
+                        let (repo_name, repo_name_source) =
+                            infer_repo_name(Path::new(&main_repo_root), None);
                         let (head, branch, is_detached) =
                             read_head_file_best_effort(&resolved_gitdir);
-                        let slug = slugify(branch.as_deref().unwrap_or("main"));
+                        let leaf = leaf_raw.trim_matches('/');
+                        let slug_src = branch
+                            .as_deref()
+                            .or(if !leaf.is_empty() { Some(leaf) } else { None })
+                            .unwrap_or(&wt_folder_name);
+                        let slug = slugify(slug_src);
+                        let origin = classify_agent_origin(&wt_path, false);
                         let wt = WorktreeInfo {
                             path: wt_path.clone(),
                             head,
                             branch,
                             slug,
-                            is_main: true,
+                            is_main: false,
                             is_detached,
                             is_locked: false,
                             is_prunable: false,
-                            origin: AgentOrigin::Main,
+                            origin,
                         };
-                        let (repo_name, repo_name_source) =
-                            infer_repo_name(Path::new(&wt_path), None);
                         return Some(RepoContext {
-                            repo_root: wt_path.clone(),
+                            repo_root: main_repo_root,
                             repo_name,
                             repo_name_source,
                             current_worktree_path: wt_path,
@@ -535,6 +504,32 @@ pub fn discover_git_dotfile_fallback(start: &Path) -> Option<RepoContext> {
                             git_sandbox_restricted: true,
                         });
                     }
+
+                    // Submodule or non-worktree `.git` file
+                    let (head, branch, is_detached) = read_head_file_best_effort(&resolved_gitdir);
+                    let slug = slugify(branch.as_deref().unwrap_or("main"));
+                    let wt = WorktreeInfo {
+                        path: wt_path.clone(),
+                        head,
+                        branch,
+                        slug,
+                        is_main: true,
+                        is_detached,
+                        is_locked: false,
+                        is_prunable: false,
+                        origin: AgentOrigin::Main,
+                    };
+                    let (repo_name, repo_name_source) = infer_repo_name(Path::new(&wt_path), None);
+                    return Some(RepoContext {
+                        repo_root: wt_path.clone(),
+                        repo_name,
+                        repo_name_source,
+                        current_worktree_path: wt_path,
+                        worktrees: vec![wt.clone()],
+                        current_worktree: wt,
+                        is_git_repo: true,
+                        git_sandbox_restricted: true,
+                    });
                 }
             } else if meta.is_dir() {
                 let (head, branch, is_detached) = read_head_file_best_effort(&dot_git);
@@ -914,10 +909,10 @@ fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> s
         std::os::unix::fs::symlink(&link_target, dst)?;
     } else if meta.is_dir() {
         ensure_canonical_within(src_root, src, &label)?;
-        if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-            if dst_meta.file_type().is_symlink() || dst_meta.is_file() {
-                fs::remove_file(dst)?;
-            }
+        if let Ok(dst_meta) = fs::symlink_metadata(dst)
+            && (dst_meta.file_type().is_symlink() || dst_meta.is_file())
+        {
+            fs::remove_file(dst)?;
         }
         fs::create_dir_all(dst)?;
         ensure_canonical_within(dst_root, dst, &label)?;
@@ -1985,14 +1980,14 @@ pub fn create_worktree(
             ExitCode::InvalidArgs,
         ));
     }
-    if let Some(r) = from_ref {
-        if r.trim().is_empty() || r.trim().starts_with('-') {
-            return Err(RuntreeError::new(
-                "INVALID_REF_NAME",
-                format!("Invalid base ref \"{r}\""),
-                ExitCode::InvalidArgs,
-            ));
-        }
+    if let Some(r) = from_ref
+        && (r.trim().is_empty() || r.trim().starts_with('-'))
+    {
+        return Err(RuntreeError::new(
+            "INVALID_REF_NAME",
+            format!("Invalid base ref \"{r}\""),
+            ExitCode::InvalidArgs,
+        ));
     }
     let repo_root = Path::new(&ctx.repo_root);
     let slug = slugify(branch);
@@ -2139,44 +2134,44 @@ pub fn remove_worktree(
     }
 
     let mut pre_remove_ran = Vec::new();
-    if let Some(cfg) = config {
-        if !cfg.worktree.pre_remove.is_empty() && Path::new(&target.path).is_dir() {
-            let slot = get_or_assign_worktree_slot(&ctx.repo_root, &target.slug, target.is_main);
-            let timeout_ms =
-                parse_duration_ms(&cfg.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
-            for raw_cmd in &cfg.worktree.pre_remove {
-                let (cmd, hook_env) = render_worktree_hook_with_main(
-                    raw_cmd,
-                    &cfg.project,
-                    target,
-                    slot,
-                    Some(&ctx.repo_root),
-                );
-                let (code, output) = run_shell_hook_with_timeout(
-                    "PRE_REMOVE",
-                    &cmd,
-                    Path::new(&target.path),
-                    &hook_env,
-                    timeout_ms,
-                    false,
-                )?;
-                if code != 0 && !force {
-                    let mut err = RuntreeError::new(
-                        "PRE_REMOVE_FAILED",
-                        format!("preRemove hook \"{cmd}\" exited with code {code}"),
-                        ExitCode::GeneralError,
-                    )
-                    .with_detail("command", serde_json::json!(cmd))
-                    .with_detail("exitCode", serde_json::json!(code));
-                    if !output.is_empty() {
-                        err = err.with_detail("output", serde_json::json!(output));
-                    }
-                    return Err(err.with_hint(
-                        "Pass `--force` to remove the worktree even if preRemove fails.",
-                    ));
+    if let Some(cfg) = config
+        && !cfg.worktree.pre_remove.is_empty()
+        && Path::new(&target.path).is_dir()
+    {
+        let slot = get_or_assign_worktree_slot(&ctx.repo_root, &target.slug, target.is_main);
+        let timeout_ms = parse_duration_ms(&cfg.worktree.setup_timeout).unwrap_or(5 * 60 * 1_000);
+        for raw_cmd in &cfg.worktree.pre_remove {
+            let (cmd, hook_env) = render_worktree_hook_with_main(
+                raw_cmd,
+                &cfg.project,
+                target,
+                slot,
+                Some(&ctx.repo_root),
+            );
+            let (code, output) = run_shell_hook_with_timeout(
+                "PRE_REMOVE",
+                &cmd,
+                Path::new(&target.path),
+                &hook_env,
+                timeout_ms,
+                false,
+            )?;
+            if code != 0 && !force {
+                let mut err = RuntreeError::new(
+                    "PRE_REMOVE_FAILED",
+                    format!("preRemove hook \"{cmd}\" exited with code {code}"),
+                    ExitCode::GeneralError,
+                )
+                .with_detail("command", serde_json::json!(cmd))
+                .with_detail("exitCode", serde_json::json!(code));
+                if !output.is_empty() {
+                    err = err.with_detail("output", serde_json::json!(output));
                 }
-                pre_remove_ran.push(cmd);
+                return Err(
+                    err.with_hint("Pass `--force` to remove the worktree even if preRemove fails.")
+                );
             }
+            pre_remove_ran.push(cmd);
         }
     }
 

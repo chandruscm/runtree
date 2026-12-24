@@ -221,14 +221,14 @@ impl EnvCommandCache {
             return;
         };
         guard.retain(|_, v| now < v.expires_at);
-        if guard.len() >= MAX_ENV_COMMAND_CACHE_ENTRIES && !guard.contains_key(&key) {
-            if let Some(oldest_key) = guard
+        if guard.len() >= MAX_ENV_COMMAND_CACHE_ENTRIES
+            && !guard.contains_key(&key)
+            && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, v)| v.inserted_at)
                 .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
+        {
+            guard.remove(&oldest_key);
         }
         guard.insert(
             key,
@@ -314,10 +314,10 @@ fn configured_idle_timeout() -> Duration {
 }
 
 fn configured_watchdog_interval(idle_timeout: Duration) -> Duration {
-    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_WATCHDOG_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(100, 30_000));
-        }
+    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_WATCHDOG_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.clamp(100, 30_000));
     }
     if !idle_timeout.is_zero() && idle_timeout <= Duration::from_secs(5) {
         Duration::from_millis(500)
@@ -327,10 +327,10 @@ fn configured_watchdog_interval(idle_timeout: Duration) -> Duration {
 }
 
 fn configured_reconcile_interval() -> Duration {
-    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_RECONCILE_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(100, 600_000));
-        }
+    if let Ok(raw) = std::env::var("RUNTREE_DAEMON_RECONCILE_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.clamp(100, 600_000));
     }
     Duration::from_secs(DEFAULT_RECONCILE_INTERVAL_SECS)
 }
@@ -469,6 +469,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     let lock_path = sock_path.with_extension("lock");
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -1331,7 +1332,7 @@ async fn process_client_line(
                     ExitCode::InvalidArgs,
                 )),
             };
-            let _ = write_frame(writer, &ServerFrame::Response(resp)).await;
+            let _ = write_frame(writer, &ServerFrame::Response(Box::new(resp))).await;
             return true;
         }
     };
@@ -2397,24 +2398,25 @@ async fn process_client_line(
             caller_env,
             hint,
         } => {
-            if !refresh && ttl_ms > 0 {
-                if let Some((vars, fetched_at)) = ctx.env_cache.get(&cache_key) {
-                    return write_frame(
-                        writer,
-                        &ServerFrame::Response(RpcResponse {
-                            id: req_id,
-                            ok: true,
-                            result: Some(RpcResultData::EnvCommandResult {
-                                vars,
-                                cached: true,
-                                fetched_at,
-                            }),
-                            error: None,
+            if !refresh
+                && ttl_ms > 0
+                && let Some((vars, fetched_at)) = ctx.env_cache.get(&cache_key)
+            {
+                return write_frame(
+                    writer,
+                    &ServerFrame::Response(Box::new(RpcResponse {
+                        id: req_id,
+                        ok: true,
+                        result: Some(RpcResultData::EnvCommandResult {
+                            vars,
+                            cached: true,
+                            fetched_at,
                         }),
-                    )
-                    .await
-                    .is_ok();
-                }
+                        error: None,
+                    })),
+                )
+                .await
+                .is_ok();
             }
             match crate::probes::eval_env_command_direct(
                 &command,
@@ -2465,7 +2467,7 @@ async fn process_client_line(
         },
     };
 
-    if write_frame(writer, &ServerFrame::Response(resp))
+    if write_frame(writer, &ServerFrame::Response(Box::new(resp)))
         .await
         .is_err()
     {

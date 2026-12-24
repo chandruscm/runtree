@@ -29,28 +29,26 @@ pub fn resolve_preferred_app(
         .unwrap_or_default();
 
     if let Some(p) = prefs {
-        if !scheme.is_empty() {
-            if let Some((_, val)) = p
+        if !scheme.is_empty()
+            && let Some((_, val)) = p
                 .schemes
                 .iter()
                 .find(|(k, _)| k.trim().eq_ignore_ascii_case(&scheme))
-            {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
-        if let Some(orig) = configured_app {
-            if let Some((_, val)) = p
+        if let Some(orig) = configured_app
+            && let Some((_, val)) = p
                 .apps
                 .iter()
                 .find(|(k, _)| k.trim().eq_ignore_ascii_case(orig.trim()))
-            {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -164,10 +162,10 @@ pub fn open_link_with_preferences(
 ) -> RuntreeResult<OpenOutcome> {
     validate_with_preferences(url, prefs)?;
 
-    if let Some(a) = app {
-        if a.trim().eq_ignore_ascii_case("none") {
-            return Ok(OpenOutcome::PrintOnly);
-        }
+    if let Some(a) = app
+        && a.trim().eq_ignore_ascii_case("none")
+    {
+        return Ok(OpenOutcome::PrintOnly);
     }
 
     if is_headless_session() {

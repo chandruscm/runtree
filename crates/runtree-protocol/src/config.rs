@@ -936,7 +936,7 @@ impl ServiceHealthObject {
 #[serde(untagged)]
 pub enum ServiceHealthConfig {
     Enabled(bool),
-    Detailed(ServiceHealthObject),
+    Detailed(Box<ServiceHealthObject>),
 }
 
 /// Optional post-start smoke check run after all services become ready (`runtree start` and `runtree verify`).
@@ -1605,14 +1605,14 @@ impl RuntreeConfig {
                 ExitCode::InvalidArgs,
             ));
         }
-        if let Some(ref host) = self.routing.host {
-            if !is_valid_direct_host(host) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    "Invalid routing.host: expected a hostname or IP without scheme, port, or path (e.g. \"localhost\")",
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(ref host) = self.routing.host
+            && !is_valid_direct_host(host)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid routing.host: expected a hostname or IP without scheme, port, or path (e.g. \"localhost\")",
+                ExitCode::InvalidArgs,
+            ));
         }
         if self.routing.port == Some(0) {
             return Err(RuntreeError::new(
@@ -1621,14 +1621,14 @@ impl RuntreeConfig {
                 ExitCode::InvalidArgs,
             ));
         }
-        if let Some(ref bind) = self.routing.bind {
-            if bind.trim().parse::<std::net::IpAddr>().is_err() {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    "Invalid routing.bind: expected an IP address like \"127.0.0.1\" or \"0.0.0.0\"",
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(ref bind) = self.routing.bind
+            && bind.trim().parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid routing.bind: expected an IP address like \"127.0.0.1\" or \"0.0.0.0\"",
+                ExitCode::InvalidArgs,
+            ));
         }
         if let Some(ref public_url) = self.routing.public_url {
             let trimmed = public_url.trim();
@@ -1930,17 +1930,17 @@ impl RuntreeConfig {
                             .with_hint("Set run: true on one split, or omit run to use the first split."));
                     }
                     for split in splits {
-                        if let Some(sz) = split.size {
-                            if !(10..=90).contains(&sz) {
-                                return Err(RuntreeError::new(
-                                    "CONFIG_INVALID",
-                                    format!(
-                                        "{path}.splits.\"{}\" size must be between 10 and 90",
-                                        split.name
-                                    ),
-                                    ExitCode::InvalidArgs,
-                                ));
-                            }
+                        if let Some(sz) = split.size
+                            && !(10..=90).contains(&sz)
+                        {
+                            return Err(RuntreeError::new(
+                                "CONFIG_INVALID",
+                                format!(
+                                    "{path}.splits.\"{}\" size must be between 10 and 90",
+                                    split.name
+                                ),
+                                ExitCode::InvalidArgs,
+                            ));
                         }
                     }
                 }
@@ -2212,16 +2212,14 @@ impl RuntreeConfig {
                 }
             }
             duration_at(&task.timeout, &format!("tasks.{task_id}.timeout"))?;
-            if let Some(env_from) = &task.env_from {
-                if !self.services.contains_key(env_from) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!(
-                            "Task \"{task_id}\" envFrom references unknown service \"{env_from}\""
-                        ),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
+            if let Some(env_from) = &task.env_from
+                && !self.services.contains_key(env_from)
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("Task \"{task_id}\" envFrom references unknown service \"{env_from}\""),
+                    ExitCode::InvalidArgs,
+                ));
             }
             for dep in &task.depends_on {
                 if !self.services.contains_key(dep) {
@@ -2328,23 +2326,23 @@ fn validate_prerequisite_check(
             ExitCode::InvalidArgs,
         ));
     }
-    if let Some(ref host) = prereq.host {
-        if !is_valid_direct_host(host) {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("Invalid {path}.host: expected a hostname without scheme, port, or path"),
-                ExitCode::InvalidArgs,
-            ));
-        }
+    if let Some(ref host) = prereq.host
+        && !is_valid_direct_host(host)
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Invalid {path}.host: expected a hostname without scheme, port, or path"),
+            ExitCode::InvalidArgs,
+        ));
     }
-    if let Some(ref svc_id) = prereq.skip_if_reused {
-        if !services.contains_key(svc_id) {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.skipIfReused references unknown service \"{svc_id}\""),
-                ExitCode::InvalidArgs,
-            ));
-        }
+    if let Some(ref svc_id) = prereq.skip_if_reused
+        && !services.contains_key(svc_id)
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.skipIfReused references unknown service \"{svc_id}\""),
+            ExitCode::InvalidArgs,
+        ));
     }
     for env_name in &prereq.environments {
         if !services
@@ -2590,14 +2588,14 @@ fn validate_ready_check(
             ExitCode::InvalidArgs,
         ));
     }
-    if let Some(ref env_from) = ready.env_from {
-        if !services.contains_key(env_from) {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.envFrom references unknown service \"{env_from}\""),
-                ExitCode::InvalidArgs,
-            ));
-        }
+    if let Some(ref env_from) = ready.env_from
+        && !services.contains_key(env_from)
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.envFrom references unknown service \"{env_from}\""),
+            ExitCode::InvalidArgs,
+        ));
     }
     if !(100..=599).contains(&ready.status) {
         return Err(RuntreeError::new(
@@ -2681,14 +2679,14 @@ fn validate_health_check(
                     "Set `http`, `tcp`, or `command` on `health:`, or add a `ready:` probe on this service.",
                 ));
             }
-            if let Some(ref env_from) = obj.env_from {
-                if !services.contains_key(env_from) {
-                    return Err(RuntreeError::new(
-                        "CONFIG_INVALID",
-                        format!("{path}.envFrom references unknown service \"{env_from}\""),
-                        ExitCode::InvalidArgs,
-                    ));
-                }
+            if let Some(ref env_from) = obj.env_from
+                && !services.contains_key(env_from)
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("{path}.envFrom references unknown service \"{env_from}\""),
+                    ExitCode::InvalidArgs,
+                ));
             }
             if !(100..=599).contains(&obj.status) {
                 return Err(RuntreeError::new(
@@ -2794,14 +2792,14 @@ fn validate_verify_check(
             ExitCode::InvalidArgs,
         ));
     }
-    if let Some(ref env_from) = check.env_from {
-        if !services.contains_key(env_from) {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.envFrom references unknown service \"{env_from}\""),
-                ExitCode::InvalidArgs,
-            ));
-        }
+    if let Some(ref env_from) = check.env_from
+        && !services.contains_key(env_from)
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{path}.envFrom references unknown service \"{env_from}\""),
+            ExitCode::InvalidArgs,
+        ));
     }
     duration_at(&check.timeout, &format!("{path}.timeout"))?;
     Ok(())
@@ -2885,16 +2883,16 @@ fn validate_route_config(
                 ));
             }
         }
-        if let Some(ref bh) = obj.bind_host {
-            if !is_valid_direct_host(bh) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!(
-                        "Invalid {path}.bindHost: expected a bind IP or hostname (e.g. \"127.0.0.1\" or \"0.0.0.0\")"
-                    ),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(ref bh) = obj.bind_host
+            && !is_valid_direct_host(bh)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid {path}.bindHost: expected a bind IP or hostname (e.g. \"127.0.0.1\" or \"0.0.0.0\")"
+                ),
+                ExitCode::InvalidArgs,
+            ));
         }
         if effective_mode == RouteMode::Proxy && obj.protocol.is_some() {
             return Err(RuntreeError::new(
@@ -2929,50 +2927,50 @@ fn validate_route_config(
                 ));
             }
         }
-        if let Some(sub) = &obj.subdomain {
-            if !is_valid_route_name(sub) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid {path}.subdomain"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(sub) = &obj.subdomain
+            && !is_valid_route_name(sub)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid {path}.subdomain"),
+                ExitCode::InvalidArgs,
+            ));
         }
-        if let Some(name) = &obj.name {
-            if !is_valid_route_name(name) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid {path}.name"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(name) = &obj.name
+            && !is_valid_route_name(name)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid {path}.name"),
+                ExitCode::InvalidArgs,
+            ));
         }
-        if let Some(pv) = &obj.port_var {
-            if !is_valid_env_key(pv) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid {path}.portVar: expected an environment variable name"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(pv) = &obj.port_var
+            && !is_valid_env_key(pv)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid {path}.portVar: expected an environment variable name"),
+                ExitCode::InvalidArgs,
+            ));
         }
-        if let Some(hv) = &obj.host_var {
-            if !is_valid_env_key(hv) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid {path}.hostVar: expected an environment variable name"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(hv) = &obj.host_var
+            && !is_valid_env_key(hv)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid {path}.hostVar: expected an environment variable name"),
+                ExitCode::InvalidArgs,
+            ));
         }
-        if let Some(port) = obj.app_port {
-            if port == 0 {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    format!("Invalid appPort 0 at {path}"),
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(port) = obj.app_port
+            && port == 0
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid appPort 0 at {path}"),
+                ExitCode::InvalidArgs,
+            ));
         }
         for p in &obj.paths {
             let trimmed = p.trim();

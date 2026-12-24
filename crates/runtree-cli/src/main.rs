@@ -260,6 +260,7 @@ impl Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Show which services need each other, the settings they share and their startup order
     Explain {
@@ -949,15 +950,13 @@ fn collect_transitive_refs(
 ) {
     match val {
         serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(ref_str)) = map.get("$ref") {
-                if let Some(target) = ref_str.strip_prefix("#/$defs/") {
-                    if !out.contains_key(target) {
-                        if let Some(def_val) = all_defs.get(target) {
-                            out.insert(target.to_string(), def_val.clone());
-                            collect_transitive_refs(def_val, all_defs, out);
-                        }
-                    }
-                }
+            if let Some(serde_json::Value::String(ref_str)) = map.get("$ref")
+                && let Some(target) = ref_str.strip_prefix("#/$defs/")
+                && !out.contains_key(target)
+                && let Some(def_val) = all_defs.get(target)
+            {
+                out.insert(target.to_string(), def_val.clone());
+                collect_transitive_refs(def_val, all_defs, out);
             }
             for v in map.values() {
                 collect_transitive_refs(v, all_defs, out);
@@ -1210,12 +1209,11 @@ fn build_shallow_props_summary(
         for union_key in ["anyOf", "oneOf"] {
             if let Some(arr) = schema_val.get(union_key).and_then(|v| v.as_array()) {
                 for item in arr {
-                    if let Some(r) = item.get("$ref").and_then(|v| v.as_str()) {
-                        if let Some(name) = r.strip_prefix("#/$defs/") {
-                            if defs_map.contains_key(name) {
-                                variant_defs.push(name.to_string());
-                            }
-                        }
+                    if let Some(r) = item.get("$ref").and_then(|v| v.as_str())
+                        && let Some(name) = r.strip_prefix("#/$defs/")
+                        && defs_map.contains_key(name)
+                    {
+                        variant_defs.push(name.to_string());
                     }
                 }
             }
@@ -3141,20 +3139,20 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     })
                 };
 
-                if let Some(trace) = dry_trace.as_mut() {
-                    if !configured {
-                        for s in &resolved.services {
-                            let is_ext = reusable(&s.id)
-                                .is_some_and(|r| r.origin == ServiceOrigin::External);
-                            if !is_ext {
-                                for (k, ov) in &s.launch_overrides {
-                                    let prop = match ov.source.as_str() {
-                                        "route.bindHost" => "bindHost",
-                                        "route.hostVar" => "hostname",
-                                        _ => "port",
-                                    };
-                                    trace.planned_route_override(&s.id, k, prop);
-                                }
+                if let Some(trace) = dry_trace.as_mut()
+                    && !configured
+                {
+                    for s in &resolved.services {
+                        let is_ext =
+                            reusable(&s.id).is_some_and(|r| r.origin == ServiceOrigin::External);
+                        if !is_ext {
+                            for (k, ov) in &s.launch_overrides {
+                                let prop = match ov.source.as_str() {
+                                    "route.bindHost" => "bindHost",
+                                    "route.hostVar" => "hostname",
+                                    _ => "port",
+                                };
+                                trace.planned_route_override(&s.id, k, prop);
                             }
                         }
                     }
@@ -3422,26 +3420,25 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             ));
                         }
                     }
-                    if (!compact && allow_missing_env)
+                    if ((!compact && allow_missing_env)
                         || !resolved.missing_required_env_files.is_empty()
                         || !resolved.missing_required_env_vars.is_empty()
-                        || !resolved.missing_env_commands.is_empty()
+                        || !resolved.missing_env_commands.is_empty())
+                        && let Some(map) = payload.as_object_mut()
                     {
-                        if let Some(map) = payload.as_object_mut() {
+                        map.insert(
+                            "missingRequiredEnvFiles".into(),
+                            json!(resolved.missing_required_env_files),
+                        );
+                        map.insert(
+                            "missingRequiredEnvVars".into(),
+                            json!(resolved.missing_required_env_vars),
+                        );
+                        if !resolved.missing_env_commands.is_empty() {
                             map.insert(
-                                "missingRequiredEnvFiles".into(),
-                                json!(resolved.missing_required_env_files),
+                                "missingEnvCommands".into(),
+                                json!(resolved.missing_env_commands),
                             );
-                            map.insert(
-                                "missingRequiredEnvVars".into(),
-                                json!(resolved.missing_required_env_vars),
-                            );
-                            if !resolved.missing_env_commands.is_empty() {
-                                map.insert(
-                                    "missingEnvCommands".into(),
-                                    json!(resolved.missing_env_commands),
-                                );
-                            }
                         }
                     }
                     if compact {
@@ -5593,10 +5590,8 @@ async fn handle_status_cmd(
                     payload["idleWorktrees"] = json!(idle);
                 }
             }
-            if show_routes {
-                if let serde_json::Value::Object(ref mut map) = payload {
-                    map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
-                }
+            if show_routes && let serde_json::Value::Object(ref mut map) = payload {
+                map.insert("routes".into(), serde_json::to_value(&repo_routes).unwrap());
             }
             print_json_ok(payload, &[]);
         } else {
@@ -6407,53 +6402,52 @@ async fn evaluate_prerequisites(
             }
         }
 
-        if failure_err.is_none() {
-            if let Some(ref raw_host) = prereq.host {
-                let host = raw_host.trim();
-                match (host, 0u16).to_socket_addrs() {
-                    Ok(addrs) => {
-                        let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
-                        if ips.is_empty() {
-                            failure_err =
-                                Some(format!("Hostname \"{host}\" resolved to no addresses"));
-                            fallback_hint = Some(format!(
-                                "Add `127.0.0.1 {host}` to `/etc/hosts` or configure local DNS."
-                            ));
-                        } else if prereq.expect_loopback && !ips.iter().any(|ip| ip.is_loopback()) {
-                            let joined: Vec<String> = ips.iter().map(ToString::to_string).collect();
-                            failure_err = Some(format!(
-                                "Hostname \"{host}\" resolved to [{}], expected loopback (127.0.0.1 / ::1)",
-                                joined.join(", ")
-                            ));
-                            fallback_hint =
-                                Some(format!("Point `{host}` to `127.0.0.1` in `/etc/hosts`."));
-                        }
-                    }
-                    Err(e) => {
-                        failure_err = Some(format!(
-                            "Hostname \"{host}\" did not resolve via OS DNS ({e})"
-                        ));
+        if failure_err.is_none()
+            && let Some(ref raw_host) = prereq.host
+        {
+            let host = raw_host.trim();
+            match (host, 0u16).to_socket_addrs() {
+                Ok(addrs) => {
+                    let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+                    if ips.is_empty() {
+                        failure_err = Some(format!("Hostname \"{host}\" resolved to no addresses"));
                         fallback_hint = Some(format!(
                             "Add `127.0.0.1 {host}` to `/etc/hosts` or configure local DNS."
                         ));
+                    } else if prereq.expect_loopback && !ips.iter().any(|ip| ip.is_loopback()) {
+                        let joined: Vec<String> = ips.iter().map(ToString::to_string).collect();
+                        failure_err = Some(format!(
+                            "Hostname \"{host}\" resolved to [{}], expected loopback (127.0.0.1 / ::1)",
+                            joined.join(", ")
+                        ));
+                        fallback_hint =
+                            Some(format!("Point `{host}` to `127.0.0.1` in `/etc/hosts`."));
                     }
+                }
+                Err(e) => {
+                    failure_err = Some(format!(
+                        "Hostname \"{host}\" did not resolve via OS DNS ({e})"
+                    ));
+                    fallback_hint = Some(format!(
+                        "Add `127.0.0.1 {host}` to `/etc/hosts` or configure local DNS."
+                    ));
                 }
             }
         }
 
-        if failure_err.is_none() {
-            if let Some(ref cmd_str) = prereq.command {
-                let timeout_ms = parse_duration_ms(&prereq.timeout).unwrap_or(10_000);
-                if let Err(err_msg) = run_prerequisite_command(
-                    cmd_str,
-                    prereq.shell.as_deref(),
-                    &wt_path_str,
-                    std::time::Duration::from_millis(timeout_ms),
-                )
-                .await
-                {
-                    failure_err = Some(err_msg);
-                }
+        if failure_err.is_none()
+            && let Some(ref cmd_str) = prereq.command
+        {
+            let timeout_ms = parse_duration_ms(&prereq.timeout).unwrap_or(10_000);
+            if let Err(err_msg) = run_prerequisite_command(
+                cmd_str,
+                prereq.shell.as_deref(),
+                &wt_path_str,
+                std::time::Duration::from_millis(timeout_ms),
+            )
+            .await
+            {
+                failure_err = Some(err_msg);
             }
         }
 
@@ -6816,12 +6810,11 @@ async fn handle_doctor_cmd(
                 use runtree_daemon::proxy::{
                     check_listener, check_route_admission, listener_settings,
                 };
-                if let Some(active) = daemon_info.as_ref().and_then(|d| d.proxy_settings.as_ref()) {
-                    if let Err(err) =
+                if let Some(active) = daemon_info.as_ref().and_then(|d| d.proxy_settings.as_ref())
+                    && let Err(err) =
                         check_listener(active, &listener_settings(dep), !routes.is_empty())
-                    {
-                        return Some(err);
-                    }
+                {
+                    return Some(err);
                 }
                 dep.services.iter().find_map(|svc| {
                     let route = svc.route.as_ref().filter(|r| r.mode == RouteMode::Proxy)?;
@@ -7280,18 +7273,18 @@ async fn handle_doctor_cmd(
         if !env_error_details.is_empty() {
             checks_obj["envErrorDetailsByEnv"] = json!(env_error_details);
         }
-        if let Some(ref svc_list) = service_checks {
-            if let Some(map) = checks_obj.as_object_mut() {
-                map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
-            }
+        if let Some(ref svc_list) = service_checks
+            && let Some(map) = checks_obj.as_object_mut()
+        {
+            map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
         }
-        if let Some(ref prereq_list) = prereq_checks {
-            if let Some(map) = checks_obj.as_object_mut() {
-                map.insert(
-                    "prerequisites".into(),
-                    serde_json::to_value(prereq_list).unwrap(),
-                );
-            }
+        if let Some(ref prereq_list) = prereq_checks
+            && let Some(map) = checks_obj.as_object_mut()
+        {
+            map.insert(
+                "prerequisites".into(),
+                serde_json::to_value(prereq_list).unwrap(),
+            );
         }
         print_json_status(
             healthy,
@@ -7631,12 +7624,12 @@ async fn handle_wt_cmd(
             }
             if should_emit_json(json_flag) {
                 let mut payload = json!({ "worktrees": ctx.worktrees });
-                if let Some(map) = payload.as_object_mut() {
-                    if disk {
-                        map.insert("diskBySlug".into(), json!(disk_by_slug));
-                        map.insert("totalApparentBytes".into(), json!(total_apparent_bytes));
-                        map.insert("totalAllocatedBytes".into(), json!(total_allocated_bytes));
-                    }
+                if let Some(map) = payload.as_object_mut()
+                    && disk
+                {
+                    map.insert("diskBySlug".into(), json!(disk_by_slug));
+                    map.insert("totalApparentBytes".into(), json!(total_apparent_bytes));
+                    map.insert("totalAllocatedBytes".into(), json!(total_allocated_bytes));
                 }
                 print_json_ok(payload, &[]);
             } else {
@@ -8116,25 +8109,24 @@ async fn handle_wt_cmd(
                     let affected =
                         release_all_shared_owners_for_worktree(&ctx.repo_root, &orphan.path)?;
                     for (env_name, service_id, remaining) in affected {
-                        if remaining.is_empty() {
-                            if let Some(ref mut client) = daemon_client {
-                                let shared_pane_ids: Vec<String> = all_panes
-                                    .iter()
-                                    .filter(|p| {
-                                        p.repo_root == ctx.repo_root
-                                            && p.scope == ServiceScope::Repository
-                                            && p.env_name == env_name
-                                            && p.service_id == service_id
-                                    })
-                                    .map(|p| p.pane_id.clone())
-                                    .collect();
-                                if !shared_pane_ids.is_empty() {
-                                    for spid in shared_pane_ids {
-                                        let _ = client.close_pane(&spid).await;
-                                    }
-                                    stopped_shared_services
-                                        .push(format!("{service_id}@{env_name}"));
+                        if remaining.is_empty()
+                            && let Some(ref mut client) = daemon_client
+                        {
+                            let shared_pane_ids: Vec<String> = all_panes
+                                .iter()
+                                .filter(|p| {
+                                    p.repo_root == ctx.repo_root
+                                        && p.scope == ServiceScope::Repository
+                                        && p.env_name == env_name
+                                        && p.service_id == service_id
+                                })
+                                .map(|p| p.pane_id.clone())
+                                .collect();
+                            if !shared_pane_ids.is_empty() {
+                                for spid in shared_pane_ids {
+                                    let _ = client.close_pane(&spid).await;
                                 }
+                                stopped_shared_services.push(format!("{service_id}@{env_name}"));
                             }
                         }
                     }
@@ -8336,18 +8328,18 @@ async fn handle_wt_cmd(
                     "orphans": cleaned_reports,
                     "gitPruned": git_pruned,
                 });
-                if let Some(threshold_secs) = stale_threshold_secs {
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("staleThresholdSecs".into(), json!(threshold_secs));
-                        map.insert("staleCandidates".into(), json!(stale_candidates));
-                        map.insert("staleRemoved".into(), json!(stale_removed));
-                        map.insert("staleSkipped".into(), json!(stale_skipped));
-                        map.insert("reclaimedBytes".into(), json!(reclaimed_bytes));
-                        map.insert(
-                            "reclaimedApparentBytes".into(),
-                            json!(reclaimed_apparent_bytes),
-                        );
-                    }
+                if let Some(threshold_secs) = stale_threshold_secs
+                    && let Some(map) = payload.as_object_mut()
+                {
+                    map.insert("staleThresholdSecs".into(), json!(threshold_secs));
+                    map.insert("staleCandidates".into(), json!(stale_candidates));
+                    map.insert("staleRemoved".into(), json!(stale_removed));
+                    map.insert("staleSkipped".into(), json!(stale_skipped));
+                    map.insert("reclaimedBytes".into(), json!(reclaimed_bytes));
+                    map.insert(
+                        "reclaimedApparentBytes".into(),
+                        json!(reclaimed_apparent_bytes),
+                    );
                 }
                 print_json_ok(payload, &[]);
             } else if !quiet {

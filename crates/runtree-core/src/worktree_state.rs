@@ -150,10 +150,10 @@ pub fn list_all_worktree_states() -> Vec<WorktreeStateRecord> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(rec) = serde_json::from_str::<WorktreeStateRecord>(&content) {
-                records.push(rec);
-            }
+        if let Ok(content) = fs::read_to_string(&path)
+            && let Ok(rec) = serde_json::from_str::<WorktreeStateRecord>(&content)
+        {
+            records.push(rec);
         }
     }
     records.sort_by(|a, b| a.worktree_slug.cmp(&b.worktree_slug));

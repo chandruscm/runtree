@@ -6433,19 +6433,18 @@ defaultPreset: local
             .env("RUNTREE_DAEMON_SOCKET", &sock)
             .output()
             .unwrap();
-        if env_out.status.success() {
-            if let Ok(v) = serde_json::from_slice::<Value>(&env_out.stdout) {
-                if let Some(p) = v["variables"]["RUNTREE_PORT_PGMOCK_DB"].as_str() {
-                    if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
-                        assert_eq!(
-                            v["variables"]["DATABASE_URL"],
-                            format!("postgresql://pg:pg@127.0.0.1:{p}/isoapp_feat_auth_db")
-                        );
-                        live_db_port = Some(p.to_string());
-                        break;
-                    }
-                }
-            }
+        if env_out.status.success()
+            && let Ok(v) = serde_json::from_slice::<Value>(&env_out.stdout)
+            && let Some(p) = v["variables"]["RUNTREE_PORT_PGMOCK_DB"].as_str()
+            && p.chars().all(|c| c.is_ascii_digit())
+            && !p.is_empty()
+        {
+            assert_eq!(
+                v["variables"]["DATABASE_URL"],
+                format!("postgresql://pg:pg@127.0.0.1:{p}/isoapp_feat_auth_db")
+            );
+            live_db_port = Some(p.to_string());
+            break;
         }
     }
     let live_port = live_db_port.expect("expected live allocated TCP port for pgmock");
@@ -8746,11 +8745,11 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
             ])
             .output()
             .unwrap();
-        if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout) {
-            if v["running"] == true {
-                running = true;
-                break;
-            }
+        if let Ok(v) = serde_json::from_slice::<Value>(&st.stdout)
+            && v["running"] == true
+        {
+            running = true;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

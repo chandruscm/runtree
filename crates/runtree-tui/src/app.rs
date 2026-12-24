@@ -15,7 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -64,7 +64,7 @@ pub struct TuiLaunchOptions {
 
 enum BgOutcome {
     TaskProgress(String),
-    Snapshot(WorkspaceSnapshot, RepoContext),
+    Snapshot(Box<WorkspaceSnapshot>, Box<RepoContext>),
     Started {
         path: String,
         id: String,
@@ -530,26 +530,25 @@ pub async fn run_tui(
             compare_mode,
         );
         visible_pane_ids.sort();
-        if subscribed_pane_ids.as_ref() != Some(&visible_pane_ids) {
-            if let Some(ref mut sub) = sub_client {
-                let status_only = visible_pane_ids.is_empty();
-                if sub
-                    .subscribe_with_options(visible_pane_ids.clone(), true, status_only)
-                    .await
-                    .is_ok()
-                {
-                    subscribed_pane_ids = Some(visible_pane_ids.clone());
-                } else {
-                    sub_client = None;
-                    rpc_client = None;
-                    subscribed_pane_ids = None;
-                    reconnect_at = Some(
-                        tokio::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms),
-                    );
-                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
-                    status_message = "Daemon disconnected — reconnecting...".into();
-                    dirty = true;
-                }
+        if subscribed_pane_ids.as_ref() != Some(&visible_pane_ids)
+            && let Some(ref mut sub) = sub_client
+        {
+            let status_only = visible_pane_ids.is_empty();
+            if sub
+                .subscribe_with_options(visible_pane_ids.clone(), true, status_only)
+                .await
+                .is_ok()
+            {
+                subscribed_pane_ids = Some(visible_pane_ids.clone());
+            } else {
+                sub_client = None;
+                rpc_client = None;
+                subscribed_pane_ids = None;
+                reconnect_at =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms));
+                reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                status_message = "Daemon disconnected — reconnecting...".into();
+                dirty = true;
             }
         }
 
@@ -561,14 +560,14 @@ pub async fn run_tui(
                 let tx = bg_tx.clone();
                 let pid_clone = pane_id.clone();
                 tokio::spawn(async move {
-                    if let Ok(Some(mut c)) = DaemonClient::try_connect().await {
-                        if let Ok(snap) = c.snapshot_pane(&pid_clone).await {
-                            let replay = B64.decode(&snap.replay_b64).unwrap_or_default();
-                            let _ = tx.send(BgOutcome::PaneSnapshot {
-                                pane_id: pid_clone,
-                                replay,
-                            });
-                        }
+                    if let Ok(Some(mut c)) = DaemonClient::try_connect().await
+                        && let Ok(snap) = c.snapshot_pane(&pid_clone).await
+                    {
+                        let replay = B64.decode(&snap.replay_b64).unwrap_or_default();
+                        let _ = tx.send(BgOutcome::PaneSnapshot {
+                            pane_id: pid_clone,
+                            replay,
+                        });
                     }
                 });
             }
@@ -615,12 +614,11 @@ pub async fn run_tui(
                 let entry = pane_buffers
                     .entry(pane_id.clone())
                     .or_insert_with(|| LocalPaneBuffer::new(cols, rows));
-                if entry.resize(cols, rows) {
-                    if let Some(ref mut rpc) = rpc_client {
-                        if rpc.resize_pane(pane_id, cols, rows).await.is_err() {
-                            rpc_client = None;
-                        }
-                    }
+                if entry.resize(cols, rows)
+                    && let Some(ref mut rpc) = rpc_client
+                    && rpc.resize_pane(pane_id, cols, rows).await.is_err()
+                {
+                    rpc_client = None;
                 }
             }
         }
@@ -807,8 +805,8 @@ pub async fn run_tui(
                 match push_res {
                     Ok(Some(push)) => match push {
                         RpcPushEvent::PaneOutput { pane_id, data_b64, .. } => {
-                            if let Some(buf) = pane_buffers.get_mut(&pane_id) {
-                                if let Ok(bytes) = B64.decode(&data_b64) {
+                            if let Some(buf) = pane_buffers.get_mut(&pane_id)
+                                && let Ok(bytes) = B64.decode(&data_b64) {
                                     buf.push_bytes(&bytes);
                                     dirty = true;
                                     if render_deadline.is_none() {
@@ -818,7 +816,6 @@ pub async fn run_tui(
                                         }
                                     }
                                 }
-                            }
                         }
                         RpcPushEvent::PaneRemoved { pane_id } => {
                             pane_buffers.remove(&pane_id);
@@ -901,7 +898,7 @@ pub async fn run_tui(
                         let old_dep = selected.and_then(|g| g.deployments.get(selected_dep_idx));
                         let old_env = old_dep.map(|d| d.env_name.clone());
                         let old_service = old_dep.and_then(|d| d.services.get(selected_svc_idx)).map(|s| s.id.clone());
-                        ctx = new_ctx;
+                        ctx = *new_ctx;
                         snapshot = workspace.status;
                         configs = workspace.configs;
                         // Evict dead/removed panes from `pane_buffers` to prevent unbounded RAM growth
@@ -1042,10 +1039,10 @@ async fn send_pane_input(rpc_client: &mut Option<DaemonClient>, pane_id: &str, b
     if rpc_client.is_none() {
         *rpc_client = DaemonClient::try_connect().await.ok().flatten();
     }
-    if let Some(rpc) = rpc_client.as_mut() {
-        if rpc.send_input(pane_id, &encoded).await.is_err() {
-            *rpc_client = None;
-        }
+    if let Some(rpc) = rpc_client.as_mut()
+        && rpc.send_input(pane_id, &encoded).await.is_err()
+    {
+        *rpc_client = None;
     }
 }
 
@@ -1111,7 +1108,7 @@ fn spawn_snapshot_refresh(
             .await;
 
             if let Ok(Ok((snap, fresh_ctx))) = snap_res {
-                let _ = tx.send(BgOutcome::Snapshot(snap, fresh_ctx));
+                let _ = tx.send(BgOutcome::Snapshot(Box::new(snap), Box::new(fresh_ctx)));
             }
 
             if !coord_c.pending.swap(false, Ordering::AcqRel) {
@@ -1173,10 +1170,10 @@ fn clamp_selections(
         if *selected_dep_idx >= wg.deployments.len() {
             *selected_dep_idx = wg.deployments.len().saturating_sub(1);
         }
-        if let Some(dep) = wg.deployments.get(*selected_dep_idx) {
-            if *selected_svc_idx >= dep.services.len() {
-                *selected_svc_idx = dep.services.len().saturating_sub(1);
-            }
+        if let Some(dep) = wg.deployments.get(*selected_dep_idx)
+            && *selected_svc_idx >= dep.services.len()
+        {
+            *selected_svc_idx = dep.services.len().saturating_sub(1);
         }
     }
 }
@@ -1200,10 +1197,10 @@ fn sync_focused_pane(
         *focused_pane_id = None;
         return;
     }
-    if let Some(ref cur) = *focused_pane_id {
-        if panes.iter().any(|p| &p.pane_id == cur) {
-            return;
-        }
+    if let Some(ref cur) = *focused_pane_id
+        && panes.iter().any(|p| &p.pane_id == cur)
+    {
+        return;
     }
     *focused_pane_id = Some(panes[0].pane_id.clone());
 }
@@ -1349,23 +1346,22 @@ async fn trigger_toolbar_action(
             };
         }
         ToolbarAction::AddSplit => {
-            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded) {
-                if let Some(svc_st) = dep.services.get(selected_svc_idx) {
-                    if svc_st.origin != runtree_protocol::ServiceOrigin::Runtree {
-                        *status_message =
-                            "Choose a service started by runtree to open a shell".into();
-                        return;
-                    }
-                    launch_action(
-                        ctx,
-                        &loaded.config,
-                        &wg.worktree,
-                        &dep.env_name,
-                        RunAction::Split(svc_st.id.clone(), svc_st.panes.len() + 1),
-                        busy_label,
-                        bg_tx,
-                    );
+            if let (Some(wg), Some(dep), Some(loaded)) = (cur_wg, cur_dep, loaded)
+                && let Some(svc_st) = dep.services.get(selected_svc_idx)
+            {
+                if svc_st.origin != runtree_protocol::ServiceOrigin::Runtree {
+                    *status_message = "Choose a service started by runtree to open a shell".into();
+                    return;
                 }
+                launch_action(
+                    ctx,
+                    &loaded.config,
+                    &wg.worktree,
+                    &dep.env_name,
+                    RunAction::Split(svc_st.id.clone(), svc_st.panes.len() + 1),
+                    busy_label,
+                    bg_tx,
+                );
             }
         }
         ToolbarAction::Zoom => {
@@ -1451,7 +1447,7 @@ fn launch_restart(
 fn launch_start(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
     worktree: &runtree_protocol::WorktreeInfo,
     plan: runtree_core::composition::Composition,
     busy_label: &mut Option<String>,
@@ -1460,7 +1456,7 @@ fn launch_start(
 ) {
     let ctx_c = ctx.clone();
     let cfg_c = config.clone();
-    let path_c = config_path.clone();
+    let path_c = config_path.to_path_buf();
     let wt_c = worktree.clone();
     let env_c = plan.key();
     let tx = bg_tx.clone();
@@ -1633,27 +1629,26 @@ async fn handle_key_event(
             return false;
         }
         // Allow Shift+PageUp / Shift+PageDown for local scrollback even while typing
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
-            if let Some(ref pid) = *focused_pane_id {
-                if let Some(buf) = pane_buffers.get_mut(pid) {
-                    if key.code == KeyCode::PageUp {
-                        buf.scroll_up(10);
-                        return false;
-                    }
-                    if key.code == KeyCode::PageDown {
-                        buf.scroll_down(10);
-                        return false;
-                    }
-                }
+        if key.modifiers.contains(KeyModifiers::SHIFT)
+            && let Some(ref pid) = *focused_pane_id
+            && let Some(buf) = pane_buffers.get_mut(pid)
+        {
+            if key.code == KeyCode::PageUp {
+                buf.scroll_up(10);
+                return false;
+            }
+            if key.code == KeyCode::PageDown {
+                buf.scroll_down(10);
+                return false;
             }
         }
-        if let Some(ref pid) = *focused_pane_id {
-            if let Some(bytes) = encode_key_event(&key) {
-                if let Some(buf) = pane_buffers.get_mut(pid) {
-                    buf.reset_scroll();
-                }
-                send_pane_input(rpc_client, pid, &bytes).await;
+        if let Some(ref pid) = *focused_pane_id
+            && let Some(bytes) = encode_key_event(&key)
+        {
+            if let Some(buf) = pane_buffers.get_mut(pid) {
+                buf.reset_scroll();
             }
+            send_pane_input(rpc_client, pid, &bytes).await;
         }
         return false;
     }
@@ -1700,10 +1695,10 @@ async fn handle_key_event(
                 );
             }
             FocusArea::Pane => {
-                if let Some(ref pid) = *focused_pane_id {
-                    if let Some(buf) = pane_buffers.get_mut(pid) {
-                        buf.scroll_up(3);
-                    }
+                if let Some(ref pid) = *focused_pane_id
+                    && let Some(buf) = pane_buffers.get_mut(pid)
+                {
+                    buf.scroll_up(3);
                 }
             }
         },
@@ -1743,10 +1738,10 @@ async fn handle_key_event(
                 }
             }
             FocusArea::Pane => {
-                if let Some(ref pid) = *focused_pane_id {
-                    if let Some(buf) = pane_buffers.get_mut(pid) {
-                        buf.scroll_down(3);
-                    }
+                if let Some(ref pid) = *focused_pane_id
+                    && let Some(buf) = pane_buffers.get_mut(pid)
+                {
+                    buf.scroll_down(3);
                 }
             }
         },
@@ -1805,17 +1800,17 @@ async fn handle_key_event(
             }
         }
         KeyCode::PageUp => {
-            if let Some(ref pid) = *focused_pane_id {
-                if let Some(buf) = pane_buffers.get_mut(pid) {
-                    buf.scroll_up(15);
-                }
+            if let Some(ref pid) = *focused_pane_id
+                && let Some(buf) = pane_buffers.get_mut(pid)
+            {
+                buf.scroll_up(15);
             }
         }
         KeyCode::PageDown => {
-            if let Some(ref pid) = *focused_pane_id {
-                if let Some(buf) = pane_buffers.get_mut(pid) {
-                    buf.scroll_down(15);
-                }
+            if let Some(ref pid) = *focused_pane_id
+                && let Some(buf) = pane_buffers.get_mut(pid)
+            {
+                buf.scroll_down(15);
             }
         }
         KeyCode::Enter | KeyCode::Char('i') => {

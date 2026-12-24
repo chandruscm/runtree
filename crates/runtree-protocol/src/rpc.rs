@@ -745,7 +745,7 @@ pub enum RpcPushEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServerFrame {
-    Response(RpcResponse),
+    Response(Box<RpcResponse>),
     Event(RpcPushEvent),
 }
 

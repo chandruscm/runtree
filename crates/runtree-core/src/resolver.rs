@@ -2979,12 +2979,13 @@ pub fn resolve_inputs(
         let before_start = base_svc.before_start.clone();
         let after_ready = base_svc.after_ready.clone();
         let ready_cfg = base_svc.ready.as_ref();
-        if let Some(r) = ready_cfg {
-            if !r.interpolate && r.command.as_deref().unwrap_or("").contains("$${") {
-                config_warnings.push(format!(
+        if let Some(r) = ready_cfg
+            && !r.interpolate
+            && r.command.as_deref().unwrap_or("").contains("$${")
+        {
+            config_warnings.push(format!(
                     "Service \"{svc_id}\" ready check sets `interpolate: false` and contains `$${{` — use `${{...}}` directly (the `$${{` escape only applies when `interpolate: true`)."
                 ));
-            }
         }
         let ready = ready_cfg
             .map(|r| -> RuntreeResult<ResolvedReadyCheck> {
@@ -3214,16 +3215,16 @@ pub fn resolve_inputs(
             }
         };
 
-        if let Some(r) = ready_cfg {
-            if let Some(ref env_from) = r.env_from {
-                pending_ready_env_from.push((
-                    resolved_services.len(),
-                    env_from.clone(),
-                    r.command.clone(),
-                    r.interpolate,
-                    health_inherits_ready,
-                ));
-            }
+        if let Some(r) = ready_cfg
+            && let Some(ref env_from) = r.env_from
+        {
+            pending_ready_env_from.push((
+                resolved_services.len(),
+                env_from.clone(),
+                r.command.clone(),
+                r.interpolate,
+                health_inherits_ready,
+            ));
         }
 
         let detect = base_svc.detect.as_ref().map(|d| ResolvedDetectRule {
@@ -3263,33 +3264,34 @@ pub fn resolve_inputs(
             svc_links.push(link.clone());
             raw_links.push((svc_id.clone(), link));
         }
-        if let Some(ref r) = route_spec {
-            if r.link && !merged_link_defs.contains_key(svc_id) {
-                let first_mount = if r.path.is_none() {
-                    r.paths.first().map(String::as_str).filter(|p| *p != "/")
-                } else {
-                    None
-                };
-                let link_url = match first_mount {
-                    Some(p) => format!("{}{}", r.url, p),
-                    None => r.url.clone(),
-                };
-                let display_path = r.path.as_deref().or(first_mount);
-                let link_label = match display_path {
-                    Some(p) => format!("{svc_id} ({}{p})", r.hostname),
-                    None => format!("{svc_id} ({})", r.hostname),
-                };
-                let auto_app = resolve_preferred_app(&link_url, None, config.open.as_ref());
-                let auto_link = ResolvedLink {
-                    id: svc_id.clone(),
-                    label: link_label,
-                    url: link_url,
-                    app: auto_app,
-                    service_id: Some(svc_id.clone()),
-                };
-                svc_links.push(auto_link.clone());
-                raw_links.push((svc_id.clone(), auto_link));
-            }
+        if let Some(ref r) = route_spec
+            && r.link
+            && !merged_link_defs.contains_key(svc_id)
+        {
+            let first_mount = if r.path.is_none() {
+                r.paths.first().map(String::as_str).filter(|p| *p != "/")
+            } else {
+                None
+            };
+            let link_url = match first_mount {
+                Some(p) => format!("{}{}", r.url, p),
+                None => r.url.clone(),
+            };
+            let display_path = r.path.as_deref().or(first_mount);
+            let link_label = match display_path {
+                Some(p) => format!("{svc_id} ({}{p})", r.hostname),
+                None => format!("{svc_id} ({})", r.hostname),
+            };
+            let auto_app = resolve_preferred_app(&link_url, None, config.open.as_ref());
+            let auto_link = ResolvedLink {
+                id: svc_id.clone(),
+                label: link_label,
+                url: link_url,
+                app: auto_app,
+                service_id: Some(svc_id.clone()),
+            };
+            svc_links.push(auto_link.clone());
+            raw_links.push((svc_id.clone(), auto_link));
         }
         for (link_id, target) in merged_link_defs {
             let resolved =
@@ -3458,11 +3460,9 @@ pub fn resolve_inputs(
             r.command = rendered_cmd.clone();
             r.command_env = Some(merged_env.clone());
         }
-        if mirror_to_health {
-            if let Some(ref mut h) = resolved_services[svc_idx].health {
-                h.command = rendered_cmd;
-                h.command_env = Some(merged_env);
-            }
+        if mirror_to_health && let Some(ref mut h) = resolved_services[svc_idx].health {
+            h.command = rendered_cmd;
+            h.command_env = Some(merged_env);
         }
     }
 

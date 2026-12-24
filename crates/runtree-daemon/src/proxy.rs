@@ -1055,10 +1055,10 @@ impl ProxyManager {
 
     pub async fn shutdown(&self) {
         let mut guard = self.listener.lock().await;
-        if let Some(mut active) = guard.take() {
-            if let Some(tx) = active.shutdown_tx.take() {
-                let _ = tx.send(true);
-            }
+        if let Some(mut active) = guard.take()
+            && let Some(tx) = active.shutdown_tx.take()
+        {
+            let _ = tx.send(true);
         }
     }
 }
@@ -1240,18 +1240,18 @@ pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> Strin
 
     for attr in &parts[1..] {
         let trimmed = attr.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("domain") {
-                found_domain = true;
-                let dom_val = v.trim().trim_start_matches('.').to_ascii_lowercase();
-                if dom_val == target || dom_val.ends_with(&suffix) {
-                    rebuilt.push(format!(" Domain={target}"));
-                } else {
-                    // Explicit external domain — leave the entire header untouched
-                    return raw.to_string();
-                }
-                continue;
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("domain")
+        {
+            found_domain = true;
+            let dom_val = v.trim().trim_start_matches('.').to_ascii_lowercase();
+            if dom_val == target || dom_val.ends_with(&suffix) {
+                rebuilt.push(format!(" Domain={target}"));
+            } else {
+                // Explicit external domain — leave the entire header untouched
+                return raw.to_string();
             }
+            continue;
         }
         rebuilt.push((*attr).to_string());
     }
@@ -1345,7 +1345,7 @@ fn match_bucket<'a>(
 }
 
 enum RouteLookup {
-    Matched(RouteInfo, bool),
+    Matched(Box<RouteInfo>, bool),
     AmbiguousFallback,
     RejectedDnsRebinding,
     NotFound,
@@ -1382,7 +1382,7 @@ fn match_route(
 ) -> RouteLookup {
     if let Some(bucket) = routes.get(host) {
         return match match_bucket(bucket.iter(), req_path) {
-            Some(r) => RouteLookup::Matched(r, false),
+            Some(r) => RouteLookup::Matched(Box::new(r), false),
             None => RouteLookup::NotFound,
         };
     }
@@ -1414,19 +1414,19 @@ fn match_route(
             return RouteLookup::AmbiguousFallback;
         }
         return match match_bucket(fallback_routes.into_iter(), req_path) {
-            Some(r) => RouteLookup::Matched(r, true),
+            Some(r) => RouteLookup::Matched(Box::new(r), true),
             None => RouteLookup::NotFound,
         };
     }
 
     // If only a single hostname bucket is active, serve it as fallback too
-    if routes.len() == 1 {
-        if let Some(only_bucket) = routes.values().next() {
-            return match match_bucket(only_bucket.iter(), req_path) {
-                Some(r) => RouteLookup::Matched(r, true),
-                None => RouteLookup::NotFound,
-            };
-        }
+    if routes.len() == 1
+        && let Some(only_bucket) = routes.values().next()
+    {
+        return match match_bucket(only_bucket.iter(), req_path) {
+            Some(r) => RouteLookup::Matched(Box::new(r), true),
+            None => RouteLookup::NotFound,
+        };
     }
 
     RouteLookup::NotFound
@@ -1702,7 +1702,7 @@ async fn handle_proxy_request(
     };
 
     let (route, via_fallback) = match lookup {
-        RouteLookup::Matched(r, fb) => (r, fb),
+        RouteLookup::Matched(r, fb) => (*r, fb),
         RouteLookup::AmbiguousFallback => {
             return finish_error(
                 StatusCode::MISDIRECTED_REQUEST,
@@ -1983,13 +1983,13 @@ async fn handle_proxy_request(
         if upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut client_res = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
             for (k, v) in upstream_res.headers() {
-                if k == http::header::SET_COOKIE {
-                    if let (Some(domain), Ok(raw)) = (route.cookie_domain.as_deref(), v.to_str()) {
-                        let rewritten = rewrite_set_cookie_domain(raw, domain);
-                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
-                            client_res = client_res.header(k, hv);
-                            continue;
-                        }
+                if k == http::header::SET_COOKIE
+                    && let (Some(domain), Ok(raw)) = (route.cookie_domain.as_deref(), v.to_str())
+                {
+                    let rewritten = rewrite_set_cookie_domain(raw, domain);
+                    if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                        client_res = client_res.header(k, hv);
+                        continue;
                     }
                 }
                 client_res = client_res.header(k, v);

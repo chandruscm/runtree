@@ -1603,120 +1603,108 @@ async fn start_prepared(
                     });
                     continue;
                 }
-                if !opts.no_reuse
-                    || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree)
+                if (!opts.no_reuse
+                    || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree))
+                    && let Some(ex) = existing_svc
                 {
-                    if let Some(ex) = existing_svc {
-                        let already_up = matches!(
-                            ex.state,
-                            ServiceState::Running
-                                | ServiceState::External
-                                | ServiceState::Unhealthy
-                        );
-                        if already_up {
-                            if opts.wait_ready {
-                                if let Some(ready) = &svc.ready {
-                                    let runner = ex.panes.iter().find(|p| {
-                                        ex.origin == ServiceOrigin::Runtree
-                                            && p.kind == PaneKind::Runner
-                                    });
-                                    wait_for_service_ready(&ReadyProbeContext {
-                                        service_id: &svc.id,
-                                        runner_pane_id: runner.map(|p| p.pane_id.as_str()),
-                                        runner_pid: ex.pid,
-                                        allocated_port: ex.port,
-                                        proxy_port: resolved
-                                            .routing_enabled
-                                            .then_some(resolved.routing_port),
-                                        proxy_https: resolved.routing_https,
-                                        route_hostname: svc
-                                            .route
-                                            .as_ref()
-                                            .map(|r| r.hostname.as_str()),
-                                        public_url: svc
-                                            .route
-                                            .as_ref()
-                                            .and_then(|r| r.public_url.as_deref())
-                                            .or(resolved.routing_public_url.as_deref()),
-                                        routing_tld: &resolved.routing_tld,
-                                        cwd: &svc.cwd,
-                                        env: &svc.env,
-                                        sensitive: &resolved.sensitive,
-                                        ready,
-                                    })
-                                    .await?;
-                                }
-                            }
-                            if ex.origin == ServiceOrigin::Runtree {
-                                batch.claim(&resolved, svc)?;
-                            }
-                            pending_run.origins.insert(svc.id.clone(), ex.origin);
-                            pending_run
-                                .startup_readiness
-                                .insert(svc.id.clone(), "reused".to_string());
-                            client
-                                .update_pending_start(
-                                    pending_key.clone(),
-                                    start_token,
-                                    pending_run.clone(),
-                                    batch.acquired_keys(&resolved),
-                                    batch.launched_keys(&resolved),
-                                )
-                                .await?;
-                            let reuse_note = if ex.origin == ServiceOrigin::External {
-                                match ex.pid {
-                                    Some(pid) => format!(
-                                        "reused external PID {pid} — config command not executed"
-                                    ),
-                                    None => "reused external process — config command not executed"
-                                        .to_string(),
-                                }
-                            } else {
-                                "already running in runtree".to_string()
-                            };
-                            let live_url = svc
-                                .route
-                                .as_ref()
-                                .map(|r| r.url.clone())
-                                .or_else(|| ex.url.clone())
-                                .or_else(|| {
-                                    svc.links
-                                        .iter()
-                                        .find(|l| !contains_unallocated_port(&l.url))
-                                        .map(|l| l.url.clone())
-                                });
-                            actions.push(ServiceActionResult {
-                                observation: ServiceObservation::new(
-                                    svc,
-                                    opts.wait_ready,
-                                    ex.state,
-                                ),
-                                service_id: svc.id.clone(),
-                                action: "reused".into(),
-                                scope: svc.scope,
-                                origin: Some(ex.origin),
-                                note: Some(reuse_note),
-                                url: live_url
-                                    .map(|url| resolved.sensitive.redact_http_target(&url)),
-                                origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-                                allocated_port: ex.port.or_else(|| svc.single_named_port()),
-                                allocated_ports: if !ex.allocated_ports.is_empty() {
-                                    ex.allocated_ports.clone()
-                                } else {
-                                    svc.allocated_ports.clone()
-                                },
-                                pid: ex.pid,
-                                runner_pane_id: ex
-                                    .panes
-                                    .iter()
-                                    .find(|p| {
-                                        ex.origin == ServiceOrigin::Runtree
-                                            && p.kind == PaneKind::Runner
-                                    })
-                                    .map(|p| p.pane_id.clone()),
+                    let already_up = matches!(
+                        ex.state,
+                        ServiceState::Running | ServiceState::External | ServiceState::Unhealthy
+                    );
+                    if already_up {
+                        if opts.wait_ready
+                            && let Some(ready) = &svc.ready
+                        {
+                            let runner = ex.panes.iter().find(|p| {
+                                ex.origin == ServiceOrigin::Runtree && p.kind == PaneKind::Runner
                             });
-                            continue;
+                            wait_for_service_ready(&ReadyProbeContext {
+                                service_id: &svc.id,
+                                runner_pane_id: runner.map(|p| p.pane_id.as_str()),
+                                runner_pid: ex.pid,
+                                allocated_port: ex.port,
+                                proxy_port: resolved
+                                    .routing_enabled
+                                    .then_some(resolved.routing_port),
+                                proxy_https: resolved.routing_https,
+                                route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
+                                public_url: svc
+                                    .route
+                                    .as_ref()
+                                    .and_then(|r| r.public_url.as_deref())
+                                    .or(resolved.routing_public_url.as_deref()),
+                                routing_tld: &resolved.routing_tld,
+                                cwd: &svc.cwd,
+                                env: &svc.env,
+                                sensitive: &resolved.sensitive,
+                                ready,
+                            })
+                            .await?;
                         }
+                        if ex.origin == ServiceOrigin::Runtree {
+                            batch.claim(&resolved, svc)?;
+                        }
+                        pending_run.origins.insert(svc.id.clone(), ex.origin);
+                        pending_run
+                            .startup_readiness
+                            .insert(svc.id.clone(), "reused".to_string());
+                        client
+                            .update_pending_start(
+                                pending_key.clone(),
+                                start_token,
+                                pending_run.clone(),
+                                batch.acquired_keys(&resolved),
+                                batch.launched_keys(&resolved),
+                            )
+                            .await?;
+                        let reuse_note = if ex.origin == ServiceOrigin::External {
+                            match ex.pid {
+                                Some(pid) => format!(
+                                    "reused external PID {pid} — config command not executed"
+                                ),
+                                None => "reused external process — config command not executed"
+                                    .to_string(),
+                            }
+                        } else {
+                            "already running in runtree".to_string()
+                        };
+                        let live_url = svc
+                            .route
+                            .as_ref()
+                            .map(|r| r.url.clone())
+                            .or_else(|| ex.url.clone())
+                            .or_else(|| {
+                                svc.links
+                                    .iter()
+                                    .find(|l| !contains_unallocated_port(&l.url))
+                                    .map(|l| l.url.clone())
+                            });
+                        actions.push(ServiceActionResult {
+                            observation: ServiceObservation::new(svc, opts.wait_ready, ex.state),
+                            service_id: svc.id.clone(),
+                            action: "reused".into(),
+                            scope: svc.scope,
+                            origin: Some(ex.origin),
+                            note: Some(reuse_note),
+                            url: live_url.map(|url| resolved.sensitive.redact_http_target(&url)),
+                            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
+                            allocated_port: ex.port.or_else(|| svc.single_named_port()),
+                            allocated_ports: if !ex.allocated_ports.is_empty() {
+                                ex.allocated_ports.clone()
+                            } else {
+                                svc.allocated_ports.clone()
+                            },
+                            pid: ex.pid,
+                            runner_pane_id: ex
+                                .panes
+                                .iter()
+                                .find(|p| {
+                                    ex.origin == ServiceOrigin::Runtree
+                                        && p.kind == PaneKind::Runner
+                                })
+                                .map(|p| p.pane_id.clone()),
+                        });
+                        continue;
                     }
                 }
 

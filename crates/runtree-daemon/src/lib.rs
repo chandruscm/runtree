@@ -88,10 +88,10 @@ mod tests {
                         let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes()).await;
                         let mut frame = [0u8; 256];
-                        if let Ok(rn) = stream.read(&mut frame).await {
-                            if rn > 0 {
-                                let _ = stream.write_all(&frame[..rn]).await;
-                            }
+                        if let Ok(rn) = stream.read(&mut frame).await
+                            && rn > 0
+                        {
+                            let _ = stream.write_all(&frame[..rn]).await;
                         }
                     } else {
                         let resp = format!(
@@ -443,11 +443,10 @@ mod tests {
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started.runner_pane_id)
+                && !p.running
             {
-                if !p.running {
-                    exited = true;
-                    break;
-                }
+                exited = true;
+                break;
             }
         }
         assert!(exited, "expected fail-fast exit within 1s");
@@ -741,10 +740,10 @@ mod tests {
                         let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes()).await;
                         let mut frame = [0u8; 256];
-                        if let Ok(rn) = stream.read(&mut frame).await {
-                            if rn > 0 {
-                                let _ = stream.write_all(&frame[..rn]).await;
-                            }
+                        if let Ok(rn) = stream.read(&mut frame).await
+                            && rn > 0
+                        {
+                            let _ = stream.write_all(&frame[..rn]).await;
                         }
                     } else {
                         let mut host_hdr = "";
@@ -1534,11 +1533,11 @@ print(msg)
 
         let mut gc_pid: Option<u32> = None;
         for _ in 0..40 {
-            if let Ok(txt) = std::fs::read_to_string(&pid_file) {
-                if let Ok(p) = txt.trim().parse::<u32>() {
-                    gc_pid = Some(p);
-                    break;
-                }
+            if let Ok(txt) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = txt.trim().parse::<u32>()
+            {
+                gc_pid = Some(p);
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1613,15 +1612,14 @@ print(msg)
             started.elapsed()
         );
 
-        if let Ok(txt) = std::fs::read_to_string(&pid_file) {
-            if let Ok(gc_pid) = txt.trim().parse::<u32>() {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                assert!(
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid as i32), None)
-                        .is_err(),
-                    "timed-out task leaked grandchild PID {gc_pid}!"
-                );
-            }
+        if let Ok(txt) = std::fs::read_to_string(&pid_file)
+            && let Ok(gc_pid) = txt.trim().parse::<u32>()
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(gc_pid as i32), None).is_err(),
+                "timed-out task leaked grandchild PID {gc_pid}!"
+            );
         }
     }
 
@@ -2317,11 +2315,11 @@ print(msg)
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started_warn.runner_pane_id)
+                && p.health == Some(ServiceHealthState::Healthy)
+                && p.last_healthy_at.is_some()
             {
-                if p.health == Some(ServiceHealthState::Healthy) && p.last_healthy_at.is_some() {
-                    became_healthy = true;
-                    break;
-                }
+                became_healthy = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
@@ -2335,14 +2333,13 @@ print(msg)
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started_warn.runner_pane_id)
+                && p.health == Some(ServiceHealthState::Unhealthy)
             {
-                if p.health == Some(ServiceHealthState::Unhealthy) {
-                    assert!(p.consecutive_failures >= 2);
-                    assert!(p.last_health_error.is_some());
-                    assert_eq!(p.pid, warn_pid, "action: warn must NOT restart process");
-                    saw_unhealthy = true;
-                    break;
-                }
+                assert!(p.consecutive_failures >= 2);
+                assert!(p.last_health_error.is_some());
+                assert_eq!(p.pid, warn_pid, "action: warn must NOT restart process");
+                saw_unhealthy = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
@@ -2359,11 +2356,11 @@ print(msg)
                 .list_panes()
                 .into_iter()
                 .find(|p| p.pane_id == started_warn.runner_pane_id)
+                && p.health == Some(ServiceHealthState::Healthy)
+                && p.consecutive_failures == 0
             {
-                if p.health == Some(ServiceHealthState::Healthy) && p.consecutive_failures == 0 {
-                    recovered = true;
-                    break;
-                }
+                recovered = true;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }

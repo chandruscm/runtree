@@ -21,6 +21,7 @@ fn acquire_state_lock() -> RuntreeResult<StateLockGuard> {
     let lock_path = home.join("state.lock");
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -211,14 +212,13 @@ pub fn get_or_assign_worktree_slot(repo_root: &str, slug: &str, is_main: bool) -
                 return next;
             }
         }
-    } else if let Ok(state) = load_shared_state() {
-        if let Some(&existing) = state
+    } else if let Ok(state) = load_shared_state()
+        && let Some(&existing) = state
             .worktree_slots
             .get(repo_root)
             .and_then(|m| m.get(slug))
-        {
-            return existing;
-        }
+    {
+        return existing;
     }
     // Deterministic fallback in read-only environments (1..=99)
     let mut hash: u32 = 2166136261;
@@ -234,14 +234,14 @@ pub fn release_worktree_slot(repo_root: &str, slug: &str) {
     let Ok(_lock) = acquire_state_lock() else {
         return;
     };
-    if let Ok(mut state) = load_shared_state() {
-        if let Some(repo_slots) = state.worktree_slots.get_mut(repo_root) {
-            repo_slots.remove(slug);
-            if repo_slots.is_empty() {
-                state.worktree_slots.remove(repo_root);
-            }
-            let _ = save_shared_state(&state);
+    if let Ok(mut state) = load_shared_state()
+        && let Some(repo_slots) = state.worktree_slots.get_mut(repo_root)
+    {
+        repo_slots.remove(slug);
+        if repo_slots.is_empty() {
+            state.worktree_slots.remove(repo_root);
         }
+        let _ = save_shared_state(&state);
     }
 }
 

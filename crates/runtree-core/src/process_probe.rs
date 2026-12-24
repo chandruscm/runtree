@@ -160,10 +160,10 @@ impl SystemProcessSnapshot {
         let mut visited = BTreeSet::new();
         let mut stack: Vec<u32> = root_pids.to_vec();
         while let Some(pid) = stack.pop() {
-            if visited.insert(pid) {
-                if let Some(kids) = children_map.get(&pid) {
-                    stack.extend(kids.iter().copied());
-                }
+            if visited.insert(pid)
+                && let Some(kids) = children_map.get(&pid)
+            {
+                stack.extend(kids.iter().copied());
             }
         }
         visited
@@ -181,10 +181,10 @@ impl SystemProcessSnapshot {
         let mut visited = BTreeSet::new();
         let mut stack: Vec<u32> = root_pids.to_vec();
         while let Some(pid) = stack.pop() {
-            if visited.insert(pid) {
-                if let Some(kids) = children_map.get(&pid) {
-                    stack.extend(kids.iter().copied());
-                }
+            if visited.insert(pid)
+                && let Some(kids) = children_map.get(&pid)
+            {
+                stack.extend(kids.iter().copied());
             }
         }
         visited
@@ -476,19 +476,19 @@ fn list_listening_sockets(
 /// Matches a `detect.process` pattern (either `/regex/flags` or case-insensitive substring).
 pub fn matches_process_pattern(command: &str, pattern: &str) -> bool {
     let trimmed = pattern.trim();
-    if trimmed.starts_with('/') {
-        if let Some(last_slash) = trimmed[1..].rfind('/') {
-            let body = &trimmed[1..=last_slash];
-            let flags = &trimmed[last_slash + 2..];
-            let case_insensitive = flags.contains('i');
-            let re_str = if case_insensitive {
-                format!("(?i){body}")
-            } else {
-                body.to_string()
-            };
-            if let Ok(re) = Regex::new(&re_str) {
-                return re.is_match(command);
-            }
+    if trimmed.starts_with('/')
+        && let Some(last_slash) = trimmed[1..].rfind('/')
+    {
+        let body = &trimmed[1..=last_slash];
+        let flags = &trimmed[last_slash + 2..];
+        let case_insensitive = flags.contains('i');
+        let re_str = if case_insensitive {
+            format!("(?i){body}")
+        } else {
+            body.to_string()
+        };
+        if let Ok(re) = Regex::new(&re_str) {
+            return re.is_match(command);
         }
     }
     command

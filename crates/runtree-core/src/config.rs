@@ -497,17 +497,16 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
             .and_then(Value::as_str)
             .map(|m| m.eq_ignore_ascii_case("direct"))
             .unwrap_or(false);
-        if !is_direct_mode {
-            if let Some(tld) = routing_obj
+        if !is_direct_mode
+            && let Some(tld) = routing_obj
                 .and_then(|r| r.get("tld"))
                 .and_then(Value::as_str)
-            {
-                let trimmed = tld.trim().to_ascii_lowercase();
-                if !trimmed.is_empty() && trimmed != "localhost" {
-                    warnings.push(format!(
+        {
+            let trimmed = tld.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && trimmed != "localhost" {
+                warnings.push(format!(
                         "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in your personal config (`runtree inspect config --paths`)."
                     ));
-                }
             }
         }
 

@@ -215,11 +215,11 @@ impl DaemonClient {
         ensure_secure_dir(&home)?;
         let meta_path = daemon_meta_path()?;
         if let Ok(raw) = fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<DaemonMetaFile>(&raw) {
-                if !pid_is_alive(meta.pid) {
-                    let _ = fs::remove_file(&sock_path);
-                    let _ = fs::remove_file(&meta_path);
-                }
+            if let Ok(meta) = serde_json::from_str::<DaemonMetaFile>(&raw)
+                && !pid_is_alive(meta.pid)
+            {
+                let _ = fs::remove_file(&sock_path);
+                let _ = fs::remove_file(&meta_path);
             }
         } else if sock_path.exists() {
             let _ = fs::remove_file(&sock_path);

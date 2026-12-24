@@ -456,6 +456,7 @@ fn search_exhaustive(cat: &Catalog<'_>, config: &RuntreeConfig) -> SearchOutcome
     let mut steps = 0usize;
     let mut hit_limit = false;
 
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
         idx: usize,
         service_ids: &[&String],

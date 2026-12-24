@@ -252,6 +252,7 @@ fn json_value_kind(val: &serde_json::Value) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_http_assertions(
     actual_status: u16,
     expected_status: u16,
@@ -419,7 +420,7 @@ struct StagedHttpResponse {
 struct StagedHttpError {
     is_timeout: bool,
     message: String,
-    timing: HttpProbeTiming,
+    timing: Box<HttpProbeTiming>,
     http_status: Option<u16>,
     request_id: Option<String>,
 }
@@ -435,6 +436,7 @@ fn remaining_budget(deadline: tokio::time::Instant) -> Option<Duration> {
     (deadline > now).then(|| deadline.saturating_duration_since(now))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_timing_error(
     method: &str,
     url: &str,
@@ -475,7 +477,7 @@ fn finalize_timing_error(
     StagedHttpError {
         is_timeout,
         message,
-        timing,
+        timing: Box::new(timing),
         http_status,
         request_id: None,
     }
@@ -1397,13 +1399,13 @@ fn build_container_safe_http_probe(
 
     if let (Some(pub_url), Some(proxy_port)) = (public_url, proxy_port) {
         let trimmed_pub = pub_url.trim_end_matches('/');
-        if let Some(rest) = raw_url.strip_prefix(trimmed_pub) {
-            if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
-                let scheme = if proxy_https { "https" } else { "http" };
-                let path_part = if rest.is_empty() { "/" } else { rest };
-                target_url = format!("{scheme}://127.0.0.1:{proxy_port}{path_part}");
-                host_header = route_hostname.map(|h| format!("{h}:{proxy_port}"));
-            }
+        if let Some(rest) = raw_url.strip_prefix(trimmed_pub)
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
+        {
+            let scheme = if proxy_https { "https" } else { "http" };
+            let path_part = if rest.is_empty() { "/" } else { rest };
+            target_url = format!("{scheme}://127.0.0.1:{proxy_port}{path_part}");
+            host_header = route_hostname.map(|h| format!("{h}:{proxy_port}"));
         }
     }
 
@@ -1493,10 +1495,11 @@ pub fn extract_bound_ports_from_logs(logs: &str, route_hostname: Option<&str>) -
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if let Ok(p) = digits.parse::<u16>() {
-                if p > 0 && !ports.contains(&p) {
-                    ports.push(p);
-                }
+            if let Ok(p) = digits.parse::<u16>()
+                && p > 0
+                && !ports.contains(&p)
+            {
+                ports.push(p);
             }
             search_from = start;
         }
@@ -2552,7 +2555,7 @@ async fn run_single_verify_check(
             Err(err) => {
                 *http_status = err.http_status;
                 *request_id_out = err.request_id;
-                *timing_out = Some(err.timing);
+                *timing_out = Some(*err.timing);
                 return Err(ProbeFailure::new(
                     if err.is_timeout {
                         "timeout"

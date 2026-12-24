@@ -17,6 +17,14 @@ authors = ["Chandramohan Sudar"]
 repository = "https://github.com/chandruscm/runtree"
 description = "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [workspace.dependencies]
 aho-corasick = "1.1"
 base64 = "0.22"

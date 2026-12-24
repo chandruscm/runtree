@@ -94,10 +94,10 @@ pub fn runtree_home_dir() -> RuntreeResult<PathBuf> {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    return Ok(normalize_state_path(parent.to_path_buf()));
-                }
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                return Ok(normalize_state_path(parent.to_path_buf()));
             }
         }
     }
@@ -130,9 +130,7 @@ fn map_state_dir_io_error(dir: &Path, err: std::io::Error) -> RuntreeError {
         )
         .with_detail("sandboxRestricted", serde_json::json!(true))
         .with_detail("stateDir", serde_json::json!(dir.to_string_lossy()))
-        .with_hint(format!(
-            "Running inside a sandbox? Re-run unsandboxed, set `RUNTREE_HOME=/tmp/runtree`, or pass `--state-dir /tmp/runtree`."
-        ));
+        .with_hint("Running inside a sandbox? Re-run unsandboxed, set `RUNTREE_HOME=/tmp/runtree`, or pass `--state-dir /tmp/runtree`.".to_string());
     }
     RuntreeError::new(
         "IO_ERROR",
@@ -179,10 +177,10 @@ pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
                 ));
             }
             // Verify we can actually update/write in the directory (macOS sandboxes can allow stat but block writes)
-            if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    return Err(map_state_dir_io_error(dir, e));
-                }
+            if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return Err(map_state_dir_io_error(dir, e));
             }
             Ok(())
         }
@@ -391,10 +389,10 @@ pub fn expand_tilde_path(raw: &str) -> String {
         }
         return trimmed.to_string();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest).to_string_lossy().to_string();
-        }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).to_string_lossy().to_string();
     }
     trimmed.to_string()
 }

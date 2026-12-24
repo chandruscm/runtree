@@ -2130,8 +2130,10 @@ fn tree_still_alive(
         .any(|&p| p != root_pid && pid_is_alive(p))
 }
 
+type PaneMap = Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>;
+
 async fn stop_and_remove_pane_inner(
-    panes: &Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
+    panes: &PaneMap,
     proxy: &Arc<ProxyManager>,
     events_tx: &broadcast::Sender<RpcPushEvent>,
     lifecycle_tx: Option<&tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
@@ -2176,107 +2178,107 @@ async fn stop_and_remove_pane_inner(
         }
     }
 
-    if let Some(pid) = pid_opt {
-        if pid > 1 && (was_running || pgid_has_members(pid)) {
-            // Snapshot full descendant PID tree BEFORE signaling so grandchildren that survive
-            // `pnpm` exiting (and get reparented to PID 1) or changed process groups are still reaped!
-            let my_pid = std::process::id();
-            let mut tracked: BTreeSet<u32> = tokio::task::spawn_blocking(move || {
-                SystemProcessSnapshot::capture_descendants(&[pid])
-            })
-            .await
-            .unwrap_or_default();
-            tracked.insert(pid);
-            tracked.remove(&my_pid);
-            tracked.remove(&0);
-            tracked.remove(&1);
+    if let Some(pid) = pid_opt
+        && pid > 1
+        && (was_running || pgid_has_members(pid))
+    {
+        // Snapshot full descendant PID tree BEFORE signaling so grandchildren that survive
+        // `pnpm` exiting (and get reparented to PID 1) or changed process groups are still reaped!
+        let my_pid = std::process::id();
+        let mut tracked: BTreeSet<u32> =
+            tokio::task::spawn_blocking(move || SystemProcessSnapshot::capture_descendants(&[pid]))
+                .await
+                .unwrap_or_default();
+        tracked.insert(pid);
+        tracked.remove(&my_pid);
+        tracked.remove(&0);
+        tracked.remove(&1);
 
-            if force {
-                signal_process_tree(pid, &tracked, Signal::SIGKILL);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-                while tokio::time::Instant::now() < deadline
-                    && tree_still_alive(&pane_arc, pid, &tracked)
+        if force {
+            signal_process_tree(pid, &tracked, Signal::SIGKILL);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while tokio::time::Instant::now() < deadline
+                && tree_still_alive(&pane_arc, pid, &tracked)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } else if kind == PaneKind::Shell {
+            // Interactive shells (`zsh`/`bash`) ignore SIGTERM and SIGINT by POSIX design.
+            // Sending SIGHUP terminates an idle debug shell in <5ms instead of burning a 3.4s timeout.
+            signal_process_tree(pid, &tracked, Signal::SIGHUP);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while tokio::time::Instant::now() < deadline
+                && tree_still_alive(&pane_arc, pid, &tracked)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if tree_still_alive(&pane_arc, pid, &tracked) {
+                if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                    SystemProcessSnapshot::capture_descendants(&[pid])
+                })
+                .await
                 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            } else if kind == PaneKind::Shell {
-                // Interactive shells (`zsh`/`bash`) ignore SIGTERM and SIGINT by POSIX design.
-                // Sending SIGHUP terminates an idle debug shell in <5ms instead of burning a 3.4s timeout.
-                signal_process_tree(pid, &tracked, Signal::SIGHUP);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-                while tokio::time::Instant::now() < deadline
-                    && tree_still_alive(&pane_arc, pid, &tracked)
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                if tree_still_alive(&pane_arc, pid, &tracked) {
-                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                        SystemProcessSnapshot::capture_descendants(&[pid])
-                    })
-                    .await
-                    {
-                        for p in extra {
-                            if p > 1 && p != my_pid {
-                                tracked.insert(p);
-                            }
+                    for p in extra {
+                        if p > 1 && p != my_pid {
+                            tracked.insert(p);
                         }
                     }
-                    signal_process_tree(pid, &tracked, Signal::SIGKILL);
                 }
-            } else {
-                let first_sig = match stop_signal {
-                    StopSignal::SIGINT => Signal::SIGINT,
-                    StopSignal::SIGTERM => Signal::SIGTERM,
-                };
-                signal_process_tree(pid, &tracked, first_sig);
+                signal_process_tree(pid, &tracked, Signal::SIGKILL);
+            }
+        } else {
+            let first_sig = match stop_signal {
+                StopSignal::SIGINT => Signal::SIGINT,
+                StopSignal::SIGTERM => Signal::SIGTERM,
+            };
+            signal_process_tree(pid, &tracked, first_sig);
 
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(stop_timeout_ms.min(15_000));
-                while tokio::time::Instant::now() < deadline
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(stop_timeout_ms.min(15_000));
+            while tokio::time::Instant::now() < deadline
+                && tree_still_alive(&pane_arc, pid, &tracked)
+            {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+
+            if tree_still_alive(&pane_arc, pid, &tracked) {
+                if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                    SystemProcessSnapshot::capture_descendants(&[pid])
+                })
+                .await
+                {
+                    for p in extra {
+                        if p > 1 && p != my_pid {
+                            tracked.insert(p);
+                        }
+                    }
+                }
+                signal_process_tree(pid, &tracked, Signal::SIGTERM);
+                let term_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                while tokio::time::Instant::now() < term_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
-
-                if tree_still_alive(&pane_arc, pid, &tracked) {
-                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                        SystemProcessSnapshot::capture_descendants(&[pid])
-                    })
-                    .await
-                    {
-                        for p in extra {
-                            if p > 1 && p != my_pid {
-                                tracked.insert(p);
-                            }
+            }
+            if tree_still_alive(&pane_arc, pid, &tracked) {
+                if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                    SystemProcessSnapshot::capture_descendants(&[pid])
+                })
+                .await
+                {
+                    for p in extra {
+                        if p > 1 && p != my_pid {
+                            tracked.insert(p);
                         }
-                    }
-                    signal_process_tree(pid, &tracked, Signal::SIGTERM);
-                    let term_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-                    while tokio::time::Instant::now() < term_deadline
-                        && tree_still_alive(&pane_arc, pid, &tracked)
-                    {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
                     }
                 }
-                if tree_still_alive(&pane_arc, pid, &tracked) {
-                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                        SystemProcessSnapshot::capture_descendants(&[pid])
-                    })
-                    .await
-                    {
-                        for p in extra {
-                            if p > 1 && p != my_pid {
-                                tracked.insert(p);
-                            }
-                        }
-                    }
-                    signal_process_tree(pid, &tracked, Signal::SIGKILL);
-                    let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-                    while tokio::time::Instant::now() < kill_deadline
-                        && tree_still_alive(&pane_arc, pid, &tracked)
-                    {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                signal_process_tree(pid, &tracked, Signal::SIGKILL);
+                let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                while tokio::time::Instant::now() < kill_deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         }

@@ -47,10 +47,10 @@ pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(text.as_bytes());
                 }
-                if let Ok(status) = child.wait() {
-                    if status.success() {
-                        return Ok(bin);
-                    }
+                if let Ok(status) = child.wait()
+                    && status.success()
+                {
+                    return Ok(bin);
                 }
             }
         }

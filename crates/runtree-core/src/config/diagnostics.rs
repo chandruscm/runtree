@@ -14,16 +14,16 @@ fn parse_annotated_path(lookup: &str) -> Vec<PathSegment> {
             rest = after;
             continue;
         }
-        if let Some(after) = rest.strip_prefix('[') {
-            if let Some((idx_str, tail)) = after.split_once(']') {
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    path.push(PathSegment::Index(idx));
-                } else if !idx_str.is_empty() {
-                    path.push(PathSegment::Key(idx_str.to_string()));
-                }
-                rest = tail;
-                continue;
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some((idx_str, tail)) = after.split_once(']')
+        {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                path.push(PathSegment::Index(idx));
+            } else if !idx_str.is_empty() {
+                path.push(PathSegment::Key(idx_str.to_string()));
             }
+            rest = tail;
+            continue;
         }
         let end = rest.find(['.', '[']).unwrap_or(rest.len());
         let seg = &rest[..end];

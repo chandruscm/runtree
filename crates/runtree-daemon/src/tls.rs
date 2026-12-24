@@ -182,8 +182,8 @@ impl BoundedCertCache {
     }
 
     fn insert(&mut self, host: String, key: Arc<CertifiedKey>) {
-        if self.map.contains_key(&host) {
-            self.map.insert(host, key);
+        if let Some(existing) = self.map.get_mut(&host) {
+            *existing = key;
             return;
         }
         while self.map.len() >= MAX_CERT_CACHE_ENTRIES {
@@ -237,10 +237,10 @@ impl DynamicSniResolver {
         } else {
             raw_host.to_ascii_lowercase()
         };
-        if let Ok(guard) = self.cache.lock() {
-            if let Some(existing) = guard.get(&host) {
-                return Some(existing);
-            }
+        if let Ok(guard) = self.cache.lock()
+            && let Some(existing) = guard.get(&host)
+        {
+            return Some(existing);
         }
         let signed = self.sign_for_host(&host).ok()?;
         if let Ok(mut guard) = self.cache.lock() {

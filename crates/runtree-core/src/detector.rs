@@ -749,65 +749,65 @@ fn evaluate_service_status(
     };
 
     // Signal 1: Managed by runtree-daemon PTY
-    if let Some(rp) = runner_pane {
-        if rp.running {
-            let live_named_ports = if !rp.allocated_ports.is_empty() {
-                rp.allocated_ports.clone()
-            } else {
-                svc.allocated_ports.clone()
-            };
-            let port = route_info
-                .map(|r| r.target_port)
-                .or(rp.route_port)
-                .or_else(|| match live_named_ports.len() {
-                    0 => sys_snap.find_listening_port_for_tree(rp.pid?),
-                    1 => live_named_ports.values().next().copied(),
-                    _ => None,
-                });
+    if let Some(rp) = runner_pane
+        && rp.running
+    {
+        let live_named_ports = if !rp.allocated_ports.is_empty() {
+            rp.allocated_ports.clone()
+        } else {
+            svc.allocated_ports.clone()
+        };
+        let port = route_info
+            .map(|r| r.target_port)
+            .or(rp.route_port)
+            .or_else(|| match live_named_ports.len() {
+                0 => sys_snap.find_listening_port_for_tree(rp.pid?),
+                1 => live_named_ports.values().next().copied(),
+                _ => None,
+            });
 
-            let state = if rp.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
-                ServiceState::Unhealthy
-            } else {
-                ServiceState::Running
-            };
-            let rp_pid = rp.pid;
-            let rp_health = rp.health;
-            let rp_consecutive_failures = rp.consecutive_failures;
-            let rp_last_healthy_at = rp.last_healthy_at.clone();
-            let rp_last_health_error = rp.last_health_error.clone();
-            let rp_restart_count = rp.restart_count;
+        let state = if rp.health == Some(runtree_protocol::ServiceHealthState::Unhealthy) {
+            ServiceState::Unhealthy
+        } else {
+            ServiceState::Running
+        };
+        let rp_pid = rp.pid;
+        let rp_health = rp.health;
+        let rp_consecutive_failures = rp.consecutive_failures;
+        let rp_last_healthy_at = rp.last_healthy_at.clone();
+        let rp_last_health_error = rp.last_health_error.clone();
+        let rp_restart_count = rp.restart_count;
 
-            return ServiceRuntimeStatus {
-                environment: svc.environment.clone(),
-                ownership: ServiceOrigin::Runtree.ownership(svc.scope).into(),
-                id: svc.id.clone(),
-                scope: svc.scope,
-                layout: svc.layout,
-                state,
-                origin: ServiceOrigin::Runtree,
-                pid: rp_pid,
-                port,
-                allocated_ports: live_named_ports,
-                url: route_info
-                    .map(|r| r.url.clone())
-                    .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
-                origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
-                hostname: route_info
-                    .map(|r| r.hostname.clone())
-                    .or_else(|| svc.route.as_ref().map(|r| r.hostname.clone())),
-                deployment_id: effective_dep_id.to_string(),
-                panes: svc_panes,
-                external_command: None,
-                shared_owners,
-                links: resolved.sensitive.redact_links(&svc.links),
-                health: rp_health,
-                consecutive_failures: rp_consecutive_failures,
-                last_healthy_at: rp_last_healthy_at,
-                last_health_error: rp_last_health_error,
-                restart_count: rp_restart_count,
-                startup_readiness: None,
-            };
-        }
+        return ServiceRuntimeStatus {
+            environment: svc.environment.clone(),
+            ownership: ServiceOrigin::Runtree.ownership(svc.scope).into(),
+            id: svc.id.clone(),
+            scope: svc.scope,
+            layout: svc.layout,
+            state,
+            origin: ServiceOrigin::Runtree,
+            pid: rp_pid,
+            port,
+            allocated_ports: live_named_ports,
+            url: route_info
+                .map(|r| r.url.clone())
+                .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
+            origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
+            hostname: route_info
+                .map(|r| r.hostname.clone())
+                .or_else(|| svc.route.as_ref().map(|r| r.hostname.clone())),
+            deployment_id: effective_dep_id.to_string(),
+            panes: svc_panes,
+            external_command: None,
+            shared_owners,
+            links: resolved.sensitive.redact_links(&svc.links),
+            health: rp_health,
+            consecutive_failures: rp_consecutive_failures,
+            last_healthy_at: rp_last_healthy_at,
+            last_health_error: rp_last_health_error,
+            restart_count: rp_restart_count,
+            startup_readiness: None,
+        };
     }
 
     // Signal 2 & 3: Detect externally started process (never matches our own managed PID tree)
@@ -913,10 +913,10 @@ pub fn detect_external_service(
                 .map(|p| p.command.clone())
                 .unwrap_or_else(|| listener.process_name.clone());
 
-            if let Some(pat) = detect_proc {
-                if !matches_process_pattern(&cmd, pat) {
-                    continue;
-                }
+            if let Some(pat) = detect_proc
+                && !matches_process_pattern(&cmd, pat)
+            {
+                continue;
             }
             if match_cwd {
                 let cwd_ok = proc_info
