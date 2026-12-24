@@ -644,7 +644,9 @@ impl GuidePlan {
             .zip(&self.files)
         {
             if change.status != "unchanged" {
-                fs::create_dir_all(path.parent().unwrap()).map_err(|e| guide_io(path, e))?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| guide_io(path, e))?;
+                }
                 fs::write(path, text).map_err(|e| guide_io(path, e))?;
             }
         }

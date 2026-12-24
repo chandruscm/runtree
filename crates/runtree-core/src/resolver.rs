@@ -2128,7 +2128,7 @@ pub fn resolve_inputs(
             slots.get(&worktree.slug).copied().unwrap_or_else(|| {
                 (1..)
                     .find(|n| !slots.values().any(|slot| slot == n))
-                    .unwrap()
+                    .unwrap_or(u32::MAX)
             })
         } else {
             get_or_assign_worktree_slot(repo_root, &worktree.slug, worktree.is_main)

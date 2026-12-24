@@ -144,7 +144,16 @@ impl InitPlan {
         worktrees: &[runtree_protocol::WorktreeInfo],
     ) -> RuntreeResult<()> {
         use std::io::Write;
-        let parent = self.path.parent().unwrap();
+        let parent = self.path.parent().ok_or_else(|| {
+            RuntreeError::new(
+                "INVALID_PATH",
+                format!(
+                    "Configuration path has no parent directory: {}",
+                    self.path.display()
+                ),
+                ExitCode::InvalidArgs,
+            )
+        })?;
         if self.mode.is_some() {
             use std::os::unix::fs::DirBuilderExt;
             crate::paths::check_personal_destination(&self.path, worktrees)?;

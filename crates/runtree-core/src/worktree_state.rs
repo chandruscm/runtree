@@ -153,7 +153,10 @@ pub fn remove_worktree_state(worktree_path: &str) {
     if let Ok(stamp) = worktree_stamp_path(&hash) {
         let _ = fs::remove_file(stamp);
     }
-    if let Ok(lock) = worktree_lock_path(&hash) {
+    if let Ok(lock) = worktree_lock_path(&hash)
+        && let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock)
+        && let Ok(_guard) = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+    {
         let _ = fs::remove_file(lock);
     }
 }

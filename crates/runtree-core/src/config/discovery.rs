@@ -86,7 +86,11 @@ impl ConfigSelection {
             "CONFIG_NOT_FOUND",
             format!(
                 "No runtree.yaml or runtree.yml found in {} and no personal config at {}",
-                self.paths.repository.parent().unwrap().display(),
+                self.paths
+                    .repository
+                    .parent()
+                    .unwrap_or(&self.paths.repository)
+                    .display(),
                 self.paths.personal.display()
             ),
             ExitCode::NotFound,

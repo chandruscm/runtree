@@ -495,10 +495,8 @@ impl Diagnostics<'_> {
             } else if schema["additionalProperties"] == false {
                 let fields = schema["properties"]
                     .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
+                    .map(|props| props.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
                 self.unknown(def, key, fields);
             } else if schema["additionalProperties"].is_object() {
                 self.visit(child, &schema["additionalProperties"], def, literal);

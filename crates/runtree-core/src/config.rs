@@ -732,8 +732,8 @@ fn load_selected(
         user_config_warnings.extend(selection.paths.migration_warning(worktree_dir, repo_root));
     }
     if selection.explicit.is_none()
-        && let Ok(entries) =
-            fs::read_dir(selection.paths.personal.parent().unwrap().join("presets"))
+        && let Some(personal_dir) = selection.paths.personal.parent()
+        && let Ok(entries) = fs::read_dir(personal_dir.join("presets"))
     {
         for entry in entries.flatten() {
             let path = entry.path();
