@@ -62,6 +62,19 @@ pub struct TuiLaunchOptions {
     pub initial_service_id: Option<String>,
 }
 
+enum DaemonRpcCmd {
+    SendInput {
+        pane_id: String,
+        bytes: Vec<u8>,
+    },
+    ResizePane {
+        pane_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Reset,
+}
+
 enum BgOutcome {
     TaskProgress(String),
     Snapshot(Box<WorkspaceSnapshot>, Box<RepoContext>),
@@ -80,6 +93,11 @@ enum BgOutcome {
         pane_id: String,
         replay: Vec<u8>,
     },
+    Reconnected {
+        sub: Box<DaemonClient>,
+        subscribed_pane_ids: Vec<String>,
+    },
+    ReconnectFailed,
 }
 
 fn diagnostic_text(error: &RuntreeError) -> String {
@@ -175,21 +193,42 @@ fn launch_action(
                         ));
                     }
                     let url = resolved.sensitive.redact_http_target(&link.url);
-                    let outcome = open_link_with_preferences(
-                        &link.url,
-                        link.app.as_deref(),
-                        config.open.as_ref(),
-                    )
-                    .map_err(|e| resolved.sensitive.redact_error(e))?;
+                    let raw_url = link.url.clone();
+                    let link_app = link.app.clone();
+                    let open_prefs = config.open.clone();
+                    let sensitive = resolved.sensitive.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let outcome = open_link_with_preferences(
+                            &raw_url,
+                            link_app.as_deref(),
+                            open_prefs.as_ref(),
+                        )
+                        .map_err(|e| sensitive.redact_error(e))?;
+                        let copied = matches!(
+                            outcome,
+                            OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. }
+                        ) && runtree_core::clipboard::copy_to_clipboard(&raw_url)
+                            .is_ok();
+                        Ok::<_, RuntreeError>((outcome, copied))
+                    })
+                    .await
+                    .map_err(|e| {
+                        RuntreeError::new(
+                            "OPEN_FAILED",
+                            format!("Link opener task failed: {e}"),
+                            ExitCode::GeneralError,
+                        )
+                    })??;
                     Ok(match outcome {
-                        OpenOutcome::Launched => format!("Opened {id} ({url})"),
-                        OpenOutcome::HeadlessFallback => format!("Headless — open {id}: {url}"),
-                        OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. } => {
-                            if runtree_core::clipboard::copy_to_clipboard(&link.url).is_ok() {
-                                format!("Copied {id} URL: {url}")
-                            } else {
-                                format!("{id}: {url}")
-                            }
+                        (OpenOutcome::Launched, _) => format!("Opened {id} ({url})"),
+                        (OpenOutcome::HeadlessFallback, _) => {
+                            format!("Headless — open {id}: {url}")
+                        }
+                        (OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. }, true) => {
+                            format!("Copied {id} URL: {url}")
+                        }
+                        (OpenOutcome::PrintOnly | OpenOutcome::AppFallback { .. }, false) => {
+                            format!("{id}: {url}")
                         }
                     })
                 }
@@ -365,21 +404,36 @@ pub async fn run_tui(
     let initial_info = initial_sub.ping().await?;
     let initial_panes = initial_sub.list_panes().await?;
     let initial_routes = initial_sub.list_routes().await?;
+    let ctx_init = ctx.clone();
+    let cfg_init = explicit_config.clone();
     let WorkspaceSnapshot {
         status: mut snapshot,
         mut configs,
-    } = build_workspace_snapshot(
-        &ctx,
-        explicit_config.as_deref(),
-        Some(&initial_info),
-        &initial_panes,
-        &initial_routes,
-        &Default::default(),
-    )?;
+    } = tokio::task::spawn_blocking(move || {
+        build_workspace_snapshot(
+            &ctx_init,
+            cfg_init.as_deref(),
+            Some(&initial_info),
+            &initial_panes,
+            &initial_routes,
+            &Default::default(),
+        )
+    })
+    .await
+    .map_err(|e| {
+        RuntreeError::new(
+            "SNAPSHOT_FAILED",
+            format!("Workspace snapshot task failed: {e}"),
+            ExitCode::GeneralError,
+        )
+    })??;
 
     let mut sub_client: Option<DaemonClient> = Some(initial_sub);
-    let mut rpc_client: Option<DaemonClient> = DaemonClient::connect_or_spawn().await.ok();
+    let initial_rpc: Option<DaemonClient> = DaemonClient::connect_or_spawn().await.ok();
+    let (rpc_tx, rpc_rx) = mpsc::channel::<DaemonRpcCmd>(256);
+    spawn_rpc_writer(initial_rpc, rpc_rx);
     let mut reconnect_at: Option<tokio::time::Instant> = None;
+    let mut reconnect_in_flight = false;
     let mut reconnect_backoff_ms: u64 = INITIAL_RECONNECT_BACKOFF_MS;
     let mut subscribed_pane_ids: Option<Vec<String>> = None;
 
@@ -542,11 +596,14 @@ pub async fn run_tui(
                 subscribed_pane_ids = Some(visible_pane_ids.clone());
             } else {
                 sub_client = None;
-                rpc_client = None;
+                let _ = rpc_tx.try_send(DaemonRpcCmd::Reset);
                 subscribed_pane_ids = None;
-                reconnect_at =
-                    Some(tokio::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms));
-                reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                if !reconnect_in_flight {
+                    reconnect_at = Some(
+                        tokio::time::Instant::now() + Duration::from_millis(reconnect_backoff_ms),
+                    );
+                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                }
                 status_message = "Daemon disconnected — reconnecting...".into();
                 dirty = true;
             }
@@ -614,11 +671,12 @@ pub async fn run_tui(
                 let entry = pane_buffers
                     .entry(pane_id.clone())
                     .or_insert_with(|| LocalPaneBuffer::new(cols, rows));
-                if entry.resize(cols, rows)
-                    && let Some(ref mut rpc) = rpc_client
-                    && rpc.resize_pane(pane_id, cols, rows).await.is_err()
-                {
-                    rpc_client = None;
+                if entry.resize(cols, rows) {
+                    let _ = rpc_tx.try_send(DaemonRpcCmd::ResizePane {
+                        pane_id: pane_id.clone(),
+                        cols,
+                        rows,
+                    });
                 }
             }
         }
@@ -644,39 +702,26 @@ pub async fn run_tui(
             }
             _ = reconnect_wait => {
                 reconnect_at = None;
-                match DaemonClient::try_connect().await {
-                    Ok(Some(mut new_sub)) => {
-                        let status_only = visible_pane_ids.is_empty();
-                        if new_sub
-                            .subscribe_with_options(visible_pane_ids.clone(), true, status_only)
-                            .await
-                            .is_ok()
+                if !reconnect_in_flight {
+                    reconnect_in_flight = true;
+                    let tx = bg_tx.clone();
+                    let pane_ids = visible_pane_ids.clone();
+                    tokio::spawn(async move {
+                        let status_only = pane_ids.is_empty();
+                        if let Ok(Some(mut new_sub)) = DaemonClient::try_connect().await
+                            && new_sub
+                                .subscribe_with_options(pane_ids.clone(), true, status_only)
+                                .await
+                                .is_ok()
                         {
-                            sub_client = Some(new_sub);
-                            rpc_client = DaemonClient::try_connect().await.ok().flatten();
-                            subscribed_pane_ids = Some(visible_pane_ids.clone());
-                            reconnect_backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
-                            status_message = "Reconnected to runtree daemon".into();
-                            spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
-                            dirty = true;
-                            render_deadline = None;
+                            let _ = tx.send(BgOutcome::Reconnected {
+                                sub: Box::new(new_sub),
+                                subscribed_pane_ids: pane_ids,
+                            });
                         } else {
-                            reconnect_at = Some(
-                                tokio::time::Instant::now()
-                                    + Duration::from_millis(reconnect_backoff_ms),
-                            );
-                            reconnect_backoff_ms =
-                                (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                            let _ = tx.send(BgOutcome::ReconnectFailed);
                         }
-                    }
-                    _ => {
-                        reconnect_at = Some(
-                            tokio::time::Instant::now()
-                                + Duration::from_millis(reconnect_backoff_ms),
-                        );
-                        reconnect_backoff_ms =
-                            (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
-                    }
+                    });
                 }
             }
             maybe_ev = event_stream.next() => {
@@ -715,9 +760,9 @@ pub async fn run_tui(
                             &mut modal,
                             &task_ids,
                             &mut pane_buffers,
-                            &mut rpc_client,
+                            &rpc_tx,
                             &bg_tx,
-                        ).await {
+                        ) {
                             break;
                         }
                         dirty = true;
@@ -729,7 +774,7 @@ pub async fn run_tui(
                                 if let Some(buf) = pane_buffers.get_mut(pid) {
                                     buf.reset_scroll();
                                 }
-                                send_pane_input(&mut rpc_client, pid, text.as_bytes()).await;
+                                send_pane_input(&rpc_tx, pid, text.as_bytes());
                             }
                         } else if let ActiveModal::NewWorktree { ref mut input } = modal {
                             for ch in text.chars() {
@@ -783,7 +828,7 @@ pub async fn run_tui(
                                 &hits,
                                 &mut pane_buffers,
                                 &bg_tx,
-                            ).await;
+                            );
                             dirty = true;
                             render_deadline = None;
                         }
@@ -875,14 +920,16 @@ pub async fn run_tui(
                         // Daemon disconnected or restarted: drop dead socket immediately and
                         // backoff-reconnect so we NEVER busy-spin at 100% CPU on EOF!
                         sub_client = None;
-                        rpc_client = None;
+                        let _ = rpc_tx.try_send(DaemonRpcCmd::Reset);
                         subscribed_pane_ids = None;
-                        reconnect_at = Some(
-                            tokio::time::Instant::now()
-                                + Duration::from_millis(reconnect_backoff_ms),
-                        );
-                        reconnect_backoff_ms =
-                            (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                        if !reconnect_in_flight {
+                            reconnect_at = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_millis(reconnect_backoff_ms),
+                            );
+                            reconnect_backoff_ms =
+                                (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                        }
                         status_message = "Daemon disconnected — reconnecting...".into();
                         dirty = true;
                         render_deadline = None;
@@ -1022,6 +1069,29 @@ pub async fn run_tui(
                             render_deadline = None;
                         }
                     }
+                    BgOutcome::Reconnected {
+                        sub,
+                        subscribed_pane_ids: sub_ids,
+                    } => {
+                        reconnect_in_flight = false;
+                        sub_client = Some(*sub);
+                        let _ = rpc_tx.try_send(DaemonRpcCmd::Reset);
+                        subscribed_pane_ids = Some(sub_ids);
+                        reconnect_backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+                        status_message = "Reconnected to runtree daemon".into();
+                        spawn_snapshot_refresh(&ctx, &explicit_config, &bg_tx, &refresh_coord, 0);
+                        dirty = true;
+                        render_deadline = None;
+                    }
+                    BgOutcome::ReconnectFailed => {
+                        reconnect_in_flight = false;
+                        reconnect_at = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(reconnect_backoff_ms),
+                        );
+                        reconnect_backoff_ms =
+                            (reconnect_backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                    }
                 }
             }
             _ = refresh_interval.tick() => {
@@ -1034,16 +1104,65 @@ pub async fn run_tui(
     Ok(())
 }
 
-async fn send_pane_input(rpc_client: &mut Option<DaemonClient>, pane_id: &str, bytes: &[u8]) {
-    let encoded = B64.encode(bytes);
-    if rpc_client.is_none() {
-        *rpc_client = DaemonClient::try_connect().await.ok().flatten();
-    }
-    if let Some(rpc) = rpc_client.as_mut()
-        && rpc.send_input(pane_id, &encoded).await.is_err()
-    {
-        *rpc_client = None;
-    }
+fn spawn_rpc_writer(mut rpc_client: Option<DaemonClient>, mut rx: mpsc::Receiver<DaemonRpcCmd>) {
+    tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(cmd) = rx.try_recv() {
+                batch.push(cmd);
+            }
+
+            // Coalesce resize bursts to the latest geometry per pane while preserving input order.
+            let mut pending_resizes: HashMap<String, (u16, u16)> = HashMap::new();
+            let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
+            for cmd in batch {
+                match cmd {
+                    DaemonRpcCmd::Reset => {
+                        rpc_client = None;
+                    }
+                    DaemonRpcCmd::ResizePane {
+                        pane_id,
+                        cols,
+                        rows,
+                    } => {
+                        pending_resizes.insert(pane_id, (cols, rows));
+                    }
+                    DaemonRpcCmd::SendInput { pane_id, bytes } => {
+                        inputs.push((pane_id, bytes));
+                    }
+                }
+            }
+
+            for (pane_id, (cols, rows)) in pending_resizes {
+                if rpc_client.is_none() {
+                    rpc_client = DaemonClient::try_connect().await.ok().flatten();
+                }
+                if let Some(rpc) = rpc_client.as_mut()
+                    && rpc.resize_pane(&pane_id, cols, rows).await.is_err()
+                {
+                    rpc_client = None;
+                }
+            }
+            for (pane_id, bytes) in inputs {
+                let encoded = B64.encode(&bytes);
+                if rpc_client.is_none() {
+                    rpc_client = DaemonClient::try_connect().await.ok().flatten();
+                }
+                if let Some(rpc) = rpc_client.as_mut()
+                    && rpc.send_input(&pane_id, &encoded).await.is_err()
+                {
+                    rpc_client = None;
+                }
+            }
+        }
+    });
+}
+
+fn send_pane_input(rpc_tx: &mpsc::Sender<DaemonRpcCmd>, pane_id: &str, bytes: &[u8]) {
+    let _ = rpc_tx.try_send(DaemonRpcCmd::SendInput {
+        pane_id: pane_id.to_string(),
+        bytes: bytes.to_vec(),
+    });
 }
 
 fn spawn_snapshot_refresh(
@@ -1241,7 +1360,7 @@ fn collect_visible_pane_ids(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn trigger_toolbar_action(
+fn trigger_toolbar_action(
     action: ToolbarAction,
     ctx: &RepoContext,
     loaded: Option<&LoadedConfig>,
@@ -1490,7 +1609,14 @@ fn launch_start(
                 }
             }
         } else if !wt_c.is_main {
-            register_worktree_metadata(&ctx_c, &cfg_c, Some(path_c.as_path()), &wt_c);
+            let r_ctx = ctx_c.clone();
+            let r_cfg = cfg_c.clone();
+            let r_path = path_c.clone();
+            let r_wt = wt_c.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                register_worktree_metadata(&r_ctx, &r_cfg, Some(r_path.as_path()), &r_wt);
+            })
+            .await;
         }
 
         if let Err(e) = runtree_daemon::orchestrator::preflight_start_fixed_ports(
@@ -1568,7 +1694,7 @@ fn launch_start(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_key_event(
+fn handle_key_event(
     key: KeyEvent,
     ctx: &mut RepoContext,
     loaded: Option<&LoadedConfig>,
@@ -1592,7 +1718,7 @@ async fn handle_key_event(
     modal: &mut ActiveModal,
     task_ids: &[(String, Option<String>)],
     pane_buffers: &mut HashMap<String, LocalPaneBuffer>,
-    rpc_client: &mut Option<DaemonClient>,
+    rpc_tx: &mpsc::Sender<DaemonRpcCmd>,
     bg_tx: &mpsc::UnboundedSender<BgOutcome>,
 ) -> bool {
     // 1. Modal input handling takes top priority
@@ -1648,7 +1774,7 @@ async fn handle_key_event(
             if let Some(buf) = pane_buffers.get_mut(pid) {
                 buf.reset_scroll();
             }
-            send_pane_input(rpc_client, pid, &bytes).await;
+            send_pane_input(rpc_tx, pid, &bytes);
         }
         return false;
     }
@@ -1965,8 +2091,7 @@ async fn handle_key_event(
                 busy_label,
                 modal,
                 bg_tx,
-            )
-            .await;
+            );
         }
         _ => {}
     }
@@ -2492,7 +2617,7 @@ fn handle_modal_key(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_mouse_event(
+fn handle_mouse_event(
     me: MouseEvent,
     ctx: &RepoContext,
     loaded: Option<&LoadedConfig>,
@@ -2562,8 +2687,7 @@ async fn handle_mouse_event(
                         busy_label,
                         modal,
                         bg_tx,
-                    )
-                    .await;
+                    );
                     return;
                 }
             }
