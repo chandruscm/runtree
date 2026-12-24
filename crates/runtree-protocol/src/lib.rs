@@ -781,9 +781,8 @@ mod tests {
         assert_eq!(redacted_env["RENAMED_APP_KEY"], REDACTED);
         assert_eq!(redacted_env["RENAMED_SHORT_REAL"], REDACTED);
         assert_eq!(
-            sensitive.redact(
-                "key=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg= tok=s3cr3t99"
-            ),
+            sensitive
+                .redact("key=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg= tok=s3cr3t99"),
             format!("key={REDACTED} tok={REDACTED}")
         );
 
@@ -1074,7 +1073,10 @@ mod tests {
             }))
             .unwrap();
             let err = cfg.validate().unwrap_err();
-            assert!(err.hint.as_deref().is_some_and(|h| !h.is_empty()), "{err:?}");
+            assert!(
+                err.hint.as_deref().is_some_and(|h| !h.is_empty()),
+                "{err:?}"
+            );
         }
     }
 }

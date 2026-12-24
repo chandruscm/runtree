@@ -11,9 +11,9 @@ use runtree_protocol::{
     EnvFileEntry, ExitCode, HealthAction, LinkTarget, OpenPreferencesConfig, PaneInfo, PaneKind,
     ResolvedDeployment, ResolvedDetectRule, ResolvedExec, ResolvedHealthCheck, ResolvedLink,
     ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService, ResolvedServiceLogs, ResolvedSplit,
-    ResolvedTask, ResolvedVerifyCheck, RouteInfo, RouteMode, RouteProtocol, RuntreeConfig, RuntreeError,
-    RuntreeResult, ServiceHealthConfig, ServiceRouteConfig, ServiceScope, VerifyCheckConfig,
-    WorktreeInfo, parse_duration_ms,
+    ResolvedTask, ResolvedVerifyCheck, RouteInfo, RouteMode, RouteProtocol, RuntreeConfig,
+    RuntreeError, RuntreeResult, ServiceHealthConfig, ServiceRouteConfig, ServiceScope,
+    VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::config::load_dotenv_file;
@@ -976,7 +976,8 @@ fn eval_term(
             };
             if let Some(export_path) = r.export_key() {
                 if let Some(val) = ep.export_value(export_path) {
-                    let taint = lookup_export_taint(ctx.service_export_taint, &r.service, export_path);
+                    let taint =
+                        lookup_export_taint(ctx.service_export_taint, &r.service, export_path);
                     if is_mixed_structured_taint(&taint) {
                         ctx.mark_mixed_json_tainted();
                     } else if taint.is_tainted() {
@@ -999,8 +1000,10 @@ fn eval_term(
             .map(TermEval::Present)
             .ok_or_else(|| ctx.missing_context(reference)),
         CoalesceTerm::EnvVar(var_name) => {
-            let (found, from_tainted, from_mixed_json) = if let Some(v) = ctx.env_map.get(var_name) {
-                let key_pat = runtree_protocol::matches_secret_pattern(var_name, ctx.secret_patterns);
+            let (found, from_tainted, from_mixed_json) = if let Some(v) = ctx.env_map.get(var_name)
+            {
+                let key_pat =
+                    runtree_protocol::matches_secret_pattern(var_name, ctx.secret_patterns);
                 let mixed = !key_pat
                     && ctx
                         .env_json_taints
@@ -2501,7 +2504,12 @@ pub fn resolve_inputs(
         {
             t.step(path.as_deref().unwrap(), step, base_svc);
         }
-        if let Some(step @ ValueStep::Export { source, name, key, .. }) = step {
+        if let Some(
+            step @ ValueStep::Export {
+                source, name, key, ..
+            },
+        ) = step
+        {
             let (env, env_tainted, env_jt) = environments
                 .get(svc_id)
                 .map(|pending| (&pending.env, &pending.tainted, Some(&pending.json_taints)))
@@ -2687,8 +2695,8 @@ pub fn resolve_inputs(
                 };
                 *path = interpolate_string(path, &base_svc_tctx.with_env(&svc_env, &svc_tainted))
                     .map_err(|err| {
-                        err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
-                    })?;
+                    err.with_detail("field", format!("{svc_scope}.envFiles[{index}]").into())
+                })?;
             }
             let mut svc_unexpanded_env_files = BTreeMap::new();
             let ResolvedEnvFiles {
@@ -2876,12 +2884,12 @@ pub fn resolve_inputs(
                 if let Some(ref static_val) = configured
                     && static_val != &effective
                 {
-                    let display_val =
-                        if svc_tainted.contains(&key) && !static_val.trim().is_empty() {
-                            runtree_protocol::REDACTED
-                        } else {
-                            static_val.as_str()
-                        };
+                    let display_val = if svc_tainted.contains(&key) && !static_val.trim().is_empty()
+                    {
+                        runtree_protocol::REDACTED
+                    } else {
+                        static_val.as_str()
+                    };
                     if provisional {
                         runtime_notes.push(format!(
                             "{key}={display_val} from config/.env will be overridden dynamically at runtime by {target}"
@@ -3346,7 +3354,10 @@ pub fn resolve_inputs(
             managed,
             logs,
             exports,
-            export_taint: service_export_taint.get(svc_id).cloned().unwrap_or_default(),
+            export_taint: service_export_taint
+                .get(svc_id)
+                .cloned()
+                .unwrap_or_default(),
             dir: base_svc.dir.clone(),
             cwd: svc_cwd,
             command,

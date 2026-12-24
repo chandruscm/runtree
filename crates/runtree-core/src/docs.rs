@@ -1447,7 +1447,11 @@ mod tests {
         }
 
         let concepts = render_doc_section("concepts").unwrap();
-        for needle in ["sharedIdentityHazard", "worktree.mainPath", "cleanup\ntraps"] {
+        for needle in [
+            "sharedIdentityHazard",
+            "worktree.mainPath",
+            "cleanup\ntraps",
+        ] {
             assert!(concepts.contains(needle), "concepts missing {needle}");
         }
 

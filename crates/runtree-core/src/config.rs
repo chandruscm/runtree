@@ -832,9 +832,7 @@ pub fn parse_dotenv_str(content: &str) -> BTreeMap<String, String> {
 
         // Optional `export ` / `export\t` prefix.
         if content[pos..].starts_with("export")
-            && bytes
-                .get(pos + 6)
-                .is_some_and(|&b| b == b' ' || b == b'\t')
+            && bytes.get(pos + 6).is_some_and(|&b| b == b' ' || b == b'\t')
         {
             pos += 6;
             while pos < len && matches!(bytes[pos], b' ' | b'\t') {
@@ -1316,8 +1314,7 @@ services:
             "auth.example.test"
         );
         assert_eq!(
-            view["services"]["api"]["environments"]["local"]["envJson"]["APP_CFG"]["nested"]
-                ["publicSetting"],
+            view["services"]["api"]["environments"]["local"]["envJson"]["APP_CFG"]["nested"]["publicSetting"],
             "visible-non-secret"
         );
     }

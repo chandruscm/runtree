@@ -187,11 +187,7 @@ impl ExportTaint {
         }
     }
 
-    pub fn record_tainted_values(
-        &self,
-        val: &serde_json::Value,
-        sensitive: &mut SensitiveValues,
-    ) {
+    pub fn record_tainted_values(&self, val: &serde_json::Value, sensitive: &mut SensitiveValues) {
         match self {
             Self::Clean => {}
             Self::Tainted => sensitive.record_secret_json(val),
@@ -247,8 +243,8 @@ impl ExportTaint {
                 values,
             } => {
                 if let serde_json::Value::Object(map) = val {
-                    let any_key_change = !tainted_keys.is_empty()
-                        || map.keys().any(|k| sensitive.redact(k) != *k);
+                    let any_key_change =
+                        !tainted_keys.is_empty() || map.keys().any(|k| sensitive.redact(k) != *k);
                     if any_key_change {
                         for (k, mut v) in std::mem::take(map) {
                             let child_taint = values.get(&k).unwrap_or(&Self::Clean);
@@ -2092,7 +2088,8 @@ mod tests {
             let b64_std = base64::engine::general_purpose::STANDARD.encode(combined.as_bytes());
             let b64_url = base64::engine::general_purpose::URL_SAFE.encode(combined.as_bytes());
             assert!(
-                sv.redact(&format!("Authorization: Basic {b64_std}")).contains(REDACTED),
+                sv.redact(&format!("Authorization: Basic {b64_std}"))
+                    .contains(REDACTED),
                 "missed std b64 for prefix={prefix:?}: {b64_std}"
             );
             assert!(
@@ -2138,7 +2135,10 @@ mod tests {
         // Reverse printable Base64 provenance
         let b64_secret = base64::engine::general_purpose::STANDARD.encode(b"Decoded_Secr3t_99");
         sv.record_secret(&b64_secret);
-        assert_eq!(sv.redact("plain=Decoded_Secr3t_99"), format!("plain={REDACTED}"));
+        assert_eq!(
+            sv.redact("plain=Decoded_Secr3t_99"),
+            format!("plain={REDACTED}")
+        );
     }
 
     #[test]
@@ -2219,7 +2219,10 @@ mod tests {
         }
         r.finish_segments(&mut collect);
 
-        assert!(!out.contains("short_sec"), "middle short line leaked: {out}");
+        assert!(
+            !out.contains("short_sec"),
+            "middle short line leaked: {out}"
+        );
         assert!(!out.contains("FIRST_LINE_123456"), "{out}");
         assert!(!out.contains("FOURTH_LINE_12345"), "{out}");
         assert_eq!(out, format!("prefix {REDACTED} suffix"));
@@ -2261,7 +2264,10 @@ mod tests {
         let link = "\x1b]8;;https://example.test/app;jsessionid=MyS3cr3tKey#42\x07MyS3cr3tKey#42\x1b]8;;\x07 after";
         let out = sv.redact_preserving_ansi(link);
         assert!(!out.contains("MyS3cr3tKey#42"), "{out:?}");
-        assert!(out.contains(";jsessionid="), "URI semicolon truncated: {out:?}");
+        assert!(
+            out.contains(";jsessionid="),
+            "URI semicolon truncated: {out:?}"
+        );
         assert!(
             out.contains(&format!("{REDACTED}\x1b]8;;\x07 after")),
             "OSC 8 closing tag was dropped: {out:?}"
@@ -2270,7 +2276,10 @@ mod tests {
         // OSC 2 title containing `;` is not truncated, and private CSI `\x1b[>4;2m` is dropped.
         let title_and_priv = "\x1b]2;a;b;MyS3cr3tKey#42\x07\x1b[>4;2mhello";
         let out2 = sv.redact_preserving_ansi(title_and_priv);
-        assert!(out2.contains(&format!("\x1b]2;a;b;{REDACTED}\x07")), "{out2:?}");
+        assert!(
+            out2.contains(&format!("\x1b]2;a;b;{REDACTED}\x07")),
+            "{out2:?}"
+        );
         assert!(!out2.contains(">m"), "private CSI was mangled: {out2:?}");
         assert!(out2.ends_with("hello"), "{out2:?}");
     }
@@ -2293,7 +2302,10 @@ mod tests {
 
         // Invalid UTF-8 `%FF` cannot bypass partial percent-decoded scrubbing.
         let bad_utf8 = "/items?q=%FFMySec%26ret/1";
-        assert_eq!(sv.redact_http_target(bad_utf8), format!("/items?q={REDACTED}"));
+        assert_eq!(
+            sv.redact_http_target(bad_utf8),
+            format!("/items?q={REDACTED}")
+        );
 
         // Two secrets in one component (one raw + one partially encoded) are both caught.
         let dual = "/items?q=FirstSec!1_MySec%26ret/1";
@@ -2335,7 +2347,10 @@ mod tests {
         // Large PEM (~6 KiB) alongside a normal secret with percent-escapable chars
         let mut pem = String::from("-----BEGIN TEST KEY-----\n");
         for i in 0..80 {
-            pem.push_str(&format!("PEMLINE{:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH\n", i));
+            pem.push_str(&format!(
+                "PEMLINE{:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH\n",
+                i
+            ));
         }
         pem.push_str("-----END TEST KEY-----");
         sv.record_secret(&pem);
@@ -2344,7 +2359,8 @@ mod tests {
         sv.record_secret(token);
 
         // Literal \n-escaped PEM decomposition
-        let escaped_pem = "-----BEGIN TEST KEY-----\\nESCAPEDPEMBODYLINE1234567890\\n-----END TEST KEY-----";
+        let escaped_pem =
+            "-----BEGIN TEST KEY-----\\nESCAPEDPEMBODYLINE1234567890\\n-----END TEST KEY-----";
         sv.record_secret(escaped_pem);
 
         // Normal secret's derived forms (URL, lowercase double-URL, form double-URL, Base64) are NOT starved by large PEM

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.rs text eol=lf
+.githooks/* text eol=lf
+
+schema/*.json linguist-generated=true

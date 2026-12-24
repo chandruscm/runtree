@@ -273,9 +273,7 @@ impl LineFramingProcessor {
             } else {
                 false
             };
-            if !whole_json_matched
-                && let Value::Object(redacted_map) = obj
-            {
+            if !whole_json_matched && let Value::Object(redacted_map) = obj {
                 out.push(self.make_entry(clock, LogPayload::Json(redacted_map)));
                 return;
             }

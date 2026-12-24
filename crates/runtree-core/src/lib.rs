@@ -3767,11 +3767,18 @@ defaultPreset: local
         assert_eq!(patched_urls["us"], "https://us.example");
 
         // Secret redaction scrubs values fetched via envCommand (sensitive by default)
-        let redacted = resolved
-            .sensitive
-            .redact_env(api_env, &resolved.services[0].tainted_env_keys, false);
-        assert_eq!(redacted.get("API_SECRET").unwrap(), runtree_protocol::REDACTED);
-        assert_eq!(redacted.get("CMD_ONLY").unwrap(), runtree_protocol::REDACTED);
+        let redacted =
+            resolved
+                .sensitive
+                .redact_env(api_env, &resolved.services[0].tainted_env_keys, false);
+        assert_eq!(
+            redacted.get("API_SECRET").unwrap(),
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(
+            redacted.get("CMD_ONLY").unwrap(),
+            runtree_protocol::REDACTED
+        );
         // Plain `.env` file values without `secret: true` remain visible
         assert_eq!(redacted.get("FILE_ONLY").unwrap(), "keep");
     }
@@ -5005,13 +5012,19 @@ services:
         let warn = &resolved.config_warnings[0];
         assert!(warn.contains("DATABASE_URL"), "{warn}");
         assert!(warn.contains(".env"), "{warn}");
-        assert!(warn.contains("runtree loads `envFiles` as literal values"), "{warn}");
+        assert!(
+            warn.contains("runtree loads `envFiles` as literal values"),
+            "{warn}"
+        );
         assert!(!warn.contains("OVERRIDDEN"), "{warn}");
         assert!(!warn.contains("EXCLUDED"), "{warn}");
         assert!(!warn.contains("ESCAPED"), "{warn}");
         assert!(!warn.contains("BCRYPT"), "{warn}");
         assert!(!warn.contains("YAML_DEFAULT"), "{warn}");
-        assert!(!warn.contains("secret-val-99"), "warning leaked value: {warn}");
+        assert!(
+            !warn.contains("secret-val-99"),
+            "warning leaked value: {warn}"
+        );
 
         // YAML `env:` `${VAR:-default}` was expanded cleanly.
         let svc = &resolved.services[0];
@@ -5028,7 +5041,10 @@ services:
         assert_eq!(redacted["RENAMED_APP_KEY"], runtree_protocol::REDACTED);
         assert_eq!(redacted["POSTGRES_PASSWORD"], runtree_protocol::REDACTED);
         assert_eq!(redacted["PGDATA"], "/var/run/postgresql/data");
-        assert_eq!(resolved.sensitive.redact("postgres=local"), "postgres=local");
+        assert_eq!(
+            resolved.sensitive.redact("postgres=local"),
+            "postgres=local"
+        );
         assert_eq!(
             resolved.sensitive.redact("/var/run/postgresql/data"),
             "/var/run/postgresql/data"
@@ -5198,7 +5214,10 @@ services:
         assert_eq!(dep.deployment_id, run_id);
         assert!(dep.active);
         assert!(dep.starting);
-        assert_eq!(dep.services[0].state, runtree_protocol::ServiceState::Starting);
+        assert_eq!(
+            dep.services[0].state,
+            runtree_protocol::ServiceState::Starting
+        );
     }
 
     #[test]
@@ -5253,11 +5272,17 @@ services:
             std::env::remove_var("RUNTREE_TEST_TASK_TOKEN");
         }
         assert_eq!(
-            resolved.env.get("RUNTREE_TEST_TASK_PASS").map(String::as_str),
+            resolved
+                .env
+                .get("RUNTREE_TEST_TASK_PASS")
+                .map(String::as_str),
             Some("passed-ns-42")
         );
         assert_eq!(
-            resolved.env.get("RUNTREE_TEST_TASK_TOKEN").map(String::as_str),
+            resolved
+                .env
+                .get("RUNTREE_TEST_TASK_TOKEN")
+                .map(String::as_str),
             Some("super-secret-task-token-999")
         );
         assert!(
@@ -5266,7 +5291,11 @@ services:
                 .redact("leak=super-secret-task-token-999")
                 .contains("super-secret-task-token-999")
         );
-        assert!(resolved.tainted_env_keys.contains("RUNTREE_TEST_TASK_TOKEN"));
+        assert!(
+            resolved
+                .tainted_env_keys
+                .contains("RUNTREE_TEST_TASK_TOKEN")
+        );
         assert!(!resolved.tainted_env_keys.contains("RUNTREE_TEST_TASK_PASS"));
 
         // Invalid envPassthrough key fails validation.
@@ -5323,11 +5352,12 @@ services:
         .unwrap();
         let err = inline_hook.validate().unwrap_err();
         assert_eq!(err.code, "CONFIG_INVALID");
-        assert!(err
-            .hint
-            .as_deref()
-            .unwrap_or_default()
-            .contains("named task"));
+        assert!(
+            err.hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("named task")
+        );
 
         // `envFiles` with `..` emits checkout-root fallback hint on PATH_ESCAPE.
         fs::write(
@@ -5599,12 +5629,21 @@ tasks:
         .unwrap();
 
         let api = resolved.services.iter().find(|s| s.id == "api").unwrap();
-        let consumer = resolved.services.iter().find(|s| s.id == "consumer").unwrap();
+        let consumer = resolved
+            .services
+            .iter()
+            .find(|s| s.id == "consumer")
+            .unwrap();
 
         // 1. `envJsonPatch` inserting public `{{ origin }}` into a `.env.secrets` blob does NOT poison `sensitive`.
         let api_origin = api.origin_url().unwrap();
         assert_eq!(resolved.sensitive.redact(&api_origin), api_origin);
-        assert!(!resolved.sensitive.redact("blob-secret-99").contains("blob-secret-99"));
+        assert!(
+            !resolved
+                .sensitive
+                .redact("blob-secret-99")
+                .contains("blob-secret-99")
+        );
 
         // 2. Arrays and computed keys do NOT poison sibling clean strings / clean values,
         //    while computed export keys themselves ARE recorded.
@@ -5613,15 +5652,21 @@ tasks:
             "http://public.example.test"
         );
         assert_eq!(
-            resolved.sensitive.redact("https://clean-value.example.test"),
+            resolved
+                .sensitive
+                .redact("https://clean-value.example.test"),
             "https://clean-value.example.test"
         );
         assert_eq!(
-            resolved.sensitive.redact("https://public-export.example.test"),
+            resolved
+                .sensitive
+                .redact("https://public-export.example.test"),
             "https://public-export.example.test"
         );
         assert_eq!(
-            resolved.sensitive.redact("https://clean-export-val.example.test"),
+            resolved
+                .sensitive
+                .redact("https://clean-export-val.example.test"),
             "https://clean-export-val.example.test"
         );
         assert_eq!(
@@ -5635,8 +5680,14 @@ tasks:
 
         // 4. `launch_overrides` preserves configured taint (and redacts `runtime_notes`), clears effective taint.
         assert!(api.tainted_env_keys.contains("OVERRIDDEN_PIN"));
-        assert!(!api.effective_tainted_env_keys(false).contains("OVERRIDDEN_PIN"));
-        assert!(api.effective_tainted_env_keys(true).contains("OVERRIDDEN_PIN"));
+        assert!(
+            !api.effective_tainted_env_keys(false)
+                .contains("OVERRIDDEN_PIN")
+        );
+        assert!(
+            api.effective_tainted_env_keys(true)
+                .contains("OVERRIDDEN_PIN")
+        );
         assert!(
             !api.runtime_notes.join("\n").contains("9876"),
             "short secret leaked in runtime_notes: {:?}",
@@ -5657,15 +5708,28 @@ tasks:
             runtree_protocol::REDACTED
         );
         let admin_link = resolved.links.iter().find(|l| l.id == "admin").unwrap();
-        let redacted_links = resolved.sensitive.redact_links(std::slice::from_ref(admin_link));
-        assert!(!redacted_links[0].url.contains("4321"), "{:?}", redacted_links[0]);
-        assert!(!redacted_links[0].label.contains("4321"), "{:?}", redacted_links[0]);
+        let redacted_links = resolved
+            .sensitive
+            .redact_links(std::slice::from_ref(admin_link));
+        assert!(
+            !redacted_links[0].url.contains("4321"),
+            "{:?}",
+            redacted_links[0]
+        );
+        assert!(
+            !redacted_links[0].label.contains("4321"),
+            "{:?}",
+            redacted_links[0]
+        );
 
         // 6. Short `coalesce` fallback literal is redacted in `EnvironmentTrace`.
         let fallback_src = trace
             .compact_source("api", "FALLBACK_PIN", &resolved.sensitive)
             .unwrap();
-        assert!(!fallback_src.contains("9876"), "short fallback leaked: {fallback_src}");
+        assert!(
+            !fallback_src.contains("9876"),
+            "short fallback leaked: {fallback_src}"
+        );
 
         // 7. Short tainted export propagates into `resolve_task` AND `task.secrets` taints inherited `envFrom` vars.
         let task = resolver::resolve_task(&cfg, &resolved, "use-export").unwrap();
@@ -5684,7 +5748,9 @@ tasks:
 
         // 9. `inspect config` redacts numeric literals under `secrets:`.
         let loaded = config::load_config(root, root, None).unwrap();
-        let view = loaded.effective_config_view(Some("api"), Some("local")).unwrap();
+        let view = loaded
+            .effective_config_view(Some("api"), Some("local"))
+            .unwrap();
         assert_eq!(view["envJson"]["PIN_NUM"], runtree_protocol::REDACTED);
     }
 
@@ -5825,14 +5891,23 @@ services:
         assert!(guide.contains("## Observe and debug"), "{guide}");
         assert!(guide.contains("on-demand logs"), "{guide}");
         assert!(guide.contains("onDemandLogs"), "{guide}");
-        assert!(guide.contains("Rolled-back starts retain redacted crash logs"), "{guide}");
+        assert!(
+            guide.contains("Rolled-back starts retain redacted crash logs"),
+            "{guide}"
+        );
         assert!(
             !guide.contains("runtree traffic"),
             "non-proxy config should omit proxy traffic line: {guide}"
         );
         let snippet = skill::build_agents_md_snippet(&cfg);
-        assert!(snippet.contains("runtree logs --summary --id ID --text"), "{snippet}");
-        assert!(snippet.contains("runtree prompt debug --id ID"), "{snippet}");
+        assert!(
+            snippet.contains("runtree logs --summary --id ID --text"),
+            "{snippet}"
+        );
+        assert!(
+            snippet.contains("runtree prompt debug --id ID"),
+            "{snippet}"
+        );
 
         let proxy_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
             r#"
@@ -5850,8 +5925,14 @@ services:
         )
         .unwrap();
         let proxy_guide = skill::render_operating_instructions(&proxy_cfg);
-        assert!(proxy_guide.contains("## Observe and debug"), "{proxy_guide}");
-        assert!(proxy_guide.contains("runtree traffic --id ID --errors --text"), "{proxy_guide}");
+        assert!(
+            proxy_guide.contains("## Observe and debug"),
+            "{proxy_guide}"
+        );
+        assert!(
+            proxy_guide.contains("runtree traffic --id ID --errors --text"),
+            "{proxy_guide}"
+        );
         assert!(
             !proxy_guide.contains("onDemandLogs"),
             "config without url logs: should omit onDemandLogs line: {proxy_guide}"
@@ -5945,22 +6026,22 @@ services:
             runtree_protocol::REDACTED
         );
         // 3. Computed key name inside `secrets:`-declared map is NOT falsely tainted.
-        assert_eq!(
-            resolved.sensitive.redact("publicKeyName"),
-            "publicKeyName"
-        );
+        assert_eq!(resolved.sensitive.redact("publicKeyName"), "publicKeyName");
         // 4. Short secret interpolated into `command` IS redacted (via `interpolate_probe_string`).
         let auth_svc = resolved.services.iter().find(|s| s.id == "auth").unwrap();
         assert!(
-            !resolved.sensitive.redact(&auth_svc.command).contains("s3cr"),
+            !resolved
+                .sensitive
+                .redact(&auth_svc.command)
+                .contains("s3cr"),
             "short secret leaked in auth.command"
         );
         // 5. Task with `envFrom: auth` inherits `secret_patterns` (`API_SECRET`) for `--set` overrides
         //    and preserves clean sibling URLs across `envJsonPatch`.
         let mut overrides = std::collections::BTreeMap::new();
         overrides.insert("API_SECRET".to_string(), "override-secret-777".to_string());
-        let task = resolver::resolve_task_with_overrides(&cfg, &resolved, "migrate", &overrides)
-            .unwrap();
+        let task =
+            resolver::resolve_task_with_overrides(&cfg, &resolved, "migrate", &overrides).unwrap();
         assert!(task.tainted_env_keys.contains("API_SECRET"));
         assert_eq!(
             task.sensitive.redact("override-secret-777"),

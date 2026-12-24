@@ -207,7 +207,11 @@ impl RollbackArchive {
             .retain(|e| &e.key != key && run_id.is_none_or(|id| e.run_id != id));
     }
 
-    pub(super) fn find(&mut self, key: &DeploymentKey, run_id: Option<&str>) -> Option<ArchivedRun> {
+    pub(super) fn find(
+        &mut self,
+        key: &DeploymentKey,
+        run_id: Option<&str>,
+    ) -> Option<ArchivedRun> {
         self.prune();
         if let Some(id) = run_id {
             return self.entries.iter().rev().find(|e| e.run_id == id).cloned();

@@ -518,7 +518,13 @@ services:
     run_git(&repo, &["commit", "-m", "init"]);
     run_git(
         &repo,
-        &["worktree", "add", "-b", "feat-preflight", linked.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-preflight",
+            linked.to_str().unwrap(),
+        ],
     );
 
     // 1. External listener holding fixed named port rejects BEFORE `prepare` executes.
@@ -531,9 +537,11 @@ services:
     );
 
     // 2. Service with `reuseExternal` on the same external listener is NOT blocked by preflight.
-    let (reuse_code, reuse_body) =
-        run_json(&state, &repo, &["start", "reusable=local", "--json"]);
-    assert_eq!(reuse_code, 0, "expected external reuse to pass: {reuse_body}");
+    let (reuse_code, reuse_body) = run_json(&state, &repo, &["start", "reusable=local", "--json"]);
+    assert_eq!(
+        reuse_code, 0,
+        "expected external reuse to pass: {reuse_body}"
+    );
     assert!(
         repo.join("prep_reuse.marker").exists(),
         "prepare task should execute for eligible external reuse"

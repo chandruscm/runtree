@@ -1365,11 +1365,7 @@ impl<'a> LaunchBatch<'a> {
     }
 }
 
-async fn wait_for_start_cancel(
-    cancel_client: &mut DaemonClient,
-    key: &DeploymentKey,
-    token: u64,
-) {
+async fn wait_for_start_cancel(cancel_client: &mut DaemonClient, key: &DeploymentKey, token: u64) {
     while let Ok(Some(ev)) = cancel_client.next_event().await {
         if let runtree_protocol::RpcPushEvent::StartCancelled {
             key: ev_key,
@@ -1496,15 +1492,11 @@ async fn start_prepared(
     check_managed_reuse(&mut client, &resolved, &existing_dep, &opts.env_passthrough).await?;
 
     let target_services = &resolved.services;
-    let prev_run = client
-        .ping()
-        .await
-        .ok()
-        .and_then(|p| {
-            p.runs
-                .into_iter()
-                .find(|r| r.key == deployment_key(&resolved, ServiceScope::Run) && !r.starting)
-        });
+    let prev_run = client.ping().await.ok().and_then(|p| {
+        p.runs
+            .into_iter()
+            .find(|r| r.key == deployment_key(&resolved, ServiceScope::Run) && !r.starting)
+    });
 
     let mut cancel_client = DaemonClient::connect_or_spawn().await?;
     cancel_client
@@ -1611,12 +1603,15 @@ async fn start_prepared(
                     });
                     continue;
                 }
-                if !opts.no_reuse || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree)
+                if !opts.no_reuse
+                    || existing_svc.is_some_and(|s| s.origin == ServiceOrigin::Runtree)
                 {
                     if let Some(ex) = existing_svc {
                         let already_up = matches!(
                             ex.state,
-                            ServiceState::Running | ServiceState::External | ServiceState::Unhealthy
+                            ServiceState::Running
+                                | ServiceState::External
+                                | ServiceState::Unhealthy
                         );
                         if already_up {
                             if opts.wait_ready {
@@ -1630,7 +1625,9 @@ async fn start_prepared(
                                         runner_pane_id: runner.map(|p| p.pane_id.as_str()),
                                         runner_pid: ex.pid,
                                         allocated_port: ex.port,
-                                        proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
+                                        proxy_port: resolved
+                                            .routing_enabled
+                                            .then_some(resolved.routing_port),
                                         proxy_https: resolved.routing_https,
                                         route_hostname: svc
                                             .route
@@ -1920,9 +1917,12 @@ async fn start_prepared(
                 .error
                 .as_deref()
                 .unwrap_or("verification check failed");
-            let logs =
-                crate::diagnostics::verification_logs_since(&resolved, &checks, verify_start_cursor)
-                    .await;
+            let logs = crate::diagnostics::verification_logs_since(
+                &resolved,
+                &checks,
+                verify_start_cursor,
+            )
+            .await;
             let ordered_checks = prioritize_failed_checks(&checks);
             return Err(RuntreeError::new(
                 "VERIFY_FAILED",

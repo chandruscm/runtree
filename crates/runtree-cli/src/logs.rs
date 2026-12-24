@@ -75,7 +75,9 @@ fn validate_mark_name(raw: &str) -> RuntreeResult<String> {
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return Err(RuntreeError::new(
             "INVALID_ARGS",
-            format!("Invalid mark name \"{raw}\": mark names cannot be empty or contain whitespace"),
+            format!(
+                "Invalid mark name \"{raw}\": mark names cannot be empty or contain whitespace"
+            ),
             ExitCode::InvalidArgs,
         )
         .with_hint("Use a short label like `repro-1` or `before-test`."));
@@ -83,7 +85,9 @@ fn validate_mark_name(raw: &str) -> RuntreeResult<String> {
     if trimmed.parse::<u64>().is_ok() {
         return Err(RuntreeError::new(
             "INVALID_ARGS",
-            format!("Invalid mark name \"{trimmed}\": numeric names are reserved for sequence cursors"),
+            format!(
+                "Invalid mark name \"{trimmed}\": numeric names are reserved for sequence cursors"
+            ),
             ExitCode::InvalidArgs,
         )
         .with_hint("Include at least one non-digit character, e.g. `mark-1` or `repro-1`."));
@@ -118,7 +122,9 @@ fn parse_between_spec(raw: &str) -> RuntreeResult<(String, String)> {
             format!("Invalid --between range \"{raw}\"; both endpoints are required"),
             ExitCode::InvalidArgs,
         )
-        .with_hint("Pass two mark names or sequence cursors separated by `..`, e.g. `--between 100..250`."));
+        .with_hint(
+            "Pass two mark names or sequence cursors separated by `..`, e.g. `--between 100..250`.",
+        ));
     }
     Ok((a.to_string(), b.to_string()))
 }
@@ -541,7 +547,11 @@ pub(crate) async fn handle_logs_cmd(
         .map(parse_duration_ms)
         .transpose()?;
     let timeout_ms = opts.timeout.as_deref().map(parse_duration_ms).transpose()?;
-    let between = opts.between.as_deref().map(parse_between_spec).transpose()?;
+    let between = opts
+        .between
+        .as_deref()
+        .map(parse_between_spec)
+        .transpose()?;
     let plain_mode = opts.plain && !json_mode;
     let collapse = if opts.no_collapse {
         false

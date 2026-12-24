@@ -331,8 +331,10 @@ impl Shape {
         match self {
             Self::Leaf(path) => buffer.1.get(path).cloned().unwrap_or(ExportTaint::Clean),
             Self::Array(items) => {
-                let elem_taints: Vec<ExportTaint> =
-                    items.iter().map(|child| child.render_taint(buffer)).collect();
+                let elem_taints: Vec<ExportTaint> = items
+                    .iter()
+                    .map(|child| child.render_taint(buffer))
+                    .collect();
                 if elem_taints.iter().any(ExportTaint::is_tainted) {
                     ExportTaint::Array(elem_taints)
                 } else {
@@ -384,15 +386,7 @@ impl ExportBuffers {
         exports: &mut BTreeMap<String, Value>,
         value: Value,
     ) {
-        self.publish_with_taint(
-            fields,
-            step,
-            path,
-            exports,
-            value,
-            ExportTaint::Clean,
-            None,
-        );
+        self.publish_with_taint(fields, step, path, exports, value, ExportTaint::Clean, None);
     }
 
     #[allow(clippy::too_many_arguments)]

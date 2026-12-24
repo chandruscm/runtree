@@ -163,13 +163,7 @@ impl BoundedFramedRing {
     ) -> Self {
         let pane_id = format!("remote:{service}");
         Self {
-            framer: LineFramingProcessor::new(
-                sensitive,
-                service,
-                "runner".to_string(),
-                pane_id,
-                0,
-            ),
+            framer: LineFramingProcessor::new(sensitive, service, "runner".to_string(), pane_id, 0),
             entries: VecDeque::new(),
             approx_bytes: 0,
             max_bytes,
@@ -200,12 +194,12 @@ impl BoundedFramedRing {
         self.entries.push_back(entry);
         while self.entries.len() > 1
             && (self.approx_bytes > self.max_bytes
-                || self
-                    .max_entries
-                    .is_some_and(|max| self.entries.len() > max))
+                || self.max_entries.is_some_and(|max| self.entries.len() > max))
         {
             if let Some(evicted) = self.entries.pop_front() {
-                self.approx_bytes = self.approx_bytes.saturating_sub(evicted.approx_bytes.max(1));
+                self.approx_bytes = self
+                    .approx_bytes
+                    .saturating_sub(evicted.approx_bytes.max(1));
                 self.dropped_entries = self.dropped_entries.saturating_add(1);
             }
         }
@@ -513,11 +507,9 @@ pub(crate) async fn handle_remote_logs(
     let run_id = active_run
         .map(|r| r.id.clone())
         .unwrap_or_else(|| resolved.deployment_id.clone());
-    let run_key = active_run
-        .map(|r| r.key.clone())
-        .unwrap_or_else(|| {
-            DeploymentKey::new(&ctx.repo_root, selector, &wt.path, ServiceScope::Run)
-        });
+    let run_key = active_run.map(|r| r.key.clone()).unwrap_or_else(|| {
+        DeploymentKey::new(&ctx.repo_root, selector, &wt.path, ServiceScope::Run)
+    });
     let json_mode = if opts.plain && !opts.json_flag {
         false
     } else {
@@ -722,9 +714,7 @@ async fn run_remote_pull(
         )
         .with_detail("service", json!(svc.id))
         .with_detail("environment", json!(svc.environment))
-        .with_hint(
-            "Re-run the command to fetch logs, or pass `-f` to stream until interrupted.",
-        ));
+        .with_hint("Re-run the command to fetch logs, or pass `-f` to stream until interrupted."));
     }
 
     stdout_ring.finish(&clock);
@@ -1010,7 +1000,11 @@ async fn run_remote_stream(
             if !grep_regexes.is_empty() && !grep_regexes.iter().any(|re| re.is_match(&text)) {
                 continue;
             }
-            let hoisted = if json_mode { None } else { Some(svc.id.as_str()) };
+            let hoisted = if json_mode {
+                None
+            } else {
+                Some(svc.id.as_str())
+            };
             let ev = stored.to_observation_event(base_ts_ms, hoisted, effective_line_cap);
             if !emit_header(header_emitted) {
                 return false;

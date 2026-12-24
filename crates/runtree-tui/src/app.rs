@@ -2237,8 +2237,12 @@ fn handle_modal_key(
                 if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
                     let area = crate::ui::modal_menu_area(80, width, height);
-                    confirmation.scroll = crate::ui::confirm_env_menu(&confirmation, &plan, &restart)
-                        .clamp_scroll(area.width.into(), area.height.into(), confirmation.scroll);
+                    confirmation.scroll =
+                        crate::ui::confirm_env_menu(&confirmation, &plan, &restart).clamp_scroll(
+                            area.width.into(),
+                            area.height.into(),
+                            confirmation.scroll,
+                        );
                 }
                 *modal = ActiveModal::ConfirmEnv {
                     confirmation,

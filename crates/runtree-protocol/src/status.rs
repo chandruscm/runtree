@@ -885,7 +885,11 @@ pub struct TrafficRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ObservationEvent {
     Log {
         seq: u64,
@@ -933,9 +937,7 @@ pub enum ObservationEvent {
 impl ObservationEvent {
     pub fn seq(&self) -> u64 {
         match self {
-            Self::Log { seq, .. }
-            | Self::Lifecycle { seq, .. }
-            | Self::Mark { seq, .. } => *seq,
+            Self::Log { seq, .. } | Self::Lifecycle { seq, .. } | Self::Mark { seq, .. } => *seq,
             Self::Proxy(rec) => rec.seq,
         }
     }

@@ -2822,10 +2822,7 @@ print(msg)
         ));
 
         // 2. Overlong Unix socket path -> Unreachable (never silently NotRunning!)
-        let overlong_sock = tmp
-            .path()
-            .join("a".repeat(130))
-            .join("daemon.sock");
+        let overlong_sock = tmp.path().join("a".repeat(130)).join("daemon.sock");
         assert!(matches!(
             DaemonClient::try_connect_probe_at(&overlong_sock, &absent_meta).await,
             DaemonConnectProbe::Unreachable(msg) if msg.contains("OS limit") || msg.contains("exceeds")
@@ -2867,9 +2864,7 @@ print(msg)
     fn validate_verify_targets_enforces_ownership_shared_owners_placeholders_and_external_urls() {
         use runtree_core::resolver::{ResolveOptions, resolve_deployment};
         use runtree_core::state::shared_service_key;
-        use runtree_protocol::{
-            AgentOrigin, PaneInfo, RuntreeConfig, ServiceOrigin, WorktreeInfo,
-        };
+        use runtree_protocol::{AgentOrigin, PaneInfo, RuntreeConfig, ServiceOrigin, WorktreeInfo};
 
         let tmp = tempfile::tempdir().unwrap();
         let main_path = tmp.path().join("main");
@@ -3027,7 +3022,9 @@ print(msg)
             restart_count: 0,
         };
         let mut feat_db_run = feat_db.run_record();
-        feat_db_run.origins.insert("db".into(), ServiceOrigin::Runtree);
+        feat_db_run
+            .origins
+            .insert("db".into(), ServiceOrigin::Runtree);
         let owner_key = shared_service_key(&repo_root, "local", "db");
         let only_main = BTreeMap::from([(owner_key.clone(), vec!["rt-vtest-main".into()])]);
         let err = live::validate_verify_targets_with_shared(
@@ -3063,13 +3060,8 @@ print(msg)
         )
         .unwrap();
         feat_dyn.verify[0].related_services.clear();
-        let err = live::validate_verify_targets_with_shared(
-            &feat_dyn,
-            None,
-            &[],
-            &BTreeMap::new(),
-        )
-        .unwrap_err();
+        let err = live::validate_verify_targets_with_shared(&feat_dyn, None, &[], &BTreeMap::new())
+            .unwrap_err();
         assert_eq!(err.code, "SERVICE_NOT_RUNNING");
 
         // 4. Declared external `url:` check is preserved even with no recorded run

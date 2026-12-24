@@ -1928,9 +1928,7 @@ pub fn run_post_remove_hooks(
         if code != 0 {
             let mut err = RuntreeError::new(
                 "POST_REMOVE_FAILED",
-                format!(
-                    "postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"
-                ),
+                format!("postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"),
                 ExitCode::GeneralError,
             )
             .with_detail("command", serde_json::json!(cmd))

@@ -533,11 +533,7 @@ impl RuntimeSnapshot {
             run.origins.keys().cloned().collect()
         };
         for id in service_ids {
-            let origin = run
-                .origins
-                .get(&id)
-                .copied()
-                .unwrap_or(ServiceOrigin::None);
+            let origin = run.origins.get(&id).copied().unwrap_or(ServiceOrigin::None);
             let scope = run.scopes.get(&id).copied().unwrap_or(ServiceScope::Run);
             let panes = self
                 .panes_by_svc

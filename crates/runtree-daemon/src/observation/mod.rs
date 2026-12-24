@@ -11,9 +11,9 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 use runtree_protocol::{
-    DeploymentKey, ExitCode, LogMark, LogSummaryResponse, ObservationEvent,
-    OnDemandLogsCapability, ProxySummary, RuntreeError, RuntreeResult, ServiceHealthState,
-    ServiceLogSummary, ServiceState, TrafficRecord,
+    DeploymentKey, ExitCode, LogMark, LogSummaryResponse, ObservationEvent, OnDemandLogsCapability,
+    ProxySummary, RuntreeError, RuntreeResult, ServiceHealthState, ServiceLogSummary, ServiceState,
+    TrafficRecord,
 };
 
 pub use framing::LineFramingProcessor;
@@ -67,9 +67,7 @@ impl LogPayload {
     pub fn as_searchable_string(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Text(s) => std::borrow::Cow::Borrowed(s.as_str()),
-            Self::Json(m) => {
-                std::borrow::Cow::Owned(serde_json::to_string(m).unwrap_or_default())
-            }
+            Self::Json(m) => std::borrow::Cow::Owned(serde_json::to_string(m).unwrap_or_default()),
         }
     }
 }
@@ -580,13 +578,8 @@ mod tests {
         let mut sensitive = SensitiveValues::default();
         sensitive.record_secret("super-secret-token-42");
 
-        let mut proc = LineFramingProcessor::new(
-            sensitive,
-            "api".into(),
-            "runner".into(),
-            "p1".into(),
-            1,
-        );
+        let mut proc =
+            LineFramingProcessor::new(sensitive, "api".into(), "runner".into(), "p1".into(), 1);
 
         // 1. Spinner `\r` overwrites + ANSI colors settle into one clean line without 80-col wrap.
         let spinner = b"\x1b[32mbooting 10%\rbooting 100% done with super-secret-token-42\x1b[0m\n";
@@ -628,8 +621,12 @@ mod tests {
     #[test]
     fn query_applies_exclude_before_tail_collapse_and_head_tail_truncation() {
         let store = ObservationStore::new();
-        let key =
-            DeploymentKey::new("/repo", "api=dev", "/repo", runtree_protocol::ServiceScope::Run);
+        let key = DeploymentKey::new(
+            "/repo",
+            "api=dev",
+            "/repo",
+            runtree_protocol::ServiceScope::Run,
+        );
         let mut ring = PaneEventRing::new(1);
         for i in 1..=20 {
             let text = if i % 2 == 0 {
@@ -720,8 +717,12 @@ mod tests {
     #[test]
     fn marks_grep_context_count_since_restart_and_rollback_archive() {
         let store = ObservationStore::new();
-        let key =
-            DeploymentKey::new("/repo", "api=dev", "/repo", runtree_protocol::ServiceScope::Run);
+        let key = DeploymentKey::new(
+            "/repo",
+            "api=dev",
+            "/repo",
+            runtree_protocol::ServiceScope::Run,
+        );
         let mut ring = PaneEventRing::new(1);
         ring.push(StoredLogEntry {
             seq: store.next_seq(),
@@ -794,11 +795,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r1.events.len(), 5); // "context after" collapsed with repeat=2
-        assert!(
-            r1.events
-                .iter()
-                .any(|e| matches!(e, ObservationEvent::Log { repeat: Some(2), .. }))
-        );
+        assert!(r1.events.iter().any(|e| matches!(
+            e,
+            ObservationEvent::Log {
+                repeat: Some(2),
+                ..
+            }
+        )));
 
         // 2. `--grep ERROR -B 1 -A 1` keeps surrounding context
         let r2 = store
@@ -890,8 +893,12 @@ mod tests {
     #[test]
     fn query_collapse_cursor_around_seq_truncation_since_restart_and_traceparent() {
         let store = ObservationStore::new();
-        let key =
-            DeploymentKey::new("/repo", "api=dev", "/repo", runtree_protocol::ServiceScope::Run);
+        let key = DeploymentKey::new(
+            "/repo",
+            "api=dev",
+            "/repo",
+            runtree_protocol::ServiceScope::Run,
+        );
         let mut ring = PaneEventRing::new(1);
 
         // 1. Repeated identical lines (seq 1..=5) collapse -> `next_cursor` advances to 5 (no N-step loop).
@@ -955,7 +962,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(second.events.is_empty(), "collapsed cursor must not re-deliver");
+        assert!(
+            second.events.is_empty(),
+            "collapsed cursor must not re-deliver"
+        );
 
         // 2. `--since-restart` after `bump_generation()` with 0 new-gen lines returns 0 old-gen lines.
         ring.bump_generation();
@@ -1063,8 +1073,7 @@ mod tests {
         // 6. `peek_pending_line` withholds partial secret prefix.
         let mut sv = SensitiveValues::default();
         sv.record_secret("super-secret-token-42");
-        let mut proc =
-            LineFramingProcessor::new(sv, "api".into(), "runner".into(), "p1".into(), 1);
+        let mut proc = LineFramingProcessor::new(sv, "api".into(), "runner".into(), "p1".into(), 1);
         let clock = EventClock::new();
         proc.push(b"TOKEN=super-secret-", &clock);
         let peek = proc.peek_pending_line().unwrap_or_default();
@@ -1078,8 +1087,12 @@ mod tests {
     async fn wait_for_observation_handles_wait_for_plus_wait_quiet_and_pane_exit() {
         use std::collections::BTreeSet;
         let store = Arc::new(ObservationStore::new());
-        let key =
-            DeploymentKey::new("/repo", "api=dev", "/repo", runtree_protocol::ServiceScope::Run);
+        let key = DeploymentKey::new(
+            "/repo",
+            "api=dev",
+            "/repo",
+            runtree_protocol::ServiceScope::Run,
+        );
         let rx = store.subscribe_live();
         let allowed_panes = BTreeSet::from(["p1".to_string()]);
         let allowed_services = BTreeSet::from(["api".to_string()]);
@@ -1262,13 +1275,8 @@ mod tests {
         let mut sv = SensitiveValues::default();
         sv.record_secret(r#"{"k":"a","v":"b"}"#);
         let clock = EventClock::new();
-        let mut framer = LineFramingProcessor::new(
-            sv,
-            "api".into(),
-            "runner".into(),
-            "pane-json".into(),
-            1,
-        );
+        let mut framer =
+            LineFramingProcessor::new(sv, "api".into(), "runner".into(), "pane-json".into(), 1);
         let framed = framer.push(b"{\"k\":\"a\",\"v\":\"b\"}\n", &clock);
         assert_eq!(framed.len(), 1);
         let rendered = framed[0].payload.as_searchable_string();

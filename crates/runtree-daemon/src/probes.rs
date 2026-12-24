@@ -1439,7 +1439,11 @@ fn build_container_safe_http_probe(
 
 fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
     let raw_url = ctx.ready.http.as_deref()?;
-    let per_probe_ms = ctx.ready.interval_ms.max(5_000).min(ctx.ready.timeout_ms.max(200));
+    let per_probe_ms = ctx
+        .ready
+        .interval_ms
+        .max(5_000)
+        .min(ctx.ready.timeout_ms.max(200));
     Some(build_container_safe_http_probe(
         raw_url,
         ctx.public_url,
@@ -2128,7 +2132,14 @@ pub(crate) fn kill_child_process_group(pid: u32, sig: Signal) {
 
 /// Signals an entire Unix process group spawned with `.process_group(0)` (`SIGTERM` or `SIGKILL`).
 pub fn kill_process_group(pid: u32, force: bool) {
-    kill_child_process_group(pid, if force { Signal::SIGKILL } else { Signal::SIGTERM });
+    kill_child_process_group(
+        pid,
+        if force {
+            Signal::SIGKILL
+        } else {
+            Signal::SIGTERM
+        },
+    );
 }
 
 /// Gracefully terminates a child process group (`SIGTERM`, brief grace window, then `SIGKILL` + reap).
@@ -2431,10 +2442,7 @@ pub async fn run_prerequisite_command(
                 (true, false) => out_part.trim().to_string(),
                 (true, true) => String::new(),
             };
-            let snippet: String = strip_ansi_escapes(&combined)
-                .chars()
-                .take(200)
-                .collect();
+            let snippet: String = strip_ansi_escapes(&combined).chars().take(200).collect();
             if snippet.is_empty() {
                 Err(format!("command exited with code {code}"))
             } else {
@@ -3287,10 +3295,9 @@ mod tests {
         v6_task.abort();
 
         // Slow first-request TTFB (1.8s) succeeds under default 250ms ready interval (was aborted at 1.5s).
-        let slow_listener =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
+        let slow_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let slow_port = slow_listener.local_addr().unwrap().port();
         let slow_task = tokio::spawn(async move {
             if let Ok((mut sock, _)) = slow_listener.accept().await {
@@ -3378,6 +3385,9 @@ mod tests {
         };
         let hint = ttfb_fail.retry_hint("run123");
         assert!(hint.contains("verify.*.timeout"), "{hint}");
-        assert!(hint.contains("runtree verify --id run123 --check app.page"), "{hint}");
+        assert!(
+            hint.contains("runtree verify --id run123 --check app.page"),
+            "{hint}"
+        );
     }
 }

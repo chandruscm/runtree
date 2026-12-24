@@ -437,14 +437,49 @@ fn prompt_setup_and_docs_sections_expose_new_guidance_via_cli() {
     }
 
     for (section, needles) in [
-        ("authoring", &["top-level `x-*` extension keys", "keyed YAML maps", "POSIX `/bin/sh`"][..]),
-        ("tasks", &["TaskConfig.timeout", "timeout: 10m", "scope: worktree", "envPassthrough: [VAR]"][..]),
+        (
+            "authoring",
+            &[
+                "top-level `x-*` extension keys",
+                "keyed YAML maps",
+                "POSIX `/bin/sh`",
+            ][..],
+        ),
+        (
+            "tasks",
+            &[
+                "TaskConfig.timeout",
+                "timeout: 10m",
+                "scope: worktree",
+                "envPassthrough: [VAR]",
+            ][..],
+        ),
         ("ready", &["max(interval, 5s)"][..]),
-        ("verify", &["do not block `runtree start`", "command: test -f <path>", "timeout: 30s", "{{ services.<ui>.origin }}"][..]),
-        ("worktrees", &["scope: repository", "{{ worktree.dbSlug }}", "worktree.preRemove", "Teardown on `stop` vs. `wt rm`", "trap cleanup INT TERM"][..]),
+        (
+            "verify",
+            &[
+                "do not block `runtree start`",
+                "command: test -f <path>",
+                "timeout: 30s",
+                "{{ services.<ui>.origin }}",
+            ][..],
+        ),
+        (
+            "worktrees",
+            &[
+                "scope: repository",
+                "{{ worktree.dbSlug }}",
+                "worktree.preRemove",
+                "Teardown on `stop` vs. `wt rm`",
+                "trap cleanup INT TERM",
+            ][..],
+        ),
         ("concepts", &["sharedIdentityHazard"][..]),
         ("env", &["literal `${VAR}` value"][..]),
-        ("routing", &["ports: [broker]", "services.queue.ports.broker"][..]),
+        (
+            "routing",
+            &["ports: [broker]", "services.queue.ports.broker"][..],
+        ),
         (
             "commands",
             &[
@@ -549,9 +584,10 @@ services:
     assert_eq!(doctor_v["healthy"], true);
     let warns = doctor_v["checks"]["configWarnings"].as_array().unwrap();
     assert!(
-        warns
-            .iter()
-            .any(|w| w.as_str().unwrap_or_default().contains("SERVICE_CONFIG_CHANGED")),
+        warns.iter().any(|w| w
+            .as_str()
+            .unwrap_or_default()
+            .contains("SERVICE_CONFIG_CHANGED")),
         "expected sharedIdentityHazard warning in doctor configWarnings: {doctor_v}"
     );
     assert!(
@@ -562,28 +598,28 @@ services:
     );
 
     // 3. `runtree doctor --services --compact --json` also emits both warnings as CONFIG issues.
-    let compact_out = run_runtree(&repo, &state, &["doctor", "--services", "--compact", "--json"]);
+    let compact_out = run_runtree(
+        &repo,
+        &state,
+        &["doctor", "--services", "--compact", "--json"],
+    );
     assert!(compact_out.status.success());
     let compact_v: Value = serde_json::from_slice(&compact_out.stdout).unwrap();
     let warnings = compact_v["warnings"].as_array().unwrap();
     assert!(
-        warnings
-            .iter()
-            .any(|w| w["code"] == "CONFIG"
-                && w["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("SERVICE_CONFIG_CHANGED")),
+        warnings.iter().any(|w| w["code"] == "CONFIG"
+            && w["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SERVICE_CONFIG_CHANGED")),
         "expected compact CONFIG warning for sharedIdentityHazard: {compact_v}"
     );
     assert!(
-        warnings
-            .iter()
-            .any(|w| w["code"] == "CONFIG"
-                && w["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("PORT_IN_USE")),
+        warnings.iter().any(|w| w["code"] == "CONFIG"
+            && w["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("PORT_IN_USE")),
         "expected compact CONFIG warning for fixedPortWorktreeHazard: {compact_v}"
     );
 }

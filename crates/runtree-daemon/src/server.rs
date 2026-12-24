@@ -859,9 +859,7 @@ impl EventStreamState {
                     })
                 }
             }
-            StoredEvent::Mark(_) => {
-                self.include_lifecycle && live.key.as_ref() == Some(&self.key)
-            }
+            StoredEvent::Mark(_) => self.include_lifecycle && live.key.as_ref() == Some(&self.key),
             StoredEvent::Proxy(r) => {
                 self.include_proxy
                     && self.traffic_scope.matches(r)
@@ -1758,184 +1756,187 @@ async fn process_client_line(
         RpcMethod::CurrentCursor => Ok(RpcResultData::Cursor {
             cursor: ctx.observation.current_cursor(),
         }),
-        RpcMethod::QueryLogs(mut req) => async {
-            let mut settled = None;
-            let mut settle_wait_ms = None;
-            if req.wait_for.is_some() || req.wait_quiet_ms.is_some() {
-                let wait_re = if let Some(ref pat) = req.wait_for {
-                    Some(
-                        compile_regexes(std::slice::from_ref(pat), "--wait-for")?
-                            .into_iter()
-                            .next()
-                            .unwrap(),
-                    )
-                } else {
-                    None
-                };
-                // Subscribe to live events BEFORE scanning the ring to prevent TOCTOU misses.
-                let rx = ctx.observation.subscribe_live();
-                if let Some(run) =
-                    find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref())
-                {
-                    let mut check_req = (*req).clone();
-                    check_req.key = run.key.clone();
-                    check_req.grep = req.wait_for.clone().into_iter().collect();
-                    check_req.count_only = true;
-                    check_req.wait_for = None;
-                    check_req.wait_quiet_ms = None;
-                    let svcs: std::collections::BTreeSet<String> =
-                        if req.services.is_empty() || req.request_id.is_some() {
-                            run.selections.keys().cloned().collect()
-                        } else {
-                            req.services.iter().cloned().collect()
-                        };
-                    let scope = run_traffic_scope(ctx, &run);
-                    let svc_keys = run_service_keys(&run);
-                    let panes = ctx
-                        .pty
-                        .snapshot_observations_for_run(&run, req.pane_name.as_deref());
-                    let svc_filter: std::collections::BTreeSet<&str> =
-                        req.services.iter().map(String::as_str).collect();
-                    let already_matched = if wait_re.is_some() {
-                        let recs = if req.include_proxy || req.request_id.is_some() {
-                            ctx.proxy
-                                .records_for_run(&scope, &svcs, req.request_id.is_some())
-                        } else {
-                            Vec::new()
-                        };
-                        ctx.observation
-                            .query_logs(
-                                &check_req,
-                                Some(run.id.clone()),
-                                panes.clone(),
-                                recs,
-                                &svc_keys,
-                                false,
-                            )?
-                            .counts
-                            .iter()
-                            .any(|c| c.count > 0)
-                    } else {
-                        false
-                    };
-                    let running_services: std::collections::BTreeSet<String> = panes
-                        .iter()
-                        .filter(|p| {
-                            p.state == runtree_protocol::ServiceState::Running
-                                && (svc_filter.is_empty()
-                                    || svc_filter.contains(p.service_id.as_str()))
-                        })
-                        .map(|p| p.service_id.clone())
-                        .collect();
-                    if already_matched && req.wait_quiet_ms.is_none() {
-                        settled = Some(true);
-                        settle_wait_ms = Some(0);
-                    } else if running_services.is_empty() {
-                        settled = Some(wait_re.is_none() || already_matched);
-                        settle_wait_ms = Some(0);
-                    } else {
-                        let allowed_panes = ctx.pty.pane_ids_for_run(
-                            &run,
-                            &req.services,
-                            req.pane_name.as_deref(),
-                        );
-                        let allowed_services: std::collections::BTreeSet<String> =
-                            req.services.iter().cloned().collect();
-                        let timeout_ms = req.timeout_ms.unwrap_or(10_000);
-                        let rescan_run = run.clone();
-                        let rescan_req = check_req.clone();
-                        let rescan_svc_keys = svc_keys.clone();
-                        let rescan_scope = scope.clone();
-                        let rescan_svcs = svcs.clone();
-                        let rescan_include_proxy = req.include_proxy || req.request_id.is_some();
-                        let rescan_include_probes = req.request_id.is_some();
-                        let (ok, waited) = wait_for_observation_with_rescan(
-                            rx,
-                            &allowed_panes,
-                            &allowed_services,
-                            &svc_keys,
-                            running_services,
-                            wait_re.as_ref(),
-                            already_matched,
-                            req.wait_quiet_ms,
-                            timeout_ms,
-                            req.include_proxy,
-                            move || {
-                                let fresh_panes = ctx.pty.snapshot_observations_for_run(
-                                    &rescan_run,
-                                    rescan_req.pane_name.as_deref(),
-                                );
-                                let fresh_recs = if rescan_include_proxy {
-                                    ctx.proxy.records_for_run(
-                                        &rescan_scope,
-                                        &rescan_svcs,
-                                        rescan_include_probes,
-                                    )
-                                } else {
-                                    Vec::new()
-                                };
-                                ctx.observation
-                                    .query_logs(
-                                        &rescan_req,
-                                        Some(rescan_run.id.clone()),
-                                        fresh_panes,
-                                        fresh_recs,
-                                        &rescan_svc_keys,
-                                        false,
-                                    )
-                                    .is_ok_and(|r| r.counts.iter().any(|c| c.count > 0))
-                            },
+        RpcMethod::QueryLogs(mut req) => {
+            async {
+                let mut settled = None;
+                let mut settle_wait_ms = None;
+                if req.wait_for.is_some() || req.wait_quiet_ms.is_some() {
+                    let wait_re = if let Some(ref pat) = req.wait_for {
+                        Some(
+                            compile_regexes(std::slice::from_ref(pat), "--wait-for")?
+                                .into_iter()
+                                .next()
+                                .unwrap(),
                         )
-                        .await;
-                        settled = Some(ok);
-                        settle_wait_ms = Some(waited);
+                    } else {
+                        None
+                    };
+                    // Subscribe to live events BEFORE scanning the ring to prevent TOCTOU misses.
+                    let rx = ctx.observation.subscribe_live();
+                    if let Some(run) =
+                        find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref())
+                    {
+                        let mut check_req = (*req).clone();
+                        check_req.key = run.key.clone();
+                        check_req.grep = req.wait_for.clone().into_iter().collect();
+                        check_req.count_only = true;
+                        check_req.wait_for = None;
+                        check_req.wait_quiet_ms = None;
+                        let svcs: std::collections::BTreeSet<String> =
+                            if req.services.is_empty() || req.request_id.is_some() {
+                                run.selections.keys().cloned().collect()
+                            } else {
+                                req.services.iter().cloned().collect()
+                            };
+                        let scope = run_traffic_scope(ctx, &run);
+                        let svc_keys = run_service_keys(&run);
+                        let panes = ctx
+                            .pty
+                            .snapshot_observations_for_run(&run, req.pane_name.as_deref());
+                        let svc_filter: std::collections::BTreeSet<&str> =
+                            req.services.iter().map(String::as_str).collect();
+                        let already_matched = if wait_re.is_some() {
+                            let recs = if req.include_proxy || req.request_id.is_some() {
+                                ctx.proxy
+                                    .records_for_run(&scope, &svcs, req.request_id.is_some())
+                            } else {
+                                Vec::new()
+                            };
+                            ctx.observation
+                                .query_logs(
+                                    &check_req,
+                                    Some(run.id.clone()),
+                                    panes.clone(),
+                                    recs,
+                                    &svc_keys,
+                                    false,
+                                )?
+                                .counts
+                                .iter()
+                                .any(|c| c.count > 0)
+                        } else {
+                            false
+                        };
+                        let running_services: std::collections::BTreeSet<String> = panes
+                            .iter()
+                            .filter(|p| {
+                                p.state == runtree_protocol::ServiceState::Running
+                                    && (svc_filter.is_empty()
+                                        || svc_filter.contains(p.service_id.as_str()))
+                            })
+                            .map(|p| p.service_id.clone())
+                            .collect();
+                        if already_matched && req.wait_quiet_ms.is_none() {
+                            settled = Some(true);
+                            settle_wait_ms = Some(0);
+                        } else if running_services.is_empty() {
+                            settled = Some(wait_re.is_none() || already_matched);
+                            settle_wait_ms = Some(0);
+                        } else {
+                            let allowed_panes = ctx.pty.pane_ids_for_run(
+                                &run,
+                                &req.services,
+                                req.pane_name.as_deref(),
+                            );
+                            let allowed_services: std::collections::BTreeSet<String> =
+                                req.services.iter().cloned().collect();
+                            let timeout_ms = req.timeout_ms.unwrap_or(10_000);
+                            let rescan_run = run.clone();
+                            let rescan_req = check_req.clone();
+                            let rescan_svc_keys = svc_keys.clone();
+                            let rescan_scope = scope.clone();
+                            let rescan_svcs = svcs.clone();
+                            let rescan_include_proxy =
+                                req.include_proxy || req.request_id.is_some();
+                            let rescan_include_probes = req.request_id.is_some();
+                            let (ok, waited) = wait_for_observation_with_rescan(
+                                rx,
+                                &allowed_panes,
+                                &allowed_services,
+                                &svc_keys,
+                                running_services,
+                                wait_re.as_ref(),
+                                already_matched,
+                                req.wait_quiet_ms,
+                                timeout_ms,
+                                req.include_proxy,
+                                move || {
+                                    let fresh_panes = ctx.pty.snapshot_observations_for_run(
+                                        &rescan_run,
+                                        rescan_req.pane_name.as_deref(),
+                                    );
+                                    let fresh_recs = if rescan_include_proxy {
+                                        ctx.proxy.records_for_run(
+                                            &rescan_scope,
+                                            &rescan_svcs,
+                                            rescan_include_probes,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    ctx.observation
+                                        .query_logs(
+                                            &rescan_req,
+                                            Some(rescan_run.id.clone()),
+                                            fresh_panes,
+                                            fresh_recs,
+                                            &rescan_svc_keys,
+                                            false,
+                                        )
+                                        .is_ok_and(|r| r.counts.iter().any(|c| c.count > 0))
+                                },
+                            )
+                            .await;
+                            settled = Some(ok);
+                            settle_wait_ms = Some(waited);
+                        }
                     }
                 }
-            }
-            let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
-            let snapshot_cursor = ctx.observation.current_cursor();
-            let (active_run_id, panes, proxy_records, service_keys) = match active_run {
-                Some(run) => {
-                    req.key = run.key.clone();
-                    // When `--request-id` is supplied, include traffic from all services in the run
-                    // so downstream service logs can correlate via the upstream route's `trace_id`.
-                    let svcs: std::collections::BTreeSet<String> =
-                        if req.services.is_empty() || req.request_id.is_some() {
-                            run.selections.keys().cloned().collect()
-                        } else {
-                            req.services.iter().cloned().collect()
-                        };
-                    let scope = run_traffic_scope(ctx, &run);
-                    let include_probes = req.request_id.is_some();
-                    let recs = ctx.proxy.records_for_run(&scope, &svcs, include_probes);
-                    let svc_keys = run_service_keys(&run);
-                    (
-                        Some(run.id.clone()),
-                        ctx.pty
-                            .snapshot_observations_for_run(&run, req.pane_name.as_deref()),
-                        recs,
-                        svc_keys,
+                let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
+                let snapshot_cursor = ctx.observation.current_cursor();
+                let (active_run_id, panes, proxy_records, service_keys) = match active_run {
+                    Some(run) => {
+                        req.key = run.key.clone();
+                        // When `--request-id` is supplied, include traffic from all services in the run
+                        // so downstream service logs can correlate via the upstream route's `trace_id`.
+                        let svcs: std::collections::BTreeSet<String> =
+                            if req.services.is_empty() || req.request_id.is_some() {
+                                run.selections.keys().cloned().collect()
+                            } else {
+                                req.services.iter().cloned().collect()
+                            };
+                        let scope = run_traffic_scope(ctx, &run);
+                        let include_probes = req.request_id.is_some();
+                        let recs = ctx.proxy.records_for_run(&scope, &svcs, include_probes);
+                        let svc_keys = run_service_keys(&run);
+                        (
+                            Some(run.id.clone()),
+                            ctx.pty
+                                .snapshot_observations_for_run(&run, req.pane_name.as_deref()),
+                            recs,
+                            svc_keys,
+                        )
+                    }
+                    None => (None, Vec::new(), Vec::new(), BTreeMap::new()),
+                };
+                ctx.observation
+                    .query_logs_at_cursor(
+                        &req,
+                        active_run_id,
+                        panes,
+                        proxy_records,
+                        &service_keys,
+                        false,
+                        Some(snapshot_cursor),
                     )
-                }
-                None => (None, Vec::new(), Vec::new(), BTreeMap::new()),
-            };
-            ctx.observation
-                .query_logs_at_cursor(
-                    &req,
-                    active_run_id,
-                    panes,
-                    proxy_records,
-                    &service_keys,
-                    false,
-                    Some(snapshot_cursor),
-                )
-                .map(|mut resp| {
-                    resp.settled = settled;
-                    resp.settle_wait_ms = settle_wait_ms;
-                    RpcResultData::LogQuery(Box::new(resp))
-                })
+                    .map(|mut resp| {
+                        resp.settled = settled;
+                        resp.settle_wait_ms = settle_wait_ms;
+                        RpcResultData::LogQuery(Box::new(resp))
+                    })
+            }
+            .await
         }
-        .await,
         RpcMethod::SummarizeLogs {
             key,
             run_id,
@@ -2016,9 +2017,9 @@ async fn process_client_line(
             exit_code,
             detail,
         } => {
-            let cursor = ctx.observation.record_lifecycle(
-                &key, service, generation, event, exit_code, detail,
-            );
+            let cursor = ctx
+                .observation
+                .record_lifecycle(&key, service, generation, event, exit_code, detail);
             Ok(RpcResultData::Cursor { cursor })
         }
         RpcMethod::ArchiveRollback {
@@ -2247,14 +2248,13 @@ async fn process_client_line(
                 None
             };
             let scope = active_run.as_ref().map(|r| run_traffic_scope(ctx, r));
-            let archived_records = if active_run.is_none()
-                && (req.key.is_some() || req.deployment_id.is_some())
-            {
-                ctx.observation
-                    .archived_proxy_records(&lookup_key, req.deployment_id.as_deref())
-            } else {
-                None
-            };
+            let archived_records =
+                if active_run.is_none() && (req.key.is_some() || req.deployment_id.is_some()) {
+                    ctx.observation
+                        .archived_proxy_records(&lookup_key, req.deployment_id.as_deref())
+                } else {
+                    None
+                };
             ctx.proxy
                 .query_traffic(
                     &req,

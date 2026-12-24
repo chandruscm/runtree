@@ -1695,7 +1695,11 @@ impl PtyManager {
                 .lock()
                 .expect("panes map lock")
                 .values()
-                .any(|p| p.lock().ok().is_some_and(|g| g.info.deployment_key() == req.deployment));
+                .any(|p| {
+                    p.lock()
+                        .ok()
+                        .is_some_and(|g| g.info.deployment_key() == req.deployment)
+                });
             if !has_remaining {
                 self.observation.forget_timeline(&req.deployment);
             }
@@ -1890,7 +1894,8 @@ impl PtyManager {
                     None => g.info.kind == PaneKind::Runner,
                 };
                 if pane_matches
-                    && wanted_keys.contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
+                    && wanted_keys
+                        .contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
                 {
                     out.push(g.observation_snapshot());
                 }
@@ -1932,7 +1937,8 @@ impl PtyManager {
                     None => g.info.kind == PaneKind::Runner,
                 };
                 if pane_matches
-                    && wanted_keys.contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
+                    && wanted_keys
+                        .contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
                 {
                     out.insert(g.info.pane_id.clone());
                 }

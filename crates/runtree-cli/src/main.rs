@@ -66,9 +66,8 @@ use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
     DeploymentKey, DeploymentStatus, ExitCode, LogQueryRequest, PaneKind, RepoContext,
     ResolvedDeployment, RouteMode, RpcPushEvent, RunRecord, RuntreeConfig, RuntreeError,
-    RuntreeResult, ServiceOrigin, ServiceScope,
-    ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
-    parse_age_duration_secs, parse_duration_ms,
+    RuntreeResult, ServiceOrigin, ServiceScope, ServiceState, WorktreeInfo,
+    build_runtree_json_schema, is_valid_env_key, parse_age_duration_secs, parse_duration_ms,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -223,10 +222,8 @@ impl Cli {
             Ok(m) => m,
             Err(err) => {
                 if err.kind() == clap::error::ErrorKind::UnknownArgument {
-                    let raw_args: Vec<String> = std::env::args()
-                        .skip(1)
-                        .take_while(|a| a != "--")
-                        .collect();
+                    let raw_args: Vec<String> =
+                        std::env::args().skip(1).take_while(|a| a != "--").collect();
                     let passed_schema = raw_args
                         .iter()
                         .any(|a| a == "--schema" || a.starts_with("--schema="));
@@ -464,13 +461,28 @@ enum Commands {
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
         /// Lines of context before each --grep match
-        #[arg(short = 'B', long = "before-context", value_name = "N", conflicts_with = "follow")]
+        #[arg(
+            short = 'B',
+            long = "before-context",
+            value_name = "N",
+            conflicts_with = "follow"
+        )]
         before_context: Option<u32>,
         /// Lines of context after each --grep match
-        #[arg(short = 'A', long = "after-context", value_name = "N", conflicts_with = "follow")]
+        #[arg(
+            short = 'A',
+            long = "after-context",
+            value_name = "N",
+            conflicts_with = "follow"
+        )]
         after_context: Option<u32>,
         /// Lines of context before and after each --grep match
-        #[arg(short = 'C', long = "context", value_name = "N", conflicts_with = "follow")]
+        #[arg(
+            short = 'C',
+            long = "context",
+            value_name = "N",
+            conflicts_with = "follow"
+        )]
         context: Option<u32>,
         /// Return per-service match counts and sequence bounds instead of lines
         #[arg(long, conflicts_with = "follow")]
@@ -1931,9 +1943,7 @@ async fn handle_exec_cmd(
                 "Cannot capture logs because runtree daemon is not running",
                 ExitCode::NotFound,
             )
-            .with_hint(
-                "Start the target run first with `runtree start` or omit `--capture-logs`.",
-            )
+            .with_hint("Start the target run first with `runtree start` or omit `--capture-logs`.")
         })?;
         let ping_info = client.ping().await?;
         let is_active = ping_info.runs.iter().any(|r| r.key == run_key);
@@ -4512,7 +4522,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if dry_run {
                 if should_emit_json(g_json) {
                     let confirm = if resolved_task.confirm { " --yes" } else { "" };
-                    let next_run = format!("{prefix} run {task_id} {}{confirm}", selector_arg(&env));
+                    let next_run =
+                        format!("{prefix} run {task_id} {}{confirm}", selector_arg(&env));
                     print_json_ok(
                         json!({
                             "dryRun": true,
@@ -4649,19 +4660,21 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             };
             // Canonicalize preset / defaultPreset selection when falling back to rolled-back archives.
             let fallback_env: Option<String> = if active_run.is_none() && g_id.is_none() {
-                load_config(&wt_path, &repo_root, g_cfg).ok().and_then(|loaded| {
-                    let raw = g_env
-                        .map(str::to_string)
-                        .unwrap_or_else(|| get_default_env_name(&loaded.config));
-                    if raw.is_empty() {
-                        None
-                    } else {
-                        runtree_core::composition::catalog(&loaded.config)
-                            .resolve(&raw)
-                            .ok()
-                            .map(|p| p.key())
-                    }
-                })
+                load_config(&wt_path, &repo_root, g_cfg)
+                    .ok()
+                    .and_then(|loaded| {
+                        let raw = g_env
+                            .map(str::to_string)
+                            .unwrap_or_else(|| get_default_env_name(&loaded.config));
+                        if raw.is_empty() {
+                            None
+                        } else {
+                            runtree_core::composition::catalog(&loaded.config)
+                                .resolve(&raw)
+                                .ok()
+                                .map(|p| p.key())
+                        }
+                    })
             } else {
                 g_env.map(str::to_string)
             };
@@ -5846,9 +5859,7 @@ pub(crate) async fn find_target_pane_id(
     }
     .ok_or_else(|| {
         let msg = if run.starting {
-            format!(
-                "Service \"{svc_id}\" is still starting and has no active PTY pane yet"
-            )
+            format!("Service \"{svc_id}\" is still starting and has no active PTY pane yet")
         } else {
             format!("Service \"{svc_id}\" has no active PTY pane (is it started?)")
         };
@@ -5999,9 +6010,9 @@ async fn handle_prompt_cmd(
                 return Err(RuntreeError::new("SELECTION_REQUIRED", "Choose a run to debug.", ExitCode::InvalidArgs)
                     .with_hint("Use `runtree status --active` then `runtree prompt debug --id <id>` or supply --select service=environment."));
             };
-            let run_id = explicit_id
-                .map(str::to_string)
-                .unwrap_or_else(|| runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env));
+            let run_id = explicit_id.map(str::to_string).unwrap_or_else(|| {
+                runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env)
+            });
 
             let mut client_opt = DaemonClient::try_connect().await?;
             let (info, panes, routes) = match client_opt.as_mut() {
@@ -6035,12 +6046,7 @@ async fn handle_prompt_cmd(
             };
 
             let recent_logs = if let Some(c) = client_opt.as_mut() {
-                let run_key = DeploymentKey::new(
-                    &ctx.repo_root,
-                    &env,
-                    &wt.path,
-                    ServiceScope::Run,
-                );
+                let run_key = DeploymentKey::new(&ctx.repo_root, &env, &wt.path, ServiceScope::Run);
                 let svcs: Vec<String> = service.map(|s| vec![s.to_string()]).unwrap_or_default();
                 let mut sections = Vec::new();
                 if let Ok(summary) = c
@@ -6066,8 +6072,10 @@ async fn handle_prompt_cmd(
                                 (false, true) => "stream",
                                 (false, false) => "none",
                             };
-                            sum_lines
-                                .push(format!("{} state={state} logs=on-demand ({modes})", s.service));
+                            sum_lines.push(format!(
+                                "{} state={state} logs=on-demand ({modes})",
+                                s.service
+                            ));
                             continue;
                         }
                         let exit_part = s
@@ -6276,8 +6284,21 @@ fn format_shell_path_arg(raw: &str) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '\'' | '"' | '$' | '`' | '\\' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '*'
-                        | '?' | '[' | ']'
+                    '\'' | '"'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
                 )
         })
     {
@@ -6504,8 +6525,9 @@ async fn handle_doctor_cmd(
                 c.list_routes().await.unwrap_or_default(),
             ),
             DaemonConnectProbe::NotRunning => (None, None, Some(vec![]), vec![]),
-            DaemonConnectProbe::PermissionDenied(msg)
-            | DaemonConnectProbe::Unreachable(msg) => (None, Some(msg), None, vec![]),
+            DaemonConnectProbe::PermissionDenied(msg) | DaemonConnectProbe::Unreachable(msg) => {
+                (None, Some(msg), None, vec![])
+            }
         };
 
     let inspection = ConfigPaths::inspect(&wt_path, &repo_root, explicit_cfg)?;
@@ -8066,12 +8088,7 @@ async fn handle_wt_cmd(
                 if dry_run {
                     let would_run_post_remove = loaded_cfg
                         .as_ref()
-                        .map(|l| {
-                            l.config
-                                .worktree
-                                .post_remove
-                                .clone()
-                        })
+                        .map(|l| l.config.worktree.post_remove.clone())
                         .unwrap_or_default();
                     cleaned_reports.push(json!({
                         "slug": orphan.slug,

@@ -127,8 +127,7 @@ impl ObservationStore {
         ) = if let Some(rid) = active_run_id {
             let mut all: Vec<StoredEvent> = Vec::new();
             let mut evicted_seqs: Vec<Option<u64>> = Vec::new();
-            let service_filter: BTreeSet<&str> =
-                req.services.iter().map(String::as_str).collect();
+            let service_filter: BTreeSet<&str> = req.services.iter().map(String::as_str).collect();
             for p in panes {
                 if !service_filter.is_empty() && !service_filter.contains(p.service_id.as_str()) {
                     continue;
@@ -227,8 +226,7 @@ impl ObservationStore {
             .ok()
             .and_then(|mut a| a.find(&req.key, req.run_id.as_deref()))
         {
-            let service_filter: BTreeSet<&str> =
-                req.services.iter().map(String::as_str).collect();
+            let service_filter: BTreeSet<&str> = req.services.iter().map(String::as_str).collect();
             if !service_filter.is_empty() && !archived.service_summaries.is_empty() {
                 let known: BTreeSet<&str> = archived
                     .service_summaries
@@ -453,9 +451,7 @@ impl ObservationStore {
             let windows: Vec<(Option<&str>, i64, i64)> = matching_traffic
                 .iter()
                 .filter_map(|r| {
-                    let end_ms = DateTime::parse_from_rfc3339(&r.ts)
-                        .ok()?
-                        .timestamp_millis();
+                    let end_ms = DateTime::parse_from_rfc3339(&r.ts).ok()?.timestamp_millis();
                     let ttfb = i64::try_from(r.ttfb_ms).unwrap_or(i64::MAX);
                     let start_ms = end_ms.saturating_sub(ttfb);
                     Some((
@@ -538,8 +534,7 @@ pub fn query_ephemeral_logs(
         events.retain(|ev| match ev {
             StoredEvent::Log(l) => {
                 let text = l.payload.as_searchable_string();
-                text.contains(rid.as_str())
-                    || correlated_ids.iter().any(|cid| text.contains(*cid))
+                text.contains(rid.as_str()) || correlated_ids.iter().any(|cid| text.contains(*cid))
             }
             _ => false,
         });
@@ -744,9 +739,7 @@ fn finalize_log_query(
                 if last_log_key.as_ref() == Some(&key)
                     && let Some((
                         ObservationEvent::Log {
-                            repeat,
-                            last_dt_ms,
-                            ..
+                            repeat, last_dt_ms, ..
                         },
                         last_seq,
                     )) = obs.last_mut()
@@ -829,8 +822,7 @@ fn finalize_log_query(
         .map(|(_, last_seq)| *last_seq)
         .unwrap_or(current_cursor)
         .max(req.after_cursor.unwrap_or(0));
-    let final_events: Vec<ObservationEvent> =
-        trunc.events.into_iter().map(|(ev, _)| ev).collect();
+    let final_events: Vec<ObservationEvent> = trunc.events.into_iter().map(|(ev, _)| ev).collect();
 
     Ok(LogQueryResponse {
         run_id,
@@ -1005,14 +997,15 @@ where
                     } else {
                         return (true, start.elapsed().as_millis() as u64);
                     }
-                } else if matched
-                    && let Some(qd) = quiet_dur
-                {
+                } else if matched && let Some(qd) = quiet_dur {
                     quiet_deadline = Some(tokio::time::Instant::now() + qd);
                 }
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return (matched && quiet_dur.is_none(), start.elapsed().as_millis() as u64);
+                return (
+                    matched && quiet_dur.is_none(),
+                    start.elapsed().as_millis() as u64,
+                );
             }
             Err(_) => {
                 let now = tokio::time::Instant::now();
@@ -1152,11 +1145,9 @@ pub fn event_searchable_text(ev: &StoredEvent) -> std::borrow::Cow<'_, str> {
             "{} {} {} {} {} {}",
             r.method, r.host, r.path, r.status, r.request_id, r.trace_id
         )),
-        StoredEvent::Mark(m) => std::borrow::Cow::Owned(format!(
-            "{} {}",
-            m.name,
-            m.note.as_deref().unwrap_or("")
-        )),
+        StoredEvent::Mark(m) => {
+            std::borrow::Cow::Owned(format!("{} {}", m.name, m.note.as_deref().unwrap_or("")))
+        }
     }
 }
 
@@ -1283,9 +1274,7 @@ fn apply_truncation(
                 bytes += sizes[lo];
                 expanded = true;
             }
-            if hi + 1 < obs.len()
-                && (hi - lo + 1) < max_lines
-                && bytes + sizes[hi + 1] <= max_bytes
+            if hi + 1 < obs.len() && (hi - lo + 1) < max_lines && bytes + sizes[hi + 1] <= max_bytes
             {
                 hi += 1;
                 bytes += sizes[hi];
@@ -1439,7 +1428,9 @@ fn apply_truncation(
         "middle lines omitted; pass a larger `-n` / `--max-bytes`, or narrow with `--since`, `--grep`, or `--exclude`"
             .to_string()
     } else {
-        format!("inspect omitted lines with `runtree logs --between {first_omitted}..{last_omitted}`")
+        format!(
+            "inspect omitted lines with `runtree logs --between {first_omitted}..{last_omitted}`"
+        )
     };
     TruncationResult {
         events: kept,

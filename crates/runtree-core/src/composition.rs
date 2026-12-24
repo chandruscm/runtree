@@ -1622,7 +1622,10 @@ impl Catalog<'_> {
 
     /// Collect all protected targets that require confirmation to run `task_id` in `selector`.
     pub fn task_protected(&self, selector: &str, task_id: &str) -> Vec<String> {
-        let mut protected = self.resolve(selector).map(|p| p.protected).unwrap_or_default();
+        let mut protected = self
+            .resolve(selector)
+            .map(|p| p.protected)
+            .unwrap_or_default();
         if self
             .tasks
             .get(task_id)

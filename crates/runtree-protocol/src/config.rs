@@ -2462,7 +2462,9 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
             ExitCode::InvalidArgs,
         )
         .with_detail("field", path.into())
-        .with_hint("Provide `command` for one-shot log pulls, `stream` for `-f` follow, or both."));
+        .with_hint(
+            "Provide `command` for one-shot log pulls, `stream` for `-f` follow, or both.",
+        ));
     }
     if let Some(shell) = cfg.shell()
         && shell.trim().is_empty()
@@ -2496,11 +2498,16 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
     if timeout_ms == 0 {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
-            format!("{path}.timeout must be greater than \"0s\" (got \"{}\")", cfg.timeout()),
+            format!(
+                "{path}.timeout must be greater than \"0s\" (got \"{}\")",
+                cfg.timeout()
+            ),
             ExitCode::InvalidArgs,
         )
         .with_detail("field", format!("{path}.timeout").into())
-        .with_hint("Set a positive duration such as `30s` or omit `timeout` to use the default (`30s`)."));
+        .with_hint(
+            "Set a positive duration such as `30s` or omit `timeout` to use the default (`30s`).",
+        ));
     }
     Ok(())
 }

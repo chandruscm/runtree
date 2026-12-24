@@ -85,8 +85,9 @@ fn cli_json(cwd: &Path, state: &Path, args: &[&str], expected_exit: i32) -> Valu
         "args={args:?} expected exit {expected_exit}, got {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status.code()
     );
-    serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}"))
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("invalid JSON for {args:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
 }
 
 fn free_port() -> u16 {
@@ -189,7 +190,13 @@ services:
     let wt_rm_dir = tmp.path().join("wt-rm-test");
     run_git(
         &repo,
-        &["worktree", "add", "-b", "wt-rm-test", wt_rm_dir.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-rm-test",
+            wt_rm_dir.to_str().unwrap(),
+        ],
     );
     let wt_rm_unreach = cli_json(
         &repo,
@@ -259,7 +266,7 @@ services:
 
 #[test]
 fn verify_rejects_wrong_owner_fixed_port_and_unallocated_placeholders_while_preserving_external_url()
-{
+ {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
     let _daemon = DaemonGuard::for_state_dir(&state);
@@ -406,7 +413,13 @@ services:
     let wrong_owner = cli_json(
         &repo,
         &state,
-        &["verify", "-w", feat.to_str().unwrap(), "--select", "api=local"],
+        &[
+            "verify",
+            "-w",
+            feat.to_str().unwrap(),
+            "--select",
+            "api=local",
+        ],
         3,
     );
     assert_eq!(wrong_owner["error"]["code"], "SERVICE_NOT_RUNNING");
@@ -446,7 +459,13 @@ services:
     let ext_ok = cli_json(
         &repo,
         &state,
-        &["verify", "-w", feat.to_str().unwrap(), "--select", "ext=remote"],
+        &[
+            "verify",
+            "-w",
+            feat.to_str().unwrap(),
+            "--select",
+            "ext=remote",
+        ],
         0,
     );
     assert_eq!(ext_ok["passed"], 1);

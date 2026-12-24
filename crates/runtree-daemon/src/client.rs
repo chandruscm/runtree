@@ -427,7 +427,11 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub async fn forget_pending_start(&mut self, key: DeploymentKey, token: u64) -> RuntreeResult<()> {
+    pub async fn forget_pending_start(
+        &mut self,
+        key: DeploymentKey,
+        token: u64,
+    ) -> RuntreeResult<()> {
         let _ = self
             .call(RpcMethod::ForgetPendingStart { key, token })
             .await?;

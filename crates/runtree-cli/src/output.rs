@@ -90,9 +90,7 @@ pub fn format_observation_event_text(ev: &runtree_protocol::ObservationEvent) ->
                 .as_deref()
                 .map(|s| format!(":{s}"))
                 .unwrap_or_default();
-            let code_part = exit_code
-                .map(|c| format!(" exit={c}"))
-                .unwrap_or_default();
+            let code_part = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
             let detail_part = detail
                 .as_deref()
                 .map(|d| format!(" {d}"))
@@ -269,16 +267,17 @@ pub fn format_log_query_text_lines(
         return lines;
     }
 
-    let first_ev_seq = resp.events.first().map(runtree_protocol::ObservationEvent::seq);
+    let first_ev_seq = resp
+        .events
+        .first()
+        .map(runtree_protocol::ObservationEvent::seq);
     let head_omitted = resp
         .omitted_seq_range
         .zip(first_ev_seq)
         .is_some_and(|([_, ob], first)| ob < first);
 
     let mut emitted_omitted = false;
-    if head_omitted
-        && let Some(ref hint) = resp.hint
-    {
+    if head_omitted && let Some(ref hint) = resp.hint {
         lines.push(format!("# {hint}"));
         emitted_omitted = true;
     }
@@ -289,10 +288,9 @@ pub fn format_log_query_text_lines(
         {
             let count = resp.omitted_count.unwrap_or(0);
             if resp.source.as_deref() == Some("on-demand") {
-                let hint_part = resp
-                    .hint
-                    .as_deref()
-                    .unwrap_or("pass a larger `-n` / `--max-bytes`, or narrow `--since` / `--grep`");
+                let hint_part = resp.hint.as_deref().unwrap_or(
+                    "pass a larger `-n` / `--max-bytes`, or narrow `--since` / `--grep`",
+                );
                 lines.push(format!("# {count} lines omitted -- {hint_part}"));
             } else {
                 lines.push(format!(
@@ -303,9 +301,7 @@ pub fn format_log_query_text_lines(
         }
         lines.push(format_observation_event_text(ev));
     }
-    if !emitted_omitted
-        && let Some(ref hint) = resp.hint
-    {
+    if !emitted_omitted && let Some(ref hint) = resp.hint {
         lines.push(format!("# {hint}"));
     }
     lines

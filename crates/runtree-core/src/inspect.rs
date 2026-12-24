@@ -1954,18 +1954,33 @@ services:
         );
 
         let cmd_h = by_pair["db_bad_cmd=docker"];
-        assert!(cmd_h.fields.contains(&"services.db_bad_cmd.environments.docker.command".into()));
+        assert!(
+            cmd_h
+                .fields
+                .contains(&"services.db_bad_cmd.environments.docker.command".into())
+        );
         assert!(cmd_h.message.contains("worktree.* templates"));
         assert!(cmd_h.message.contains("scope: worktree"));
 
         let env_h = by_pair["db_bad_env=docker"];
-        assert!(env_h.fields.contains(&"services.db_bad_env.environments.docker.env.SLOT_MOD".into()));
-        assert!(env_h.fields.contains(&"services.db_bad_env.environments.docker.env.RUN_TAG".into()));
+        assert!(
+            env_h
+                .fields
+                .contains(&"services.db_bad_env.environments.docker.env.SLOT_MOD".into())
+        );
+        assert!(
+            env_h
+                .fields
+                .contains(&"services.db_bad_env.environments.docker.env.RUN_TAG".into())
+        );
         assert!(env_h.message.contains("worktree.* templates"));
         assert!(env_h.message.contains("run.id"));
 
         let wt_h = by_pair["worker_bad_run_id=local"];
-        assert!(wt_h.fields.contains(&"services.worker_bad_run_id.environments.local.command".into()));
+        assert!(
+            wt_h.fields
+                .contains(&"services.worker_bad_run_id.environments.local.command".into())
+        );
         assert!(wt_h.message.contains("run.id"));
         assert!(wt_h.message.contains("scope: run"));
 

@@ -143,7 +143,15 @@ pub(super) fn render_key(
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
-    interpolate(raw, selections, exports, secret_exports, contexts, path, true)
+    interpolate(
+        raw,
+        selections,
+        exports,
+        secret_exports,
+        contexts,
+        path,
+        true,
+    )
 }
 
 pub(super) fn render(

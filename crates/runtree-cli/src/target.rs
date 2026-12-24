@@ -225,7 +225,9 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             } else {
                 Err(
                     RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
-                        .with_hint("List active IDs with `runtree status --active --compact --json`."),
+                        .with_hint(
+                            "List active IDs with `runtree status --active --compact --json`.",
+                        ),
                 )
             }
         }

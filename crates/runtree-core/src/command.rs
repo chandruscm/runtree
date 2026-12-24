@@ -492,8 +492,13 @@ mod tests {
             build_launch_command("exec"),
             LaunchCommand::Shell("exec".into())
         );
-        for builtin_cmd in ["cd subdir", "umask 077", "export FOO", "command -v tool", ". ./env.sh"]
-        {
+        for builtin_cmd in [
+            "cd subdir",
+            "umask 077",
+            "export FOO",
+            "command -v tool",
+            ". ./env.sh",
+        ] {
             assert_eq!(
                 build_launch_command(builtin_cmd),
                 LaunchCommand::Shell(builtin_cmd.into()),

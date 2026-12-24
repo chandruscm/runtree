@@ -6439,9 +6439,7 @@ defaultPreset: local
                     if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
                         assert_eq!(
                             v["variables"]["DATABASE_URL"],
-                            format!(
-                                "postgresql://pg:pg@127.0.0.1:{p}/isoapp_feat_auth_db"
-                            )
+                            format!("postgresql://pg:pg@127.0.0.1:{p}/isoapp_feat_auth_db")
                         );
                         live_db_port = Some(p.to_string());
                         break;
@@ -6453,9 +6451,8 @@ defaultPreset: local
     let live_port = live_db_port.expect("expected live allocated TCP port for pgmock");
 
     let expected_pg = format!("DB_READY_PORT={live_port}");
-    let expected_worker = format!(
-        "WORKER_DB=postgresql://pg:pg@127.0.0.1:{live_port}/isoapp_feat_auth_db"
-    );
+    let expected_worker =
+        format!("WORKER_DB=postgresql://pg:pg@127.0.0.1:{live_port}/isoapp_feat_auth_db");
     for _ in 0..75 {
         let seen = fg_captured.lock().unwrap().clone();
         if seen.contains(&expected_pg) && seen.contains(&expected_worker) {
@@ -8336,7 +8333,9 @@ defaultPreset: local
     );
     let cancel_v: Value = serde_json::from_slice(&cancel_stop.stdout).unwrap();
     assert_eq!(cancel_v["ok"], true);
-    let server_action = cancel_v["services"]["server"]["action"].as_str().unwrap_or("");
+    let server_action = cancel_v["services"]["server"]["action"]
+        .as_str()
+        .unwrap_or("");
     assert!(
         matches!(server_action, "cancelled" | "stopped"),
         "expected cancelled/stopped service action: {cancel_v}"
@@ -11418,7 +11417,12 @@ defaultPreset: local
     assert_eq!(json_ok_v["ok"], true);
     assert_eq!(json_ok_v["service"], "api");
     assert_eq!(json_ok_v["exitCode"], 0);
-    assert!(json_ok_v["stdout"].as_str().unwrap().contains("***REDACTED***"));
+    assert!(
+        json_ok_v["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("***REDACTED***")
+    );
     assert_eq!(json_ok_v["stderr"], "err-note");
 
     let json_fail = Command::new(runtree_bin())
@@ -14443,7 +14447,14 @@ services:
     let waited = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--wait-for", "READY_MARKER", "--timeout", "5s"],
+        &[
+            "logs",
+            "api",
+            "--wait-for",
+            "READY_MARKER",
+            "--timeout",
+            "5s",
+        ],
         0,
     );
     assert_eq!(waited["settled"], true);
@@ -14470,7 +14481,13 @@ services:
     let summary_text = Command::new(runtree_bin())
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
-        .args(["--state-dir", state.to_str().unwrap(), "logs", "--summary", "--text"])
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "logs",
+            "--summary",
+            "--text",
+        ])
         .output()
         .unwrap();
     assert!(summary_text.status.success());
@@ -14483,7 +14500,15 @@ services:
     let excluded = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--exclude", "/health", "-n", "10", "--no-collapse"],
+        &[
+            "logs",
+            "api",
+            "--exclude",
+            "/health",
+            "-n",
+            "10",
+            "--no-collapse",
+        ],
         0,
     );
     assert_eq!(excluded["excludedCount"], 2);
@@ -14531,7 +14556,13 @@ services:
     let text_logs = Command::new(runtree_bin())
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
-        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--text"])
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "logs",
+            "api",
+            "--text",
+        ])
         .output()
         .unwrap();
     assert!(text_logs.status.success());
@@ -14668,12 +14699,26 @@ services:
     let _ = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--id", &run_a_id, "--wait-for", "API_READY", "--timeout", "5s"],
+        &[
+            "logs",
+            "api",
+            "--id",
+            &run_a_id,
+            "--wait-for",
+            "API_READY",
+            "--timeout",
+            "5s",
+        ],
         0,
     );
 
     // 2. Shared-service (`scope: repository`) proxy traffic is visible to BOTH Run A and Run B!
-    let status = cli_json(&repo, &state, &["status", "--active", "--compact", "--id", &run_a_id], 0);
+    let status = cli_json(
+        &repo,
+        &state,
+        &["status", "--active", "--compact", "--id", &run_a_id],
+        0,
+    );
     let shared_url = status["deployments"][0]["services"]["shared"]["url"]
         .as_str()
         .unwrap()
@@ -14708,16 +14753,41 @@ services:
         .unwrap()
         .to_string();
 
-    let traffic_a = cli_json(&repo, &state, &["traffic", "--id", &run_a_id, "--errors"], 0);
-    let traffic_b = cli_json(&repo, &state, &["traffic", "--id", &run_b_id, "--errors"], 0);
-    assert_eq!(traffic_a["records"].as_array().unwrap().len(), 1, "{traffic_a}");
-    assert_eq!(traffic_b["records"].as_array().unwrap().len(), 1, "{traffic_b}");
+    let traffic_a = cli_json(
+        &repo,
+        &state,
+        &["traffic", "--id", &run_a_id, "--errors"],
+        0,
+    );
+    let traffic_b = cli_json(
+        &repo,
+        &state,
+        &["traffic", "--id", &run_b_id, "--errors"],
+        0,
+    );
+    assert_eq!(
+        traffic_a["records"].as_array().unwrap().len(),
+        1,
+        "{traffic_a}"
+    );
+    assert_eq!(
+        traffic_b["records"].as_array().unwrap().len(),
+        1,
+        "{traffic_b}"
+    );
 
     // 3. Passing W3C `Server-Timing: trace;desc` traceparent directly to `logs --request-id` works!
     let corr_tp = cli_json(
         &repo,
         &state,
-        &["logs", "--id", &run_a_id, "--request-id", &traceparent, "--include-proxy"],
+        &[
+            "logs",
+            "--id",
+            &run_a_id,
+            "--request-id",
+            &traceparent,
+            "--include-proxy",
+        ],
         0,
     );
     assert!(
@@ -14726,26 +14796,57 @@ services:
     );
 
     // 4. Invalid `--status` fails with INVALID_ARGS (exit 2), and mark validation rejects numeric & `..`.
-    let bad_status = cli_json(&repo, &state, &["traffic", "--id", &run_a_id, "--status", "bogus"], 2);
+    let bad_status = cli_json(
+        &repo,
+        &state,
+        &["traffic", "--id", &run_a_id, "--status", "bogus"],
+        2,
+    );
     assert_eq!(bad_status["error"]["code"], "INVALID_ARGS");
-    let bad_mark = cli_json(&repo, &state, &["logs", "mark", "12345", "--id", &run_a_id], 2);
+    let bad_mark = cli_json(
+        &repo,
+        &state,
+        &["logs", "mark", "12345", "--id", &run_a_id],
+        2,
+    );
     assert_eq!(bad_mark["error"]["code"], "INVALID_ARGS");
-    let bad_mark2 = cli_json(&repo, &state, &["logs", "mark", "a..b", "--id", &run_a_id], 2);
+    let bad_mark2 = cli_json(
+        &repo,
+        &state,
+        &["logs", "mark", "a..b", "--id", &run_a_id],
+        2,
+    );
     assert_eq!(bad_mark2["error"]["code"], "INVALID_ARGS");
-    let bogus_marks = cli_json(&repo, &state, &["logs", "marks", "--id", "rt-does-not-exist"], 3);
+    let bogus_marks = cli_json(
+        &repo,
+        &state,
+        &["logs", "marks", "--id", "rt-does-not-exist"],
+        3,
+    );
     assert_eq!(bogus_marks["error"]["code"], "RUN_NOT_FOUND");
 
     // 5. `logs --plain` preserves duplicate lines and long >2 KiB lines untruncated!
     let plain_out = Command::new(runtree_bin())
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
-        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "--plain"])
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "logs",
+            "api",
+            "--id",
+            &run_a_id,
+            "--plain",
+        ])
         .output()
         .unwrap();
     assert!(plain_out.status.success());
     let plain_str = String::from_utf8_lossy(&plain_out.stdout);
     let dup_count = plain_str.lines().filter(|l| *l == "DUP_LINE").count();
-    assert_eq!(dup_count, 2, "plain mode must not silently drop duplicate lines: {plain_str}");
+    assert_eq!(
+        dup_count, 2,
+        "plain mode must not silently drop duplicate lines: {plain_str}"
+    );
     assert!(
         plain_str.contains("_END"),
         "plain mode must not truncate >2KiB lines at 2048 bytes"
@@ -14777,11 +14878,16 @@ services:
     assert_eq!(exec_fail_json["error"]["code"], "EXEC_FAILED");
     let details = &exec_fail_json["error"]["details"];
     assert_eq!(details["processExitCode"], 42);
-    assert!(details.get("stdout").is_none(), "--only-stderr must omit stdout: {details}");
+    assert!(
+        details.get("stdout").is_none(),
+        "--only-stderr must omit stdout: {details}"
+    );
     assert!(details["stderr"].as_str().unwrap().contains("STDERR_KEPT"));
     assert!(details["cursor"].as_u64().is_some());
     assert!(
-        details["capturedLogs"].to_string().contains("SHARED_FAIL_LOG_LINE"),
+        details["capturedLogs"]
+            .to_string()
+            .contains("SHARED_FAIL_LOG_LINE"),
         "failing exec --capture-logs must still attach capturedLogs: {details}"
     );
 
@@ -14809,7 +14915,9 @@ services:
         .unwrap();
     assert_eq!(exec_fail_text.status.code(), Some(42));
     assert!(
-        String::from_utf8_lossy(&exec_fail_text.stdout).trim().is_empty(),
+        String::from_utf8_lossy(&exec_fail_text.stdout)
+            .trim()
+            .is_empty(),
         "non-JSON --only-stderr + --capture-logs must keep stdout empty"
     );
     let err_str = String::from_utf8_lossy(&exec_fail_text.stderr);
@@ -14821,12 +14929,22 @@ services:
         Command::new(runtree_bin())
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
-            .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "-f", "--json"])
+            .args([
+                "--state-dir",
+                state.to_str().unwrap(),
+                "logs",
+                "api",
+                "--id",
+                &run_a_id,
+                "-f",
+                "--json",
+            ])
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut reader = std::io::BufReader::new(follow_child.0.as_mut().unwrap().stdout.take().unwrap());
+    let mut reader =
+        std::io::BufReader::new(follow_child.0.as_mut().unwrap().stdout.take().unwrap());
     let mut first_line = String::new();
     let mut second_line = String::new();
     use std::io::BufRead as _;
@@ -14838,10 +14956,18 @@ services:
     assert_eq!(meta_val["runId"], run_a_id);
     assert!(meta_val["baseTs"].as_str().is_some());
     let ev_val: serde_json::Value = serde_json::from_str(second_line.trim()).unwrap();
-    assert_eq!(ev_val["service"], "api", "NDJSON stream must never hoist/omit service: {ev_val}");
+    assert_eq!(
+        ev_val["service"], "api",
+        "NDJSON stream must never hoist/omit service: {ev_val}"
+    );
 
     // 8. `env --json` emits matching `secretDigests`, while `env --explain --json` omits `secretDigest`.
-    let env_all = cli_json(&repo, &state, &["env", "api", "--id", &run_a_id, "--json"], 0);
+    let env_all = cli_json(
+        &repo,
+        &state,
+        &["env", "api", "--id", &run_a_id, "--json"],
+        0,
+    );
     assert_eq!(
         env_all["secretDigests"]["APP_SECRET"],
         env_all["secretDigests"]["SECOND_SECRET"]
@@ -14849,14 +14975,25 @@ services:
     let env_exp = cli_json(
         &repo,
         &state,
-        &["env", "api", "--id", &run_a_id, "--explain", "APP_SECRET", "--json"],
+        &[
+            "env",
+            "api",
+            "--id",
+            &run_a_id,
+            "--explain",
+            "APP_SECRET",
+            "--json",
+        ],
         0,
     );
     assert!(env_exp.get("secretDigest").is_none(), "{env_exp}");
 
     // 9. Rolled-back run is accessible via `prompt debug --id <failed-id>`!
     let failed = cli_json(&repo, &state, &["start", "broken=fail"], 7);
-    let failed_id = failed["error"]["details"]["id"].as_str().unwrap().to_string();
+    let failed_id = failed["error"]["details"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let debug_prompt = cli_json(&repo, &state, &["prompt", "debug", "--id", &failed_id], 0);
     assert!(
         debug_prompt["prompt"]
@@ -14962,7 +15099,10 @@ defaultPreset: dev
 
     // 1. Start without verify so we can inspect proxy headers, traffic, and verify separately
     let started = cli_json(&repo, &state, &["start", "--no-verify", "--compact"], 0);
-    assert!(started["cursor"].as_u64().is_some(), "start should emit baseline cursor: {started}");
+    assert!(
+        started["cursor"].as_u64().is_some(),
+        "start should emit baseline cursor: {started}"
+    );
     let run_id = started["id"].as_str().unwrap().to_string();
 
     let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
@@ -14985,8 +15125,7 @@ defaultPreset: dev
     // 2. Hit proxied /boom with secret query param; verify X-Request-Id & Server-Timing headers
     let http_get = |path: &str| -> (u16, std::collections::BTreeMap<String, String>) {
         use std::io::{Read, Write};
-        let mut stream =
-            std::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: {api_host}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
         let mut raw = String::new();
@@ -15020,7 +15159,10 @@ defaultPreset: dev
     let server_timing = boom_headers
         .get("server-timing")
         .expect("proxy must emit W3C Server-Timing");
-    assert!(server_timing.contains("trace;desc=\"00-"), "{server_timing}");
+    assert!(
+        server_timing.contains("trace;desc=\"00-"),
+        "{server_timing}"
+    );
 
     // 3. `runtree traffic --errors` shows the 500 with scrubbed secret query param and excludes ready probes
     let traffic = cli_json(&repo, &state, &["traffic", "--errors"], 0);
@@ -15183,36 +15325,64 @@ services:
     )
     .unwrap();
 
-    let started = cli_json(&repo, &state, &["start", "web=local", "api=remote", "--compact"], 0);
+    let started = cli_json(
+        &repo,
+        &state,
+        &["start", "web=local", "api=remote", "--compact"],
+        0,
+    );
     let run_id = started["id"].as_str().unwrap().to_string();
 
     // 1. Default `--since` (`5m`, `RUNTREE_LOGS_SINCE_EXPLICIT` unset), ANSI/`\r` framing, native JSON,
     //    collapse, and run-wide multi-encoding redaction of sibling secret.
-    let default_pull = cli_json(&repo, &state, &["logs", "api", "--id", &run_id, "--compact"], 0);
+    let default_pull = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--id", &run_id, "--compact"],
+        0,
+    );
     assert_eq!(default_pull["source"], "on-demand");
     assert_eq!(default_pull["nextCursor"], 0);
     let raw_default = default_pull.to_string();
-    assert!(raw_default.contains("ENV_SVC=api ENV_NAME=remote MODE=pull"), "{raw_default}");
-    assert!(raw_default.contains("SINCE=5m EXPLICIT=UNSET SECS=300 MS=300000 LINES=200"), "{raw_default}");
-    assert!(raw_default.contains("progress 100% settled"), "{raw_default}");
+    assert!(
+        raw_default.contains("ENV_SVC=api ENV_NAME=remote MODE=pull"),
+        "{raw_default}"
+    );
+    assert!(
+        raw_default.contains("SINCE=5m EXPLICIT=UNSET SECS=300 MS=300000 LINES=200"),
+        "{raw_default}"
+    );
+    assert!(
+        raw_default.contains("progress 100% settled"),
+        "{raw_default}"
+    );
     assert!(!raw_default.contains("progress 10%"), "{raw_default}");
-    assert!(!raw_default.contains(secret), "raw secret leaked: {raw_default}");
-    assert!(!raw_default.contains(&secret_b64), "base64 secret leaked: {raw_default}");
-    assert!(!raw_default.contains(secret_url), "url-encoded secret leaked: {raw_default}");
+    assert!(
+        !raw_default.contains(secret),
+        "raw secret leaked: {raw_default}"
+    );
+    assert!(
+        !raw_default.contains(&secret_b64),
+        "base64 secret leaked: {raw_default}"
+    );
+    assert!(
+        !raw_default.contains(secret_url),
+        "url-encoded secret leaked: {raw_default}"
+    );
     assert!(raw_default.contains("***REDACTED***"), "{raw_default}");
 
     // Native JSON event decoded and redacted; consecutive duplicate collapsed with repeat=2.
     let events = default_pull["events"].as_array().unwrap();
     assert!(
-        events
-            .iter()
-            .any(|e| e.get("json").is_some_and(|j| j["reqId"] == "rt_123" && j["raw"] == "***REDACTED***")),
+        events.iter().any(|e| e
+            .get("json")
+            .is_some_and(|j| j["reqId"] == "rt_123" && j["raw"] == "***REDACTED***")),
         "{default_pull}"
     );
     assert!(
-        events
-            .iter()
-            .any(|e| e.get("text").and_then(Value::as_str) == Some("repeated-remote-line") && e["repeat"] == 2),
+        events.iter().any(|e| e.get("text").and_then(Value::as_str)
+            == Some("repeated-remote-line")
+            && e["repeat"] == 2),
         "{default_pull}"
     );
 
@@ -15237,13 +15407,18 @@ services:
     );
     assert_eq!(explicit_pull["source"], "on-demand");
     assert_eq!(explicit_pull["events"].as_array().unwrap().len(), 2);
-    assert!(explicit_pull.to_string().contains("REQ=rt_123"), "{explicit_pull}");
+    assert!(
+        explicit_pull.to_string().contains("REQ=rt_123"),
+        "{explicit_pull}"
+    );
 
     // Verify `RUNTREE_LOGS_SINCE_EXPLICIT=1` and `SECS=120` when `--since 2m` is passed.
     let since_check = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--id", &run_id, "--since", "2m", "-n", "40", "--grep", "SINCE="],
+        &[
+            "logs", "api", "--id", &run_id, "--since", "2m", "-n", "40", "--grep", "SINCE=",
+        ],
         0,
     );
     assert!(
@@ -15273,12 +15448,23 @@ services:
     );
     assert_eq!(grep_ctx["excludedCount"], 1);
     let ctx_str = grep_ctx.to_string();
-    assert!(ctx_str.contains("context-before-error") && ctx_str.contains("context-after-error"), "{ctx_str}");
+    assert!(
+        ctx_str.contains("context-before-error") && ctx_str.contains("context-after-error"),
+        "{ctx_str}"
+    );
 
     let count_out = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--id", &run_id, "--grep", "repeated-remote-line", "--count"],
+        &[
+            "logs",
+            "api",
+            "--id",
+            &run_id,
+            "--grep",
+            "repeated-remote-line",
+            "--count",
+        ],
         0,
     );
     assert_eq!(count_out["counts"][0]["count"], 2);
@@ -15298,7 +15484,11 @@ services:
         .unwrap();
     assert_eq!(plain_out.status.code(), Some(0));
     let plain_str = String::from_utf8_lossy(&plain_out.stdout);
-    assert_eq!(plain_str.matches("repeated-remote-line").count(), 2, "{plain_str}");
+    assert_eq!(
+        plain_str.matches("repeated-remote-line").count(),
+        2,
+        "{plain_str}"
+    );
     assert!(!plain_str.contains(secret), "{plain_str}");
 
     cli_json(&repo, &state, &["stop", "--all"], 0);
@@ -15343,7 +15533,15 @@ services:
     let pull = cli_json(
         &repo,
         &state,
-        &["logs", "api", "--select", "api=remote", "--since", "1m", "--compact"],
+        &[
+            "logs",
+            "api",
+            "--select",
+            "api=remote",
+            "--since",
+            "1m",
+            "--compact",
+        ],
         0,
     );
     assert_eq!(pull["ok"], true);
@@ -15426,14 +15624,27 @@ services:
     assert_eq!(meta["source"], "on-demand");
     let ev: Value = serde_json::from_str(second_line.trim()).unwrap();
     assert_eq!(ev["service"], "api");
-    assert!(ev["text"].as_str().unwrap().contains("stream-event-1 mode=stream"), "{ev}");
+    assert!(
+        ev["text"]
+            .as_str()
+            .unwrap()
+            .contains("stream-event-1 mode=stream"),
+        "{ev}"
+    );
 
     // Read descendant PID written by `./tail-logs`, then close stdout pipe to trigger BrokenPipe + killpg.
-    let child_pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let child_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     drop(reader);
 
     let status = child.take().wait().unwrap();
-    assert!(status.success(), "expected clean BrokenPipe exit, got {status:?}");
+    assert!(
+        status.success(),
+        "expected clean BrokenPipe exit, got {status:?}"
+    );
 
     // Verify the spawned descendant `sleep 30` was reaped via killpg (zero orphan processes).
     let mut reaped = false;
@@ -15450,7 +15661,10 @@ services:
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(reaped, "descendant PID {child_pid} survived after remote stream closed");
+    assert!(
+        reaped,
+        "descendant PID {child_pid} survived after remote stream closed"
+    );
 }
 
 #[cfg(unix)]
@@ -15523,7 +15737,13 @@ services:
     let started = cli_json(
         &repo,
         &state,
-        &["start", "web=local", "failapi=remote", "slowapi=remote", "--compact"],
+        &[
+            "start",
+            "web=local",
+            "failapi=remote",
+            "slowapi=remote",
+            "--compact",
+        ],
         0,
     );
     let run_id = started["id"].as_str().unwrap().to_string();
@@ -15541,15 +15761,24 @@ services:
 
     let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
     assert_eq!(status["activeDeploymentCount"], 1);
-    assert_eq!(status["deployments"][0]["services"]["web"]["state"], "running");
+    assert_eq!(
+        status["deployments"][0]["services"]["web"]["state"],
+        "running"
+    );
 
     // 2. Timed-out `logs.command` returns LOG_COMMAND_TIMEOUT (ExitCode::ReadyTimeout = 6) and reaps PGID.
     let timed = cli_json(&repo, &state, &["logs", "slowapi", "--id", &run_id], 6);
     assert_eq!(timed["ok"], false);
     assert_eq!(timed["error"]["code"], "LOG_COMMAND_TIMEOUT");
     assert_eq!(timed["error"]["details"]["timeoutMs"], 600);
-    assert_eq!(timed["error"]["hint"], "Narrow --since or raise logs.timeout.");
-    assert!(!timed.to_string().contains("super-secret-err-888"), "{timed}");
+    assert_eq!(
+        timed["error"]["hint"],
+        "Narrow --since or raise logs.timeout."
+    );
+    assert!(
+        !timed.to_string().contains("super-secret-err-888"),
+        "{timed}"
+    );
 
     let pid_str = fs::read_to_string(&slow_pid_file)
         .expect("slow-logs script should have written descendant PID before timing out");
@@ -15654,10 +15883,19 @@ services:
     let svcs = summary["services"].as_array().unwrap();
     let both_row = svcs.iter().find(|s| s["service"] == "both").unwrap();
     assert_eq!(both_row["state"], "configured");
-    assert_eq!(both_row["onDemandLogs"], serde_json::json!({"pull": true, "stream": true}));
+    assert_eq!(
+        both_row["onDemandLogs"],
+        serde_json::json!({"pull": true, "stream": true})
+    );
     let pull_row = svcs.iter().find(|s| s["service"] == "pullonly").unwrap();
-    assert_eq!(pull_row["onDemandLogs"], serde_json::json!({"pull": true, "stream": false}));
-    assert!(!marker.exists(), "`logs --summary` must never run logs.command");
+    assert_eq!(
+        pull_row["onDemandLogs"],
+        serde_json::json!({"pull": true, "stream": false})
+    );
+    assert!(
+        !marker.exists(),
+        "`logs --summary` must never run logs.command"
+    );
 
     // Text summary renders clean on-demand notation without local ring counters.
     let summary_text = state_command(&state)
@@ -15667,29 +15905,53 @@ services:
         .unwrap();
     assert_eq!(summary_text.status.code(), Some(0));
     let summary_str = String::from_utf8_lossy(&summary_text.stdout);
-    assert!(summary_str.contains("both  state=configured  logs=on-demand (pull,stream)"), "{summary_str}");
+    assert!(
+        summary_str.contains("both  state=configured  logs=on-demand (pull,stream)"),
+        "{summary_str}"
+    );
 
     // 2. `logs --all` and implicit `logs` NEVER run `logs.command`.
     let _ = cli_json(&repo, &state, &["logs", "--all", "--id", &run_id], 0);
     let _ = cli_json(&repo, &state, &["logs", "--id", &run_id], 0);
-    assert!(!marker.exists(), "`logs --all` / bare `logs` must never run logs.command");
+    assert!(
+        !marker.exists(),
+        "`logs --all` / bare `logs` must never run logs.command"
+    );
 
     // 3. Ring-only flags fail with `INVALID_ARGS` and `unsupportedFlags`.
     let ring_err = cli_json(
         &repo,
         &state,
-        &["logs", "both", "--id", &run_id, "--after", "1", "--since-mark", "m", "--between", "1..2"],
+        &[
+            "logs",
+            "both",
+            "--id",
+            &run_id,
+            "--after",
+            "1",
+            "--since-mark",
+            "m",
+            "--between",
+            "1..2",
+        ],
         2,
     );
     assert_eq!(ring_err["error"]["code"], "INVALID_ARGS");
-    let unsupported = ring_err["error"]["details"]["unsupportedFlags"].as_array().unwrap();
+    let unsupported = ring_err["error"]["details"]["unsupportedFlags"]
+        .as_array()
+        .unwrap();
     assert!(unsupported.contains(&serde_json::json!("--after")));
     assert!(unsupported.contains(&serde_json::json!("--since-mark")));
     assert!(unsupported.contains(&serde_json::json!("--between")));
     assert!(!marker.exists());
 
     // 4. Mode mismatches fail with `UNSUPPORTED_LOG_MODE` (ExitCode::InvalidArgs = 2).
-    let no_stream = cli_json(&repo, &state, &["logs", "pullonly", "--id", &run_id, "-f"], 2);
+    let no_stream = cli_json(
+        &repo,
+        &state,
+        &["logs", "pullonly", "--id", &run_id, "-f"],
+        2,
+    );
     assert_eq!(no_stream["error"]["code"], "UNSUPPORTED_LOG_MODE");
     let no_pull = cli_json(&repo, &state, &["logs", "streamonly", "--id", &run_id], 2);
     assert_eq!(no_pull["error"]["code"], "UNSUPPORTED_LOG_MODE");
@@ -15707,7 +15969,15 @@ services:
     let managed_follow_rid = cli_json(
         &repo,
         &state,
-        &["logs", "web", "--id", &run_id, "-f", "--request-id", "rt_123"],
+        &[
+            "logs",
+            "web",
+            "--id",
+            &run_id,
+            "-f",
+            "--request-id",
+            "rt_123",
+        ],
         2,
     );
     assert_eq!(managed_follow_rid["error"]["code"], "INVALID_ARGS");
@@ -15836,7 +16106,10 @@ services:
         .iter()
         .filter(|v| v["text"].as_str() == Some("dup-live"))
         .count();
-    assert_eq!(dup_count, 2, "live -f must not drop consecutive duplicates: {ndjson_lines:?}");
+    assert_eq!(
+        dup_count, 2,
+        "live -f must not drop consecutive duplicates: {ndjson_lines:?}"
+    );
     let stderr_str = String::from_utf8_lossy(&partial_out.stderr);
     assert!(!stderr_str.contains("super-secret-ansi-99"), "{stderr_str}");
     assert!(stderr_str.contains("***REDACTED***"), "{stderr_str}");
@@ -15913,7 +16186,8 @@ services:
         dry_str.contains("launch override: PORT=***REDACTED*** (configured)"),
         "expected redacted launch override in dry-run text: {dry_str}"
     );
-    assert!(!dry_str.contains("s3cr"), "short secret leaked in dry-run text: {dry_str}");
+    assert!(
+        !dry_str.contains("s3cr"),
+        "short secret leaked in dry-run text: {dry_str}"
+    );
 }
-
-

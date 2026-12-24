@@ -641,7 +641,9 @@ pub fn validate_status_spec(spec: &str) -> RuntreeResult<()> {
             "Empty `--status` filter",
             ExitCode::InvalidArgs,
         )
-        .with_hint("Use HTTP status codes or ranges like `5xx`, `4xx,5xx`, `404`, `500-504`, or `>=400`."));
+        .with_hint(
+            "Use HTTP status codes or ranges like `5xx`, `4xx,5xx`, `404`, `500-504`, or `>=400`.",
+        ));
     }
     for raw_part in trimmed.split(',') {
         let part = raw_part.trim().to_ascii_lowercase();
@@ -662,8 +664,7 @@ pub fn validate_status_spec(spec: &str) -> RuntreeResult<()> {
                 (Ok(lo), Ok(hi)) if (100..=599).contains(&lo) && (100..=599).contains(&hi) && lo <= hi
             )
         } else {
-            part.parse::<u16>()
-                .is_ok_and(|n| (100..=599).contains(&n))
+            part.parse::<u16>().is_ok_and(|n| (100..=599).contains(&n))
         };
         if !valid {
             return Err(RuntreeError::new(
@@ -926,9 +927,7 @@ impl ProxyManager {
                         && r.worktree_slug == worktree_slug
                         && r.env_name == env_name
                         && r.service_id == service_id;
-                    if drop_route
-                        && let Some(ref pid) = r.pane_id
-                    {
+                    if drop_route && let Some(ref pid) = r.pane_id {
                         removed_panes.push(pid.clone());
                     }
                     !drop_route
@@ -1545,9 +1544,7 @@ pub(crate) fn decorate_proxy_response(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_valid_request_id)
         .is_some();
-    if !has_valid_req_id
-        && let Ok(hv) = HeaderValue::from_str(request_id)
-    {
+    if !has_valid_req_id && let Ok(hv) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static("x-request-id"), hv);
     }
 
@@ -2079,7 +2076,10 @@ async fn handle_proxy_request(
         }
         Err(e) => finish_error(
             StatusCode::BAD_GATEWAY,
-            format!("502 Bad Gateway — upstream `{}` failed: {e}\n", route.service_id),
+            format!(
+                "502 Bad Gateway — upstream `{}` failed: {e}\n",
+                route.service_id
+            ),
             host,
             Some(&route),
             Some(format!("upstream error: {e}")),
@@ -2134,8 +2134,14 @@ mod tests {
         let (tp, tid) = parse_valid_traceparent(valid).unwrap();
         assert_eq!(tp, valid);
         assert_eq!(tid, "4bf92f3577b34da6a3ce929d0e0e4736");
-        assert!(parse_valid_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
-        assert!(parse_valid_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
+        assert!(
+            parse_valid_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                .is_none()
+        );
+        assert!(
+            parse_valid_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+                .is_none()
+        );
         assert!(parse_valid_traceparent("not-a-traceparent").is_none());
 
         // 2. Non-CORS response: sets X-Request-Id + appends Server-Timing without fabricating ACAO.
@@ -2182,12 +2188,12 @@ mod tests {
         // 4. Existing wildcard ACEH is left untouched.
         let mut cors_star = http::HeaderMap::new();
         cors_star.insert("access-control-allow-origin", HeaderValue::from_static("*"));
-        cors_star.insert("access-control-expose-headers", HeaderValue::from_static("*"));
-        decorate_proxy_response(&mut cors_star, "rt_abc123", valid, 5);
-        assert_eq!(
-            cors_star.get("access-control-expose-headers").unwrap(),
-            "*"
+        cors_star.insert(
+            "access-control-expose-headers",
+            HeaderValue::from_static("*"),
         );
+        decorate_proxy_response(&mut cors_star, "rt_abc123", valid, 5);
+        assert_eq!(cors_star.get("access-control-expose-headers").unwrap(), "*");
     }
 
     #[test]
@@ -2285,7 +2291,9 @@ mod tests {
 
         // `TrafficRunScope` matches shared-service pairs and rejects `deployment_id: None`.
         let mut scope = TrafficRunScope::default();
-        scope.service_pairs.insert(("rt-shared-dev".into(), "db".into()));
+        scope
+            .service_pairs
+            .insert(("rt-shared-dev".into(), "db".into()));
         let shared_route = RouteInfo {
             deployment_id: Some("rt-shared-dev".into()),
             service_id: "db".into(),
@@ -2308,12 +2316,23 @@ mod tests {
 
         // CORS `ACAC: true` + `ACEH: *` still appends explicit `X-Request-Id, Server-Timing`.
         let mut hdrs = http::HeaderMap::new();
-        hdrs.insert("access-control-allow-origin", "https://app.test".parse().unwrap());
+        hdrs.insert(
+            "access-control-allow-origin",
+            "https://app.test".parse().unwrap(),
+        );
         hdrs.insert("access-control-allow-credentials", "true".parse().unwrap());
         hdrs.insert("access-control-expose-headers", "*".parse().unwrap());
-        decorate_proxy_response(&mut hdrs, "rt_123", "00-11111111111111111111111111111111-1111111111111111-01", 5);
+        decorate_proxy_response(
+            &mut hdrs,
+            "rt_123",
+            "00-11111111111111111111111111111111-1111111111111111-01",
+            5,
+        );
         let aceh = hdrs["access-control-expose-headers"].to_str().unwrap();
-        assert!(aceh.contains("X-Request-Id") && aceh.contains("Server-Timing"), "{aceh}");
+        assert!(
+            aceh.contains("X-Request-Id") && aceh.contains("Server-Timing"),
+            "{aceh}"
+        );
 
         // Snapshot secrets before pane exit still scrubs in-flight proxy error paths.
         let snap = store.snapshot_secrets(route.pane_id.as_deref());
