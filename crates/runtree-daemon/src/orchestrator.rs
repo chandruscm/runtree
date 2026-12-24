@@ -347,9 +347,9 @@ fn task_error(task: &ResolvedTask, phase: &str, err: RuntreeError) -> RuntreeErr
         _ => "check",
     };
     task.sensitive
-        .error(err)
+        .redact_error(err)
         .with_detail("task", task.id.clone().into())
-        .with_detail("cwd", task.sensitive.scrub(&task.cwd).into())
+        .with_detail("cwd", task.sensitive.redact(&task.cwd).into())
         .with_detail("phase", phase.into())
         .with_detail("field", format!("tasks.{}.{field}", task.id).into())
         .with_detail("scope", serde_json::json!(task.scope))
@@ -362,7 +362,7 @@ fn task_text(task: &ResolvedTask, stdout: &[u8], stderr: &[u8]) -> String {
         String::from_utf8_lossy(stderr)
     );
     task.sensitive
-        .scrub(&runtree_protocol::strip_ansi_escapes(text.trim()))
+        .redact(&runtree_protocol::strip_ansi_escapes(text.trim()))
 }
 
 async fn task_satisfied(task: &ResolvedTask, phase: &str) -> RuntreeResult<bool> {
@@ -669,7 +669,7 @@ async fn evaluate_locked(
             status: if satisfied { "skipped" } else { "pending" },
             task_id: task.id.clone(),
             cwd: task.cwd.clone(),
-            command: task.sensitive.scrub(&task.command),
+            command: task.sensitive.redact(&task.command),
             exit_code: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             output: String::new(),
@@ -692,7 +692,7 @@ async fn evaluate_locked(
         status: "completed",
         task_id: task.id.clone(),
         cwd: task.cwd.clone(),
-        command: task.sensitive.scrub(&task.command),
+        command: task.sensitive.redact(&task.command),
         exit_code: code,
         duration_ms: started.elapsed().as_millis() as u64,
         output: scrubbed,
@@ -786,7 +786,7 @@ pub async fn execute_adhoc_passthrough(
     timeout_ms: Option<u64>,
 ) -> RuntreeResult<i32> {
     let mut cmd = build_exec_command(exec)?;
-    let display_cmd = exec.sensitive.argv(&exec.command).join(" ");
+    let display_cmd = exec.sensitive.redact_argv(&exec.command).join(" ");
 
     match timeout_ms {
         None => {
@@ -840,7 +840,10 @@ pub async fn execute_adhoc_passthrough(
                         format!("Command `{display_cmd}` timed out after {ms}ms"),
                         ExitCode::ReadyTimeout,
                     )
-                    .with_detail("command", serde_json::json!(exec.sensitive.argv(&exec.command)))
+                    .with_detail(
+                "command",
+                serde_json::json!(exec.sensitive.redact_argv(&exec.command)),
+            )
                     .with_detail("cwd", serde_json::json!(exec.cwd))
                     .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 5m`) if this command is expected to run longer."))
                 }
@@ -857,7 +860,7 @@ pub async fn execute_adhoc_captured(
 ) -> RuntreeResult<ExecResult> {
     let started = std::time::Instant::now();
     let cmd = build_exec_command(exec)?;
-    let display_cmd = exec.sensitive.argv(&exec.command).join(" ");
+    let display_cmd = exec.sensitive.redact_argv(&exec.command).join(" ");
 
     let output = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
         .await
@@ -873,7 +876,10 @@ pub async fn execute_adhoc_captured(
                 format!("Command `{display_cmd}` timed out after {timeout_ms}ms"),
                 ExitCode::ReadyTimeout,
             )
-            .with_detail("command", serde_json::json!(exec.sensitive.argv(&exec.command)))
+            .with_detail(
+                "command",
+                serde_json::json!(exec.sensitive.redact_argv(&exec.command)),
+            )
             .with_detail("cwd", serde_json::json!(exec.cwd))
             .with_hint("Pass a larger `--timeout <duration>` (e.g. `--timeout 10m`) if this command is expected to run longer."),
             CommandTimeoutError::Wait(err) => RuntreeError::new(
@@ -885,10 +891,10 @@ pub async fn execute_adhoc_captured(
 
     let stdout_clean = exec
         .sensitive
-        .scrub(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
+        .redact(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
     let stderr_clean = exec
         .sensitive
-        .scrub(String::from_utf8_lossy(&output.stderr).trim_end_matches('\n'));
+        .redact(String::from_utf8_lossy(&output.stderr).trim_end_matches('\n'));
     let code = exit_status_to_code(output.status);
     let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -902,7 +908,7 @@ pub async fn execute_adhoc_captured(
         .with_detail("cwd", serde_json::json!(exec.cwd))
         .with_detail(
             "command",
-            serde_json::json!(exec.sensitive.argv(&exec.command)),
+            serde_json::json!(exec.sensitive.redact_argv(&exec.command)),
         )
         .with_detail("shell", serde_json::json!(exec.shell))
         .with_detail("processExitCode", serde_json::json!(code))
@@ -914,7 +920,7 @@ pub async fn execute_adhoc_captured(
     Ok(ExecResult {
         service: exec.service_id.clone(),
         cwd: exec.cwd.clone(),
-        command: exec.sensitive.argv(&exec.command),
+        command: exec.sensitive.redact_argv(&exec.command),
         shell: exec.shell.clone(),
         exit_code: code,
         duration_ms,
@@ -1156,7 +1162,7 @@ async fn launch_error(
             error = error.with_detail("cwd", svc.cwd.clone().into());
         }
     }
-    plan.sensitive.error(
+    plan.sensitive.redact_error(
         error
             .with_detail("id", plan.deployment_id.clone().into())
             .with_detail("worktree", plan.worktree.slug.clone().into()),
@@ -1319,7 +1325,7 @@ impl<'a> LaunchBatch<'a> {
             scope: svc.scope,
             origin: Some(ServiceOrigin::Runtree),
             note: wildcard_note,
-            url: url.map(|url| resolved.sensitive.scrub(url)),
+            url: url.map(|url| resolved.sensitive.redact_http_target(url)),
             origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
             allocated_port: started.allocated_port.or_else(|| svc.single_named_port()),
             allocated_ports: svc.allocated_ports.clone(),
@@ -1559,8 +1565,13 @@ async fn start_prepared(
                         action: "configured".into(),
                         scope: svc.scope,
                         origin: Some(provider.origin),
-                        url: svc.endpoint.as_ref().map(|u| resolved.sensitive.scrub(u)),
-                        origin_url: svc.origin_url().map(|u| resolved.sensitive.scrub(&u)),
+                        url: svc
+                            .endpoint
+                            .as_ref()
+                            .map(|u| resolved.sensitive.redact_http_target(u)),
+                        origin_url: svc
+                            .origin_url()
+                            .map(|u| resolved.sensitive.redact_http_target(&u)),
                         allocated_port: None,
                         allocated_ports: BTreeMap::new(),
                         pid: None,
@@ -1658,7 +1669,8 @@ async fn start_prepared(
                                 scope: svc.scope,
                                 origin: Some(ex.origin),
                                 note: Some(reuse_note),
-                                url: live_url.map(|url| resolved.sensitive.scrub(&url)),
+                                url: live_url
+                                    .map(|url| resolved.sensitive.redact_http_target(&url)),
                                 origin_url: svc.route.as_ref().map(|r| r.origin.clone()),
                                 allocated_port: ex.port.or_else(|| svc.single_named_port()),
                                 allocated_ports: if !ex.allocated_ports.is_empty() {
@@ -1914,7 +1926,7 @@ async fn start_prepared(
         env_name: env_name.to_string(),
         tasks_ran,
         services: actions,
-        links: resolved.sensitive.links(&resolved.links),
+        links: resolved.sensitive.redact_links(&resolved.links),
         verify_results,
     })
 }
@@ -2257,7 +2269,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             env_name: env_name.to_string(),
             tasks_ran: prepared.results,
             services: results,
-            links: resolved.sensitive.links(&resolved.links),
+            links: resolved.sensitive.redact_links(&resolved.links),
             verify_results: vec![],
         });
     }
@@ -2479,10 +2491,11 @@ fn build_start_service_request(
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);
 
-    let mut sensitive = resolved.sensitive.relevant_to(&format!(
-        "{}\n{}\n{}\n{}",
+    let sensitive = resolved.sensitive.relevant_to(&format!(
+        "{}\n{}\n{}\n{}\n{}",
         svc.command,
         svc.env.values().cloned().collect::<Vec<_>>().join("\n"),
+        caller_env.values().cloned().collect::<Vec<_>>().join("\n"),
         splits
             .iter()
             .filter_map(|s| s.command.as_deref())
@@ -2490,7 +2503,6 @@ fn build_start_service_request(
             .join("\n"),
         serde_json::to_string(&svc.health).expect("serializable health check")
     ));
-    sensitive.record_env(&caller_env);
     StartServiceRequest {
         sensitive,
         deployment_id: eff_dep_id,

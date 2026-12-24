@@ -2,13 +2,14 @@
 use super::{ContextInputs, invalid, lookup_export_path};
 use crate::template::{CoalesceTerm, parse_expr};
 use runtree_protocol::{
-    RuntreeError, RuntreeResult, Selections, SensitiveValues, endpoint_context_error,
-    has_interpolation, is_secret_key, valid_endpoint,
+    RuntreeError, RuntreeResult, Selections, endpoint_context_error, has_interpolation,
+    matches_secret_pattern, valid_endpoint,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 type Exports = BTreeMap<String, BTreeMap<String, Value>>;
+type SecretExports = BTreeMap<String, Vec<String>>;
 
 fn invalid_url(path: &str) -> RuntreeError {
     invalid(
@@ -24,6 +25,7 @@ fn eval_public_expr(
     inner: &str,
     selections: &Selections,
     exports: &Exports,
+    secret_exports: &SecretExports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
@@ -41,7 +43,12 @@ fn eval_public_expr(
                 let Some(export_key) = r.export_key() else {
                     return Err(endpoint_context_error(path));
                 };
-                if is_secret_key(export_key) || export_key.split('.').any(is_secret_key) {
+                if let Some(pats) = secret_exports.get(&r.service)
+                    && (matches_secret_pattern(export_key, pats)
+                        || export_key
+                            .split('.')
+                            .any(|seg| matches_secret_pattern(seg, pats)))
+                {
                     return Err(endpoint_context_error(path));
                 }
                 if r.optional && !selections.contains_key(&r.service) {
@@ -79,6 +86,7 @@ fn interpolate(
     raw: &str,
     selections: &Selections,
     exports: &Exports,
+    secret_exports: &SecretExports,
     contexts: ContextInputs<'_>,
     path: &str,
     key: bool,
@@ -86,7 +94,14 @@ fn interpolate(
     let mut result = String::new();
     let mut end = 0;
     for span in crate::template::scan_templates(raw) {
-        let value = eval_public_expr(span.inner, selections, exports, contexts, path)?;
+        let value = eval_public_expr(
+            span.inner,
+            selections,
+            exports,
+            secret_exports,
+            contexts,
+            path,
+        )?;
         if !key && span.start == 0 && span.end == raw.len() {
             return Ok(value);
         }
@@ -109,28 +124,43 @@ pub(super) fn render_key(
     raw: &str,
     selections: &Selections,
     exports: &Exports,
+    secret_exports: &SecretExports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
-    interpolate(raw, selections, exports, contexts, path, true)
+    interpolate(raw, selections, exports, secret_exports, contexts, path, true)
 }
 
 pub(super) fn render(
     value: &Value,
     selections: &Selections,
     exports: &Exports,
+    secret_exports: &SecretExports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
     match value {
-        Value::String(s) => interpolate(s, selections, exports, contexts, path, false),
+        Value::String(s) => interpolate(
+            s,
+            selections,
+            exports,
+            secret_exports,
+            contexts,
+            path,
+            false,
+        ),
         Value::Array(items) => items
             .iter()
-            .map(|v| render(v, selections, exports, contexts, path))
+            .map(|v| render(v, selections, exports, secret_exports, contexts, path))
             .collect(),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| Ok((k.clone(), render(v, selections, exports, contexts, path)?)))
+            .map(|(k, v)| {
+                Ok((
+                    k.clone(),
+                    render(v, selections, exports, secret_exports, contexts, path)?,
+                ))
+            })
             .collect(),
         other => Ok(other.clone()),
     }
@@ -140,15 +170,23 @@ pub(super) fn resolve(
     raw: &str,
     selections: &Selections,
     exports: &Exports,
+    secret_exports: &SecretExports,
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<String> {
-    let Value::String(url) = interpolate(raw, selections, exports, contexts, path, false)? else {
+    let Value::String(url) = interpolate(
+        raw,
+        selections,
+        exports,
+        secret_exports,
+        contexts,
+        path,
+        false,
+    )?
+    else {
         return Err(invalid_url(path));
     };
-    let mut sensitive = SensitiveValues::default();
-    sensitive.record_url(&url);
-    if !valid_endpoint(&url) || sensitive.scrub(&url) != url || has_interpolation(&url) {
+    if !valid_endpoint(&url) || has_interpolation(&url) {
         return Err(invalid_url(path));
     }
     Ok(url)

@@ -38,29 +38,29 @@ impl EnvironmentTrace {
         let mut result = vec![];
         while let Some(path) = pending.pop() {
             if seen.insert(path) {
-                let mut node = serde_json::json!({"source": sensitive.scrub(path)});
+                let mut node = serde_json::json!({"source": sensitive.redact(path)});
                 if head == Some(path)
                     && let Some(opt_note) = self.optional_notes.get(&(id.into(), key.into()))
                 {
-                    node["optionalNote"] = Value::String(sensitive.scrub(opt_note));
+                    node["optionalNote"] = Value::String(sensitive.redact(opt_note));
                 }
                 if let Some(coalesce) = self.coalesce_notes.get(path) {
-                    node["coalesce"] = Value::String(sensitive.scrub(coalesce));
+                    node["coalesce"] = Value::String(sensitive.redact(coalesce));
                 }
                 if let Some(changes) = self.changes.get(path).filter(|c| !c.is_empty()) {
                     let mut visible = Value::Array(changes.clone());
-                    sensitive.hide_json(&mut visible);
+                    sensitive.redact_json_value(&mut visible);
                     node["changes"] = visible;
                 }
                 if let Some(prior) = self.previous.get(path) {
-                    node["previous"] = Value::String(sensitive.scrub(prior));
+                    node["previous"] = Value::String(sensitive.redact(prior));
                     pending.push(prior);
                 }
                 if let Some(inputs) = self.edges.get(path) {
                     node["inputs"] = Value::Array(
                         inputs
                             .iter()
-                            .map(|s| Value::String(sensitive.scrub(s)))
+                            .map(|s| Value::String(sensitive.redact(s)))
                             .collect(),
                     );
                     pending.extend(inputs.iter().rev());
@@ -159,7 +159,7 @@ impl EnvironmentTrace {
         if let Some(opt_note) = self.optional_notes.get(&(id.into(), key.into())) {
             label.push_str(&format!(" ({opt_note})"));
         }
-        Some(sensitive.scrub(&label))
+        Some(sensitive.redact(&label))
     }
 
     pub(super) fn optional_kept(&mut self, id: &str, key: &str, skipped_peers: &[String]) {

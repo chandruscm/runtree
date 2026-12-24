@@ -425,7 +425,11 @@ impl LogStream {
             self.discarding = false;
         } else {
             let line = String::from_utf8_lossy(&self.pending);
-            output.push_str(&self.sensitive.scrub(line.trim_end_matches(['\r', '\n'])));
+            output.push_str(
+                &self
+                    .sensitive
+                    .redact_preserving_ansi(line.trim_end_matches(['\r', '\n'])),
+            );
             output.push('\n');
             self.pending.clear();
         }
@@ -727,8 +731,8 @@ impl PtyManager {
             };
 
             let display_cmd = match &launch {
-                LaunchCommand::Direct(argv) => req.sensitive.argv(argv).join(" "),
-                LaunchCommand::Shell(s) => req.sensitive.scrub(s),
+                LaunchCommand::Direct(argv) => req.sensitive.redact_argv(argv).join(" "),
+                LaunchCommand::Shell(s) => req.sensitive.redact(s),
             };
 
             let pane_info = match self.spawn_pty_pane(
@@ -1009,7 +1013,7 @@ impl PtyManager {
                                         } else {
                                             ServiceHealthState::Degraded
                                         };
-                                        let short_err = g.sensitive.scrub(&err_msg);
+                                        let short_err = g.sensitive.redact(&err_msg);
                                         g.info.health = Some(state);
                                         g.info.last_health_error = Some(short_err.clone());
                                         let can_restart = reached
@@ -1145,8 +1149,8 @@ impl PtyManager {
             )
         };
         let display_cmd = match &launch {
-            LaunchCommand::Direct(argv) => req.sensitive.argv(argv).join(" "),
-            LaunchCommand::Shell(s) => req.sensitive.scrub(s),
+            LaunchCommand::Direct(argv) => req.sensitive.redact_argv(argv).join(" "),
+            LaunchCommand::Shell(s) => req.sensitive.redact(s),
         };
         self.spawn_pty_pane(
             &req.deployment_id,
@@ -1710,7 +1714,13 @@ impl PtyManager {
         })?;
 
         let guard = pane_arc.lock().expect("pane lock");
-        Ok(guard.sensitive.hide(&guard.read_logs(lines, strip_ansi)))
+        Ok(if strip_ansi {
+            guard.sensitive.redact(&guard.read_logs(lines, true))
+        } else {
+            guard
+                .sensitive
+                .redact_preserving_ansi(&guard.read_logs(lines, false))
+        })
     }
 
     pub(crate) fn follow_logs(

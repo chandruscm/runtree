@@ -711,7 +711,7 @@ pub fn evaluate_deployment_status(
         running_count,
         total_count: resolved.services.len(),
         services: svc_statuses,
-        links: resolved.sensitive.links(&resolved.links),
+        links: resolved.sensitive.redact_links(&resolved.links),
         missing_required_env_files: resolved.missing_required_env_files.clone(),
         missing_required_env_vars: resolved.missing_required_env_vars.clone(),
         last_verify: None,
@@ -800,7 +800,7 @@ fn evaluate_service_status(
                 panes: svc_panes,
                 external_command: None,
                 shared_owners,
-                links: resolved.sensitive.links(&svc.links),
+                links: resolved.sensitive.redact_links(&svc.links),
                 health: rp_health,
                 consecutive_failures: rp_consecutive_failures,
                 last_healthy_at: rp_last_healthy_at,
@@ -837,7 +837,7 @@ fn evaluate_service_status(
             links: if svc.route.is_some() && direct.is_none() {
                 Vec::new()
             } else {
-                resolved.sensitive.links(&svc.links)
+                resolved.sensitive.redact_links(&svc.links)
             },
             health: None,
             consecutive_failures: 0,
@@ -876,7 +876,7 @@ fn evaluate_service_status(
         url: svc
             .endpoint
             .as_ref()
-            .map(|url| resolved.sensitive.scrub(url))
+            .map(|url| resolved.sensitive.redact_http_target(url))
             .or_else(|| svc.route.as_ref().map(|r| r.url.clone())),
         origin_url: svc.origin_url(),
         hostname: endpoint
@@ -886,7 +886,7 @@ fn evaluate_service_status(
         panes: svc_panes,
         external_command: None,
         shared_owners,
-        links: resolved.sensitive.links(&svc.links),
+        links: resolved.sensitive.redact_links(&svc.links),
         health: None,
         consecutive_failures: 0,
         last_healthy_at: None,

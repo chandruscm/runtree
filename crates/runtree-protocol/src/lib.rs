@@ -36,75 +36,75 @@ mod tests {
     }
 
     #[test]
-    fn redacts_secrets_in_env_and_text() {
+    fn redacts_provenance_secrets_in_env_text_and_errors() {
         let mut env = BTreeMap::new();
-        env.insert("APP_SECRET".to_string(), "super-secret".to_string());
-        env.insert("AWS_S3_ACCESS_KEY_ID".to_string(), "".to_string());
-        env.insert("JWT_TOKEN_EXPIRES_IN".to_string(), "30d".to_string());
+        env.insert("APP_SECRET".to_string(), "super-secret-123".to_string());
+        env.insert("SHORT_PIN".to_string(), "1234".to_string());
+        env.insert("EMPTY_SECRET".to_string(), "".to_string());
         env.insert(
-            "AUTH_CALLBACK_URL".to_string(),
-            "http://app.localhost:1356/cb".to_string(),
+            "UNMARKED_API_TOKEN".to_string(),
+            "not-declared-secret".to_string(),
         );
         env.insert(
-            "AUTH_URL".to_string(),
-            "https://user:s3cr3t@auth.example.com".to_string(),
-        );
-        env.insert(
-            "DATABASE_URL".to_string(),
-            "postgres://admin:p4ssw0rd@127.0.0.1:5432/app".to_string(),
+            "DERIVED_DSN".to_string(),
+            "postgres://admin:super-secret-123@127.0.0.1:5432/app".to_string(),
         );
         env.insert("PORT".to_string(), "3000".to_string());
 
-        let redacted = redact_env_map(&env, false);
+        let tainted = std::collections::BTreeSet::from([
+            "APP_SECRET".to_string(),
+            "SHORT_PIN".to_string(),
+            "EMPTY_SECRET".to_string(),
+        ]);
+        let mut sensitive = SensitiveValues::default();
+        sensitive.record_secret("super-secret-123");
+        sensitive.record_secret("1234");
+
+        let redacted = sensitive.redact_env(&env, &tainted, false);
         assert_eq!(redacted.get("APP_SECRET").unwrap(), REDACTED);
-        assert_eq!(redacted.get("AWS_S3_ACCESS_KEY_ID").unwrap(), "");
-        assert_eq!(redacted.get("JWT_TOKEN_EXPIRES_IN").unwrap(), "30d");
+        // Short tainted secrets still redact whole-value in env maps.
+        assert_eq!(redacted.get("SHORT_PIN").unwrap(), REDACTED);
+        assert_eq!(redacted.get("EMPTY_SECRET").unwrap(), "");
+        // Unmarked variables are never guessed by key-name heuristics.
         assert_eq!(
-            redacted.get("AUTH_CALLBACK_URL").unwrap(),
-            "http://app.localhost:1356/cb"
+            redacted.get("UNMARKED_API_TOKEN").unwrap(),
+            "not-declared-secret"
         );
+        // Embedded known secrets redact in-place inside non-tainted values.
         assert_eq!(
-            redacted.get("AUTH_URL").unwrap(),
-            "https://user:***REDACTED***@auth.example.com"
-        );
-        assert_eq!(
-            redacted.get("DATABASE_URL").unwrap(),
-            "postgres://admin:***REDACTED***@127.0.0.1:5432/app"
+            redacted.get("DERIVED_DSN").unwrap().as_str(),
+            format!("postgres://admin:{REDACTED}@127.0.0.1:5432/app")
         );
         assert_eq!(redacted.get("PORT").unwrap(), "3000");
 
-        let revealed = redact_env_map(&env, true);
-        assert_eq!(revealed.get("APP_SECRET").unwrap(), "super-secret");
+        let revealed = sensitive.redact_env(&env, &tainted, true);
+        assert_eq!(revealed.get("APP_SECRET").unwrap(), "super-secret-123");
+        assert_eq!(revealed.get("SHORT_PIN").unwrap(), "1234");
 
-        let scrubbed = scrub_text("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload");
-        assert!(!scrubbed.contains("eyJhbGci"));
-        assert!(scrubbed.contains(REDACTED));
-
-        assert!(is_secret_key("SLACK_WEBHOOK_URL"));
-        assert!(is_secret_key("DISCORD_WEBHOOK_URL"));
-        // Split synthetic prefixes via `concat!` so static secret scanners do not false-positive on test fixtures.
-        let fake_input = concat!(
-            "pat=",
-            "github",
-            "_pat",
-            "_11FAKE00000000000000000000 ",
-            "stripe=",
-            "sk_",
-            "live",
-            "_00000000000000000000 ",
-            "gcp=",
-            "AI",
-            "za",
-            "00000000000000000000000000000000000 ",
-            "hook=https://",
-            "hooks.",
-            "slack.com/services/",
-            "T000/B000/FAKE0000",
+        // Zero-heuristic guarantee: arbitrary Bearer / URL paths / identifiers are untouched.
+        assert_eq!(
+            sensitive.redact("http://localhost:3036/packs-dev/@vite/client Bearer arbitrary_tok"),
+            "http://localhost:3036/packs-dev/@vite/client Bearer arbitrary_tok"
         );
-        let token_line = scrub_text(fake_input);
-        assert!(!token_line.contains("11FAKE"));
-        assert!(!token_line.contains("0000000000000000"));
-        assert!(!token_line.contains("FAKE0000"));
+        // Known provenance secret inside Authorization/URL/error is redacted everywhere.
+        let err = sensitive.redact_error(
+            RuntreeError::new(
+                "PROBE_FAILED",
+                "Authorization: Bearer super-secret-123 failed",
+                ExitCode::GeneralError,
+            )
+            .with_detail(
+                "url",
+                serde_json::json!("https://u:super-secret-123@h.test"),
+            ),
+        );
+        assert!(!err.message.contains("super-secret-123"));
+        assert!(err.message.contains(REDACTED));
+        assert!(
+            !serde_json::to_string(&err.details)
+                .unwrap()
+                .contains("super-secret-123")
+        );
     }
 
     #[test]
@@ -607,115 +607,30 @@ mod tests {
     #[test]
     fn redacts_secrets_through_structured_exports() {
         let mut sensitive = SensitiveValues::default();
-        let mut exports = BTreeMap::new();
-        exports.insert(
-            "config".into(),
-            serde_json::json!({
-                "public": "visible-val",
-                "apiToken": "nested-secret-xyz",
-                "apiTokenExpiresIn": "3600s",
-                "authUrl": "https://auth.example.test",
-                "nested": [{ "password": "array-secret-456" }]
-            }),
-        );
-        exports.insert(
-            "authSecret".into(),
-            serde_json::json!({ "value": "outer-key-secret-789" }),
-        );
-        sensitive.record_exports(&exports);
+        let secret_blob = serde_json::json!({
+            "apiToken": "nested-secret-xyz",
+            "nested": [{ "password": "array-secret-456" }],
+            "dsn": "postgres://admin:dsn-pass-22@db.local:5432/app"
+        });
+        sensitive.record_secret_json(&secret_blob);
+        sensitive.record_secret("outer-key-secret-789");
+        // Whitespace-only secrets must never poison redaction of spaces across text.
+        sensitive.record_secret("   ");
+        assert_eq!(sensitive.redact("hello world + more"), "hello world + more");
 
         let mut env = BTreeMap::new();
         env.insert("PUBLIC_LABEL".into(), "visible-val".into());
-        env.insert("EXPIRY".into(), "3600s".into());
-        env.insert(
-            "PUBLIC_LOGIN_LINK".into(),
-            "https://auth.example.test".into(),
-        );
         env.insert("RENAMED_NESTED".into(), "nested-secret-xyz".into());
         env.insert("RENAMED_ARRAY".into(), "array-secret-456".into());
         env.insert("RENAMED_OUTER".into(), "outer-key-secret-789".into());
-        let redacted = sensitive.env(&env, false);
+        env.insert("RENAMED_DSN_PW".into(), "dsn-pass-22".into());
+        let empty_taint = std::collections::BTreeSet::new();
+        let redacted = sensitive.redact_env(&env, &empty_taint, false);
         assert_eq!(redacted["PUBLIC_LABEL"], "visible-val");
-        assert_eq!(redacted["EXPIRY"], "3600s");
-        assert_eq!(redacted["PUBLIC_LOGIN_LINK"], "https://auth.example.test");
         assert_eq!(redacted["RENAMED_NESTED"], REDACTED);
         assert_eq!(redacted["RENAMED_ARRAY"], REDACTED);
         assert_eq!(redacted["RENAMED_OUTER"], REDACTED);
-    }
-
-    #[test]
-    fn redacts_acronyms_dotted_keys_url_passwords_and_ignores_whitespace_secrets() {
-        for key in [
-            "APISecret",
-            "APIKey",
-            "DBPassword",
-            "JWTSecret",
-            "TLSPrivateKey",
-            "db.password",
-            "auth.token",
-        ] {
-            assert!(is_secret_key(key), "expected `{key}` to be secret");
-        }
-        assert!(!is_secret_key("auth.url"));
-        assert!(!is_secret_key("JWTTokenTTL"));
-
-        let mut sensitive = SensitiveValues::default();
-        // Whitespace-only secrets must never poison redaction of spaces/+ across text.
-        sensitive.record("APP_SECRET", "   ");
-        assert_eq!(sensitive.hide("hello world + more"), "hello world + more");
-
-        let mut exports = BTreeMap::new();
-        exports.insert("db.password".into(), serde_json::json!("dotted-canary-11"));
-        exports.insert(
-            "dsn".into(),
-            serde_json::json!("postgres://admin:dsn-pass-22@db.local:5432/app"),
-        );
-        sensitive.record_exports(&exports);
-
-        let mut env = BTreeMap::new();
-        env.insert(
-            "CFG".into(),
-            r#"{"auth":{"tokens":["nested-arr-33"]}}"#.into(),
-        );
-        env.insert(
-            "DATABASE_URL".into(),
-            "postgresql://pg:pg@127.0.0.1:5432/isoapp".into(),
-        );
-        env.insert(
-            "SHARED_DB_URL".into(),
-            "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into(),
-        );
-        sensitive.record_env(&env);
-
-        assert_eq!(sensitive.hide("dotted-canary-11"), REDACTED);
-        assert_eq!(sensitive.hide("dsn-pass-22"), REDACTED);
-        assert_eq!(sensitive.hide("nested-arr-33"), REDACTED);
-        let redacted_env = sensitive.env(&env, false);
-        assert_eq!(
-            redacted_env["DATABASE_URL"],
-            format!("postgresql://pg:{REDACTED}@127.0.0.1:5432/isoapp")
-        );
-        assert_eq!(
-            redacted_env["SHARED_DB_URL"],
-            format!("postgresql://postgres:{REDACTED}@127.0.0.1:5432/postgres")
-        );
-
-        // `error()` and `hide_json()` scrub inline credentials & bearer tokens too.
-        let err = sensitive.error(
-            RuntreeError::new(
-                "PROBE_FAILED",
-                "GET https://u:inline-pw@h.test failed: Bearer sk-1234567890abcdef123456",
-                ExitCode::GeneralError,
-            )
-            .with_detail("url", serde_json::json!("https://u:inline-pw@h.test")),
-        );
-        assert!(!err.message.contains("inline-pw"));
-        assert!(!err.message.contains("sk-1234567890abcdef123456"));
-        assert!(
-            !serde_json::to_string(&err.details)
-                .unwrap()
-                .contains("inline-pw")
-        );
+        assert_eq!(redacted["RENAMED_DSN_PW"], REDACTED);
     }
 
     #[test]
@@ -821,121 +736,14 @@ mod tests {
     }
 
     #[test]
-    fn url_creds_redaction_stays_within_authority_and_preserves_at_paths() {
-        // Paths, queries, and fragments containing `@` after a host:port must not be corrupted.
-        for safe_url in [
-            "http://localhost:3036/packs-dev/@vite/client",
-            "https://cdn.example.com:8443/npm/@scope/pkg@1.2.3/index.js",
-            "http://localhost:3000?email=user@example.com",
-            "http://localhost:3000#user@example.com",
-            "ws://127.0.0.1:5173/@fs/Users/dev/project/src/main.ts",
-        ] {
-            assert_eq!(
-                scrub_text(safe_url),
-                safe_url,
-                "must not corrupt URL without authority credentials: {safe_url}"
-            );
-        }
-
-        // Genuine authority credentials are still redacted, even when path also contains `@`.
-        assert_eq!(
-            scrub_text("https://user:s3cr3t@host.example.test:8443/packs/@vite/client"),
-            format!("https://user:{REDACTED}@host.example.test:8443/packs/@vite/client")
-        );
-        assert_eq!(
-            scrub_text("postgres://admin:p4ss:w0rd@127.0.0.1:5432/app"),
-            format!("postgres://admin:{REDACTED}@127.0.0.1:5432/app")
-        );
-    }
-
-    #[test]
-    fn expanded_secret_keys_redact_app_key_and_preserve_metadata_suffixes() {
-        for secret_key in [
-            "APP_KEY",
-            "LARAVEL_APP_KEY",
-            "appKey",
-            "MASTER_KEY",
-            "RAILS_MASTER_KEY",
-            "masterKey",
-            "SECRET_KEY",
-            "DJANGO_SECRET_KEY",
-            "secretKey",
-            "AUTH_KEY",
-            "authKey",
-            "HMAC_KEY",
-            "hmacKey",
-            "JWT_KEY",
-            "jwtKey",
-            "CREDS_KEY",
-            "CREDS_IV",
-            "APP_CREDS_KEY",
-            "APP_CREDS_IV",
-            "credsKey",
-            "credsIv",
-        ] {
-            assert!(
-                is_secret_key(secret_key),
-                "expected `{secret_key}` to be classified as secret"
-            );
-        }
-
-        // Metadata suffixes and unrelated keys remain non-secret.
-        for non_secret in [
-            "APP_KEY_PATH",
-            "APP_KEY_FILE",
-            "APP_KEY_TYPE",
-            "MASTER_KEY_FILE",
-            "HMAC_KEY_ALGORITHM",
-            "JWT_KEY_EXPIRES_IN",
-            "CREDS_KEY_PATH",
-            "appKeyPath",
-            "APP_NAME",
-            "PRIMARY_KEY",
-            "CACHE_KEY",
-        ] {
-            assert!(
-                !is_secret_key(non_secret),
-                "expected `{non_secret}` to remain non-secret"
-            );
-        }
-
-        let app_key_val = "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=";
-        let mut env = BTreeMap::new();
-        env.insert("APP_KEY".into(), app_key_val.into());
-        env.insert("APP_KEY_PATH".into(), "/etc/app/key.txt".into());
-        env.insert("RENAMED_KEY".into(), app_key_val.into());
-
-        let mut sensitive = SensitiveValues::default();
-        sensitive.record_env(&env);
-        let redacted = sensitive.env(&env, false);
-        assert_eq!(redacted["APP_KEY"], REDACTED);
-        assert_eq!(redacted["APP_KEY_PATH"], "/etc/app/key.txt");
-        assert_eq!(redacted["RENAMED_KEY"], REDACTED);
-        assert_eq!(
-            scrub_text(&format!("APP_KEY={app_key_val} APP_KEY_PATH=/etc/app/key.txt")),
-            format!("APP_KEY={REDACTED} APP_KEY_PATH=/etc/app/key.txt")
-        );
-        assert_eq!(
-            scrub_text(&format!("./run --app-key {app_key_val}")),
-            format!("./run --app-key {REDACTED}")
-        );
-    }
-
-    #[test]
     fn short_or_common_dev_passwords_do_not_corrupt_free_text_while_real_secrets_redact() {
-        let mut env = BTreeMap::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("POSTGRES_PASSWORD".into(), "postgres".into());
         env.insert("DB_PASSWORD".into(), "polar".into());
         env.insert("REDIS_PASSWORD".into(), "dev".into());
         env.insert("ADMIN_PASSWORD".into(), "password".into());
-        env.insert("UPPER_PASSWORD".into(), "POSTGRES".into());
-        env.insert("PIN_SECRET".into(), "12345678".into());
         env.insert("POSTGRES_USER".into(), "postgres".into());
         env.insert("PGDATA".into(), "/var/run/postgresql/data".into());
-        env.insert(
-            "DATABASE_URL".into(),
-            "postgresql://postgres:postgres@127.0.0.1:5432/postgres".into(),
-        );
         env.insert(
             "APP_KEY".into(),
             "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg=".into(),
@@ -947,38 +755,47 @@ mod tests {
         );
         env.insert("RENAMED_SHORT_REAL".into(), "s3cr3t99".into());
 
+        let tainted = std::collections::BTreeSet::from([
+            "POSTGRES_PASSWORD".to_string(),
+            "DB_PASSWORD".to_string(),
+            "REDIS_PASSWORD".to_string(),
+            "ADMIN_PASSWORD".to_string(),
+            "APP_KEY".to_string(),
+            "API_SECRET".to_string(),
+        ]);
         let mut sensitive = SensitiveValues::default();
-        sensitive.record_env(&env);
+        for k in &tainted {
+            sensitive.record_secret(&env[k]);
+        }
 
-        // Secret keys in env maps always receive whole-value redaction regardless of value.
-        let redacted_env = sensitive.env(&env, false);
+        // Tainted keys in env maps always receive whole-value redaction regardless of value length.
+        let redacted_env = sensitive.redact_env(&env, &tainted, false);
         assert_eq!(redacted_env["POSTGRES_PASSWORD"], REDACTED);
         assert_eq!(redacted_env["DB_PASSWORD"], REDACTED);
         assert_eq!(redacted_env["REDIS_PASSWORD"], REDACTED);
         assert_eq!(redacted_env["ADMIN_PASSWORD"], REDACTED);
-        assert_eq!(redacted_env["UPPER_PASSWORD"], REDACTED);
-        assert_eq!(redacted_env["PIN_SECRET"], REDACTED);
         assert_eq!(redacted_env["APP_KEY"], REDACTED);
         assert_eq!(redacted_env["API_SECRET"], REDACTED);
 
-        // Real secrets still redact through renamed variables, JSON, free text, and errors.
+        // Specific provenance secrets still redact through renamed variables, JSON, and free text.
         assert_eq!(redacted_env["RENAMED_APP_KEY"], REDACTED);
         assert_eq!(redacted_env["RENAMED_SHORT_REAL"], REDACTED);
         assert_eq!(
-            sensitive.hide("key=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg= tok=s3cr3t99"),
+            sensitive.redact(
+                "key=base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg= tok=s3cr3t99"
+            ),
             format!("key={REDACTED} tok={REDACTED}")
         );
 
-        // Common dev values must NOT corrupt selections, paths, non-secret env vars, or URLs.
+        // Common dev values must NOT corrupt selections, paths, or non-tainted env vars.
         assert_eq!(redacted_env["POSTGRES_USER"], "postgres");
         assert_eq!(redacted_env["PGDATA"], "/var/run/postgresql/data");
         assert_eq!(
-            redacted_env["DATABASE_URL"],
-            format!("postgresql://postgres:{REDACTED}@127.0.0.1:5432/postgres")
+            sensitive.redact("postgres=local polar=local"),
+            "postgres=local polar=local"
         );
-        assert_eq!(sensitive.hide("postgres=local polar=local"), "postgres=local polar=local");
         assert_eq!(
-            sensitive.hide("/var/run/postgresql/socket in dev mode"),
+            sensitive.redact("/var/run/postgresql/socket in dev mode"),
             "/var/run/postgresql/socket in dev mode"
         );
         let mut json = serde_json::json!({
@@ -986,16 +803,10 @@ mod tests {
             "socket": "/var/run/postgresql/.s.PGSQL.5432",
             "leaked": "s3cr3t99"
         });
-        sensitive.hide_json(&mut json);
+        assert!(sensitive.redact_json_value(&mut json));
         assert_eq!(json["service"], "postgres");
         assert_eq!(json["socket"], "/var/run/postgresql/.s.PGSQL.5432");
         assert_eq!(json["leaked"], REDACTED);
-
-        // Inline KEY=VALUE and CLI option patterns still scrub short dev passwords.
-        assert_eq!(
-            sensitive.scrub("POSTGRES_PASSWORD=postgres --password polar"),
-            format!("POSTGRES_PASSWORD={REDACTED} --password {REDACTED}")
-        );
     }
 
     #[test]

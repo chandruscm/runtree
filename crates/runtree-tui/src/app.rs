@@ -174,13 +174,13 @@ fn launch_action(
                             ExitCode::NotFound,
                         ));
                     }
-                    let url = resolved.sensitive.scrub(&link.url);
+                    let url = resolved.sensitive.redact_http_target(&link.url);
                     let outcome = open_link_with_preferences(
                         &link.url,
                         link.app.as_deref(),
                         config.open.as_ref(),
                     )
-                    .map_err(|e| resolved.sensitive.error(e))?;
+                    .map_err(|e| resolved.sensitive.redact_error(e))?;
                     Ok(match outcome {
                         OpenOutcome::Launched => format!("Opened {id} ({url})"),
                         OpenOutcome::HeadlessFallback => format!("Headless — open {id}: {url}"),
@@ -221,10 +221,11 @@ fn launch_action(
                         ),
                     };
                     let mut client = DaemonClient::connect_or_spawn().await?;
-                    let mut sensitive = resolved
-                        .sensitive
-                        .relevant_to(&svc.env.values().cloned().collect::<Vec<_>>().join("\n"));
-                    sensitive.record_env(&caller_env);
+                    let sensitive = resolved.sensitive.relevant_to(&format!(
+                        "{}\n{}",
+                        svc.env.values().cloned().collect::<Vec<_>>().join("\n"),
+                        caller_env.values().cloned().collect::<Vec<_>>().join("\n"),
+                    ));
                     let pane = client
                         .create_split(CreateSplitRequest {
                             sensitive,

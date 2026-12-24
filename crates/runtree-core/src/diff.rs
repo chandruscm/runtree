@@ -203,7 +203,7 @@ fn service_raw_url(s: &ResolvedService) -> Option<String> {
 }
 
 fn service_url(s: &ResolvedService, sensitive: &SensitiveValues) -> Option<String> {
-    service_raw_url(s).map(|u| sensitive.scrub(&u))
+    service_raw_url(s).map(|u| sensitive.redact_http_target(&u))
 }
 
 fn service_raw_origin(s: &ResolvedService) -> Option<String> {
@@ -211,7 +211,7 @@ fn service_raw_origin(s: &ResolvedService) -> Option<String> {
 }
 
 fn service_origin(s: &ResolvedService, sensitive: &SensitiveValues) -> Option<String> {
-    service_raw_origin(s).map(|u| sensitive.scrub(&u))
+    service_raw_origin(s).map(|u| sensitive.redact_http_target(&u))
 }
 
 fn effective_ports(s: &ResolvedService) -> BTreeMap<String, Option<u16>> {
@@ -234,9 +234,10 @@ fn raw_effective_env(s: &ResolvedService, configured: bool) -> BTreeMap<String, 
 
 fn redact_env(
     raw: &BTreeMap<String, String>,
+    tainted_keys: &BTreeSet<String>,
     sensitive: &SensitiveValues,
 ) -> BTreeMap<String, String> {
-    sensitive.env(raw, false)
+    sensitive.redact_env(raw, tainted_keys, false)
 }
 
 fn effective_env(
@@ -245,7 +246,7 @@ fn effective_env(
     sensitive: &SensitiveValues,
 ) -> BTreeMap<String, String> {
     let raw = raw_effective_env(s, configured);
-    redact_env(&raw, sensitive)
+    redact_env(&raw, &s.tainted_env_keys, sensitive)
 }
 
 fn redacted_exports(s: &ResolvedService, sensitive: &SensitiveValues) -> BTreeMap<String, Value> {
@@ -253,7 +254,7 @@ fn redacted_exports(s: &ResolvedService, sensitive: &SensitiveValues) -> BTreeMa
         .iter()
         .map(|(k, v)| {
             let mut val = v.clone();
-            sensitive.hide_json(&mut val);
+            sensitive.redact_json_value(&mut val);
             (k.clone(), val)
         })
         .collect()
@@ -370,13 +371,13 @@ pub fn compare_resolutions(
             .trace
             .loaded_files(svc_id)
             .iter()
-            .map(|p| combined.scrub(p))
+            .map(|p| combined.redact(p))
             .collect();
         let env_files_right: Vec<String> = right
             .trace
             .loaded_files(svc_id)
             .iter()
-            .map(|p| combined.scrub(p))
+            .map(|p| combined.redact(p))
             .collect();
 
         let entry = match (l_svc, r_svc) {
@@ -461,8 +462,8 @@ pub fn compare_resolutions(
                 }
             }
             (Some(l), Some(r)) => {
-                let l_cmd = combined.scrub(&l.command);
-                let r_cmd = combined.scrub(&r.command);
+                let l_cmd = combined.redact(&l.command);
+                let r_cmd = combined.redact(&r.command);
                 let command = (l.command != r.command || l_cmd != r_cmd).then_some(FieldChange {
                     left: l_cmd,
                     right: r_cmd,
@@ -526,8 +527,8 @@ pub fn compare_resolutions(
                 // Env diff (compare raw values in memory before redaction; never store/emit raw secrets)
                 let l_raw_env = raw_effective_env(l, configured);
                 let r_raw_env = raw_effective_env(r, configured);
-                let l_env = redact_env(&l_raw_env, &combined);
-                let r_env = redact_env(&r_raw_env, &combined);
+                let l_env = redact_env(&l_raw_env, &l.tainted_env_keys, &combined);
+                let r_env = redact_env(&r_raw_env, &r.tainted_env_keys, &combined);
                 let env_keys: BTreeSet<&String> = l_env.keys().chain(r_env.keys()).collect();
                 let mut env_diff = EnvDiff::default();
                 for k in env_keys {
@@ -681,7 +682,8 @@ services:
         command: ./serve --port {{ port }}
         route: true
         bind: { tier: null }
-        envFiles: [.env.staging]
+        envFiles: [{ path: .env.staging, secret: false }]
+        secrets: [API_SECRET]
         env:
           DB_PORT: "{{ services.db.ports.pg }}"
           REGION: "{{ services.db.exports.region }}"
@@ -797,13 +799,13 @@ services:
     environments:
       left:
         command: ./serve
-        envFiles: [.env.left]
+        envFiles: [{ path: .env.left, secret: true }]
         exports:
           token: "{{ env.DIFF_SECRET }}"
           sharedToken: "{{ env.SAME_SECRET }}"
       right:
         command: ./serve
-        envFiles: [.env.right]
+        envFiles: [{ path: .env.right, secret: true }]
         exports:
           token: "{{ env.DIFF_SECRET }}"
           sharedToken: "{{ env.SAME_SECRET }}"
@@ -935,12 +937,14 @@ services:
     environments:
       left:
         command: "./serve --token {{ env.API_SECRET }}"
-        envFiles: [.env.left]
+        envFiles: [{ path: .env.left, secret: true }]
+        secrets: [dsn]
         exports:
           dsn: "postgres://u:inline-pass-left@db.local/app"
       right:
         command: "./serve --token {{ env.API_SECRET }}"
-        envFiles: [.env.right]
+        envFiles: [{ path: .env.right, secret: true }]
+        secrets: [dsn]
         exports:
           dsn: "postgres://u:inline-pass-right@db.local/app"
 "#,

@@ -16,8 +16,7 @@ fn subscription(config: &RuntreeConfig, mut task: ResolvedTask) -> RuntreeResult
     if let Ok(path) = std::env::var("PATH") {
         task.env.entry("PATH".into()).or_insert(path);
     }
-    let mut sensitive = task.sensitive.clone();
-    sensitive.record_env(&task.env);
+    let sensitive = task.sensitive.clone();
     let watch = cfg.watch.as_ref().map(|w| w.options());
     Ok(TaskSubscription {
         task,
@@ -239,7 +238,6 @@ impl Workers {
         for mut spec in specs {
             // Rehydrate ResolvedTask.sensitive (skipped by serde on ResolvedTask) for daemon scrubbing.
             spec.task.sensitive = spec.sensitive.clone();
-            spec.task.sensitive.record_env(&spec.task.env);
             let key = spec.task.lock_key.clone();
             claims.insert(key.clone(), std::mem::take(&mut spec.consumers));
             if self.check(&run.id, &spec, true)? {
@@ -475,6 +473,7 @@ mod tests {
                 dir: ".".into(),
                 cwd: ".".into(),
                 env,
+                tainted_env_keys: Default::default(),
                 env_from: None,
                 depends_on: vec![],
                 timeout_ms: 1_000,
@@ -539,13 +538,11 @@ mod tests {
             Some(("PLAIN_ALIAS", "renamed-secret-canary-99")),
         );
         spec.task.command = "echo $PLAIN_ALIAS >&2; exit 1".into();
-        spec.sensitive
-            .record("REAL_SECRET", "renamed-secret-canary-99");
+        spec.sensitive.record_secret("renamed-secret-canary-99");
         // Simulate IPC round-trip (ResolvedTask.sensitive is #[serde(skip)]).
         let wire = serde_json::to_string(&spec).unwrap();
         let mut restored: TaskSubscription = serde_json::from_str(&wire).unwrap();
         restored.task.sensitive = restored.sensitive.clone();
-        restored.task.sensitive.record_env(&restored.task.env);
 
         let err = crate::orchestrator::evaluate_task(&restored.task, false, |_| {})
             .await

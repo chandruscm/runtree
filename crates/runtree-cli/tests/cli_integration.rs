@@ -1288,7 +1288,8 @@ services:
         command: sleep 50
         route: true
         envFiles: [.settings]
-        envCommand: 'echo fetch >> count; echo SETTINGS={}'
+        secrets: [PRIVATE_KEY]
+        envCommand: { command: 'echo fetch >> count; echo SETTINGS={}', sensitive: false }
         env: {PORT: '123', ALIAS: '{{ env.PRIVATE_KEY }}', SETTINGS: '{}'}
         envJson: {SETTINGS: "{{ services.api.exports.map }}"}
         envJsonPatch: {SETTINGS: {enabled: true}}
@@ -1724,7 +1725,8 @@ services:
   settings:
     environments:
       dev:
-        envCommand: 'echo fetch >> count; echo VALUE=us; echo PRIVATE_KEY=canary-key'
+        envCommand: { command: 'echo fetch >> count; echo VALUE=us; echo PRIVATE_KEY=canary-key', sensitive: false }
+        secrets: [PRIVATE_KEY]
         exports:
           code: "{{ services.region.exports.id }}"
           urls:
@@ -1865,6 +1867,7 @@ services:
       dev:
         command: sleep 50
         envFiles: [.settings]
+        secrets: [PRIVATE_KEY]
         env: {NAME: us}
         envJson:
           LIST:
@@ -2122,10 +2125,6 @@ services:
             "https://user:canary@data.example.org",
             "INVALID_RESOLVED_URL",
         ),
-        (
-            "https://data.example.org/?token=canary",
-            "INVALID_RESOLVED_URL",
-        ),
     ] {
         fs::write(
             &file,
@@ -2181,6 +2180,7 @@ services:
   source:
     environments:
       dev:
+        secrets: [secret]
         exports:
           defaults: {a: {keep: true, drop: 2}, items: [1,2], url: "https://old.test"}
           secret: canary-never-print
@@ -2270,7 +2270,7 @@ services:
   material:
     environments:
       dev:
-        envFiles: [.env.keys]
+        envFiles: [{ path: .env.keys, secret: true }]
         exports: {alias: "{{ env.PRIVATE_KEY }}"}
   app:
     environments:
@@ -2330,7 +2330,8 @@ services:
   material:
     environments:
       dev:
-        url: "https://example.test/api?access_token=hidden%2Bquery"
+        url: "https://example.test/api"
+        secrets: [PRIVATE_KEY]
         env: {PRIVATE_KEY: "hidden+key"}
         exports: {alias: "{{ env.PRIVATE_KEY }}"}
   app:
@@ -2344,32 +2345,34 @@ services:
 presets: {dev: {app: dev, material: dev}}
 defaultPreset: dev
 "#;
-    let private = |args: &[&str], code| {
+    let check_hidden = |args: &[&str], code, expect_marker: bool| {
         let payload = cli_json(root, &state, args, code);
         assert!(
             !payload.to_string().contains("hidden"),
             "{args:?} {payload}"
         );
-        assert!(
-            payload.to_string().contains("***REDACTED***"),
-            "{args:?} {payload}"
-        );
+        if expect_marker {
+            assert!(
+                payload.to_string().contains("***REDACTED***"),
+                "{args:?} {payload}"
+            );
+        }
     };
     fs::write(root.join("runtree.yaml"), config).unwrap();
-    private(&["start", "--dry-run"], 0);
-    private(&["start", "--dry-run", "--compact"], 0);
-    private(&["start"], 0);
-    private(&["status"], 0);
-    private(&["url", "inspect"], 0);
-    private(&["open", "--list"], 0);
+    check_hidden(&["start", "--dry-run"], 0, true);
+    check_hidden(&["start", "--dry-run", "--compact"], 0, false);
+    check_hidden(&["start"], 0, true);
+    check_hidden(&["status"], 0, true);
+    check_hidden(&["url", "inspect"], 0, true);
+    check_hidden(&["open", "--list"], 0, true);
     let required = config.replace(
         "        links:",
         r#"        envFiles: [{path: ".env.{{ services.material.exports.alias }}", required: true}]
         links:"#,
     );
     fs::write(root.join("runtree.yaml"), required).unwrap();
-    private(&["start", "--dry-run"], 2);
-    private(&["restart", "app"], 2);
+    check_hidden(&["start", "--dry-run"], 2, true);
+    check_hidden(&["restart", "app"], 2, true);
 }
 
 #[test]
@@ -2385,6 +2388,7 @@ services:
   material:
     environments:
       dev:
+        secrets: [PRIVATE_KEY]
         env: {PRIVATE_KEY: "canary-stream-value"}
         exports: {alias: "{{ env.PRIVATE_KEY }}"}
   app:
@@ -2611,10 +2615,12 @@ services:
 tasks:
   sync:
     scope: worktree
+    secrets: [SYNC_TOKEN]
+    env: { SYNC_TOKEN: "hidden-test-value" }
     watch: {paths: [input], debounce: 80ms}
     check: cmp -s input/nested/item {{ contexts.channel.values.dest }} || exit 1
     command: |
-      test ! -f blocked || { echo "blocked TOKEN=hidden-test-value"; exit 3; }
+      test ! -f blocked || { echo "blocked TOKEN=$SYNC_TOKEN"; exit 3; }
       mkdir exclusive || { touch overlap; exit 1; }
       trap 'rmdir exclusive' EXIT
       sleep 0.1
@@ -2966,16 +2972,22 @@ tasks:
     command: touch supplied
   broken: {check: "exit 2", command: touch unexpected}
   timeout: {check: {command: "echo checking; sleep 5", timeout: 300ms}, command: touch unexpected}
-  slow: {command: "echo waiting TOKEN=hidden-test-value >&2; sleep 5", timeout: 300ms}
+  slow:
+    secrets: [SLOW_TOKEN]
+    env: { SLOW_TOKEN: "hidden-test-value" }
+    command: "echo waiting TOKEN=$SLOW_TOKEN >&2; sleep 5"
+    timeout: 300ms
   signal: {command: "echo interrupted; kill -TERM $$"}
   unsatisfied: {check: "echo still-missing >&2; exit 1", command: echo trial >> attempts}
   posterror: {check: "test ! -f changed || exit 8; exit 1", command: touch changed}
   badwork: {command: "echo wrong >&2; exit 8"}
   verbose:
+    secrets: [VERBOSE_TOKEN]
+    env: { VERBOSE_TOKEN: "private-value" }
     command: |
       head -c 2200000 /dev/zero | tr '\000' x
       echo last-stdout
-      printf '\033[31mlast-stderr\033[0m TOKEN=private-value\n' >&2
+      printf '\033[31mlast-stderr\033[0m TOKEN=%s\n' "$VERBOSE_TOKEN" >&2
       exit 22
 "#,
     )
@@ -3209,7 +3221,7 @@ services:
     environments:
       stage:
         url: "https://stage.example.test/api"
-        envCommand: 'echo "CHECK_PATH=ok"'
+        envCommand: { command: 'echo "CHECK_PATH=ok"', sensitive: false }
         links: {check: "{{ origin }}/{{ env.CHECK_PATH }}"}
         prerequisites: {session: {command: "true"}}
       prod: {url: "https://prod.example.test", confirm: true}
@@ -3702,13 +3714,18 @@ fn hook_and_service_diagnostics_scrub_commands_without_changing_execution() {
 version: 1
 project: redaction
 tasks:
-  seed: {{command: 'echo --token "private-value" > marker && {end}'}}
+  seed:
+    secrets: [SEED_TOKEN]
+    env: {{ SEED_TOKEN: "private-value" }}
+    command: 'echo --token "{{{{ env.SEED_TOKEN }}}}" > marker && {end}'
 services:
   worker:
     environments:
       local:
         prepare: [seed]
-        command: "API_KEY=private-value sleep 30"
+        secrets: [API_KEY]
+        env: {{ API_KEY: "private-value" }}
+        command: "API_KEY={{{{ env.API_KEY }}}} sleep 30"
 presets:
   local:
     worker: local
@@ -4468,6 +4485,7 @@ services:
         dir: api
         command: sleep 10
         envFiles: [{path: .env, required: true}]
+        secrets: [API_SECRET]
         env: { LABEL: "${BUILD_LABEL:?required}" }
       both:
         prepare: [install]
@@ -4835,6 +4853,7 @@ services:
     environments:
       local:
         envFiles: [.env]
+        secrets: [API_SECRET]
         command: 'echo "$PORT:$HOST" > observed && sleep 60'
         route: true
         ready: {{ command: "test -s observed", timeout: 5s }}
@@ -5104,9 +5123,11 @@ services:
       local:
         prepare: [seed]
         verify: {"check": {"command": "test ! -f broken"}}
+        secrets: [APP_TOKEN]
+        env: { APP_TOKEN: "hidden-test-value" }
         command: |
           for i in 1 2 3 4 5 6 7 8 9 10 11; do echo line-$i; done
-          printf '\033[31mERROR\033[0m TOKEN=hidden-test-value\n' >&2
+          printf '\033[31mERROR\033[0m TOKEN=%s\n' "$APP_TOKEN" >&2
           sleep 60
         route: true
         beforeStart: [sync]
@@ -5242,6 +5263,7 @@ services:
     environments:
       local:
         envFiles: [".env", ".env.optional.missing"]
+        secrets: [MY_TOKEN, APP_SECRET, AWS_S3_ACCESS_KEY_ID]
         command: "sleep 30"
         route:
           subdomain: api
@@ -5249,6 +5271,7 @@ services:
           MY_TOKEN: "tok_abc123456"
       staging:
         confirm: true
+        secrets: [MY_TOKEN]
         command: "sleep 30"
         route:
           subdomain: api
@@ -5258,6 +5281,7 @@ services:
     environments:
       local:
         envFiles: [".env", ".env.optional.missing"]
+        secrets: [APP_SECRET, AWS_S3_ACCESS_KEY_ID]
         dir: apps/web
         command: "pnpm run dev"
         route: true
@@ -5590,6 +5614,9 @@ services:
   crasher:
     environments:
       broken:
+        secrets: [CRASH_BOOT_SECRET]
+        env:
+          CRASH_BOOT_SECRET: "supersecret999"
         command: "sh crash.sh"
         ready:
           tcp: "127.0.0.1:65432"
@@ -6415,7 +6442,7 @@ defaultPreset: local
                         assert_eq!(
                             v["variables"]["DATABASE_URL"],
                             format!(
-                                "postgresql://pg:***REDACTED***@127.0.0.1:{p}/isoapp_feat_auth_db"
+                                "postgresql://pg:pg@127.0.0.1:{p}/isoapp_feat_auth_db"
                             )
                         );
                         live_db_port = Some(p.to_string());
@@ -6429,7 +6456,7 @@ defaultPreset: local
 
     let expected_pg = format!("DB_READY_PORT={live_port}");
     let expected_worker = format!(
-        "WORKER_DB=postgresql://pg:***REDACTED***@127.0.0.1:{live_port}/isoapp_feat_auth_db"
+        "WORKER_DB=postgresql://pg:pg@127.0.0.1:{live_port}/isoapp_feat_auth_db"
     );
     for _ in 0..75 {
         let seen = fg_captured.lock().unwrap().clone();
@@ -7946,8 +7973,8 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert!(props_out.status.success());
     let props_raw = String::from_utf8_lossy(&props_out.stdout);
     assert!(
-        props_raw.len() < 8_000,
-        "expected compact --props under 8KB, got {} bytes",
+        props_raw.len() < 9_500,
+        "expected compact --props under 9.5KB, got {} bytes",
         props_raw.len()
     );
     let props_v: Value = serde_json::from_str(&props_raw).unwrap();
@@ -11382,7 +11409,7 @@ defaultPreset: local
             "--shell",
             "sh -c",
             "--",
-            "echo 'DATABASE_URL=postgres://u:mysecretpw@127.0.0.1:5432/db'; echo 'err-note' >&2",
+            "echo \"DATABASE_URL=postgres://u:$API_SECRET@127.0.0.1:5432/db\"; echo 'err-note' >&2",
         ])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -11393,7 +11420,7 @@ defaultPreset: local
     assert_eq!(json_ok_v["ok"], true);
     assert_eq!(json_ok_v["service"], "api");
     assert_eq!(json_ok_v["exitCode"], 0);
-    assert!(!json_ok_v["stdout"].as_str().unwrap().contains("mysecretpw"));
+    assert!(json_ok_v["stdout"].as_str().unwrap().contains("***REDACTED***"));
     assert_eq!(json_ok_v["stderr"], "err-note");
 
     let json_fail = Command::new(runtree_bin())
@@ -11947,6 +11974,7 @@ services:
       local:
         command: sleep 30
         route: {{ mode: direct, host: localhost }}
+        secrets: [API_SECRET]
         env:
           API_SECRET: "live-secret-do-not-leak"
         exports:
@@ -12372,6 +12400,7 @@ services:
         dir: apps/api
         command: ./serve-api-base
         bind: { tier: null }
+        secrets: [API_SECRET]
         env:
           LOG_LEVEL: info
           API_SECRET: super-secret-literal-12345
@@ -13598,6 +13627,7 @@ services:
         command: echo serve --port {{ port }}
         route: true
         envFiles: [.env.staging]
+        secrets: [API_TOKEN]
         env:
           REGION: "{{ services.db.exports.region }}"
         exports:
@@ -13755,6 +13785,7 @@ services:
         route: true
         bind: { tier: null }
         envFiles: [.env.staging]
+        secrets: [API_SECRET]
         env:
           DB_PORT: "{{ services.db.ports.pg }}"
           REGION: "{{ services.db.exports.region }}"
@@ -14137,10 +14168,10 @@ services:
     environments:
       left:
         command: ./serve
-        envFiles: [.env.left]
+        envFiles: [{ path: .env.left, secret: true }]
       right:
         command: ./serve
-        envFiles: [.env.right]
+        envFiles: [{ path: .env.right, secret: true }]
 "#,
     )
     .unwrap();

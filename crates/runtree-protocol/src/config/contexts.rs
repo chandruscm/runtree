@@ -1,5 +1,4 @@
 use super::*;
-use crate::{SensitiveValues, is_secret_key};
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -27,7 +26,7 @@ fn invalid(field: String, reason: &str) -> RuntreeError {
 }
 
 fn public_key(name: &str) -> bool {
-    !has_interpolation(name) && !is_secret_key(name) && !name.split('.').any(is_secret_key)
+    !has_interpolation(name)
 }
 
 fn public_literal(value: &Value) -> bool {
@@ -36,9 +35,14 @@ fn public_literal(value: &Value) -> bool {
             if has_interpolation(s) {
                 return false;
             }
-            let mut sensitive = SensitiveValues::default();
-            sensitive.record_url(s);
-            sensitive.scrub(s) == *s
+            // Reject static RFC 3986 URL credentials in public context records.
+            if s.contains("://")
+                && let Ok(parsed) = url::Url::parse(s)
+                && (!parsed.username().is_empty() || parsed.password().is_some())
+            {
+                return false;
+            }
+            true
         }
         Value::Object(map) => map.iter().all(|(k, v)| public_key(k) && public_literal(v)),
         Value::Array(items) => items.iter().all(public_literal),
@@ -152,8 +156,7 @@ mod tests {
         for value in [
             serde_json::json!({"key":["{{ env.INPUT }}"]}),
             serde_json::json!({"${INPUT}":"value"}),
-            serde_json::json!({"hidden":{"apiToken":"canary"}}),
-            serde_json::json!("https://example.test/?token=canary"),
+            serde_json::json!("https://user:canary@example.test/api"),
         ] {
             cfg.contexts
                 .get_mut("palette")

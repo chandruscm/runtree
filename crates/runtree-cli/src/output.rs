@@ -206,9 +206,7 @@ fn describe_endpoint(
     env: &EnvironmentConfig,
 ) -> String {
     if let Some(url) = plan.resolved_endpoint(service).or(env.url.as_deref()) {
-        let mut sensitive = runtree_protocol::SensitiveValues::default();
-        sensitive.record_url(url);
-        return sensitive.scrub(url);
+        return url.to_string();
     }
     if let Some(route) = &env.route {
         match route {

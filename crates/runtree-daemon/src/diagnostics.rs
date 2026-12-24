@@ -60,7 +60,7 @@ pub(crate) fn runner_excerpt(
     let text = String::from_utf8_lossy(bytes);
     let mut clean = runtree_protocol::strip_ansi_escapes(&text);
     clean.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-    let redacted = sensitive.scrub(&clean);
+    let redacted = sensitive.redact(&clean);
     let mut complete = redacted.as_str();
     if wrapped {
         complete = complete.split_once('\n').map_or("", |(_, rest)| rest);
@@ -106,11 +106,13 @@ mod tests {
 
     #[test]
     fn snapshots_omit_partial_lines_and_scrub_before_cutting() {
-        let bytes = b"fragment\r\nold\r\nTOKEN=\x1b[31mexample\x1b[0m\r\npending";
-        let excerpt = runner_excerpt(bytes, true, true, &Default::default(), 1);
+        let mut sensitive = runtree_protocol::SensitiveValues::default();
+        sensitive.record_secret("example-secret-1");
+        let bytes = b"fragment\r\nold\r\nTOKEN=\x1b[31mexample-secret-1\x1b[0m\r\npending";
+        let excerpt = runner_excerpt(bytes, true, true, &sensitive, 1);
         assert_eq!(excerpt.recent_logs, ["TOKEN=***REDACTED***"]);
         assert!(excerpt.logs_truncated);
-        let exited = runner_excerpt(bytes, true, false, &Default::default(), 25);
+        let exited = runner_excerpt(bytes, true, false, &sensitive, 25);
         assert_eq!(
             exited.recent_logs,
             ["old", "TOKEN=***REDACTED***", "pending"]

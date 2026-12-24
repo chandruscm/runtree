@@ -3668,7 +3668,7 @@ defaultPreset: local
 
     #[test]
     fn env_command_parsing_precedence_env_json_patch_and_redaction_work() {
-        use runtree_protocol::{EnvCommandFormat, RuntreeConfig, redact_env_map};
+        use runtree_protocol::{EnvCommandFormat, RuntreeConfig};
         use std::collections::BTreeMap;
 
         // 1. Auto/JSON/Dotenv parsing
@@ -3766,9 +3766,14 @@ defaultPreset: local
         );
         assert_eq!(patched_urls["us"], "https://us.example");
 
-        // Secret redaction scrubs values fetched via envCommand
-        let redacted = redact_env_map(api_env, false);
-        assert_ne!(redacted.get("API_SECRET").unwrap(), "top-secret-42");
+        // Secret redaction scrubs values fetched via envCommand (sensitive by default)
+        let redacted = resolved
+            .sensitive
+            .redact_env(api_env, &resolved.services[0].tainted_env_keys, false);
+        assert_eq!(redacted.get("API_SECRET").unwrap(), runtree_protocol::REDACTED);
+        assert_eq!(redacted.get("CMD_ONLY").unwrap(), runtree_protocol::REDACTED);
+        // Plain `.env` file values without `secret: true` remain visible
+        assert_eq!(redacted.get("FILE_ONLY").unwrap(), "keep");
     }
 
     #[test]
@@ -4105,6 +4110,7 @@ services:
         route: { mode: direct, host: local.example.test, appPort: 4444 }
         env:
           INTERNAL_TOKEN: "super-secret-export-token"
+        secrets: [INTERNAL_TOKEN]
         envJson:
           PEER: "{{ services.webapp.exports.client }}"
         exports:
@@ -4190,7 +4196,9 @@ services:
         assert_eq!(resolved.applied_json_patches, 0);
 
         // Secret redaction preserved through structured export and renamed variable
-        let redacted = resolved.sensitive.env(&web.env, false);
+        let redacted = resolved
+            .sensitive
+            .redact_env(&web.env, &web.tainted_env_keys, false);
         assert_eq!(redacted["RENAMED_BUNDLE"], runtree_protocol::REDACTED);
     }
 
@@ -4956,6 +4964,7 @@ services:
         command: ./serve-db
         envFiles: [.env]
         envExclude: [EXCLUDED]
+        secrets: [APP_KEY, POSTGRES_PASSWORD]
         env:
           OVERRIDDEN: "${RUNTREE_UNSET_TEST_VAR:-yaml-default}"
           YAML_DEFAULT: "${RUNTREE_UNSET_TEST_VAR:-still-yaml-default}"
@@ -5009,16 +5018,19 @@ services:
         assert_eq!(svc.env["OVERRIDDEN"], "yaml-default");
         assert_eq!(svc.env["YAML_DEFAULT"], "still-yaml-default");
 
-        // Redaction: APP_KEY and POSTGRES_PASSWORD redacted in env, APP_KEY redacted when renamed,
-        // while `postgres` does not corrupt selection names or PGDATA.
-        let redacted = resolved.sensitive.env(&svc.env, false);
+        // Redaction: APP_KEY and POSTGRES_PASSWORD redacted via explicit `secrets:`,
+        // APP_KEY redacted when renamed via taint propagation, while `postgres` does not corrupt
+        // selection names or PGDATA.
+        let redacted = resolved
+            .sensitive
+            .redact_env(&svc.env, &svc.tainted_env_keys, false);
         assert_eq!(redacted["APP_KEY"], runtree_protocol::REDACTED);
         assert_eq!(redacted["RENAMED_APP_KEY"], runtree_protocol::REDACTED);
         assert_eq!(redacted["POSTGRES_PASSWORD"], runtree_protocol::REDACTED);
         assert_eq!(redacted["PGDATA"], "/var/run/postgresql/data");
-        assert_eq!(resolved.sensitive.hide("postgres=local"), "postgres=local");
+        assert_eq!(resolved.sensitive.redact("postgres=local"), "postgres=local");
         assert_eq!(
-            resolved.sensitive.hide("/var/run/postgresql/data"),
+            resolved.sensitive.redact("/var/run/postgresql/data"),
             "/var/run/postgresql/data"
         );
     }
@@ -5201,6 +5213,7 @@ tasks:
   prep:
     scope: worktree
     envPassthrough: [RUNTREE_TEST_TASK_PASS, RUNTREE_TEST_TASK_TOKEN]
+    secrets: [RUNTREE_TEST_TASK_TOKEN]
     env:
       EXPLICIT_OVERRIDE: from-config
     command: echo ok
@@ -5248,9 +5261,11 @@ services:
         assert!(
             !resolved
                 .sensitive
-                .scrub("leak=super-secret-task-token-999")
+                .redact("leak=super-secret-task-token-999")
                 .contains("super-secret-task-token-999")
         );
+        assert!(resolved.tainted_env_keys.contains("RUNTREE_TEST_TASK_TOKEN"));
+        assert!(!resolved.tainted_env_keys.contains("RUNTREE_TEST_TASK_PASS"));
 
         // Invalid envPassthrough key fails validation.
         let bad_key: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
@@ -5345,5 +5360,131 @@ services:
                 .contains("resolved relative to `dir` first"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn taint_propagation_across_env_exports_json_patches_and_clears() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join(".env.public"),
+            "PUBLIC_API_TOKEN=unmarked-public-value\nPLAIN_PORT=8080\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".env.secrets"),
+            "SHORT_PIN=9876\nBILLING_KEY=test-billing-val-99887766\nDROP_ME=dropped-sec-1111\n",
+        )
+        .unwrap();
+
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: taint-demo
+services:
+  auth:
+    environments:
+      local:
+        command: ./auth
+        envFiles:
+          - .env.public
+          - { path: .env.secrets, secret: true }
+        envExclude: [DROP_ME]
+        env:
+          RENAMED_PIN: "{{ env.SHORT_PIN }}"
+          OVERWRITTEN_CLEAN: "plain-replacement"
+          DERIVED_HEADER: "Bearer {{ env.BILLING_KEY }}"
+          OPTIONAL_FALLBACK: "{{ services.absent?.exports.secret ?? 'public-fallback' }}"
+        envJson:
+          BUNDLE:
+            token: "{{ env.BILLING_KEY }}"
+            host: "127.0.0.1"
+        envJsonPatch:
+          BUNDLE:
+            token: null
+        exports:
+          nested:
+            secretLeaf: "{{ env.BILLING_KEY }}"
+            publicLeaf: "hello"
+  absent:
+    environments:
+      local:
+        exports:
+          secret: "never-selected-secret-999"
+        secrets: [secret]
+  web:
+    environments:
+      local:
+        command: ./web
+        env:
+          CONSUMED_SECRET: "{{ services.auth.exports.nested.secretLeaf }}"
+          CONSUMED_PUBLIC: "{{ services.auth.exports.nested.publicLeaf }}"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: tmp.path().to_string_lossy().into_owned(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut cmd_values = std::collections::BTreeMap::new();
+        cmd_values.insert(
+            resolver::env_cmd_scope_service("auth"),
+            std::collections::BTreeMap::from([(
+                "CMD_SECRET".to_string(),
+                "cmd-secret-445566".to_string(),
+            )]),
+        );
+        let resolved = resolver::resolve_deployment(
+            &cfg,
+            &wt,
+            "auth=local,web=local",
+            &wt.path,
+            &resolver::ResolveOptions {
+                env_command_values: cmd_values,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let auth = resolved.services.iter().find(|s| s.id == "auth").unwrap();
+        let web = resolved.services.iter().find(|s| s.id == "web").unwrap();
+
+        // Taint propagated through renamed short secret, derived string, envCommand, and cross-service export leaf.
+        assert!(auth.tainted_env_keys.contains("SHORT_PIN"));
+        assert!(auth.tainted_env_keys.contains("RENAMED_PIN"));
+        assert!(auth.tainted_env_keys.contains("BILLING_KEY"));
+        assert!(auth.tainted_env_keys.contains("DERIVED_HEADER"));
+        assert!(auth.tainted_env_keys.contains("CMD_SECRET"));
+        assert!(web.tainted_env_keys.contains("CONSUMED_SECRET"));
+
+        // Untainted / cleared keys remain clean (zero false positives).
+        assert!(!auth.tainted_env_keys.contains("PUBLIC_API_TOKEN"));
+        assert!(!auth.tainted_env_keys.contains("PLAIN_PORT"));
+        assert!(!auth.tainted_env_keys.contains("DROP_ME"));
+        assert!(!auth.tainted_env_keys.contains("OVERWRITTEN_CLEAN"));
+        assert!(!auth.tainted_env_keys.contains("OPTIONAL_FALLBACK"));
+        // RFC 7396 `null` patch cleared the only tainted leaf in `BUNDLE`!
+        assert!(!auth.tainted_env_keys.contains("BUNDLE"));
+        assert!(!web.tainted_env_keys.contains("CONSUMED_PUBLIC"));
+
+        let auth_redacted = resolved
+            .sensitive
+            .redact_env(&auth.env, &auth.tainted_env_keys, false);
+        assert_eq!(auth_redacted["RENAMED_PIN"], runtree_protocol::REDACTED);
+        assert_eq!(auth_redacted["CMD_SECRET"], runtree_protocol::REDACTED);
+        assert_eq!(auth_redacted["PUBLIC_API_TOKEN"], "unmarked-public-value");
+        assert_eq!(auth_redacted["BUNDLE"], r#"{"host":"127.0.0.1"}"#);
+
+        let web_redacted = resolved
+            .sensitive
+            .redact_env(&web.env, &web.tainted_env_keys, false);
+        assert_eq!(web_redacted["CONSUMED_SECRET"], runtree_protocol::REDACTED);
+        assert_eq!(web_redacted["CONSUMED_PUBLIC"], "hello");
     }
 }

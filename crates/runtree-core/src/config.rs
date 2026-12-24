@@ -120,7 +120,7 @@ impl LoadedConfig {
                 serde_json::to_value(env_cfg).unwrap_or(Value::Null)
             }
         };
-        scrub_effective_config_json(&mut raw, ScrubMode::Normal);
+        scrub_effective_config_json(&mut raw);
         Ok(raw)
     }
 
@@ -134,13 +134,6 @@ impl LoadedConfig {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ScrubMode {
-    Normal,
-    SecretMap,
-    ForceSecret,
-}
-
 fn is_pure_secret_reference(raw: &str) -> bool {
     let trimmed = raw.trim();
     if let Some(inner) = crate::template::exact_standalone_expr(trimmed) {
@@ -152,61 +145,87 @@ fn is_pure_secret_reference(raw: &str) -> bool {
     false
 }
 
-fn scrub_effective_config_json(val: &mut Value, mode: ScrubMode) {
+fn redact_literal_secret_value(val: &mut Value) {
     match val {
         Value::String(s) => {
-            if mode == ScrubMode::ForceSecret {
-                if !s.trim().is_empty() && !is_pure_secret_reference(s) {
-                    *s = runtree_protocol::REDACTED.to_string();
-                    return;
-                }
+            if !s.trim().is_empty() && !is_pure_secret_reference(s) {
+                *s = runtree_protocol::REDACTED.to_string();
             }
-            let mut sensitive = runtree_protocol::SensitiveValues::default();
-            sensitive.record_url(s);
-            *s = sensitive.scrub(s);
         }
         Value::Array(items) => {
             for item in items {
-                scrub_effective_config_json(item, mode);
+                redact_literal_secret_value(item);
             }
         }
         Value::Object(map) => {
-            for (k, mut v) in std::mem::take(map) {
-                let child_mode = match mode {
-                    ScrubMode::ForceSecret => ScrubMode::ForceSecret,
-                    ScrubMode::SecretMap => {
-                        if runtree_protocol::is_secret_key(&k) {
-                            ScrubMode::ForceSecret
-                        } else {
-                            ScrubMode::SecretMap
-                        }
-                    }
-                    ScrubMode::Normal => {
-                        if matches!(
-                            k.as_str(),
-                            "env"
-                                | "envJson"
-                                | "envJsonPatch"
-                                | "exports"
-                                | "exportsPatch"
-                                | "headers"
-                                | "responseHeaders"
-                                | "query"
-                                | "body"
-                                | "json"
-                        ) {
-                            ScrubMode::SecretMap
-                        } else {
-                            ScrubMode::Normal
-                        }
-                    }
-                };
-                scrub_effective_config_json(&mut v, child_mode);
-                let clean_key = runtree_protocol::scrub_text(&k);
-                map.insert(clean_key, v);
+            for v in map.values_mut() {
+                redact_literal_secret_value(v);
             }
         }
         _ => {}
+    }
+}
+
+fn scrub_declared_secret_scope(obj: &mut serde_json::Map<String, Value>) {
+    let patterns: Vec<String> = obj
+        .get("secrets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if patterns.is_empty() {
+        return;
+    }
+    for section in ["env", "envJson", "envJsonPatch", "exports", "exportsPatch"] {
+        if let Some(Value::Object(map)) = obj.get_mut(section) {
+            for (k, v) in map.iter_mut() {
+                if runtree_protocol::matches_secret_pattern(k, &patterns) {
+                    redact_literal_secret_value(v);
+                }
+            }
+        }
+    }
+}
+
+/// Redacts only literal values explicitly declared in an environment or task's `secrets:` list
+/// (pure provenance — zero key-name or regex guessing).
+fn scrub_effective_config_json(val: &mut Value) {
+    let Value::Object(root) = val else {
+        return;
+    };
+    // Direct EnvironmentConfig view (`inspect config <svc> <env>`)
+    if root.contains_key("secrets") {
+        scrub_declared_secret_scope(root);
+    }
+    // ServiceConfig view (`inspect config <svc>`)
+    if let Some(Value::Object(envs)) = root.get_mut("environments") {
+        for env_val in envs.values_mut() {
+            if let Value::Object(env_obj) = env_val {
+                scrub_declared_secret_scope(env_obj);
+            }
+        }
+    }
+    // Full RuntreeConfig view (`inspect config`)
+    if let Some(Value::Object(services)) = root.get_mut("services") {
+        for svc_val in services.values_mut() {
+            if let Some(Value::Object(envs)) = svc_val.get_mut("environments") {
+                for env_val in envs.values_mut() {
+                    if let Value::Object(env_obj) = env_val {
+                        scrub_declared_secret_scope(env_obj);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(tasks)) = root.get_mut("tasks") {
+        for task_val in tasks.values_mut() {
+            if let Value::Object(task_obj) = task_val {
+                scrub_declared_secret_scope(task_obj);
+            }
+        }
     }
 }
 
@@ -1254,10 +1273,12 @@ services:
         exports:
           apiToken: literal-export-secret
           publicHost: auth.example.test
+        secrets: [apiToken]
   api:
     environments:
       local:
         command: ./api
+        secrets: [PURE_SECRET, FALLBACK_SECRET, COALESCE_TOKEN, AUTH_SECRET]
         env:
           PURE_SECRET: "{{ services.auth.exports.apiToken }}"
           FALLBACK_SECRET: "${API_SECRET:-hardcoded-fallback-1}"
@@ -1265,16 +1286,9 @@ services:
         envJson:
           APP_CFG:
             nested:
-              apiPassword: nested-json-secret-3
-            items:
-              - dbPassword: array-json-secret-4
+              publicSetting: visible-non-secret
           AUTH_SECRET:
             value: forced-child-secret-5
-        links:
-          admin:
-            url: https://admin.example.test
-            query:
-              api_key: literal-query-secret-6
 "#,
         )
         .unwrap();
@@ -1285,14 +1299,11 @@ services:
             "literal-export-secret",
             "hardcoded-fallback-1",
             "hardcoded-fallback-2",
-            "nested-json-secret-3",
-            "array-json-secret-4",
             "forced-child-secret-5",
-            "literal-query-secret-6",
         ] {
             assert!(!dumped.contains(canary), "leaked `{canary}` in {dumped}");
         }
-        // Pure template reference & non-secret export stay readable.
+        // Pure template reference & non-secret values stay readable.
         assert_eq!(
             view["services"]["api"]["environments"]["local"]["env"]["PURE_SECRET"],
             "{{ services.auth.exports.apiToken }}"
@@ -1300,6 +1311,11 @@ services:
         assert_eq!(
             view["services"]["auth"]["environments"]["local"]["exports"]["publicHost"],
             "auth.example.test"
+        );
+        assert_eq!(
+            view["services"]["api"]["environments"]["local"]["envJson"]["APP_CFG"]["nested"]
+                ["publicSetting"],
+            "visible-non-secret"
         );
     }
 
@@ -1413,6 +1429,7 @@ services:
     environments:
       local:
         command: ./web
+        secrets: [APP_KEY, CREDS_*]
         env:
           APP_KEY: "base64:dGhpc2lzYWZha2VsYXJhdmVsYXBwa2V5MTIzNDU2Nzg="
           APP_KEY_PATH: "/etc/app/key.txt"

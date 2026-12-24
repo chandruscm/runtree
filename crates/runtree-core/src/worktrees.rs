@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use runtree_protocol::{
     AgentOrigin, ExitCode, RepoContext, RuntreeConfig, RuntreeError, RuntreeResult, WorktreeInfo,
-    parse_duration_ms, scrub_text,
+    parse_duration_ms, strip_ansi_escapes,
 };
 
 use crate::config::find_config_file;
@@ -1015,10 +1015,7 @@ fn run_shell_hook_with_timeout(
     let mut child = cmd.spawn().map_err(|e| {
         RuntreeError::new(
             format!("{hook_kind}_ERROR"),
-            format!(
-                "Failed executing {hook_kind} hook \"{}\": {e}",
-                scrub_text(cmd_str)
-            ),
+            format!("Failed executing {hook_kind} hook \"{cmd_str}\": {e}"),
             ExitCode::GeneralError,
         )
     })?;
@@ -1075,19 +1072,16 @@ fn run_shell_hook_with_timeout(
         .lock()
         .map(|g| String::from_utf8_lossy(&g).into_owned())
         .unwrap_or_default();
-    let clean_out = scrub_text(raw_out.trim());
+    let clean_out = strip_ansi_escapes(raw_out.trim());
 
     match exit_code {
         Some(code) => Ok((code, clean_out)),
         None => Err(RuntreeError::new(
             "WORKTREE_HOOK_TIMEOUT",
-            format!(
-                "{hook_kind} hook \"{}\" timed out after {timeout_ms}ms",
-                scrub_text(cmd_str)
-            ),
+            format!("{hook_kind} hook \"{cmd_str}\" timed out after {timeout_ms}ms"),
             ExitCode::ReadyTimeout,
         )
-        .with_detail("command", serde_json::json!(scrub_text(cmd_str)))
+        .with_detail("command", serde_json::json!(cmd_str))
         .with_detail("timeoutMs", serde_json::json!(timeout_ms))
         .with_detail("output", serde_json::json!(clean_out))
         .with_hint("Increase `worktree.setupTimeout` if cold installs need more time.")),
@@ -1920,7 +1914,7 @@ pub fn run_post_remove_hooks(
             deleted_slot,
             Some(repo_root),
         );
-        let display = scrub_text(&cmd);
+        let display = cmd.clone();
         if show_progress {
             eprintln!("  running postRemove for `{deleted_slug}`: `{display}`...");
         }
@@ -2161,7 +2155,7 @@ pub fn remove_worktree(
                     slot,
                     Some(&ctx.repo_root),
                 );
-                let display = scrub_text(&cmd);
+                let display = cmd.clone();
                 let (code, output) = run_shell_hook_with_timeout(
                     "PRE_REMOVE",
                     &cmd,

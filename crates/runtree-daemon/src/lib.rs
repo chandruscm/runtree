@@ -1590,6 +1590,7 @@ print(msg)
                 pid_file.display()
             ),
             env: BTreeMap::new(),
+            tainted_env_keys: Default::default(),
             timeout_ms: 400,
             depends_on: vec![],
             confirm: false,
@@ -2712,6 +2713,7 @@ print(msg)
             ],
             shell: None,
             env: BTreeMap::new(),
+            tainted_env_keys: Default::default(),
             env_exclude: vec![],
             confirm: false,
         };
@@ -2720,16 +2722,19 @@ print(msg)
             .unwrap();
         assert_eq!(code, 42);
 
-        // 2. Captured mode runs via `--shell`, separates stdout/stderr, and redacts secrets
+        // 2. Captured mode runs via `--shell`, separates stdout/stderr, and redacts known secrets
+        let mut cap_sensitive = runtree_protocol::SensitiveValues::default();
+        cap_sensitive.record_secret("super-secret-pass-99");
         let exec_cap = ResolvedExec {
-            sensitive: Default::default(),
+            sensitive: cap_sensitive,
             service_id: Some("api".into()),
             cwd: cwd.clone(),
             command: vec![
-                "echo \"DATABASE_URL=postgres://admin:supersecretpass@127.0.0.1:5432/app\"; echo \"warn: ok\" >&2".into(),
+                "echo \"DATABASE_URL=postgres://admin:super-secret-pass-99@127.0.0.1:5432/app\"; echo \"warn: ok\" >&2".into(),
             ],
             shell: Some("sh -c".into()),
             env: BTreeMap::from([("CUSTOM_GREETING".into(), "hello".into())]),
+            tainted_env_keys: Default::default(),
             env_exclude: vec![],
             confirm: false,
         };
@@ -2738,7 +2743,7 @@ print(msg)
             .unwrap();
         assert_eq!(res.exit_code, 0);
         assert!(
-            !res.stdout.contains("supersecretpass"),
+            !res.stdout.contains("super-secret-pass-99"),
             "captured stdout must scrub credentials: {}",
             res.stdout
         );
@@ -2752,6 +2757,7 @@ print(msg)
             command: vec!["echo boom >&2; exit 3".into()],
             shell: Some("sh -c".into()),
             env: BTreeMap::new(),
+            tainted_env_keys: Default::default(),
             env_exclude: vec![],
             confirm: false,
         };
@@ -2775,6 +2781,7 @@ print(msg)
             command: vec!["sleep".into(), "20".into()],
             shell: None,
             env: BTreeMap::new(),
+            tainted_env_keys: Default::default(),
             env_exclude: vec![],
             confirm: false,
         };
@@ -3087,6 +3094,7 @@ print(msg)
             env_from: None,
             depends_on: vec![],
             env: BTreeMap::new(),
+            tainted_env_keys: Default::default(),
             timeout_ms: 150,
             confirm: false,
         };

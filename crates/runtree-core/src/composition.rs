@@ -4,7 +4,7 @@ pub(crate) use contexts::ContextInputs;
 pub use contexts::{Binding, BindingConflict, Bindings};
 mod endpoint;
 pub(crate) mod fields;
-pub(crate) use fields::{ExportBuffers, PublishedFields, ValueGraph};
+pub(crate) use fields::{ExportBuffers, ExportTaint, PublishedFields, ValueGraph};
 
 use regex::Regex;
 use runtree_protocol::{
@@ -1391,6 +1391,15 @@ impl Catalog<'_> {
                     candidates.extend(edges[path].iter().cloned());
                 }
             }
+            let secret_exports: BTreeMap<String, Vec<String>> = selections
+                .iter()
+                .filter_map(|(id, env_name)| {
+                    self.environment(id, env_name)
+                        .ok()
+                        .filter(|e| !e.secrets.is_empty())
+                        .map(|e| (id.clone(), e.secrets.clone()))
+                })
+                .collect();
             for path in &order {
                 let required = early.contains(path);
                 if done.contains(path)
@@ -1406,6 +1415,7 @@ impl Catalog<'_> {
                         env.url.as_ref().unwrap(),
                         selections,
                         &public,
+                        &secret_exports,
                         contexts,
                         path,
                     )?;
@@ -1419,11 +1429,19 @@ impl Catalog<'_> {
                             source.as_str().unwrap(),
                             selections,
                             &public,
+                            &secret_exports,
                             contexts,
                             path,
                         )
                     } else {
-                        endpoint::render(source, selections, &public, contexts, path)
+                        endpoint::render(
+                            source,
+                            selections,
+                            &public,
+                            &secret_exports,
+                            contexts,
+                            path,
+                        )
                     };
                     if !required && value.is_err() {
                         continue;

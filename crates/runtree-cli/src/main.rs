@@ -64,7 +64,7 @@ use runtree_protocol::{
     DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode, RpcPushEvent,
     RunRecord, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope,
     ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
-    parse_age_duration_secs, parse_duration_ms, scrub_text,
+    parse_age_duration_secs, parse_duration_ms,
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
@@ -1498,7 +1498,7 @@ fn pick_service_interactively(
                 s.route
                     .as_ref()
                     .map(|r| r.url.clone())
-                    .unwrap_or_else(|| resolved.sensitive.scrub(&s.command))
+                    .unwrap_or_else(|| resolved.sensitive.redact(&s.command))
             })
             .collect();
         let options: Vec<prompts::SelectOption<'_>> = resolved
@@ -1660,10 +1660,10 @@ async fn handle_exec_cmd(
                     "env": env,
                     "service": resolved_exec.service_id,
                     "cwd": resolved_exec.cwd,
-                    "command": resolved_exec.sensitive.argv(&resolved_exec.command),
+                    "command": resolved_exec.sensitive.redact_argv(&resolved_exec.command),
                     "shell": resolved_exec.shell,
                     "confirmRequired": resolved_exec.confirm,
-                    "variables": resolved_exec.sensitive.env(&resolved_exec.env, false),
+                    "variables": resolved_exec.sensitive.redact_env(&resolved_exec.env, &resolved_exec.tainted_env_keys, false),
                 }),
                 &[],
             );
@@ -1683,7 +1683,7 @@ async fn handle_exec_cmd(
                 resolved_exec.cwd,
                 resolved_exec
                     .sensitive
-                    .argv(&resolved_exec.command)
+                    .redact_argv(&resolved_exec.command)
                     .join(" ")
             );
         }
@@ -1981,9 +1981,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         entry.insert("ownership".into(), json!(s.ownership));
                         entry.insert("scope".into(), json!(s.scope));
                         if let Some(url) = plan.resolved_endpoint(svc_id).or(env.url.as_deref()) {
-                            let mut sensitive = runtree_protocol::SensitiveValues::default();
-                            sensitive.record_url(url);
-                            entry.insert("url".into(), json!(sensitive.scrub(url)));
+                            entry.insert("url".into(), json!(url));
                         }
                         if s.reuse_external_declared {
                             entry.insert("reuseExternalDeclared".into(), json!(true));
@@ -2799,6 +2797,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                 }
                 let mut detect_warnings = resolved.detect_warnings.clone();
+                let dry_run_hasher = runtree_protocol::EphemeralHasher::new();
                 let redacted_services: serde_json::Map<String, serde_json::Value> = resolved
                     .services
                     .iter()
@@ -2849,7 +2848,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         };
                         let route = s.route.as_ref();
                         let url = s.endpoint.as_deref().or_else(|| route.map(|r| r.url.as_str()))
-                            .map(|url| resolved.sensitive.scrub(url));
+                            .map(|url| resolved.sensitive.redact_http_target(url));
                         let port = reuse.and_then(|r| r.port)
                             .or_else(|| route.and_then(|r| r.allocated_port.or(r.app_port)))
                             .or_else(|| s.single_named_port());
@@ -2863,17 +2862,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         let mut launch_overrides_json = serde_json::Map::new();
                         if !is_external {
                             for (k, ov) in &s.launch_overrides {
-                                let eff = resolved
-                                    .sensitive
-                                    .env(&BTreeMap::from([(k.clone(), ov.effective.clone())]), false)
-                                    .remove(k)
-                                    .unwrap_or_default();
+                                let eff = resolved.sensitive.redact(&ov.effective);
                                 let cfg_val = ov.configured.as_ref().map(|v| {
-                                    resolved
-                                        .sensitive
-                                        .env(&BTreeMap::from([(k.clone(), v.clone())]), false)
-                                        .remove(k)
-                                        .unwrap_or_default()
+                                    if s.tainted_env_keys.contains(k) && !v.trim().is_empty() {
+                                        runtree_protocol::REDACTED.to_string()
+                                    } else {
+                                        resolved.sensitive.redact(v)
+                                    }
                                 });
                                 let mut entry = json!({
                                     "effective": eff,
@@ -2891,7 +2886,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                         let origin_url = s
                             .origin_url()
-                            .map(|origin| resolved.sensitive.scrub(&origin))
+                            .map(|origin| resolved.sensitive.redact_http_target(&origin))
                             .or_else(|| url.clone());
                         let mut row = if compact {
                             let mut obj = output::compact_service_fields(
@@ -2919,7 +2914,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             }
                             serde_json::Value::Object(obj)
                         } else {
-                            let redacted_env = resolved.sensitive.env(&preview_env, false);
+                            let redacted_env = resolved.sensitive.redact_env(
+                                &preview_env,
+                                &s.tainted_env_keys,
+                                false,
+                            );
                             let env_sources: BTreeMap<String, String> = dry_trace
                                 .as_ref()
                                 .map(|trace| {
@@ -2945,8 +2944,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "port": port,
                                 "dir": s.dir,
                                 "cwd": s.cwd,
-                                "command": resolved.sensitive.scrub(&s.command),
-                                "effectiveCommand": resolved.sensitive.scrub(runner_command(s)),
+                                "command": resolved.sensitive.redact(&s.command),
+                                "effectiveCommand": resolved.sensitive.redact(runner_command(s)),
                                 "scope": s.scope,
                                 "layout": s.layout,
                                 "dependsOn": s.depends_on,
@@ -2961,14 +2960,29 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "envSources": env_sources,
                                 "runtimeNotes": s.runtime_notes,
                                 "missingEnvFiles": s.missing_env_files,
-                                "links": resolved.sensitive.links(&s.links),
+                                "links": resolved.sensitive.redact_links(&s.links),
                             });
+                            if !s.tainted_env_keys.is_empty() {
+                                let digests: BTreeMap<String, String> = s
+                                    .tainted_env_keys
+                                    .iter()
+                                    .filter_map(|k| {
+                                        preview_env
+                                            .get(k)
+                                            .filter(|v| !v.trim().is_empty())
+                                            .map(|v| (k.clone(), dry_run_hasher.digest_hex(v)))
+                                    })
+                                    .collect();
+                                if !digests.is_empty() {
+                                    obj["secretDigests"] = json!(digests);
+                                }
+                            }
                             if !loaded_files.is_empty() {
                                 obj["loadedEnvFiles"] = json!(loaded_files);
                             }
                             if !s.exports.is_empty() {
                                 let mut exp = json!(s.exports);
-                                resolved.sensitive.hide_json(&mut exp);
+                                resolved.sensitive.redact_json_value(&mut exp);
                                 obj["exports"] = exp;
                             }
                             if !launch_overrides_json.is_empty() {
@@ -2978,7 +2992,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             obj
                         };
                         if let Some(value) = row.get_mut("runtimeNotes") {
-                            resolved.sensitive.hide_json(value);
+                            resolved.sensitive.redact_json_value(value);
                         }
                         (s.id.clone(), row)
                     })
@@ -2994,7 +3008,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         preview_client.is_some(),
                         compact,
                     );
-                resolved.sensitive.hide_json(&mut dry_validation);
+                resolved.sensitive.redact_json_value(&mut dry_validation);
 
                 if should_emit_json(g_json) {
                     let mut payload = json!({
@@ -3082,18 +3096,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         });
                         payload["verify"] = json!(resolved.verify.iter().map(|v| json!({
                             "id": v.id, "description": v.description,
-                            "http": v.http.as_deref().map(|u| {
-                                let mut s = resolved.sensitive.clone();
-                                s.record_url(u);
-                                s.scrub(u)
-                            }),
-                            "method": v.method, "body": v.body.as_deref().map(scrub_text), "status": v.status,
+                            "http": v.http.as_deref().map(|u| resolved.sensitive.redact_http_target(u)),
+                            "method": v.method, "body": v.body.as_deref().map(|b| resolved.sensitive.redact(b)), "status": v.status,
                             "bodyContains": v.body_contains, "bodyNotContains": v.body_not_contains,
-                            "json": v.json, "command": v.command.as_deref().map(scrub_text),
+                            "json": v.json, "command": v.command.as_deref().map(|c| resolved.sensitive.redact(c)),
                             "shell": v.shell, "timeoutMs": v.timeout_ms,
                         })).collect::<Vec<_>>());
-                        resolved.sensitive.hide_json(&mut payload["verify"]);
-                        payload["links"] = json!(resolved.sensitive.links(&resolved.links));
+                        resolved.sensitive.redact_json_value(&mut payload["verify"]);
+                        payload["links"] = json!(resolved.sensitive.redact_links(&resolved.links));
                         if let Some(setup) = &wt_setup_result {
                             payload["worktreeSetup"] = json!(setup);
                         }
@@ -3167,7 +3177,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     items.iter().filter_map(|v| v.as_str()).collect();
                                 outln!(
                                     "    {label} {}",
-                                    resolved.sensitive.hide(&joined.join("; "))
+                                    resolved.sensitive.redact(&joined.join("; "))
                                 );
                             }
                         }
@@ -3175,19 +3185,19 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if !val_validated.is_empty() {
                             outln!(
                                 "    Validated:  {}",
-                                resolved.sensitive.hide(&val_validated.join(", "))
+                                resolved.sensitive.redact(&val_validated.join(", "))
                             );
                         }
                         if !val_assumed.is_empty() {
                             outln!(
                                 "    Assumed:    {}",
-                                resolved.sensitive.hide(&val_assumed.join("; "))
+                                resolved.sensitive.redact(&val_assumed.join("; "))
                             );
                         }
                         if !val_unverified.is_empty() {
                             outln!(
                                 "    Unverified: {}",
-                                resolved.sensitive.hide(&val_unverified.join("; "))
+                                resolved.sensitive.redact(&val_unverified.join("; "))
                             );
                         }
                     }
@@ -3255,7 +3265,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         let url_part = s
                             .endpoint
                             .as_deref()
-                            .map(|u| format!(" -> {}", resolved.sensitive.scrub(u)))
+                            .map(|u| format!(" -> {}", resolved.sensitive.redact_http_target(u)))
                             .or_else(|| {
                                 s.route.as_ref().map(|r| {
                                     if r.paths.is_empty() {
@@ -3271,19 +3281,19 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         } else if !s.managed {
                             "configuration".to_string()
                         } else {
-                            format!("`{}`", resolved.sensitive.scrub(runner_command(s)))
+                            format!("`{}`", resolved.sensitive.redact(runner_command(s)))
                         };
                         output::writeln_stdout(&format!(
                             "  - {}={} ({:?}): {}{}",
                             s.id, s.environment, s.scope, header_cmd, url_part
                         ));
                         if let Some(origin) = s.origin_url() {
-                            let scrubbed_origin = resolved.sensitive.scrub(&origin);
+                            let scrubbed_origin = resolved.sensitive.redact_http_target(&origin);
                             let display_url = s
                                 .endpoint
                                 .as_deref()
                                 .or_else(|| s.route.as_ref().map(|r| r.url.as_str()))
-                                .map(|u| resolved.sensitive.scrub(u));
+                                .map(|u| resolved.sensitive.redact_http_target(u));
                             if display_url.as_deref() != Some(scrubbed_origin.as_str()) {
                                 output::writeln_stdout(&format!(
                                     "      originUrl: {scrubbed_origin}"
@@ -3347,14 +3357,14 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                     Some(prev) => {
                                         output::writeln_stdout(&format!(
                                             "      launch override: {key}={} (configured) → {} ({suffix})",
-                                            resolved.sensitive.scrub(prev),
-                                            resolved.sensitive.scrub(&ov.effective),
+                                            resolved.sensitive.redact(prev),
+                                            resolved.sensitive.redact(&ov.effective),
                                         ));
                                     }
                                     None => {
                                         output::writeln_stdout(&format!(
                                             "      launch override: {key} → {} ({suffix})",
-                                            resolved.sensitive.scrub(&ov.effective),
+                                            resolved.sensitive.redact(&ov.effective),
                                         ));
                                     }
                                 }
@@ -3363,7 +3373,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         if !compact {
                             if !s.exports.is_empty() {
                                 let mut exp = json!(s.exports);
-                                resolved.sensitive.hide_json(&mut exp);
+                                resolved.sensitive.redact_json_value(&mut exp);
                                 if let Some(map) = exp.as_object() {
                                     output::writeln_stdout("      exports:");
                                     for (k, v) in map {
@@ -3393,7 +3403,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                         eff_env.insert(k.clone(), ov.effective.clone());
                                     }
                                 }
-                                let redacted = resolved.sensitive.env(&eff_env, false);
+                                let redacted = resolved.sensitive.redact_env(
+                                    &eff_env,
+                                    &s.tainted_env_keys,
+                                    false,
+                                );
                                 let mut injected_count = 0usize;
                                 let mut visible_lines = Vec::new();
                                 for (k, v) in &redacted {
@@ -3431,7 +3445,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         for note in &s.runtime_notes {
                             output::writeln_stdout(&format!(
                                 "      note: {}",
-                                resolved.sensitive.scrub(note)
+                                resolved.sensitive.redact(note)
                             ));
                         }
                         if !s.missing_env_files.is_empty() {
@@ -4114,13 +4128,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         json!({
                             "dryRun": true,
                             "task": resolved_task.id,
-                            "check": resolved_task.check.as_ref().map(|c| json!({"command":resolved_task.sensitive.scrub(&c.command),"skipOn":c.skip_on,"runOn":c.run_on})),
+                            "check": resolved_task.check.as_ref().map(|c| json!({"command":resolved_task.sensitive.redact(&c.command),"skipOn":c.skip_on,"runOn":c.run_on})),
                             "cwd": resolved_task.cwd,
-                            "command": resolved_task.sensitive.scrub(&resolved_task.command),
+                            "command": resolved_task.sensitive.redact(&resolved_task.command),
                             "shell": resolved_task.shell,
                             "file": resolved_task.file,
                             "confirmRequired": resolved_task.confirm,
-                            "env": resolved_task.sensitive.env(&resolved_task.env, false),
+                            "env": resolved_task.sensitive.redact_env(&resolved_task.env, &resolved_task.tainted_env_keys, false),
                         }),
                         &[next_run],
                     );
@@ -4130,7 +4144,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         resolved_task.id,
                         resolved_task.cwd,
                         env,
-                        resolved_task.sensitive.scrub(&resolved_task.command)
+                        resolved_task.sensitive.redact(&resolved_task.command)
                     );
                 }
                 return Ok(ExitCode::Ok);
@@ -4313,13 +4327,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             if list || (target.is_none() && !is_tty_interactive(g_json)) {
                 if should_emit_json(g_json) {
                     print_json_ok(
-                        json!({ "links": resolved.sensitive.links(&resolved.links) }),
+                        json!({ "links": resolved.sensitive.redact_links(&resolved.links) }),
                         &[],
                     );
                 } else if resolved.links.is_empty() {
                     outln!("No links configured for {} ({}).", wt.slug, env);
                 } else {
-                    for l in resolved.sensitive.links(&resolved.links) {
+                    for l in resolved.sensitive.redact_links(&resolved.links) {
                         let app_tag = l
                             .app
                             .as_deref()
@@ -4340,7 +4354,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                     let hints: Vec<String> = resolved
                         .sensitive
-                        .links(&resolved.links)
+                        .redact_links(&resolved.links)
                         .iter()
                         .map(|l| match &l.app {
                             Some(a) => format!("[{a}] {}", l.url),
@@ -4395,7 +4409,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 link.app.as_deref(),
                 loaded.config.open.as_ref(),
             )
-            .map_err(|e| resolved.sensitive.error(e))?;
+            .map_err(|e| resolved.sensitive.redact_error(e))?;
             let (headless, fallback_reason, print_only, copied) = match &outcome {
                 OpenOutcome::Launched => (false, None, false, false),
                 OpenOutcome::HeadlessFallback => (true, None, false, false),
@@ -4405,10 +4419,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 }
                 OpenOutcome::AppFallback { reason, .. } => {
                     let c = copy_to_clipboard(&link.url).is_ok();
-                    (false, Some(resolved.sensitive.scrub(reason)), false, c)
+                    (false, Some(resolved.sensitive.redact(reason)), false, c)
                 }
             };
-            let link = &resolved.sensitive.links(std::slice::from_ref(link))[0];
+            let link = &resolved.sensitive.redact_links(std::slice::from_ref(link))[0];
             if should_emit_json(g_json) {
                 print_json_ok(
                     json!({
@@ -4441,7 +4455,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         requested_app,
                         reason,
                     } => {
-                        let clean_reason = resolved.sensitive.scrub(&reason);
+                        let clean_reason = resolved.sensitive.redact(&reason);
                         let clip = if copied { " (copied to clipboard)" } else { "" };
                         let app_prefix = match requested_app {
                             Some(a) => format!("App \"{a}\" unavailable ({clean_reason})"),
@@ -4480,7 +4494,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     );
                 }
             }
-            for l in resolved.sensitive.links(&resolved.links) {
+            for l in resolved.sensitive.redact_links(&resolved.links) {
                 let svc_origin = l.service_id.as_deref().and_then(|sid| {
                     resolved
                         .services
@@ -4621,7 +4635,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 )
                 .with_hint("Use `--format dotenv`, `--format shell`, or `--format json`."));
             }
-            let env_map = resolved.sensitive.env(&svc.env, reveal);
+            let env_map = resolved
+                .sensitive
+                .redact_env(&svc.env, &svc.tainted_env_keys, reveal);
             if let (Some(key), Some(trace)) = (explain, trace) {
                 let value = env_map.get(&key).ok_or_else(|| {
                     RuntreeError::new("ENV_VARIABLE_NOT_FOUND", "Variable is absent from the resolved service environment", ExitCode::NotFound)
@@ -4629,16 +4645,22 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .with_hint("Inspect `runtree env <service> --json` for available case-sensitive names and check envExclude.")
                 })?;
                 let sources = trace.sources(&svc.id, &key, &resolved.sensitive);
-                let result = resolved.sensitive.scrub(value);
+                let result = resolved.sensitive.redact(value);
+                let is_secret = svc.tainted_env_keys.contains(&key);
                 if should_emit_json(g_json) || format == "json" {
-                    print_json_ok(
-                        json!({
-                            "worktree": wt.slug, "env": env, "service": svc.id, "environment": svc.environment,
-                            "variable": key, "value": result, "redacted": true, "sources": sources,
-                            "basis": "currentConfiguration", "configured": configured,
-                        }),
-                        &[],
-                    );
+                    let mut payload = json!({
+                        "worktree": wt.slug, "env": env, "service": svc.id, "environment": svc.environment,
+                        "variable": key, "value": result, "redacted": true, "secret": is_secret, "sources": sources,
+                        "basis": "currentConfiguration", "configured": configured,
+                    });
+                    if is_secret
+                        && let Some(raw_val) = svc.env.get(&key)
+                        && !raw_val.trim().is_empty()
+                    {
+                        let hasher = runtree_protocol::EphemeralHasher::new();
+                        payload["secretDigest"] = json!(hasher.digest_hex(raw_val));
+                    }
+                    print_json_ok(payload, &[]);
                 } else {
                     outln!(
                         "{}={} · current configuration (launch values may differ)",
@@ -4666,16 +4688,30 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     }
                 }
             } else if g_json || format == "json" {
-                print_json_ok(
-                    json!({
-                        "worktree": wt.slug,
-                        "env": env,
-                        "service": svc.id,
-                        "redacted": !reveal,
-                        "variables": env_map,
-                    }),
-                    &[],
-                );
+                let mut payload = json!({
+                    "worktree": wt.slug,
+                    "env": env,
+                    "service": svc.id,
+                    "redacted": !reveal,
+                    "variables": env_map,
+                });
+                if !reveal && !svc.tainted_env_keys.is_empty() {
+                    let hasher = runtree_protocol::EphemeralHasher::new();
+                    let digests: BTreeMap<String, String> = svc
+                        .tainted_env_keys
+                        .iter()
+                        .filter_map(|k| {
+                            svc.env
+                                .get(k)
+                                .filter(|v| !v.trim().is_empty())
+                                .map(|v| (k.clone(), hasher.digest_hex(v)))
+                        })
+                        .collect();
+                    if !digests.is_empty() {
+                        payload["secretDigests"] = json!(digests);
+                    }
+                }
+                print_json_ok(payload, &[]);
             } else if format == "shell" {
                 for (k, v) in &env_map {
                     let escaped = v.replace('\'', "'\\''");
@@ -5303,7 +5339,7 @@ async fn handle_logs_cmd(
     } else {
         client.read_logs(&pane_id, fetch_lines, strip_ansi).await?
     };
-    let scrubbed = scrub_text(&raw);
+    let scrubbed = raw;
 
     let filtered_lines: Vec<String> = if let Some(ref m) = matcher {
         let matched: Vec<String> = scrubbed
@@ -5640,10 +5676,7 @@ async fn handle_prompt_cmd(
                     && let Ok(pid) = find_target_pane_id(&run, svc_id, None).await
                 {
                     if let Ok(mut c) = DaemonClient::connect_or_spawn().await {
-                        c.read_logs(&pid, 60, true)
-                            .await
-                            .ok()
-                            .map(|s| scrub_text(&s))
+                        c.read_logs(&pid, 60, true).await.ok()
                     } else {
                         None
                     }
@@ -7601,9 +7634,7 @@ async fn handle_wt_cmd(
                             l.config
                                 .worktree
                                 .post_remove
-                                .iter()
-                                .map(|s| scrub_text(s))
-                                .collect::<Vec<_>>()
+                                .clone()
                         })
                         .unwrap_or_default();
                     cleaned_reports.push(json!({

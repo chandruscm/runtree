@@ -21,7 +21,7 @@ const MAX_HTTP_REDIRECTS: usize = 10;
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_protocol::{
     ExitCode, HttpProbeTiming, ResolvedDeployment, ResolvedHealthCheck, ResolvedReadyCheck,
-    ResolvedVerifyCheck, RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues, scrub_text,
+    ResolvedVerifyCheck, RpcPushEvent, RuntreeError, RuntreeResult, SensitiveValues,
     strip_ansi_escapes,
 };
 
@@ -530,12 +530,10 @@ async fn execute_staged_http_probe(
     }
 
     loop {
-        let hop_url_buf;
         let hop_display_url = if hops == 0 {
             display_url
         } else {
-            hop_url_buf = scrub_text(&current_url);
-            hop_url_buf.as_str()
+            current_url.as_str()
         };
         let mut timing = HttpProbeTiming {
             timeout_ms: probe.timeout.as_millis() as u64,
@@ -1783,8 +1781,8 @@ async fn check_tcp_ready_probe_with_redaction(
         if text.contains(expected) {
             return Ok(());
         }
-        let expected_display = sensitive.scrub(expected);
-        let snippet: String = sensitive.scrub(text.trim()).chars().take(120).collect();
+        let expected_display = sensitive.redact(expected);
+        let snippet: String = sensitive.redact(text.trim()).chars().take(120).collect();
         return Err(if snippet.is_empty() {
             format!("TCP {addr} returned no response matching \"{expected_display}\"")
         } else {
@@ -1838,7 +1836,7 @@ pub(crate) async fn run_health_probe_once(
     .await
     {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(reason)) => Err(sensitive.scrub(&reason)),
+        Ok(Err(reason)) => Err(sensitive.redact(&reason)),
         Err(_) => Err(format!(
             "Health probe timed out after {}ms",
             health.timeout_ms
@@ -1885,7 +1883,7 @@ async fn check_probe_once(
             needs_body,
         )
         .await
-        .map_err(|e| sensitive.scrub(&e.message))?;
+        .map_err(|e| sensitive.redact(&e.message))?;
         evaluate_http_assertions(
             resp.status,
             ready.status,
@@ -1896,7 +1894,7 @@ async fn check_probe_once(
             &ready.body_not_contains,
             &ready.json,
         )
-        .map_err(|e| sensitive.scrub(&e.message))?;
+        .map_err(|e| sensitive.redact(&e.message))?;
     }
 
     if let Some(ref cmd_str) = ready.command {
@@ -1910,11 +1908,12 @@ async fn check_probe_once(
             effective_env,
             command_timeout,
             in_daemon,
+            sensitive,
         )
         .await
         .map_err(|e| {
             sensitive
-                .scrub(&e.message)
+                .redact(&e.message)
                 .chars()
                 .take(256)
                 .collect::<String>()
@@ -2163,6 +2162,7 @@ async fn run_probe_command(
     env: &BTreeMap<String, String>,
     timeout: Duration,
     in_daemon: bool,
+    sensitive: &SensitiveValues,
 ) -> Result<(), ProbeFailure> {
     let execution = |msg: String| ProbeFailure::new("execution", "command", msg);
     let mut cmd = build_interpreter_command(shell, cmd_str).map_err(|e| execution(e.message))?;
@@ -2188,7 +2188,7 @@ async fn run_probe_command(
             };
             if !combined.is_empty() {
                 message.push_str(": ");
-                message.push_str(&scrub_text(&strip_ansi_escapes(&combined)));
+                message.push_str(&sensitive.redact(&strip_ansi_escapes(&combined)));
             }
             let mut failure = ProbeFailure::new("command", "command", message);
             failure.process_exit_code = code;
@@ -2237,12 +2237,11 @@ pub async fn eval_env_command_direct(
         }
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
-            let stderr_clean: String = scrub_text(&strip_ansi_escapes(
-                String::from_utf8_lossy(&out.stderr).trim(),
-            ))
-            .chars()
-            .take(240)
-            .collect();
+            let stderr_clean: String =
+                strip_ansi_escapes(String::from_utf8_lossy(&out.stderr).trim())
+                    .chars()
+                    .take(240)
+                    .collect();
             let mut err = RuntreeError::new(
                 "ENV_COMMAND_FAILED",
                 if stderr_clean.is_empty() {
@@ -2308,7 +2307,7 @@ pub async fn run_prerequisite_command(
                 (true, false) => out_part.trim().to_string(),
                 (true, true) => String::new(),
             };
-            let snippet: String = scrub_text(&strip_ansi_escapes(&combined))
+            let snippet: String = strip_ansi_escapes(&combined)
                 .chars()
                 .take(200)
                 .collect();
@@ -2354,7 +2353,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
         let error = failure.as_mut().map(|e| {
             e.field = format!("{}.{}", chk.config_path, e.field);
             // Redact before truncation, including secrets spanning the snippet boundary.
-            let message = resolved.sensitive.scrub(&std::mem::take(&mut e.message));
+            let message = resolved.sensitive.redact(&std::mem::take(&mut e.message));
             format!(
                 "{}: {}",
                 e.field,
@@ -2366,7 +2365,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
             description: chk
                 .description
                 .as_ref()
-                .map(|s| resolved.sensitive.scrub(s)),
+                .map(|s| resolved.sensitive.redact(s)),
             ok: failure.is_none(),
             duration_ms: started.elapsed().as_millis() as u64,
             http_status,
@@ -2445,6 +2444,7 @@ async fn run_single_verify_check(
             &chk.env,
             timeout,
             false,
+            &resolved.sensitive,
         )
         .await?;
     }
@@ -2461,7 +2461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let secret = "renamed-boundary-secret-value-987654321";
         let mut sensitive = SensitiveValues::default();
-        sensitive.record("API_SECRET", secret);
+        sensitive.record_secret(secret);
         let padding = "x".repeat(210);
         let ready = ResolvedReadyCheck {
             tcp: None,
@@ -2972,6 +2972,8 @@ mod tests {
     #[tokio::test]
     async fn probe_command_strips_ansi_before_redacting_secret() {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut sensitive = SensitiveValues::default();
+        sensitive.record_secret("topsecret_token_987654");
         let err = run_probe_command(
             "printf 'Authorization: Bearer \\033[31mtopsecret_token_987654\\033[0m\\n' >&2; exit 1",
             None,
@@ -2979,6 +2981,7 @@ mod tests {
             &BTreeMap::new(),
             Duration::from_secs(2),
             false,
+            &sensitive,
         )
         .await
         .expect_err("command should fail");

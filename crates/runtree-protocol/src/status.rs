@@ -479,6 +479,9 @@ pub struct ResolvedService {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocated_ports: BTreeMap<String, u16>,
     pub env: BTreeMap<String, String>,
+    /// Keys whose resolved values originate from a declared secret source (provenance-only).
+    #[serde(skip)]
+    pub tainted_env_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub explicit_env_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -547,6 +550,8 @@ pub struct ResolvedTask {
     pub env_from: Option<String>,
     pub depends_on: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub tainted_env_keys: BTreeSet<String>,
     pub timeout_ms: u64,
     pub confirm: bool,
 }
@@ -559,6 +564,7 @@ pub struct ResolvedExec {
     pub command: Vec<String>,
     pub shell: Option<String>,
     pub env: BTreeMap<String, String>,
+    pub tainted_env_keys: BTreeSet<String>,
     pub env_exclude: Vec<String>,
     pub confirm: bool,
 }
