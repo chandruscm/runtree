@@ -2628,6 +2628,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             } else {
                 plan.preparation(&loaded.config)
             };
+            if !dry_run {
+                runtree_daemon::orchestrator::preflight_start_fixed_ports(
+                    &ctx,
+                    &loaded.config,
+                    &wt,
+                    &plan,
+                    no_reuse,
+                )
+                .await?;
+            }
             let prepared = if !dry_run && !no_tasks {
                 runtree_daemon::orchestrator::prepare_with_progress(
                     &ctx,

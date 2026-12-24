@@ -1495,6 +1495,14 @@ fn launch_start(
             register_worktree_metadata(&ctx_c, &cfg_c, Some(path_c.as_path()), &wt_c);
         }
 
+        if let Err(e) = runtree_daemon::orchestrator::preflight_start_fixed_ports(
+            &ctx_c, &cfg_c, &wt_c, &plan, false,
+        )
+        .await
+        {
+            let _ = tx.send(action_failure(e));
+            return;
+        }
         let prepared = match runtree_daemon::orchestrator::prepare_with_progress(
             &ctx_c,
             &cfg_c,

@@ -2375,8 +2375,8 @@
           }
         },
         "timeout": {
-          "default": "15s",
-          "description": "Maximum runtime for this check before failing (default `\"15s\"`).",
+          "default": "30s",
+          "description": "Maximum runtime for this check before failing (default `\"30s\"`).",
           "type": "string",
           "x-runtree": {
             "phase": "config",

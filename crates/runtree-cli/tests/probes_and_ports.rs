@@ -437,3 +437,121 @@ services:
         "explicit remote routing.bind must suppress wildcard warning: {rem_svc}"
     );
 }
+
+#[test]
+fn fixed_port_conflict_fails_before_prepare_tasks_execute() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let _daemon = DaemonGuard::for_state_dir(&state);
+
+    init_git_repo(&repo);
+    install_tcp_server_script(&repo);
+
+    let ext_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ext_port = ext_listener.local_addr().unwrap().port();
+    let pane_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: preflight-prepare-demo
+routing:
+  mode: direct
+  host: 127.0.0.1
+tasks:
+  prep_route:
+    scope: worktree
+    command: "touch prep_route.marker"
+  prep_named:
+    scope: worktree
+    command: "touch prep_named.marker"
+  prep_reuse:
+    scope: worktree
+    command: "touch prep_reuse.marker"
+services:
+  web:
+    environments:
+      local:
+        command: "python3 tcp_server.py 127.0.0.1 $PORT"
+        prepare: [prep_route]
+        route:
+          mode: direct
+          appPort: {pane_port}
+        ready:
+          tcp: "127.0.0.1:{pane_port}"
+          timeout: "5s"
+          interval: "100ms"
+  broker:
+    environments:
+      local:
+        command: "python3 tcp_server.py 127.0.0.1 {{{{ ports.broker }}}}"
+        prepare: [prep_named]
+        ports:
+          broker: {ext_port}
+        ready:
+          tcp: "127.0.0.1:{ext_port}"
+  reusable:
+    environments:
+      local:
+        command: "python3 tcp_server.py 127.0.0.1 {{{{ ports.broker }}}}"
+        prepare: [prep_reuse]
+        ports:
+          broker: {ext_port}
+        reuseExternal:
+          port: {ext_port}
+          matchCwd: false
+        ready:
+          tcp: "127.0.0.1:{ext_port}"
+"#
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "feat-preflight", linked.to_str().unwrap()],
+    );
+
+    // 1. External listener holding fixed named port rejects BEFORE `prepare` executes.
+    let (ext_code, ext_body) = run_json(&state, &repo, &["start", "broker=local", "--json"]);
+    assert_eq!(ext_code, 5, "expected PORT_IN_USE (5): {ext_body}");
+    assert_eq!(ext_body["error"]["code"], "PORT_IN_USE");
+    assert!(
+        !repo.join("prep_named.marker").exists(),
+        "prepare task must NOT execute when fixed named port is already occupied"
+    );
+
+    // 2. Service with `reuseExternal` on the same external listener is NOT blocked by preflight.
+    let (reuse_code, reuse_body) =
+        run_json(&state, &repo, &["start", "reusable=local", "--json"]);
+    assert_eq!(reuse_code, 0, "expected external reuse to pass: {reuse_body}");
+    assert!(
+        repo.join("prep_reuse.marker").exists(),
+        "prepare task should execute for eligible external reuse"
+    );
+
+    // 3. Active daemon pane in `main` holding fixed `route.appPort` causes `linked` worktree
+    //    to fail BEFORE `prepare` executes in `linked`.
+    let (main_code, main_body) = run_json(&state, &repo, &["start", "web=local", "--json"]);
+    assert_eq!(main_code, 0, "{main_body}");
+    assert!(repo.join("prep_route.marker").exists());
+
+    let (wt_code, wt_body) = run_json(&state, &linked, &["start", "web=local", "--json"]);
+    assert_eq!(wt_code, 5, "expected PORT_IN_USE (5): {wt_body}");
+    assert_eq!(wt_body["error"]["code"], "PORT_IN_USE");
+    assert!(
+        !linked.join("prep_route.marker").exists(),
+        "prepare task in linked worktree must NOT execute when active pane holds fixed appPort"
+    );
+
+    drop(ext_listener);
+}

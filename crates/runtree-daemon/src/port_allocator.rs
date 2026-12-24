@@ -153,6 +153,27 @@ pub(crate) fn check_fixed_port_available_against_panes(
     fixed_port: u16,
     source: FixedPortSource<'_>,
 ) -> RuntreeResult<()> {
+    check_fixed_port_available_with_options(
+        panes,
+        ignore_owner,
+        service_id,
+        fixed_port,
+        source,
+        true,
+    )
+}
+
+/// Variant of `check_fixed_port_available_against_panes` that lets preflight skip
+/// external OS listener rejection when `reuseExternal` may legitimately adopt that port
+/// while still rejecting another active `runtree` pane owning the fixed port.
+pub(crate) fn check_fixed_port_available_with_options(
+    panes: &[PaneInfo],
+    ignore_owner: Option<(&DeploymentKey, &str)>,
+    service_id: &str,
+    fixed_port: u16,
+    source: FixedPortSource<'_>,
+    check_os_listener: bool,
+) -> RuntreeResult<()> {
     let conflicting_pane = panes.iter().find(|pane| {
         if !pane.running {
             return false;
@@ -197,6 +218,10 @@ pub(crate) fn check_fixed_port_available_against_panes(
             err = err.with_detail("portName", serde_json::json!(name));
         }
         return Err(err);
+    }
+
+    if !check_os_listener {
+        return Ok(());
     }
 
     if let Err(err) = probe_loopback_port_available(fixed_port)

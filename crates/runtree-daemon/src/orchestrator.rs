@@ -453,6 +453,97 @@ pub struct Preparation {
     locks: BTreeMap<String, runtree_core::worktree_state::WorktreeLockGuard>,
 }
 
+/// Fails fast with `PORT_IN_USE` before running expensive `prepare` tasks when any
+/// non-reused managed service in `plan` declares a fixed `route.appPort` or fixed named
+/// `ports.<name>` already held by another runtree deployment or (unless eligible for
+/// `reuseExternal`) an external local listener.
+pub async fn preflight_start_fixed_ports(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    plan: &runtree_core::composition::Composition,
+    no_reuse: bool,
+) -> RuntreeResult<()> {
+    let mut candidates = Vec::new();
+    for svc_id in &plan.startup_order {
+        let env_cfg = plan.environment(&config.services, svc_id);
+        if env_cfg.url.is_some() || env_cfg.command.trim().is_empty() {
+            continue;
+        }
+        let mut fixed_ports: Vec<(u16, Option<String>)> = Vec::new();
+        if let Some(named) = &env_cfg.ports {
+            for (name, port) in named.normalized_entries() {
+                if let Some(p) = port {
+                    fixed_ports.push((p, Some(name)));
+                }
+            }
+        }
+        if let Some(runtree_protocol::ServiceRouteConfig::Detailed(route)) = &env_cfg.route
+            && let Some(p) = route.app_port
+        {
+            fixed_ports.push((p, None));
+        }
+        if !fixed_ports.is_empty() {
+            candidates.push((svc_id.as_str(), env_cfg, fixed_ports));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let panes = match DaemonClient::try_connect().await? {
+        Some(mut client) => client.list_panes().await?,
+        None => Vec::new(),
+    };
+    let selection = plan.key();
+    for (svc_id, env_cfg, fixed_ports) in candidates {
+        let env_name = &plan.selections[svc_id];
+        let own_key = match env_cfg.scope {
+            ServiceScope::Repository => DeploymentKey::new(
+                &ctx.repo_root,
+                env_name,
+                &ctx.repo_root,
+                ServiceScope::Repository,
+            ),
+            ServiceScope::Worktree => {
+                DeploymentKey::new(&ctx.repo_root, env_name, &wt.path, ServiceScope::Worktree)
+            }
+            ServiceScope::Run => {
+                DeploymentKey::new(&ctx.repo_root, &selection, &wt.path, ServiceScope::Run)
+            }
+        };
+        let already_owned = panes.iter().any(|p| {
+            p.running
+                && p.kind == PaneKind::Runner
+                && p.service_id == svc_id
+                && p.deployment_key() == own_key
+        });
+        if already_owned {
+            continue;
+        }
+        for (port, port_name) in &fixed_ports {
+            let source = match port_name.as_deref() {
+                Some(name) => crate::port_allocator::FixedPortSource::NamedPort(name),
+                None => crate::port_allocator::FixedPortSource::RouteAppPort,
+            };
+            let eligible_external_reuse = !no_reuse
+                && env_cfg
+                    .detect
+                    .as_ref()
+                    .is_some_and(|d| d.port.is_none() || d.port == Some(*port));
+            crate::port_allocator::check_fixed_port_available_with_options(
+                &panes,
+                Some((&own_key, svc_id)),
+                svc_id,
+                *port,
+                source,
+                !eligible_external_reuse,
+            )
+            .map_err(|err| err.with_detail("phase", "launch".into()))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn prepare_with_progress(
     ctx: &RepoContext,
     config: &RuntreeConfig,

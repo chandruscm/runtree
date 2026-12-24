@@ -271,7 +271,7 @@ fn is_default_worktree_setup_timeout(v: &str) -> bool {
 }
 
 fn default_verify_timeout() -> String {
-    "15s".to_string()
+    "30s".to_string()
 }
 
 fn default_prereq_timeout() -> String {
@@ -835,7 +835,7 @@ pub struct VerifyCheckConfig {
     /// When `false`, leaves `command` and `body` literal. URLs, headers and assertions still interpolate.
     #[serde(default = "default_true")]
     pub interpolate: bool,
-    /// Maximum runtime for this check before failing (default `"15s"`).
+    /// Maximum runtime for this check before failing (default `"30s"`).
     #[serde(default = "default_verify_timeout")]
     pub timeout: String,
 }

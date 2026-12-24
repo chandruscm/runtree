@@ -48,10 +48,22 @@ pub struct VerifyCheckResult {
 
 impl VerifyCheckResult {
     pub fn retry_hint(&self, run_id: &str) -> String {
-        format!(
+        let retry = format!(
             "After correcting the failure, retry `runtree verify --id {run_id} --check {}`.",
             self.id
-        )
+        );
+        if self.failure.as_ref().is_some_and(|f| f.kind == "timeout")
+            && self
+                .timing
+                .as_ref()
+                .is_some_and(|t| t.reached_phase == "ttfb")
+        {
+            format!(
+                "The endpoint timed out waiting for the first byte; if it compiles lazily on first request, increase `verify.*.timeout` (default 30s) or pre-build in a `prepare` task. {retry}"
+            )
+        } else {
+            retry
+        }
     }
 }
 
@@ -394,6 +406,7 @@ struct StagedHttpResponse {
     timing: HttpProbeTiming,
 }
 
+#[derive(Debug)]
 struct StagedHttpError {
     is_timeout: bool,
     message: String,
@@ -580,10 +593,13 @@ async fn execute_staged_http_probe(
             .port_or_known_default()
             .unwrap_or(if is_https { 443 } else { 80 });
 
-        // Stage 1: DNS resolution (with loopback pinning for localhost / *.<routing_tld>)
+        // Stage 1: DNS resolution (with dual-stack loopback pinning for localhost / *.<routing_tld>)
         let dns_start = Instant::now();
         let addrs: Vec<SocketAddr> = if is_loopback_pinned_host(host, &probe.routing_tld) {
-            vec![SocketAddr::from(([127, 0, 0, 1], port))]
+            vec![
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ]
         } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
@@ -1338,6 +1354,7 @@ fn build_container_safe_http_probe(
 
 fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
     let raw_url = ctx.ready.http.as_deref()?;
+    let per_probe_ms = ctx.ready.interval_ms.max(5_000).min(ctx.ready.timeout_ms.max(200));
     Some(build_container_safe_http_probe(
         raw_url,
         ctx.public_url,
@@ -1345,7 +1362,7 @@ fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
         ctx.proxy_https,
         ctx.route_hostname,
         ctx.routing_tld,
-        Duration::from_millis(ctx.ready.interval_ms.max(1500)),
+        Duration::from_millis(per_probe_ms),
     ))
 }
 
@@ -1428,13 +1445,18 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
         }
     }
 
-    let prepared_http = build_http_probe(ctx);
+    let mut prepared_http = build_http_probe(ctx);
+    let max_http_attempt = Duration::from_millis(ctx.ready.interval_ms.max(5_000));
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ctx.ready.timeout_ms);
     let interval = Duration::from_millis(ctx.ready.interval_ms.max(100));
     let mut sub_alive = ctx.runner_pane_id.is_some();
 
     loop {
+        if let Some(ref mut probe) = prepared_http {
+            let rem = remaining_budget(deadline).unwrap_or(Duration::from_millis(100));
+            probe.timeout = max_http_attempt.min(rem.max(Duration::from_millis(100)));
+        }
         let last_failure = match check_probe_once(
             ctx.ready,
             ctx.cwd,
@@ -3069,5 +3091,144 @@ mod tests {
             no_listener.contains("Last readiness probe failed"),
             "{no_listener}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_probes_fall_back_to_ipv6_localhost_and_tolerate_slow_first_ttfb() {
+        let Ok(v6_listener) =
+            tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await
+        else {
+            return;
+        };
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let v6_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = v6_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(resp).await;
+            }
+        });
+
+        let url = format!("http://localhost:{v6_port}/health");
+        let probe = build_container_safe_http_probe(
+            &url,
+            None,
+            None,
+            false,
+            None,
+            "localhost",
+            Duration::from_secs(3),
+        );
+        let resp = execute_staged_http_probe(
+            &probe,
+            &url,
+            "GET",
+            &BTreeMap::new(),
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("localhost HTTP probe should fall back to IPv6 [::1]");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "ok");
+        v6_task.abort();
+
+        // Slow first-request TTFB (1.8s) succeeds under default 250ms ready interval (was aborted at 1.5s).
+        let slow_listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let slow_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(1_800)).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwarm";
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        let slow_url = format!("http://127.0.0.1:{slow_port}/ready");
+        let ready = ResolvedReadyCheck {
+            tcp: None,
+            tcp_send: None,
+            tcp_expect: None,
+            http: Some(slow_url.clone()),
+            headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            body_contains: vec!["warm".into()],
+            body_not_contains: vec![],
+            json: BTreeMap::new(),
+            command: None,
+            shell: None,
+            cwd: None,
+            command_env: None,
+            status: 200,
+            timeout_ms: 10_000,
+            interval_ms: 250,
+        };
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let env = BTreeMap::new();
+        let sensitive = SensitiveValues::default();
+        let ctx = ReadyProbeContext {
+            service_id: "app",
+            runner_pane_id: None,
+            runner_pid: None,
+            allocated_port: Some(slow_port),
+            proxy_port: None,
+            proxy_https: false,
+            route_hostname: None,
+            public_url: None,
+            routing_tld: "localhost",
+            cwd: &cwd,
+            env: &env,
+            sensitive: &sensitive,
+            ready: &ready,
+        };
+        let prepared = build_http_probe(&ctx);
+        check_probe_once(
+            &ready,
+            &cwd,
+            &env,
+            &sensitive,
+            prepared.as_ref(),
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .expect("1.8s TTFB should succeed within 5s per-probe ready cap");
+        slow_task.abort();
+
+        // Verify TTFB timeout retry hint includes timeout/prepare guidance.
+        let ttfb_fail = VerifyCheckResult {
+            id: "app.page".into(),
+            description: None,
+            ok: false,
+            duration_ms: 30_001,
+            http_status: None,
+            timing: Some(HttpProbeTiming {
+                timeout_ms: 30_000,
+                total_ms: 30_001,
+                reached_phase: "ttfb".into(),
+                dns_ms: Some(0),
+                tcp_connect_ms: Some(1),
+                tls_handshake_ms: None,
+                ttfb_ms: None,
+                body_read_ms: None,
+                resolved_addresses: vec![],
+                connected_address: Some("127.0.0.1:4000".into()),
+                alpn: None,
+            }),
+            error: Some("timed out".into()),
+            failure: Some(ProbeFailure::new("timeout", "http", "timed out")),
+        };
+        let hint = ttfb_fail.retry_hint("run123");
+        assert!(hint.contains("verify.*.timeout"), "{hint}");
+        assert!(hint.contains("runtree verify --id run123 --check app.page"), "{hint}");
     }
 }
