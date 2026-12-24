@@ -554,7 +554,7 @@ pub struct PtyManager {
     proxy_start: tokio::sync::Mutex<()>,
     panes: Arc<Mutex<HashMap<String, Arc<Mutex<ManagedPane>>>>>,
     events_tx: broadcast::Sender<RpcPushEvent>,
-    lifecycle_tx: Option<tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
+    lifecycle_tx: Option<tokio::sync::mpsc::Sender<RunnerLifecycleEvent>>,
     proxy: Arc<ProxyManager>,
     observation: Arc<ObservationStore>,
     next_id: AtomicU64,
@@ -584,7 +584,7 @@ impl PtyManager {
 
     pub fn with_lifecycle_tx(
         mut self,
-        tx: tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>,
+        tx: tokio::sync::mpsc::Sender<RunnerLifecycleEvent>,
     ) -> Self {
         self.lifecycle_tx = Some(tx);
         self
@@ -1618,7 +1618,7 @@ impl PtyManager {
                                     if kind == PaneKind::Runner
                                         && let Some(ref ltx) = waiter_lifecycle_tx
                                     {
-                                        let _ = ltx.send(RunnerLifecycleEvent {
+                                        let _ = ltx.try_send(RunnerLifecycleEvent {
                                             deployment: waiter_deployment.clone(),
                                             service_id: restart_svc.clone(),
                                             reason: "service-restarted",
@@ -1671,7 +1671,7 @@ impl PtyManager {
                     waiter_proxy.remove_route_by_pane(&waiter_pane_id);
                     let _ = waiter_tx.send(RpcPushEvent::RoutesChanged);
                     if let Some(ref ltx) = waiter_lifecycle_tx {
-                        let _ = ltx.send(RunnerLifecycleEvent {
+                        let _ = ltx.try_send(RunnerLifecycleEvent {
                             deployment: waiter_deployment.clone(),
                             service_id: restart_svc.clone(),
                             reason: "service-exited",
@@ -2219,7 +2219,7 @@ async fn stop_and_remove_pane_inner(
     panes: &PaneMap,
     proxy: &Arc<ProxyManager>,
     events_tx: &broadcast::Sender<RpcPushEvent>,
-    lifecycle_tx: Option<&tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
+    lifecycle_tx: Option<&tokio::sync::mpsc::Sender<RunnerLifecycleEvent>>,
     pane_id: &str,
     force: bool,
 ) -> RuntreeResult<()> {
@@ -2253,7 +2253,7 @@ async fn stop_and_remove_pane_inner(
         proxy.remove_route_by_pane(pane_id);
         let _ = events_tx.send(RpcPushEvent::RoutesChanged);
         if let Some(ltx) = lifecycle_tx {
-            let _ = ltx.send(RunnerLifecycleEvent {
+            let _ = ltx.try_send(RunnerLifecycleEvent {
                 deployment,
                 service_id,
                 reason: "service-exited",
@@ -2393,7 +2393,7 @@ mod tests {
     async fn lifecycle_channel_emits_runner_exit_with_zero_broadcast_receivers() {
         let (events_tx, _) = broadcast::channel(16);
         assert_eq!(events_tx.receiver_count(), 0);
-        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(16);
         let proxy = Arc::new(ProxyManager::new());
         let pty = PtyManager::new(proxy, events_tx.clone()).with_lifecycle_tx(lifecycle_tx);
 

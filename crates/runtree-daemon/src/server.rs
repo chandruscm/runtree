@@ -2,7 +2,8 @@ use chrono::Utc;
 use nix::fcntl::{Flock, FlockArg};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -472,6 +473,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| {
             RuntreeError::new(
@@ -528,14 +530,31 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     };
     let meta_path = daemon_meta_path()?;
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = fs::write(&meta_path, json);
-        let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+        let meta_tmp = meta_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&meta_tmp);
+        if let Ok(mut tmp_file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&meta_tmp)
+        {
+            if tmp_file.write_all(json.as_bytes()).is_ok() {
+                let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+                drop(tmp_file);
+                if fs::rename(&meta_tmp, &meta_path).is_err() {
+                    let _ = fs::remove_file(&meta_tmp);
+                }
+            } else {
+                drop(tmp_file);
+                let _ = fs::remove_file(&meta_tmp);
+            }
+        }
     }
 
     let (events_tx, _) = broadcast::channel::<RpcPushEvent>(2048);
     let observation = Arc::new(ObservationStore::new());
     let proxy = Arc::new(ProxyManager::new().with_observation(Arc::clone(&observation)));
-    let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(1024);
     let pty = Arc::new(
         PtyManager::new(Arc::clone(&proxy), events_tx.clone())
             .with_observation(Arc::clone(&observation))
@@ -668,14 +687,44 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                     let rec_flag = Arc::clone(&reconcile_running);
                     tokio::spawn(async move {
                         let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty, &rec_ctx.locks).await;
-                        rec_ctx.runs.lock().unwrap().retain(|key, run| {
-                            let missing = key.worktree_path.as_ref().is_some_and(|p| matches!(Path::new(p).try_exists(), Ok(false)));
-                            if missing {
-                                rec_ctx.workers.lock().unwrap().forget(&run.id);
-                                rec_ctx.observation.forget_timeline(key);
-                            }
-                            !missing
-                        });
+                        let candidates: Vec<(runtree_protocol::DeploymentKey, String)> = {
+                            let runs = rec_ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                            runs.keys()
+                                .filter_map(|key| {
+                                    key.worktree_path
+                                        .as_ref()
+                                        .map(|p| (key.clone(), p.clone()))
+                                })
+                                .collect()
+                        };
+                        let missing_keys: std::collections::BTreeSet<runtree_protocol::DeploymentKey> =
+                            tokio::task::spawn_blocking(move || {
+                                candidates
+                                    .into_iter()
+                                    .filter(|(_, p)| matches!(Path::new(p).try_exists(), Ok(false)))
+                                    .map(|(key, _)| key)
+                                    .collect()
+                            })
+                            .await
+                            .unwrap_or_default();
+                        if !missing_keys.is_empty() {
+                            rec_ctx
+                                .runs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .retain(|key, run| {
+                                    let missing = missing_keys.contains(key);
+                                    if missing {
+                                        rec_ctx
+                                            .workers
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .forget(&run.id);
+                                        rec_ctx.observation.forget_timeline(key);
+                                    }
+                                    !missing
+                                });
+                        }
                         if cleaned > 0 {
                             rec_ctx.touch_activity();
                         }
