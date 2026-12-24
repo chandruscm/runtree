@@ -31,13 +31,15 @@ const MAX_REPLAY_BYTES: usize = 512 * 1024;
 const MAX_SHELL_REPLAY_BYTES: usize = 128 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
 
+type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
 struct ManagedPane {
     sensitive: runtree_protocol::SensitiveValues,
     // Private to the daemon; never serialize a digest of credentials into status or state.
     launch: Option<LaunchFingerprint>,
     info: PaneInfo,
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Option<PtyWriter>,
     replay_ring: VecDeque<u8>,
     max_replay_bytes: usize,
     seq: u64,
@@ -1367,7 +1369,7 @@ impl PtyManager {
             launch: None,
             info: info.clone(),
             master: Some(master),
-            writer: Some(writer),
+            writer: Some(Arc::new(Mutex::new(writer))),
             replay_ring: VecDeque::with_capacity(16 * 1024),
             max_replay_bytes,
             seq: 0,
@@ -1536,7 +1538,7 @@ impl PtyManager {
                                 Ok((new_master, new_writer, new_reader, new_child, new_pid)) => {
                                     if let Ok(mut g) = waiter_pane.lock() {
                                         g.master = Some(new_master);
-                                        g.writer = Some(new_writer);
+                                        g.writer = Some(Arc::new(Mutex::new(new_writer)));
                                         g.info.pid = new_pid;
                                         g.info.running = true;
                                         g.info.exit_code = None;
@@ -1745,7 +1747,11 @@ impl PtyManager {
         while join_set.join_next().await.is_some() {}
     }
 
-    pub fn send_input(&self, pane_id: &str, data_b64: &str) -> RuntreeResult<()> {
+    fn resolve_pane_writer(
+        &self,
+        pane_id: &str,
+        data_b64: &str,
+    ) -> RuntreeResult<(Vec<u8>, PtyWriter)> {
         let bytes = B64.decode(data_b64).map_err(|e| {
             RuntreeError::new(
                 "INVALID_BASE64",
@@ -1765,23 +1771,53 @@ impl PtyManager {
             )
         })?;
 
-        let mut guard = pane_arc.lock().expect("pane lock");
-        let Some(writer) = guard.writer.as_mut() else {
-            return Err(RuntreeError::new(
+        let writer = {
+            let guard = pane_arc.lock().expect("pane lock");
+            guard.writer.clone()
+        }
+        .ok_or_else(|| {
+            RuntreeError::new(
                 "PTY_CLOSED",
                 format!("Pane \"{pane_id}\" PTY is already closed"),
                 ExitCode::GeneralError,
-            ));
-        };
-        writer.write_all(&bytes).map_err(|e| {
+            )
+        })?;
+        Ok((bytes, writer))
+    }
+
+    fn write_to_pty(pane_id: &str, writer: &PtyWriter, bytes: &[u8]) -> RuntreeResult<()> {
+        let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_all(bytes).map_err(|e| {
             RuntreeError::new(
                 "PTY_WRITE_ERROR",
                 format!("Failed writing to pane \"{pane_id}\": {e}"),
                 ExitCode::GeneralError,
             )
         })?;
-        let _ = writer.flush();
+        let _ = guard.flush();
         Ok(())
+    }
+
+    pub fn send_input(&self, pane_id: &str, data_b64: &str) -> RuntreeResult<()> {
+        let (bytes, writer) = self.resolve_pane_writer(pane_id, data_b64)?;
+        Self::write_to_pty(pane_id, &writer, &bytes)
+    }
+
+    /// Async wrapper for daemon RPC handlers: drops the `ManagedPane` lock before writing and
+    /// performs the potentially blocking PTY write on Tokio's blocking pool so a full child stdin
+    /// buffer can never deadlock pane management (`stop`, `list_panes`) or pin a Tokio worker.
+    pub async fn send_input_async(&self, pane_id: &str, data_b64: &str) -> RuntreeResult<()> {
+        let (bytes, writer) = self.resolve_pane_writer(pane_id, data_b64)?;
+        let pane_id_owned = pane_id.to_string();
+        tokio::task::spawn_blocking(move || Self::write_to_pty(&pane_id_owned, &writer, &bytes))
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "PTY_WRITE_ERROR",
+                    format!("PTY write task failed for pane \"{pane_id}\": {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?
     }
 
     pub fn resize_pane(&self, pane_id: &str, cols: u16, rows: u16) -> RuntreeResult<()> {
@@ -2614,5 +2650,67 @@ mod tests {
             base(Some("/a:/b"), Some("/fixed"))["callerPath"],
             base(Some("/c:/d"), Some("/fixed"))["callerPath"]
         );
+    }
+
+    #[tokio::test]
+    async fn send_input_does_not_deadlock_pane_management_when_stdin_buffer_fills() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proxy = Arc::new(ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(64);
+        let mgr = Arc::new(PtyManager::new(proxy, tx));
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-pty-deadlock".into(),
+                repo_root: tmp.path().to_string_lossy().into_owned(),
+                worktree_slug: "main".into(),
+                worktree_path: tmp.path().to_string_lossy().into_owned(),
+                env_name: "svc=local".into(),
+                service_id: "svc".into(),
+                scope: ServiceScope::Run,
+                cwd: tmp.path().to_string_lossy().into_owned(),
+                command: "sleep 30".into(),
+                caller_path: None,
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 1000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                splits: vec![],
+                health: None,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("service starts");
+
+        // Flood a non-reading child's PTY stdin (> 64 KiB exceeds the macOS/Linux line discipline
+        // buffer and blocks `write_all`). Pane management and teardown must still proceed promptly.
+        let mgr_writer = Arc::clone(&mgr);
+        let pane_id = started.runner_pane_id.clone();
+        let flood_payload = B64.encode(vec![b'x'; 128 * 1024]);
+        let write_task =
+            tokio::spawn(
+                async move { mgr_writer.send_input_async(&pane_id, &flood_payload).await },
+            );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!mgr.list_panes().is_empty());
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mgr.stop_and_remove_pane(&started.runner_pane_id, true),
+        )
+        .await
+        .expect("stop_and_remove_pane must not deadlock on blocked PTY writer")
+        .expect("stop succeeds");
+
+        // Once the child exits and closes the slave PTY, the blocked write task unblocks cleanly.
+        let _ = tokio::time::timeout(Duration::from_secs(5), write_task)
+            .await
+            .expect("blocked send_input_async task must unblock after pane teardown");
     }
 }

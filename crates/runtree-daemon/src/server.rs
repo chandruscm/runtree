@@ -1708,7 +1708,8 @@ async fn process_client_line(
             .map(|()| RpcResultData::Ok),
         RpcMethod::SendInput { pane_id, data_b64 } => ctx
             .pty
-            .send_input(&pane_id, &data_b64)
+            .send_input_async(&pane_id, &data_b64)
+            .await
             .map(|()| RpcResultData::Ok),
         RpcMethod::ResizePane {
             pane_id,
