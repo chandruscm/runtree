@@ -88,9 +88,10 @@ the full workspace suite and a warning-free release build. The full suite needs
 Unix sockets, PTYs and loopback TCP.
 
 ```sh
+cargo fmt --all -- --check
 cargo check --locked --offline --workspace --tests
 cargo test --locked --offline -p runtree-protocol -p runtree-core -p runtree-tui
-cargo clippy --locked --offline --workspace --all-targets
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace
 cargo build --locked --offline --release --bin runtree
 ./target/release/runtree docs --schema | cmp - schema/runtree.schema.json

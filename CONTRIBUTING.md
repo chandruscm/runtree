@@ -30,11 +30,14 @@ The workspace contains five Rust crates under `crates/`, with dependencies flowi
 Run Cargo commands from the workspace root:
 
 ```sh
+# Check formatting (rustfmt.toml)
+cargo fmt --all -- --check
+
 # Fast typecheck across workspace and tests
 cargo check --locked --workspace --tests
 
-# Lint (keep builds warning-free)
-cargo clippy --locked --workspace --all-targets
+# Lint (CI denies warnings)
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Unit tests for fast-iterating crates
 cargo test --locked -p runtree-protocol -p runtree-core -p runtree-tui
@@ -53,6 +56,17 @@ cargo build --locked --release --bin runtree
 python3 evals/debug/scripts/selftest_debug_evals.py --runtree-bin "$PWD/target/release/runtree"
 ```
 
+### Optional Local Git Hygiene
+
+To catch formatting, secret hygiene, and Clippy issues before pushing — and keep `git blame` clean across bulk formatting commits — enable the repository's zero-dependency Git config once per clone:
+
+```sh
+git config core.hooksPath .githooks
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
+The repository also includes `.editorconfig` and `.gitattributes` to keep line endings (`LF`) and indentation consistent across editors.
+
 ### Keeping the JSON Schemas in Sync
 
 Whenever you edit configuration types in `crates/runtree-protocol/src/config.rs`, regenerate both committed schemas and commit the diffs with your change:
@@ -69,7 +83,7 @@ CI verifies that both `schema/runtree.schema.json` and `schema/runtree.local.sch
 - **Keep PRs focused.** Address one bug or feature per PR; separate unrelated formatting or refactoring into its own PR.
 - **Include tests.** Cover new behavior and edge cases with unit tests (`runtree-protocol`, `runtree-core`, `runtree-tui`) or integration tests (`crates/runtree-cli/tests/cli_integration.rs`).
 - **Update user-facing docs when behavior changes.** Keep CLI help text, offline docs (`runtree docs`), `README.md`, and generated schema/guides in sync with code changes.
-- **Formatting and CI:** Format the code you modify (avoid reformatting unrelated files) and confirm `cargo clippy` and `cargo test` pass before opening a PR. `main` uses a linear history (Squash or Rebase merges).
+- **Formatting and CI:** Run `cargo fmt --all` and confirm `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` pass before opening a PR. `main` uses a linear history (Squash or Rebase merges).
 
 ## AI-Assisted Contributions
 
