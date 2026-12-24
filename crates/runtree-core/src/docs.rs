@@ -427,19 +427,36 @@ Each environment defines its own inputs. `dir` is relative to the selected check
 for repository scope). Apply these layers in order:
 
 1. `envFiles`: read files in order, looking in `dir` first and then the checkout root.
-   Use `{path: .env.base, required: true}` for required files. Paths can reference a selection,
+   Use `{path: .env.base, required: true}` for required files and `{path: .env.secrets, secret: true}`
+   when every value in the file should be redacted. Paths can reference a selection,
    for example `.env.{{ services.api.environment }}`. `envFiles` loads raw values without
    `${VAR}` interpolation (unlike YAML `env:`). If an external tool normally interpolates its own
    `.env` file, override or expand the affected key explicitly in YAML `env:` so runtree does not
    pass a literal `${VAR}` value. `envExclude` filters loaded and inherited names or
    trailing-wildcard prefixes before service-owned values are applied.
 2. `envCommand`: fetch additional or replacement values. Supply a command string or
-   `{command, shell, format, ttl, timeout, required, hint}`. Output a key-value object in
-   `auto`, `json` or `dotenv` format. Commands can run during previews.
+   `{command, shell, format, ttl, timeout, required, sensitive, hint}`. Output a key-value object in
+   `auto`, `json` or `dotenv` format. Outputs are marked sensitive (`sensitive: true`) by default;
+   set `sensitive: false` for public config generators. Commands can run during previews.
 3. `env`: set strings, including references to exported maps or arrays serialized as compact JSON.
 4. `envJson`: build structured values and serialize each as a JSON string.
 5. `envJsonPatch`: apply an RFC 7396 patch to the current JSON string. A missing base starts as
    an empty object. Invalid JSON fails with `ENV_JSON_PATCH_ERROR`.
+
+### Provenance-only secret redaction
+
+runtree redacts only values with explicit secret provenance — never by guessing key names or
+regex patterns. Secrets enter from:
+- `envCommand` outputs (when `sensitive: true`, the default),
+- `envFiles` entries with `secret: true`, and
+- `secrets: [KEY, PREFIX_*]` declared on an environment or task (exact names or trailing `*` prefixes).
+
+Taint propagates automatically across `env`, `envJson`, `envJsonPatch`, `exports`, `exportsPatch`,
+and `envFrom` (cleared when overwritten with an untainted value or RFC 7396 `null`). Redaction
+applies across raw, Base64/Base64URL (3-offset), JSON, URL, HTML, hex, PEM, ANSI/OSC-8, and
+structured JSON/URI forms in logs, previews, errors, and reverse-proxy traffic records. Structured `env --json` and `start --dry-run --json` views may include ephemeral per-invocation
+`secretDigests` maps to compare redacted values within a single response without revealing them;
+logs always emit uniform `***REDACTED***`.
 
 At launch, route variables may override these values (`routing`). Managed processes receive
 the invoking client's PATH, basic OS user, locale and temporary-directory settings. Forward other
@@ -1167,27 +1184,37 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 | Command | Purpose |
 |---|---|
 | `runtree url SERVICE --id ID` | Print a live URL. Use `open --list` to inspect links. |
+| `runtree logs --summary --id ID --text` | One-call factual overview of service states, log rates, and proxy errors. |
+| `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). |
+| `runtree logs mark [NAME] --id ID` | Stamp a named checkpoint cursor (`logs marks` lists explicit and automatic marks). |
+| `runtree traffic [SERVICE] --id ID --errors --text` | Inspect or stream (`-f`) proxied HTTP requests (`X-Request-Id`, W3C `traceparent`/`Server-Timing`), excluding background probes unless `--include-probes` is passed. |
 | `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live or planned route bindings. |
-| `runtree exec -s SERVICE --id ID -- ./inspect` | Run in service context; `--json` captures redacted output. |
+| `runtree exec -s SERVICE --id ID --capture-logs all -- ./inspect` | Run in service context; `--capture-logs` brackets the command with redacted service and proxy log deltas (`--settle`/`--max-settle`, `--only-stderr` on piped exec). |
 | `runtree shell SERVICE --id ID` | Open an interactive shell. `attach` focuses a pane; `--raw` attaches directly. |
-| `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check). |
+| `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check; HTTP failures include echoed `requestId`). |
 | `runtree restart SERVICE --id ID --compact --json` | Restart a managed service. Omit SERVICE for a full restart (`tasks`). |
 | `runtree stop --id ID --compact --json` | Release one run. `stop --all` uses recorded ownership across this repository. |
 
 ### Recover
 
 Inspect `error.code`, `error.hint` and `error.details`. Startup exits, readiness timeouts and
-verification failures include up to 25 lines where available. Each excerpt is redacted and bounded
-to 8 KiB (`logsTruncated` when shortened). Snapshots can be empty. Use logs as context.
+verification failures include redacted log excerpts (bracketed to the check window for `verify`).
+Snapshots can be empty. Use logs as context.
 
-After rollback, `runnerAvailable: false` means no runner pane remains. Use captured diagnostics,
-repair with repository tooling and retry the same selection. For a retained run inspect
-`runtree status --id ID --compact --logs 25 --json` for later output and `processExitCode`.
-Use `runtree logs SERVICE --id ID --tail 100 --plain` for more or press `d` in the TUI.
-For `VERIFY_FAILED` retry the failing check (`verify`). `verify` returns `RUN_STARTING` while a
-run is still starting and `SERVICE_NOT_RUNNING` when a targeted service is no longer running.
-On `DAEMON_UNREACHABLE`, check `runtree daemon status`, inspect sandbox socket permissions, clear
-any stale `RUNTREE_DAEMON_SOCKET` or pass `--state-dir DIR`. For task failures see `tasks`."#;
+Start investigations with `runtree logs --summary --id ID --text`, then drill down with
+`runtree logs [SERVICE] --id ID --text` using `--exclude` (applied before `-n`), `--after`,
+`--since-mark`, `--between A..B`, `--around-seq`, or `--request-id ID` (which matches both logged
+IDs and the factual `[startTs - Δ, endTs + Δ]` window for zero-instrumentation services).
+Even after a rolled-back start (`runnerAvailable: false`), redacted logs remain queryable in RAM
+for 15 minutes via `runtree logs --id ID --text` (`retainedAfterRollback: true`).
+For proxied HTTP failures, inspect `runtree traffic --id ID --errors --text` or pass `X-Request-Id`,
+W3C `traceId`, or `Server-Timing: trace;desc="..."` from HTTP responses directly to
+`runtree logs --request-id` or `runtree traffic --request-id`.
+For `VERIFY_FAILED`, follow the returned `requestId` and retry `runtree verify --id ID --check CHECK`.
+`verify` returns `RUN_STARTING` while a run is still starting and `SERVICE_NOT_RUNNING` when a
+targeted service is no longer running. On `DAEMON_UNREACHABLE`, check `runtree daemon status`,
+inspect sandbox socket permissions, clear any stale `RUNTREE_DAEMON_SOCKET` or pass `--state-dir DIR`.
+For task failures see `tasks`."#;
 
 const EXIT_CODES_SECTION: &str = r#"## Semantic exit codes (`exit-codes`)
 

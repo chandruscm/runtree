@@ -415,6 +415,7 @@ pub fn build_workspace_snapshot(
                             matches!(s.state, ServiceState::Configured | ServiceState::External)
                         });
                     }
+                    dep.cursor = run.cursor;
                     dep
                 }
                 (_, Some(run)) => runtime.recorded_status(wt, run),
@@ -626,6 +627,7 @@ impl RuntimeSnapshot {
             missing_required_env_files: vec![],
             missing_required_env_vars: vec![],
             last_verify: run.last_verify_summary(),
+            cursor: run.cursor,
         }
     }
 }
@@ -715,6 +717,7 @@ pub fn evaluate_deployment_status(
         missing_required_env_files: resolved.missing_required_env_files.clone(),
         missing_required_env_vars: resolved.missing_required_env_vars.clone(),
         last_verify: None,
+        cursor: None,
     }
 }
 

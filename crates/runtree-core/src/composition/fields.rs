@@ -321,108 +321,7 @@ pub(crate) fn patch_changes(
     }
 }
 
-/// Tracks secret taint through structured JSON / export trees.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ExportTaint {
-    #[default]
-    Clean,
-    Tainted,
-    Object(BTreeMap<String, ExportTaint>),
-}
-
-impl ExportTaint {
-    pub fn is_tainted(&self) -> bool {
-        match self {
-            Self::Clean => false,
-            Self::Tainted => true,
-            Self::Object(map) => map.values().any(Self::is_tainted),
-        }
-    }
-
-    pub fn lookup(&self, dotted_path: &str) -> bool {
-        if dotted_path.is_empty() {
-            return self.is_tainted();
-        }
-        match self {
-            Self::Clean => false,
-            Self::Tainted => true,
-            Self::Object(map) => {
-                if let Some(exact) = map.get(dotted_path) {
-                    return exact.is_tainted();
-                }
-                if let Some((head, rest)) = dotted_path.split_once('.') {
-                    return map.get(head).is_some_and(|child| child.lookup(rest));
-                }
-                false
-            }
-        }
-    }
-
-    pub fn child(&self, key: &str) -> Self {
-        match self {
-            Self::Clean => Self::Clean,
-            Self::Tainted => Self::Tainted,
-            Self::Object(map) => map.get(key).cloned().unwrap_or(Self::Clean),
-        }
-    }
-
-    pub fn merge_patch(&mut self, patch_val: &Value, patch_taint: ExportTaint) {
-        if let Value::Object(patch_map) = patch_val {
-            match self {
-                Self::Clean => {
-                    *self = Self::Object(BTreeMap::new());
-                }
-                Self::Tainted => {
-                    // Preserve whole-object taint for untouched keys unless overwritten.
-                    if matches!(patch_taint, Self::Clean) {
-                        // Keep whole-object tainted unless all keys replaced; track map conservatively.
-                    }
-                    return;
-                }
-                Self::Object(_) => {}
-            }
-            if let Self::Object(target_map) = self {
-                for (k, pv) in patch_map {
-                    if pv.is_null() {
-                        target_map.remove(k);
-                    } else {
-                        let pt = patch_taint.child(k);
-                        if let Some(existing) = target_map.get_mut(k) {
-                            existing.merge_patch(pv, pt);
-                            if !existing.is_tainted() {
-                                target_map.remove(k);
-                            }
-                        } else if pt.is_tainted() {
-                            target_map.insert(k.clone(), pt);
-                        }
-                    }
-                }
-            }
-        } else {
-            *self = patch_taint;
-        }
-    }
-
-    pub fn record_tainted_values(
-        &self,
-        val: &Value,
-        sensitive: &mut runtree_protocol::SensitiveValues,
-    ) {
-        match self {
-            Self::Clean => {}
-            Self::Tainted => sensitive.record_secret_json(val),
-            Self::Object(map) => {
-                if let Value::Object(vmap) = val {
-                    for (k, child_taint) in map {
-                        if let Some(child_val) = vmap.get(k) {
-                            child_taint.record_tainted_values(child_val, sensitive);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+pub(crate) use runtree_protocol::ExportTaint;
 
 #[derive(Default)]
 pub(crate) struct ExportBuffers(BTreeMap<String, Value>, BTreeMap<String, ExportTaint>);
@@ -432,14 +331,17 @@ impl Shape {
         match self {
             Self::Leaf(path) => buffer.1.get(path).cloned().unwrap_or(ExportTaint::Clean),
             Self::Array(items) => {
-                if items.iter().any(|child| child.render_taint(buffer).is_tainted()) {
-                    ExportTaint::Tainted
+                let elem_taints: Vec<ExportTaint> =
+                    items.iter().map(|child| child.render_taint(buffer)).collect();
+                if elem_taints.iter().any(ExportTaint::is_tainted) {
+                    ExportTaint::Array(elem_taints)
                 } else {
                     ExportTaint::Clean
                 }
             }
             Self::Object(entries) => {
-                let mut map = BTreeMap::new();
+                let mut tainted_keys = BTreeSet::new();
+                let mut values = BTreeMap::new();
                 for (key, child) in entries {
                     let Some(name) = key.get(buffer) else {
                         continue;
@@ -450,21 +352,23 @@ impl Shape {
                             buffer.1.get(path).is_some_and(ExportTaint::is_tainted)
                         }
                     };
-                    let child_taint = if key_tainted {
-                        ExportTaint::Tainted
-                    } else {
-                        child.render_taint(buffer)
-                    };
+                    if key_tainted {
+                        tainted_keys.insert(name.to_owned());
+                    }
+                    let child_taint = child.render_taint(buffer);
                     if child_taint.is_tainted() {
-                        map.insert(name.to_owned(), child_taint);
+                        values.insert(name.to_owned(), child_taint);
                     } else {
-                        map.remove(name);
+                        values.remove(name);
                     }
                 }
-                if map.is_empty() {
+                if tainted_keys.is_empty() && values.is_empty() {
                     ExportTaint::Clean
                 } else {
-                    ExportTaint::Object(map)
+                    ExportTaint::Object {
+                        tainted_keys,
+                        values,
+                    }
                 }
             }
         }
@@ -517,7 +421,7 @@ impl ExportBuffers {
         if let Some(patch) = shapes.get(1) {
             let patch_val = patch.render(self);
             let patch_taint = patch.render_taint(self);
-            result_taint.merge_patch(&patch_val, patch_taint);
+            result_taint.merge_patch(&result, &patch_val, patch_taint);
             crate::resolver::json_merge_patch(&mut result, patch_val);
         }
         exports.insert(key.clone(), result);

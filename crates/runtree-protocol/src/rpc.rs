@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use crate::config::{EnvCommandFormat, RestartPolicy, RouteMode, ServiceScope, StopSignal};
 use crate::exit_code::RuntreeError;
 use crate::status::{
-    DaemonInfo, LastVerifySummary, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo,
-    ServiceHealthState, VerifyCheckObservation,
+    DaemonInfo, EventStreamRequest, LastVerifySummary, LogMark, LogQueryRequest, LogQueryResponse,
+    LogSummaryResponse, ObservationEvent, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo,
+    ServiceHealthState, TrafficQueryRequest, TrafficQueryResponse, TrafficRecord,
+    TrafficStreamRequest, VerifyCheckObservation,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -91,6 +93,8 @@ pub struct RunRecord {
     pub verify_stale_reason: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
 }
 
 impl RunRecord {
@@ -208,6 +212,7 @@ impl crate::ResolvedDeployment {
             verify_observed_at: None,
             verify_stale_reason: None,
             starting: false,
+            cursor: None,
         }
     }
 }
@@ -489,6 +494,53 @@ pub enum RpcMethod {
         pane_ids: Vec<String>,
         lines: usize,
     },
+    CurrentCursor,
+    QueryLogs(Box<LogQueryRequest>),
+    SummarizeLogs {
+        key: DeploymentKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_cursor: Option<u64>,
+    },
+    CreateLogMark {
+        key: DeploymentKey,
+        run_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default)]
+        auto: bool,
+    },
+    ListLogMarks {
+        key: DeploymentKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    RecordLifecycleEvent {
+        key: DeploymentKey,
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u32>,
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    ArchiveRollback {
+        key: DeploymentKey,
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        service_panes: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    StreamEvents(Box<EventStreamRequest>),
+    QueryTraffic(Box<TrafficQueryRequest>),
+    StreamTraffic(Box<TrafficStreamRequest>),
     SnapshotPane {
         pane_id: String,
     },
@@ -597,6 +649,26 @@ pub enum RpcResultData {
         token: u64,
     },
     CancelStart(CancelStartResponse),
+    Cursor {
+        cursor: u64,
+    },
+    LogQuery(Box<LogQueryResponse>),
+    LogSummary(Box<LogSummaryResponse>),
+    LogMark(LogMark),
+    LogMarks(Vec<LogMark>),
+    EventStreamInit {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        base_ts: String,
+        events: Vec<ObservationEvent>,
+        next_cursor: u64,
+    },
+    TrafficQuery(Box<TrafficQueryResponse>),
+    TrafficStreamInit {
+        records: Vec<TrafficRecord>,
+        next_cursor: u64,
+    },
     Ok,
 }
 
@@ -647,6 +719,8 @@ pub enum RpcPushEvent {
         key: DeploymentKey,
         token: u64,
     },
+    Observation(Box<ObservationEvent>),
+    Traffic(Box<TrafficRecord>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -677,6 +751,7 @@ mod tests {
             verify_observed_at: None,
             verify_stale_reason: None,
             starting: false,
+            cursor: None,
         }
     }
 

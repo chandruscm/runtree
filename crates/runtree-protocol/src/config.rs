@@ -33,7 +33,7 @@ pub fn is_valid_env_key(key: &str) -> bool {
 
 /// Validates an entry in `secrets: [...]` (exact env/export key or trailing `*` prefix).
 pub fn is_valid_secret_pattern(pattern: &str) -> bool {
-    if pattern.is_empty() || pattern.contains('*') && !pattern.ends_with('*') {
+    if pattern.is_empty() || (pattern.contains('*') && !pattern.ends_with('*')) {
         return false;
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
@@ -512,14 +512,14 @@ pub struct ServiceRouteObject {
     pub link: bool,
 }
 
-/// Accepts either a plain `.env` file path (`".env"`) or an object with `required: true` (`{ path: ".env.staging", required: true }`).
+/// Accepts either a plain `.env` file path (`".env"`) or an object with `required` / `secret` (`{ path: ".env.secrets", required: true, secret: true }`).
 /// Relative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvFileEntry {
     /// Path to an optional `.env` file resolved relative to the service `dir` first, falling back to the worktree/repo root.
     Path(String),
-    /// Structured `.env` file entry allowing `required: true` fail-fast enforcement.
+    /// Structured `.env` file entry allowing `required: true` fail-fast enforcement and `secret: true` provenance marking.
     Detailed(EnvFileObject),
 }
 
@@ -601,7 +601,7 @@ pub struct EnvCommandObject {
     pub hint: Option<String>,
 }
 
-/// Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, hint }`).
+/// Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, sensitive, hint }`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvCommandConfig {

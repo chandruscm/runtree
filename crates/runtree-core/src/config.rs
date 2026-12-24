@@ -58,7 +58,7 @@ impl LoadedConfig {
     }
 
     /// Returns the anchor-expanded, layer-merged configuration (or a scoped service/environment slice)
-    /// with accidental inline credentials or secret-looking literal values redacted.
+    /// with literal values declared under `secrets:` redacted.
     pub fn effective_config_view(
         &self,
         service: Option<&str>,
@@ -152,6 +152,9 @@ fn redact_literal_secret_value(val: &mut Value) {
                 *s = runtree_protocol::REDACTED.to_string();
             }
         }
+        Value::Number(_) | Value::Bool(_) => {
+            *val = Value::String(runtree_protocol::REDACTED.to_string());
+        }
         Value::Array(items) => {
             for item in items {
                 redact_literal_secret_value(item);
@@ -162,7 +165,7 @@ fn redact_literal_secret_value(val: &mut Value) {
                 redact_literal_secret_value(v);
             }
         }
-        _ => {}
+        Value::Null => {}
     }
 }
 

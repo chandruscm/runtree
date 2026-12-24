@@ -16,8 +16,336 @@ pub fn set_force_text(enabled: bool) {
     FORCE_TEXT.store(enabled, Ordering::Relaxed);
 }
 
+pub fn is_force_text() -> bool {
+    FORCE_TEXT.load(Ordering::Relaxed)
+}
+
 pub fn should_emit_json(json_flag: bool) -> bool {
     json_flag || (!FORCE_TEXT.load(Ordering::Relaxed) && !std::io::stdout().is_terminal())
+}
+
+pub fn print_json_ok_compact(mut payload: Value, next_actions: &[String], compact: bool) {
+    if let Value::Object(ref mut map) = payload {
+        map.insert("ok".to_string(), Value::Bool(true));
+        if !next_actions.is_empty() {
+            map.insert("nextActions".to_string(), json!(next_actions));
+        }
+        if compact {
+            writeln_stdout(&format!("{payload}"));
+        } else {
+            writeln_stdout(&format!("{payload:#}"));
+        }
+    } else {
+        print_json_status(true, payload, next_actions);
+    }
+}
+
+pub fn format_observation_event_text(ev: &runtree_protocol::ObservationEvent) -> String {
+    match ev {
+        runtree_protocol::ObservationEvent::Log {
+            seq,
+            dt_ms,
+            service,
+            pane,
+            text,
+            json,
+            repeat,
+            last_dt_ms,
+            ..
+        } => {
+            let mut line = format!("{seq} {dt_ms:+}ms");
+            if let Some(svc) = service {
+                line.push_str(&format!(" [{svc}]"));
+            }
+            if let Some(p) = pane {
+                line.push_str(&format!(" ({p})"));
+            }
+            line.push(' ');
+            if let Some(t) = text {
+                line.push_str(t);
+            } else if let Some(m) = json {
+                line.push_str(&serde_json::to_string(m).unwrap_or_default());
+            }
+            if let Some(rep) = repeat
+                && *rep > 1
+            {
+                if let Some(last_dt) = last_dt_ms {
+                    line.push_str(&format!(" (x{rep}, {last_dt:+}ms)"));
+                } else {
+                    line.push_str(&format!(" (x{rep})"));
+                }
+            }
+            line
+        }
+        runtree_protocol::ObservationEvent::Lifecycle {
+            seq,
+            dt_ms,
+            service,
+            event,
+            exit_code,
+            detail,
+            ..
+        } => {
+            let svc_part = service
+                .as_deref()
+                .map(|s| format!(":{s}"))
+                .unwrap_or_default();
+            let code_part = exit_code
+                .map(|c| format!(" exit={c}"))
+                .unwrap_or_default();
+            let detail_part = detail
+                .as_deref()
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default();
+            format!("{seq} {dt_ms:+}ms [lifecycle{svc_part}] {event}{code_part}{detail_part}")
+        }
+        runtree_protocol::ObservationEvent::Mark {
+            seq,
+            dt_ms,
+            name,
+            auto,
+            note,
+        } => {
+            let kind = if *auto { "mark:auto" } else { "mark" };
+            let note_part = note.as_deref().map(|n| format!(" {n}")).unwrap_or_default();
+            format!("{seq} {dt_ms:+}ms [{kind}] {name}{note_part}")
+        }
+        runtree_protocol::ObservationEvent::Proxy(r) => {
+            let svc_part = r
+                .service
+                .as_deref()
+                .map(|s| format!(":{s}"))
+                .unwrap_or_default();
+            let err_part = r
+                .upstream_error
+                .as_deref()
+                .map(|e| format!(" err={e}"))
+                .unwrap_or_default();
+            format!(
+                "{} [proxy{svc_part}] {} {}{} -> {} ({}ms) req={}{err_part}",
+                r.seq, r.method, r.host, r.path, r.status, r.ttfb_ms, r.request_id
+            )
+        }
+    }
+}
+
+pub fn format_observation_event_plain_lines(
+    ev: &runtree_protocol::ObservationEvent,
+) -> Vec<String> {
+    match ev {
+        runtree_protocol::ObservationEvent::Log {
+            text, json, repeat, ..
+        } => {
+            let line = if let Some(t) = text {
+                Some(t.clone())
+            } else {
+                json.as_ref()
+                    .map(|m| serde_json::to_string(m).unwrap_or_default())
+            };
+            match line {
+                Some(l) => vec![l; repeat.unwrap_or(1).max(1) as usize],
+                None => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn print_log_summary_text(summary: &runtree_protocol::LogSummaryResponse) {
+    let rb = if summary.retained_after_rollback {
+        " rolled-back"
+    } else {
+        ""
+    };
+    outln!("# run={} cursor={}{rb}", summary.run_id, summary.cursor);
+    for svc in &summary.services {
+        let state = format!("{:?}", svc.state).to_ascii_lowercase();
+        let exit_part = svc
+            .exit_code
+            .map(|c| format!(" exit={c}"))
+            .unwrap_or_default();
+        let health_part = svc
+            .health
+            .map(|h| format!(" health={}", format!("{h:?}").to_ascii_lowercase()))
+            .unwrap_or_default();
+        let idle_part = svc
+            .last_output_ago_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "-".into());
+        let range_part = svc
+            .seq_range
+            .map(|[a, b]| format!(" seq={a}..{b}"))
+            .unwrap_or_default();
+        outln!(
+            "{}  state={state}{exit_part} gen={} lines={} evicted={} last10s={} idle={idle_part}{range_part}{health_part}",
+            svc.service,
+            svc.generation,
+            svc.buffered_lines,
+            svc.evicted_lines,
+            svc.lines_last_10s
+        );
+    }
+    let c = &summary.proxy.counts;
+    if c.s2xx + c.s3xx + c.s4xx + c.s5xx + c.errors > 0 {
+        outln!(
+            "proxy  2xx={} 3xx={} 4xx={} 5xx={} errors={}",
+            c.s2xx,
+            c.s3xx,
+            c.s4xx,
+            c.s5xx,
+            c.errors
+        );
+        for err in &summary.proxy.recent_errors {
+            let svc = err.service.as_deref().unwrap_or("-");
+            outln!(
+                "  {} [{}] {}{} -> {} ({}ms) req={}",
+                err.method,
+                svc,
+                err.host,
+                err.path,
+                err.status,
+                err.ttfb_ms,
+                err.request_id
+            );
+        }
+    }
+}
+
+pub fn format_log_query_text_lines(
+    resp: &runtree_protocol::LogQueryResponse,
+    count_only: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut header = format!("# run={}", resp.run_id);
+    if let Some(ref svc) = resp.service {
+        header.push_str(&format!(" service={svc}"));
+    }
+    header.push_str(&format!(" base={}", resp.base_ts));
+    if let Some([a, b]) = resp.seq_range {
+        header.push_str(&format!(" showing={a}..{b}"));
+    }
+    header.push_str(&format!(" next={}", resp.next_cursor));
+    if let Some(ex) = resp.excluded_count {
+        header.push_str(&format!(" excluded={ex}"));
+    }
+    if let Some(om) = resp.omitted_count {
+        header.push_str(&format!(" omitted={om}"));
+    }
+    if resp.dropped_before_cursor {
+        header.push_str(" dropped-before-cursor");
+    }
+    if resp.retained_after_rollback {
+        header.push_str(" rolled-back");
+    }
+    if let Some(settled) = resp.settled {
+        let ms = resp.settle_wait_ms.unwrap_or(0);
+        header.push_str(&format!(" settled={settled}({ms}ms)"));
+    }
+    lines.push(header);
+
+    if count_only || !resp.counts.is_empty() {
+        if resp.counts.is_empty() {
+            lines.push("# 0 matches".into());
+        } else {
+            for c in &resp.counts {
+                let range = match (c.first_seq, c.last_seq) {
+                    (Some(a), Some(b)) => format!(" seq={a}..{b}"),
+                    _ => String::new(),
+                };
+                lines.push(format!("{}\tcount={}{range}", c.service, c.count));
+            }
+        }
+        return lines;
+    }
+
+    let first_ev_seq = resp.events.first().map(runtree_protocol::ObservationEvent::seq);
+    let head_omitted = resp
+        .omitted_seq_range
+        .zip(first_ev_seq)
+        .is_some_and(|([_, ob], first)| ob < first);
+
+    let mut emitted_omitted = false;
+    if head_omitted
+        && let Some(ref hint) = resp.hint
+    {
+        lines.push(format!("# {hint}"));
+        emitted_omitted = true;
+    }
+    for ev in &resp.events {
+        if !emitted_omitted
+            && let Some([oa, ob]) = resp.omitted_seq_range
+            && ev.seq() > ob
+        {
+            let count = resp.omitted_count.unwrap_or(0);
+            lines.push(format!(
+                "# {count} lines omitted (seq {oa}..{ob}) -- inspect with: runtree logs --between {oa}..{ob}"
+            ));
+            emitted_omitted = true;
+        }
+        lines.push(format_observation_event_text(ev));
+    }
+    if !emitted_omitted
+        && let Some(ref hint) = resp.hint
+    {
+        lines.push(format!("# {hint}"));
+    }
+    lines
+}
+
+pub fn print_log_query_text(resp: &runtree_protocol::LogQueryResponse, count_only: bool) {
+    for line in format_log_query_text_lines(resp, count_only) {
+        if !writeln_stdout(&line) {
+            break;
+        }
+    }
+}
+
+pub fn print_log_query_stderr(resp: &runtree_protocol::LogQueryResponse) {
+    eprintln!("# captured-logs");
+    for line in format_log_query_text_lines(resp, false) {
+        eprintln!("{line}");
+    }
+}
+
+pub fn format_traffic_record_text(rec: &runtree_protocol::TrafficRecord) -> String {
+    let svc = rec.service.as_deref().unwrap_or("-");
+    let src = match rec.source {
+        runtree_protocol::TrafficSource::Traffic => "",
+        runtree_protocol::TrafficSource::Verify => " [verify]",
+        runtree_protocol::TrafficSource::Ready => " [ready]",
+        runtree_protocol::TrafficSource::Health => " [health]",
+    };
+    let err_part = rec
+        .upstream_error
+        .as_deref()
+        .map(|e| format!(" err={e}"))
+        .unwrap_or_default();
+    format!(
+        "{} {} [{}]{src} {} {}{} -> {} ({}ms) req={} trace={}{err_part}",
+        rec.seq,
+        rec.ts,
+        svc,
+        rec.method,
+        rec.host,
+        rec.path,
+        rec.status,
+        rec.ttfb_ms,
+        rec.request_id,
+        rec.trace_id
+    )
+}
+
+pub fn print_traffic_query_text(resp: &runtree_protocol::TrafficQueryResponse) {
+    let trunc = if resp.truncated { " truncated" } else { "" };
+    outln!(
+        "# traffic records={} matched={} next={}{trunc}",
+        resp.records.len(),
+        resp.total_matched,
+        resp.next_cursor
+    );
+    for rec in &resp.records {
+        outln!("{}", format_traffic_record_text(rec));
+    }
 }
 
 /// Write to stdout without panicking when a downstream pipe reader (`head`, `jq`, etc.) closes early.
@@ -1112,6 +1440,9 @@ pub fn lifecycle_json(
     });
     if let Some(setup) = setup {
         payload["setup"] = compact_setup(setup);
+    }
+    if let Some(cursor) = result.cursor {
+        payload["cursor"] = json!(cursor);
     }
     payload
 }

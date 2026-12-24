@@ -246,7 +246,8 @@ fn effective_env(
     sensitive: &SensitiveValues,
 ) -> BTreeMap<String, String> {
     let raw = raw_effective_env(s, configured);
-    redact_env(&raw, &s.tainted_env_keys, sensitive)
+    let tainted = s.effective_tainted_env_keys(configured);
+    redact_env(&raw, &tainted, sensitive)
 }
 
 fn redacted_exports(s: &ResolvedService, sensitive: &SensitiveValues) -> BTreeMap<String, Value> {
@@ -254,7 +255,11 @@ fn redacted_exports(s: &ResolvedService, sensitive: &SensitiveValues) -> BTreeMa
         .iter()
         .map(|(k, v)| {
             let mut val = v.clone();
-            sensitive.redact_json_value(&mut val);
+            if let Some(taint) = s.export_taint.get(k) {
+                taint.redact_value(&mut val, sensitive);
+            } else {
+                sensitive.redact_json_value(&mut val);
+            }
             (k.clone(), val)
         })
         .collect()
@@ -527,8 +532,10 @@ pub fn compare_resolutions(
                 // Env diff (compare raw values in memory before redaction; never store/emit raw secrets)
                 let l_raw_env = raw_effective_env(l, configured);
                 let r_raw_env = raw_effective_env(r, configured);
-                let l_env = redact_env(&l_raw_env, &l.tainted_env_keys, &combined);
-                let r_env = redact_env(&r_raw_env, &r.tainted_env_keys, &combined);
+                let l_tainted = l.effective_tainted_env_keys(configured);
+                let r_tainted = r.effective_tainted_env_keys(configured);
+                let l_env = redact_env(&l_raw_env, &l_tainted, &combined);
+                let r_env = redact_env(&r_raw_env, &r_tainted, &combined);
                 let env_keys: BTreeSet<&String> = l_env.keys().chain(r_env.keys()).collect();
                 let mut env_diff = EnvDiff::default();
                 for k in env_keys {

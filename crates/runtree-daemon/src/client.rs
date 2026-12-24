@@ -14,14 +14,24 @@ use runtree_core::paths::{
 };
 use runtree_protocol::{
     CancelStartResponse, CreateSplitRequest, DaemonInfo, DeploymentKey, EnsureProxyRequest,
-    ExitCode, PaneInfo, PaneSnapshot, RouteInfo, RpcMethod, RpcPushEvent, RpcRequest,
+    EventStreamRequest, ExitCode, LogMark, LogQueryRequest, LogQueryResponse, LogSummaryResponse,
+    ObservationEvent, PaneInfo, PaneSnapshot, RouteInfo, RpcMethod, RpcPushEvent, RpcRequest,
     RpcResultData, RunRecord, RuntreeError, RuntreeResult, ServerFrame, StartServiceRequest,
-    StartServiceResponse, StopServiceRequest,
+    StartServiceResponse, StopServiceRequest, TrafficQueryRequest, TrafficQueryResponse,
+    TrafficRecord, TrafficStreamRequest,
 };
 
 use crate::server::DaemonMetaFile;
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct StreamEventsInit {
+    pub run_id: String,
+    pub service: Option<String>,
+    pub base_ts: String,
+    pub events: Vec<ObservationEvent>,
+    pub next_cursor: u64,
+}
 
 pub struct DaemonClient {
     protocol_checked: bool,
@@ -596,6 +606,200 @@ impl DaemonClient {
             _ => Err(RuntreeError::new(
                 "RPC_UNEXPECTED",
                 "Unexpected followLogs reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn current_cursor(&mut self) -> RuntreeResult<u64> {
+        match self.call(RpcMethod::CurrentCursor).await? {
+            RpcResultData::Cursor { cursor } => Ok(cursor),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected currentCursor reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn query_logs(&mut self, req: LogQueryRequest) -> RuntreeResult<LogQueryResponse> {
+        match self.call(RpcMethod::QueryLogs(Box::new(req))).await? {
+            RpcResultData::LogQuery(resp) => Ok(*resp),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected queryLogs reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn summarize_logs(
+        &mut self,
+        key: DeploymentKey,
+        run_id: Option<String>,
+        after_cursor: Option<u64>,
+    ) -> RuntreeResult<LogSummaryResponse> {
+        match self
+            .call(RpcMethod::SummarizeLogs {
+                key,
+                run_id,
+                after_cursor,
+            })
+            .await?
+        {
+            RpcResultData::LogSummary(summary) => Ok(*summary),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected summarizeLogs reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn create_log_mark(
+        &mut self,
+        key: DeploymentKey,
+        run_id: String,
+        name: String,
+        note: Option<String>,
+        auto: bool,
+    ) -> RuntreeResult<LogMark> {
+        match self
+            .call(RpcMethod::CreateLogMark {
+                key,
+                run_id,
+                name,
+                note,
+                auto,
+            })
+            .await?
+        {
+            RpcResultData::LogMark(mark) => Ok(mark),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected createLogMark reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn list_log_marks(
+        &mut self,
+        key: DeploymentKey,
+        run_id: Option<String>,
+    ) -> RuntreeResult<Vec<LogMark>> {
+        match self.call(RpcMethod::ListLogMarks { key, run_id }).await? {
+            RpcResultData::LogMarks(marks) => Ok(marks),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected listLogMarks reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_lifecycle_event(
+        &mut self,
+        key: DeploymentKey,
+        run_id: String,
+        service: Option<String>,
+        generation: Option<u32>,
+        event: String,
+        exit_code: Option<i32>,
+        detail: Option<String>,
+    ) -> RuntreeResult<u64> {
+        match self
+            .call(RpcMethod::RecordLifecycleEvent {
+                key,
+                run_id,
+                service,
+                generation,
+                event,
+                exit_code,
+                detail,
+            })
+            .await?
+        {
+            RpcResultData::Cursor { cursor } => Ok(cursor),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected recordLifecycleEvent reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn archive_rollback(
+        &mut self,
+        key: DeploymentKey,
+        run_id: String,
+        service_panes: Vec<(String, String)>,
+        reason: Option<String>,
+    ) -> RuntreeResult<()> {
+        let _ = self
+            .call(RpcMethod::ArchiveRollback {
+                key,
+                run_id,
+                service_panes,
+                reason,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stream_events(
+        &mut self,
+        req: EventStreamRequest,
+    ) -> RuntreeResult<StreamEventsInit> {
+        match self.call(RpcMethod::StreamEvents(Box::new(req))).await? {
+            RpcResultData::EventStreamInit {
+                run_id,
+                service,
+                base_ts,
+                events,
+                next_cursor,
+            } => Ok(StreamEventsInit {
+                run_id,
+                service,
+                base_ts,
+                events,
+                next_cursor,
+            }),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected streamEvents reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn query_traffic(
+        &mut self,
+        req: TrafficQueryRequest,
+    ) -> RuntreeResult<TrafficQueryResponse> {
+        match self.call(RpcMethod::QueryTraffic(Box::new(req))).await? {
+            RpcResultData::TrafficQuery(resp) => Ok(*resp),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected queryTraffic reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn stream_traffic(
+        &mut self,
+        req: TrafficStreamRequest,
+    ) -> RuntreeResult<(Vec<TrafficRecord>, u64)> {
+        match self.call(RpcMethod::StreamTraffic(Box::new(req))).await? {
+            RpcResultData::TrafficStreamInit {
+                records,
+                next_cursor,
+            } => Ok((records, next_cursor)),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected streamTraffic reply",
                 ExitCode::GeneralError,
             )),
         }

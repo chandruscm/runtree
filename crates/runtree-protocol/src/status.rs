@@ -208,6 +208,8 @@ pub struct RouteInfo {
     pub is_default_fallback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +464,9 @@ pub struct ResolvedService {
     pub managed: bool,
     #[serde(skip)]
     pub exports: BTreeMap<String, serde_json::Value>,
+    /// Per-export provenance taint tree mirroring `exports`.
+    #[serde(skip)]
+    pub export_taint: BTreeMap<String, crate::ExportTaint>,
     pub id: String,
     pub dir: String,
     pub cwd: String,
@@ -482,6 +487,9 @@ pub struct ResolvedService {
     /// Keys whose resolved values originate from a declared secret source (provenance-only).
     #[serde(skip)]
     pub tainted_env_keys: BTreeSet<String>,
+    /// Declared `secrets:` patterns for the selected environment (used for effective-view taint resolution).
+    #[serde(skip)]
+    pub secret_patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub explicit_env_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -524,6 +532,23 @@ impl ResolvedService {
                 .ok()
                 .map(|u| u.origin().ascii_serialization())
         })
+    }
+
+    /// Returns the tainted environment keys for either the pre-override configured view (`configured == true`)
+    /// or the post-override effective view (`configured == false`, where route overrides clear taint unless
+    /// the key matches an explicit `secrets:` pattern).
+    pub fn effective_tainted_env_keys(&self, configured: bool) -> BTreeSet<String> {
+        if configured || self.launch_overrides.is_empty() {
+            return self.tainted_env_keys.clone();
+        }
+        self.tainted_env_keys
+            .iter()
+            .filter(|k| {
+                !self.launch_overrides.contains_key(*k)
+                    || crate::matches_secret_pattern(k, &self.secret_patterns)
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -734,6 +759,8 @@ pub struct DeploymentStatus {
     pub missing_required_env_vars: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_verify: Option<LastVerifySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -795,4 +822,421 @@ pub struct RepoStatusSnapshot {
     pub active_deployment_count: usize,
     pub shared_owners: BTreeMap<String, Vec<String>>,
     pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrafficSource {
+    Traffic,
+    Verify,
+    Ready,
+    Health,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficRecord {
+    pub seq: u64,
+    pub ts: String,
+    pub request_id: String,
+    pub trace_id: String,
+    pub source: TrafficSource,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub status: u16,
+    pub ttfb_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ObservationEvent {
+    Log {
+        seq: u64,
+        dt_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<String>,
+        #[serde(rename = "gen", default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        json: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_dt_ms: Option<i64>,
+    },
+    Lifecycle {
+        seq: u64,
+        dt_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(rename = "gen", default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u32>,
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Proxy(TrafficRecord),
+    Mark {
+        seq: u64,
+        dt_ms: i64,
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+impl ObservationEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Log { seq, .. }
+            | Self::Lifecycle { seq, .. }
+            | Self::Mark { seq, .. } => *seq,
+            Self::Proxy(rec) => rec.seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogMark {
+    pub name: String,
+    pub cursor: u64,
+    pub ts: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogMatchCount {
+    pub service: String,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogQueryRequest {
+    pub key: crate::DeploymentKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub between: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<u64>,
+    #[serde(default)]
+    pub since_restart: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grep: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub before_context: u32,
+    #[serde(default)]
+    pub after_context: u32,
+    #[serde(default)]
+    pub count_only: bool,
+    #[serde(default = "default_true")]
+    pub collapse: bool,
+    #[serde(default)]
+    pub include_proxy: bool,
+    #[serde(default)]
+    pub include_lifecycle: bool,
+    #[serde(default)]
+    pub lines: u32,
+    #[serde(default)]
+    pub max_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_line_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_quiet_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for LogQueryRequest {
+    fn default() -> Self {
+        Self {
+            key: crate::DeploymentKey::default(),
+            run_id: None,
+            services: Vec::new(),
+            pane_name: None,
+            after_cursor: None,
+            before_cursor: None,
+            since_ms: None,
+            since_mark: None,
+            until_mark: None,
+            between: None,
+            around_seq: None,
+            around_ts: None,
+            window_ms: None,
+            since_restart: false,
+            request_id: None,
+            grep: Vec::new(),
+            exclude: Vec::new(),
+            before_context: 0,
+            after_context: 0,
+            count_only: false,
+            collapse: true,
+            include_proxy: false,
+            include_lifecycle: false,
+            lines: 0,
+            max_bytes: 0,
+            max_line_bytes: None,
+            wait_for: None,
+            wait_quiet_ms: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogQueryResponse {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub base_ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_range: Option<[u64; 2]>,
+    pub events: Vec<ObservationEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counts: Vec<LogMatchCount>,
+    pub next_cursor: u64,
+    pub has_more: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_seq_range: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_before_cursor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_after_rollback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceLogSummary {
+    pub service: String,
+    pub state: ServiceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub generation: u32,
+    pub buffered_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_range: Option<[u64; 2]>,
+    pub evicted_lines: u64,
+    pub lines_last_10s: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_ago_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ServiceHealthState>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatusCounts {
+    pub s2xx: u64,
+    pub s3xx: u64,
+    pub s4xx: u64,
+    pub s5xx: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySummary {
+    pub counts: ProxyStatusCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_errors: Vec<TrafficRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogSummaryResponse {
+    pub run_id: String,
+    pub cursor: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_after_rollback: bool,
+    pub services: Vec<ServiceLogSummary>,
+    pub proxy: ProxySummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventStreamRequest {
+    pub key: crate::DeploymentKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub lines: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_backfill: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_hoist_service: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grep: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub include_proxy: bool,
+    #[serde(default)]
+    pub include_lifecycle: bool,
+    #[serde(default = "default_true")]
+    pub collapse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_line_bytes: Option<usize>,
+}
+
+impl Default for EventStreamRequest {
+    fn default() -> Self {
+        Self {
+            key: crate::DeploymentKey::default(),
+            run_id: None,
+            services: Vec::new(),
+            pane_name: None,
+            after_cursor: None,
+            since_mark: None,
+            since_ms: None,
+            lines: 0,
+            zero_backfill: false,
+            no_hoist_service: false,
+            grep: Vec::new(),
+            exclude: Vec::new(),
+            include_proxy: false,
+            include_lifecycle: false,
+            collapse: true,
+            max_line_bytes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficQueryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::DeploymentKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_spec: Option<String>,
+    #[serde(default)]
+    pub errors_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub include_probes: bool,
+    #[serde(default)]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficQueryResponse {
+    pub records: Vec<TrafficRecord>,
+    pub next_cursor: u64,
+    pub total_matched: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficStreamRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::DeploymentKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_spec: Option<String>,
+    #[serde(default)]
+    pub errors_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub include_probes: bool,
+    #[serde(default)]
+    pub limit: u32,
 }

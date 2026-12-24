@@ -872,6 +872,7 @@ pub async fn run_tui(
                                 PUSH_REFRESH_DEBOUNCE_MS,
                             );
                         }
+                        RpcPushEvent::Observation(_) | RpcPushEvent::Traffic(_) => {}
                     },
                     Ok(None) | Err(_) => {
                         // Daemon disconnected or restarted: drop dead socket immediately and

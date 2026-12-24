@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use http::header::{CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
 use http::{Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -7,24 +8,31 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use std::collections::{HashMap, HashSet};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 
 use runtree_protocol::{
-    DeploymentKey, EnsureProxyRequest, ExitCode, PaneInfo, ResolvedDeployment, RouteInfo,
-    RuntreeError, RuntreeResult,
+    DeploymentKey, EnsureProxyRequest, ExitCode, PaneInfo, ProxyStatusCounts, ProxySummary,
+    ResolvedDeployment, RouteInfo, RuntreeError, RuntreeResult, SensitiveValues,
+    TrafficQueryRequest, TrafficQueryResponse, TrafficRecord, TrafficSource,
 };
 
+use crate::observation::{EventClock, LiveEvent, ObservationStore, StoredEvent};
 use crate::port_allocator::{PortLease, reserve_free_ports};
 use crate::tls::build_tls_server_config;
 
 const HOPS_HEADER: &str = "x-runtree-hops";
+pub const PROBE_HEADER: &str = "x-runtree-probe";
 const MAX_HOPS: u8 = 5;
+const MAX_TRAFFIC_RECORDS: usize = 2_000;
+const MAX_PROBE_RECORDS: usize = 256;
+const DEFAULT_TRAFFIC_LIMIT: u32 = 100;
 const PORT_RESERVATION_TTL: Duration = Duration::from_secs(60);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,12 +145,516 @@ struct Reservation {
     pending_since: Option<Instant>,
 }
 
+/// Explicit traffic attribution scope for a run, including its `run`-scoped services
+/// and any shared `worktree`/`repository`-scoped services it uses.
+#[derive(Debug, Clone, Default)]
+pub struct TrafficRunScope {
+    pub deployment_ids: BTreeSet<String>,
+    pub service_pairs: BTreeSet<(String, String)>,
+    pub pane_ids: BTreeSet<String>,
+}
+
+impl TrafficRunScope {
+    pub fn matches(&self, rec: &TrafficRecord) -> bool {
+        if let Some(ref pid) = rec.pane_id
+            && self.pane_ids.contains(pid)
+        {
+            return true;
+        }
+        if let (Some(dep_id), Some(svc)) = (&rec.deployment_id, &rec.service)
+            && self.service_pairs.contains(&(dep_id.clone(), svc.clone()))
+        {
+            return true;
+        }
+        if let Some(ref dep_id) = rec.deployment_id
+            && self.deployment_ids.contains(dep_id)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Segregated RAM-only ring store for reverse-proxy traffic and probe telemetry.
+/// Keeps `Ready`/`Health` probes in a separate 256-entry ring so background polling
+/// never evicts real `Traffic` or `Verify` records from the 2,000-entry ring.
+pub struct TrafficStore {
+    traffic_ring: Mutex<VecDeque<TrafficRecord>>,
+    probe_ring: Mutex<VecDeque<TrafficRecord>>,
+    pane_secrets: RwLock<HashMap<String, SensitiveValues>>,
+    union_secrets: RwLock<SensitiveValues>,
+    clock: Arc<EventClock>,
+    observation: Option<Arc<ObservationStore>>,
+    traffic_tx: broadcast::Sender<TrafficRecord>,
+}
+
+impl TrafficStore {
+    pub fn new(clock: Arc<EventClock>, observation: Option<Arc<ObservationStore>>) -> Self {
+        let (traffic_tx, _) = broadcast::channel(1024);
+        Self {
+            traffic_ring: Mutex::new(VecDeque::with_capacity(64)),
+            probe_ring: Mutex::new(VecDeque::with_capacity(32)),
+            pane_secrets: RwLock::new(HashMap::new()),
+            union_secrets: RwLock::new(SensitiveValues::default()),
+            clock,
+            observation,
+            traffic_tx,
+        }
+    }
+
+    fn rebuild_union_secrets(&self) {
+        let union = self
+            .pane_secrets
+            .read()
+            .map(|guard| {
+                guard
+                    .values()
+                    .fold(SensitiveValues::default(), |acc, sv| acc.merge(sv))
+            })
+            .unwrap_or_default();
+        if let Ok(mut u) = self.union_secrets.write() {
+            *u = union;
+        }
+    }
+
+    pub fn register_pane_secrets(&self, pane_id: &str, sensitive: SensitiveValues) {
+        if let Ok(mut guard) = self.pane_secrets.write() {
+            guard.insert(pane_id.to_string(), sensitive);
+        }
+        self.rebuild_union_secrets();
+    }
+
+    pub fn remove_pane_secrets(&self, pane_id: &str) {
+        if let Ok(mut guard) = self.pane_secrets.write() {
+            guard.remove(pane_id);
+        }
+        self.rebuild_union_secrets();
+    }
+
+    pub fn clear_all(&self) {
+        if let Ok(mut r) = self.traffic_ring.lock() {
+            r.clear();
+        }
+        if let Ok(mut p) = self.probe_ring.lock() {
+            p.clear();
+        }
+        if let Ok(mut g) = self.pane_secrets.write() {
+            g.clear();
+        }
+        if let Ok(mut u) = self.union_secrets.write() {
+            *u = SensitiveValues::default();
+        }
+    }
+
+    pub fn scrub_target(&self, pane_id: Option<&str>, raw_target: &str) -> String {
+        let mut scrubbed = raw_target.to_string();
+        if let Some(pid) = pane_id
+            && let Ok(guard) = self.pane_secrets.read()
+            && let Some(sv) = guard.get(pid)
+        {
+            scrubbed = sv.redact_http_target(&scrubbed);
+        }
+        if let Ok(union) = self.union_secrets.read()
+            && !union.is_empty()
+        {
+            scrubbed = union.redact_http_target(&scrubbed);
+        }
+        scrubbed
+    }
+
+    pub fn scrub_text(&self, pane_id: Option<&str>, raw: &str) -> String {
+        let mut scrubbed = raw.to_string();
+        if let Some(pid) = pane_id
+            && let Ok(guard) = self.pane_secrets.read()
+            && let Some(sv) = guard.get(pid)
+        {
+            scrubbed = sv.redact(&scrubbed);
+        }
+        if let Ok(union) = self.union_secrets.read()
+            && !union.is_empty()
+        {
+            scrubbed = union.redact(&scrubbed);
+        }
+        scrubbed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        request_id: String,
+        trace_id: String,
+        source: TrafficSource,
+        method: String,
+        host: String,
+        raw_path_and_query: &str,
+        status: u16,
+        ttfb_ms: u64,
+        route: Option<&RouteInfo>,
+        upstream_error: Option<String>,
+    ) -> TrafficRecord {
+        let pane_id = route.and_then(|r| r.pane_id.clone());
+        let path = self.scrub_target(pane_id.as_deref(), raw_path_and_query);
+        let upstream_error = upstream_error.map(|e| self.scrub_text(pane_id.as_deref(), &e));
+        let rec = TrafficRecord {
+            seq: self.clock.next(),
+            ts: Utc::now().to_rfc3339(),
+            request_id,
+            trace_id,
+            source,
+            method,
+            host,
+            path,
+            status,
+            ttfb_ms,
+            service: route.map(|r| r.service_id.clone()),
+            pane_id: pane_id.clone(),
+            deployment_id: route.and_then(|r| r.deployment_id.clone()),
+            upstream_error,
+        };
+        let is_probe = matches!(source, TrafficSource::Ready | TrafficSource::Health);
+        if is_probe {
+            if let Ok(mut ring) = self.probe_ring.lock() {
+                while ring.len() >= MAX_PROBE_RECORDS {
+                    ring.pop_front();
+                }
+                ring.push_back(rec.clone());
+            }
+        } else if let Ok(mut ring) = self.traffic_ring.lock() {
+            while ring.len() >= MAX_TRAFFIC_RECORDS {
+                ring.pop_front();
+            }
+            ring.push_back(rec.clone());
+        }
+        if self.traffic_tx.receiver_count() > 0 {
+            let _ = self.traffic_tx.send(rec.clone());
+        }
+        if !is_probe
+            && let Some(ref obs) = self.observation
+            && obs.has_live_subscribers()
+        {
+            obs.publish_live(LiveEvent {
+                key: None,
+                pane_id,
+                service_id: rec.service.clone(),
+                event: StoredEvent::Proxy(rec.clone()),
+            });
+        }
+        rec
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TrafficRecord> {
+        self.traffic_tx.subscribe()
+    }
+
+    fn collect_records(&self, include_probes: bool) -> Vec<TrafficRecord> {
+        let mut out: Vec<TrafficRecord> = self
+            .traffic_ring
+            .lock()
+            .map(|r| r.iter().cloned().collect())
+            .unwrap_or_default();
+        if include_probes {
+            if let Ok(probes) = self.probe_ring.lock() {
+                out.extend(probes.iter().cloned());
+            }
+            out.sort_by_key(|r| r.seq);
+        }
+        out
+    }
+
+    pub fn records_for_scope(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+        include_probes: bool,
+    ) -> Vec<TrafficRecord> {
+        self.collect_records(include_probes)
+            .into_iter()
+            .filter(|r| {
+                scope.matches(r)
+                    && (allowed_services.is_empty()
+                        || r.service
+                            .as_deref()
+                            .is_some_and(|s| allowed_services.contains(s)))
+            })
+            .collect()
+    }
+
+    pub fn summarize_scope(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+        after_cursor: Option<u64>,
+    ) -> ProxySummary {
+        let mut counts = ProxyStatusCounts::default();
+        let mut errors = Vec::new();
+        for rec in self.collect_records(false) {
+            if after_cursor.is_some_and(|c| rec.seq <= c) {
+                continue;
+            }
+            if !scope.matches(&rec) {
+                continue;
+            }
+            if !allowed_services.is_empty()
+                && !rec
+                    .service
+                    .as_deref()
+                    .is_some_and(|s| allowed_services.contains(s))
+            {
+                continue;
+            }
+            match rec.status {
+                200..=299 => counts.s2xx += 1,
+                300..=399 => counts.s3xx += 1,
+                400..=499 => counts.s4xx += 1,
+                500..=599 => counts.s5xx += 1,
+                _ => {}
+            }
+            if rec.status >= 400 || rec.upstream_error.is_some() {
+                counts.errors += 1;
+                errors.push(rec);
+            }
+        }
+        let start = errors.len().saturating_sub(5);
+        ProxySummary {
+            counts,
+            recent_errors: errors[start..].to_vec(),
+        }
+    }
+
+    pub fn query(
+        &self,
+        req: &TrafficQueryRequest,
+        min_seq_from_mark: Option<u64>,
+    ) -> RuntreeResult<TrafficQueryResponse> {
+        self.query_with_scope(req, None, None, min_seq_from_mark)
+    }
+
+    pub fn query_with_scope(
+        &self,
+        req: &TrafficQueryRequest,
+        scope: Option<&TrafficRunScope>,
+        archived_records: Option<&[TrafficRecord]>,
+        min_seq_from_mark: Option<u64>,
+    ) -> RuntreeResult<TrafficQueryResponse> {
+        if let Some(ref spec) = req.status_spec {
+            validate_status_spec(spec)?;
+        }
+        let cutoff_ms = req
+            .since_ms
+            .map(|ms| Utc::now().timestamp_millis() - ms as i64);
+        let source_records: Vec<TrafficRecord> = match archived_records {
+            Some(recs) => recs.to_vec(),
+            None => self.collect_records(req.include_probes),
+        };
+        let mut matched: Vec<TrafficRecord> = source_records
+            .into_iter()
+            .filter(|r| {
+                if let Some(after) = req.after_cursor
+                    && r.seq <= after
+                {
+                    return false;
+                }
+                if let Some(min_s) = min_seq_from_mark
+                    && r.seq < min_s
+                {
+                    return false;
+                }
+                if let Some(cutoff) = cutoff_ms
+                    && DateTime::parse_from_rfc3339(&r.ts)
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(0)
+                        < cutoff
+                {
+                    return false;
+                }
+                matches_traffic_filter(
+                    r,
+                    scope,
+                    req.deployment_id.as_deref(),
+                    req.service.as_deref(),
+                    req.status_spec.as_deref(),
+                    req.errors_only,
+                    req.request_id.as_deref(),
+                    req.trace_id.as_deref(),
+                    req.include_probes,
+                )
+            })
+            .collect();
+
+        let total_matched = matched.len();
+        let limit = if req.limit == 0 {
+            DEFAULT_TRAFFIC_LIMIT as usize
+        } else {
+            req.limit as usize
+        };
+        let truncated = matched.len() > limit;
+        if truncated {
+            let drop_n = matched.len() - limit;
+            matched.drain(..drop_n);
+        }
+        let next_cursor = matched
+            .last()
+            .map(|r| r.seq)
+            .unwrap_or_else(|| self.clock.current())
+            .max(req.after_cursor.unwrap_or(0));
+        Ok(TrafficQueryResponse {
+            records: matched,
+            next_cursor,
+            total_matched,
+            truncated,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matches_traffic_filter(
+    rec: &TrafficRecord,
+    scope: Option<&TrafficRunScope>,
+    deployment_id: Option<&str>,
+    service: Option<&str>,
+    status_spec: Option<&str>,
+    errors_only: bool,
+    request_id: Option<&str>,
+    trace_id: Option<&str>,
+    include_probes: bool,
+) -> bool {
+    if !include_probes && matches!(rec.source, TrafficSource::Ready | TrafficSource::Health) {
+        return false;
+    }
+    if let Some(run_scope) = scope {
+        if !run_scope.matches(rec) {
+            return false;
+        }
+    } else if let Some(dep_id) = deployment_id
+        && rec.deployment_id.as_deref() != Some(dep_id)
+    {
+        return false;
+    }
+    if let Some(svc) = service
+        && rec.service.as_deref() != Some(svc)
+    {
+        return false;
+    }
+    if errors_only && rec.status < 400 && rec.upstream_error.is_none() {
+        return false;
+    }
+    if let Some(spec) = status_spec
+        && !matches_status_spec(rec.status, spec)
+    {
+        return false;
+    }
+    if let Some(rid) = request_id {
+        let extracted = crate::observation::extract_traceparent_trace_id(rid);
+        if rec.request_id != rid
+            && rec.trace_id != rid
+            && extracted.as_deref() != Some(rec.trace_id.as_str())
+        {
+            return false;
+        }
+    }
+    if let Some(tid) = trace_id {
+        let extracted = crate::observation::extract_traceparent_trace_id(tid);
+        if rec.trace_id != tid && extracted.as_deref() != Some(rec.trace_id.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn validate_status_spec(spec: &str) -> RuntreeResult<()> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            "Empty `--status` filter",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use HTTP status codes or ranges like `5xx`, `4xx,5xx`, `404`, `500-504`, or `>=400`."));
+    }
+    for raw_part in trimmed.split(',') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        let valid = if part.is_empty() {
+            false
+        } else if let Some(rest) = part.strip_prefix(">=").or_else(|| part.strip_prefix("<=")) {
+            rest.trim()
+                .parse::<u16>()
+                .is_ok_and(|n| (100..=599).contains(&n))
+        } else if part.len() == 3 && part.ends_with("xx") {
+            part.chars()
+                .next()
+                .and_then(|c| c.to_digit(10))
+                .is_some_and(|d| (1..=5).contains(&d))
+        } else if let Some((a, b)) = part.split_once('-') {
+            matches!(
+                (a.trim().parse::<u16>(), b.trim().parse::<u16>()),
+                (Ok(lo), Ok(hi)) if (100..=599).contains(&lo) && (100..=599).contains(&hi) && lo <= hi
+            )
+        } else {
+            part.parse::<u16>()
+                .is_ok_and(|n| (100..=599).contains(&n))
+        };
+        if !valid {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                format!("Invalid `--status` filter \"{spec}\""),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Use HTTP status codes or ranges like `5xx`, `4xx,5xx`, `404`, `500-504`, or `>=400`.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn matches_status_spec(status: u16, spec: &str) -> bool {
+    for raw_part in spec.split(',') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix(">=") {
+            if let Ok(n) = rest.trim().parse::<u16>()
+                && status >= n
+            {
+                return true;
+            }
+        } else if let Some(rest) = part.strip_prefix("<=") {
+            if let Ok(n) = rest.trim().parse::<u16>()
+                && status <= n
+            {
+                return true;
+            }
+        } else if part.len() == 3 && part.ends_with("xx") {
+            if let Some(digit) = part.chars().next().and_then(|c| c.to_digit(10)) {
+                let lo = (digit as u16) * 100;
+                if status >= lo && status < lo + 100 {
+                    return true;
+                }
+            }
+        } else if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                && status >= lo
+                && status <= hi
+            {
+                return true;
+            }
+        } else if let Ok(exact) = part.parse::<u16>()
+            && status == exact
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
 /// running inside `runtree-daemon`.
 pub struct ProxyManager {
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
     direct_ports: Arc<RwLock<HashMap<String, Vec<u16>>>>,
     reservations: Mutex<HashMap<u16, Reservation>>,
+    traffic: Arc<TrafficStore>,
     listener: MutexState,
 }
 
@@ -154,8 +666,62 @@ impl ProxyManager {
             routes: Arc::new(RwLock::new(HashMap::new())),
             direct_ports: Arc::new(RwLock::new(HashMap::new())),
             reservations: Mutex::default(),
+            traffic: Arc::new(TrafficStore::new(Arc::new(EventClock::new()), None)),
             listener: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn with_observation(mut self, observation: Arc<ObservationStore>) -> Self {
+        let clock = observation.clock();
+        self.traffic = Arc::new(TrafficStore::new(clock, Some(observation)));
+        self
+    }
+
+    pub fn traffic_store(&self) -> Arc<TrafficStore> {
+        Arc::clone(&self.traffic)
+    }
+
+    pub fn register_pane_secrets(&self, pane_id: &str, sensitive: SensitiveValues) {
+        self.traffic.register_pane_secrets(pane_id, sensitive);
+    }
+
+    pub fn query_traffic(
+        &self,
+        req: &TrafficQueryRequest,
+        scope: Option<&TrafficRunScope>,
+        archived_records: Option<&[TrafficRecord]>,
+        min_seq_from_mark: Option<u64>,
+    ) -> RuntreeResult<TrafficQueryResponse> {
+        self.traffic
+            .query_with_scope(req, scope, archived_records, min_seq_from_mark)
+    }
+
+    pub fn summarize_traffic(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+        after_cursor: Option<u64>,
+    ) -> ProxySummary {
+        self.traffic
+            .summarize_scope(scope, allowed_services, after_cursor)
+    }
+
+    pub fn records_for_run(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+        include_probes: bool,
+    ) -> Vec<TrafficRecord> {
+        self.traffic
+            .records_for_scope(scope, allowed_services, include_probes)
+    }
+
+    pub fn clear_traffic(&self) {
+        self.traffic.clear_all();
+    }
+
+    pub fn subscribe_traffic(&self) -> broadcast::Receiver<TrafficRecord> {
+        self.traffic.subscribe()
     }
 
     pub fn list_routes(&self) -> Vec<RouteInfo> {
@@ -268,6 +834,7 @@ impl ProxyManager {
             let mut dp = self.direct_ports.write().expect("direct_ports lock");
             dp.remove(pane_id);
         }
+        self.traffic.remove_pane_secrets(pane_id);
         self.reconcile_port_leases();
     }
 
@@ -278,17 +845,28 @@ impl ProxyManager {
         env_name: &str,
         service_id: &str,
     ) {
-        let mut guard = self.routes.write().expect("routes lock");
-        for bucket in guard.values_mut() {
-            bucket.retain(|r| {
-                !(r.repo_root == repo_root
-                    && r.worktree_slug == worktree_slug
-                    && r.env_name == env_name
-                    && r.service_id == service_id)
-            });
+        let mut removed_panes = Vec::new();
+        {
+            let mut guard = self.routes.write().expect("routes lock");
+            for bucket in guard.values_mut() {
+                bucket.retain(|r| {
+                    let drop_route = r.repo_root == repo_root
+                        && r.worktree_slug == worktree_slug
+                        && r.env_name == env_name
+                        && r.service_id == service_id;
+                    if drop_route
+                        && let Some(ref pid) = r.pane_id
+                    {
+                        removed_panes.push(pid.clone());
+                    }
+                    !drop_route
+                });
+            }
+            guard.retain(|_, bucket| !bucket.is_empty());
         }
-        guard.retain(|_, bucket| !bucket.is_empty());
-        drop(guard);
+        for pid in removed_panes {
+            self.traffic.remove_pane_secrets(&pid);
+        }
         self.reconcile_port_leases();
     }
 
@@ -348,6 +926,7 @@ impl ProxyManager {
         };
 
         let routes = Arc::clone(&self.routes);
+        let traffic = Arc::clone(&self.traffic);
         let tld_arc = Arc::new(tld.clone());
         let is_https = req.https;
         let bound_port = req.port;
@@ -361,6 +940,7 @@ impl ProxyManager {
         spawn_proxy_accept_loop(
             tcp_listener,
             Arc::clone(&routes),
+            Arc::clone(&traffic),
             Arc::clone(&tld_arc),
             tls_acceptor.clone(),
             is_https,
@@ -378,6 +958,7 @@ impl ProxyManager {
                 spawn_proxy_accept_loop(
                     v6_listener,
                     Arc::clone(&routes),
+                    Arc::clone(&traffic),
                     Arc::clone(&tld_arc),
                     tls_acceptor.clone(),
                     is_https,
@@ -415,6 +996,7 @@ impl ProxyManager {
 fn spawn_proxy_accept_loop(
     tcp_listener: TcpListener,
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    traffic: Arc<TrafficStore>,
     tld_arc: Arc<String>,
     tls_acceptor: Option<TlsAcceptor>,
     is_https: bool,
@@ -445,6 +1027,7 @@ fn spawn_proxy_accept_loop(
                     };
                     let _ = stream.set_nodelay(true);
                     let routes_ref = Arc::clone(&routes);
+                    let traffic_ref = Arc::clone(&traffic);
                     let tld_ref = Arc::clone(&tld_arc);
                     let acceptor = tls_acceptor.clone();
                     let mut conn_shutdown_rx = shutdown_rx.clone();
@@ -471,6 +1054,7 @@ fn spawn_proxy_accept_loop(
                                 handle_proxy_request(
                                     req,
                                     Arc::clone(&routes_ref),
+                                    Arc::clone(&traffic_ref),
                                     Arc::clone(&tld_ref),
                                     remote_addr,
                                     true,
@@ -494,6 +1078,7 @@ fn spawn_proxy_accept_loop(
                                 handle_proxy_request(
                                     req,
                                     Arc::clone(&routes_ref),
+                                    Arc::clone(&traffic_ref),
                                     Arc::clone(&tld_ref),
                                     remote_addr,
                                     is_https,
@@ -776,15 +1361,226 @@ fn match_route(
     RouteLookup::NotFound
 }
 
+fn random_hex(bytes_len: usize) -> String {
+    let rng = SystemRandom::new();
+    let mut buf = vec![0u8; bytes_len];
+    if rng.fill(&mut buf).is_err() {
+        // Extremely unlikely fallback using wall-clock timestamp entropy
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            .to_le_bytes();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = nanos[i % nanos.len()] ^ (i as u8).wrapping_mul(31).wrapping_add(17);
+        }
+    }
+    if buf.iter().all(|&b| b == 0) {
+        buf[0] = 1;
+    }
+    let mut hex = String::with_capacity(bytes_len * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn mint_request_id() -> String {
+    format!("rt_{}", random_hex(8))
+}
+
+fn mint_traceparent() -> (String, String) {
+    let trace_id = random_hex(16);
+    let span_id = random_hex(8);
+    (format!("00-{trace_id}-{span_id}-01"), trace_id)
+}
+
+fn parse_valid_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && b != b',' && b != b';')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates W3C Trace Context `traceparent` (`version-trace_id-parent_id-flags`), returning
+/// `(normalized_traceparent, trace_id)` when valid.
+fn parse_valid_traceparent(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let mut parts = trimmed.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version.len() != 2
+        || version == "ff"
+        || !is_lower_hex(version)
+        || trace_id.len() != 32
+        || !is_lower_hex(trace_id)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_id.len() != 16
+        || !is_lower_hex(parent_id)
+        || parent_id.bytes().all(|b| b == b'0')
+        || flags.len() != 2
+        || !is_lower_hex(flags)
+    {
+        return None;
+    }
+    let tid = trace_id.to_string();
+    Some((trimmed, tid))
+}
+
+fn parse_probe_source(headers: &http::HeaderMap) -> TrafficSource {
+    match headers
+        .get(PROBE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ready") => TrafficSource::Ready,
+        Some("health") => TrafficSource::Health,
+        Some("verify") => TrafficSource::Verify,
+        _ => TrafficSource::Traffic,
+    }
+}
+
+/// Appends `X-Request-Id` and W3C `Server-Timing: trace;desc="<traceparent>", runtree;dur=<ms>`
+/// onto a proxy response without clobbering upstream headers or breaking CORS credential safety.
+pub(crate) fn decorate_proxy_response(
+    headers: &mut http::HeaderMap,
+    request_id: &str,
+    traceparent: &str,
+    ttfb_ms: u64,
+) {
+    if !headers.contains_key("x-request-id")
+        && let Ok(hv) = HeaderValue::from_str(request_id)
+    {
+        headers.insert(HeaderName::from_static("x-request-id"), hv);
+    }
+
+    let timing_entry = format!("trace;desc=\"{traceparent}\", runtree;dur={ttfb_ms}");
+    if let Ok(hv) = HeaderValue::from_str(&timing_entry) {
+        headers.append(HeaderName::from_static("server-timing"), hv);
+    }
+
+    // CORS safety: never fabricate Access-Control-Allow-Origin, and never emit `*`
+    // (especially unsafe when Access-Control-Allow-Credentials: true, where `*` in ACEH
+    // is treated as a literal header name rather than a wildcard under Fetch).
+    if headers.contains_key("access-control-allow-origin") {
+        let allows_credentials = headers
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let existing_vals: Vec<String> = headers
+            .get_all("access-control-expose-headers")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        let has_wildcard = !allows_credentials
+            && existing_vals
+                .iter()
+                .flat_map(|s| s.split(','))
+                .any(|tok| tok.trim() == "*");
+        if !has_wildcard {
+            let mut exposed: Vec<String> = existing_vals
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(|tok| tok.trim().to_string())
+                .filter(|tok| !tok.is_empty())
+                .collect();
+            for want in ["X-Request-Id", "Server-Timing"] {
+                if !exposed.iter().any(|e| e.eq_ignore_ascii_case(want)) {
+                    exposed.push(want.to_string());
+                }
+            }
+            if let Ok(hv) = HeaderValue::from_str(&exposed.join(", ")) {
+                headers.insert(HeaderName::from_static("access-control-expose-headers"), hv);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_proxy_request(
     mut req: Request<Incoming>,
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    traffic: Arc<TrafficStore>,
     tld: Arc<String>,
     remote_addr: SocketAddr,
     is_https: bool,
     bind_is_loopback: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let req_started = Instant::now();
+    let method_str = req.method().as_str().to_string();
+    let raw_pq = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let source = parse_probe_source(req.headers());
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_valid_request_id)
+        .unwrap_or_else(mint_request_id);
+    let (traceparent, trace_id, minted_traceparent) = match req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_valid_traceparent)
+    {
+        Some((tp, tid)) => (tp, tid, false),
+        None => {
+            let (tp, tid) = mint_traceparent();
+            (tp, tid, true)
+        }
+    };
+
+    let finish_error = |status: StatusCode,
+                        body: String,
+                        host: String,
+                        route: Option<&RouteInfo>,
+                        upstream_err: Option<String>| {
+        let ttfb_ms = req_started.elapsed().as_millis() as u64;
+        traffic.record(
+            request_id.clone(),
+            trace_id.clone(),
+            source,
+            method_str.clone(),
+            host,
+            &raw_pq,
+            status.as_u16(),
+            ttfb_ms,
+            route,
+            upstream_err,
+        );
+        let mut resp = Response::builder()
+            .status(status)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(full_body(body))
+            .unwrap();
+        decorate_proxy_response(resp.headers_mut(), &request_id, &traceparent, ttfb_ms);
+        Ok(resp)
+    };
+
     // Reject forwarding loops.
     let hops = req
         .headers()
@@ -801,19 +1597,24 @@ async fn handle_proxy_request(
              2. Or point your dev proxy target env var at `{{{{ services.<backend>.internalUrl }}}}` (direct `http://127.0.0.1:<port>`).\n\
              3. If forwarding through a runtree hostname, send the destination Host header for HTTP and WebSocket traffic.\n"
         );
-        return Ok(Response::builder()
-            .status(StatusCode::LOOP_DETECTED)
-            .header("content-type", "text/plain; charset=utf-8")
-            .body(full_body(body))
-            .unwrap());
+        return finish_error(
+            StatusCode::LOOP_DETECTED,
+            body,
+            host_label,
+            None,
+            Some("loop detected".into()),
+        );
     }
 
     // 2. Hostname + longest-prefix path route lookup (with cloud/external host fallback)
     let Some(host) = extract_request_host(&req) else {
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(full_body("Missing Host header"))
-            .unwrap());
+        return finish_error(
+            StatusCode::BAD_REQUEST,
+            "Missing Host header".into(),
+            "<missing>".into(),
+            None,
+            Some("missing Host header".into()),
+        );
     };
 
     let req_path = req.uri().path().to_string();
@@ -825,24 +1626,26 @@ async fn handle_proxy_request(
     let (route, via_fallback) = match lookup {
         RouteLookup::Matched(r, fb) => (r, fb),
         RouteLookup::AmbiguousFallback => {
-            return Ok(Response::builder()
-                .status(StatusCode::MISDIRECTED_REQUEST)
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(full_body(
-                    "Multiple default routes are active. Use an explicit routed hostname.\n",
-                ))
-                .unwrap());
+            return finish_error(
+                StatusCode::MISDIRECTED_REQUEST,
+                "Multiple default routes are active. Use an explicit routed hostname.\n".into(),
+                host,
+                None,
+                Some("ambiguous fallback route".into()),
+            );
         }
         RouteLookup::RejectedDnsRebinding => {
             let body = format!(
                 "403 Forbidden — Untrusted Host header `{host}` rejected on loopback listener (DNS-rebinding protection).\n\
                  Use `*.{tld}`, `localhost`, `127.0.0.1`, or configure `routing.publicUrl` / `routing.bind: \"0.0.0.0\"` for external tunnels.\n"
             );
-            return Ok(Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(full_body(body))
-                .unwrap());
+            return finish_error(
+                StatusCode::FORBIDDEN,
+                body,
+                host,
+                None,
+                Some("untrusted Host header".into()),
+            );
         }
         RouteLookup::NotFound => {
             let active_list: Vec<String> = {
@@ -868,11 +1671,13 @@ async fn handle_proxy_request(
             let body = format!(
                 "404 Not Found — No runtree service registered for `{host}{req_path}`.\n\nActive runtree routes:\n{list_text}\n"
             );
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(full_body(body))
-                .unwrap());
+            return finish_error(
+                StatusCode::NOT_FOUND,
+                body,
+                host,
+                None,
+                Some("no registered route".into()),
+            );
         }
     };
 
@@ -903,22 +1708,26 @@ async fn handle_proxy_request(
                         "502 Bad Gateway — runtree service `{}` ({}) on {} is not accepting connections yet: {e}\n",
                         route.service_id, route.worktree_slug, upstream_addr
                     );
-                    return Ok(Response::builder()
-                        .status(StatusCode::BAD_GATEWAY)
-                        .header("content-type", "text/plain; charset=utf-8")
-                        .body(full_body(body))
-                        .unwrap());
+                    return finish_error(
+                        StatusCode::BAD_GATEWAY,
+                        body,
+                        host,
+                        Some(&route),
+                        Some(format!("upstream connect refused: {e}")),
+                    );
                 }
             } else {
                 let body = format!(
                     "502 Bad Gateway — runtree service `{}` ({}) on {} is not accepting connections yet: {e}\n",
                     route.service_id, route.worktree_slug, upstream_addr
                 );
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .body(full_body(body))
-                    .unwrap());
+                return finish_error(
+                    StatusCode::BAD_GATEWAY,
+                    body,
+                    host,
+                    Some(&route),
+                    Some(format!("upstream connect error: {e}")),
+                );
             }
         }
         Err(_) => {
@@ -926,11 +1735,13 @@ async fn handle_proxy_request(
                 "504 Gateway Timeout — timed out connecting to runtree service `{}` ({}) on {}\n",
                 route.service_id, route.worktree_slug, upstream_addr
             );
-            return Ok(Response::builder()
-                .status(StatusCode::GATEWAY_TIMEOUT)
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(full_body(body))
-                .unwrap());
+            return finish_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                body,
+                host,
+                Some(&route),
+                Some("upstream connect timeout".into()),
+            );
         }
     };
 
@@ -971,12 +1782,13 @@ async fn handle_proxy_request(
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
         Err(e) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(full_body(format!(
-                    "502 Bad Gateway — upstream handshake failed: {e}\n"
-                )))
-                .unwrap());
+            return finish_error(
+                StatusCode::BAD_GATEWAY,
+                format!("502 Bad Gateway — upstream handshake failed: {e}\n"),
+                host,
+                Some(&route),
+                Some(format!("upstream handshake failed: {e}")),
+            );
         }
     };
 
@@ -985,16 +1797,14 @@ async fn handle_proxy_request(
     });
 
     // Rebuild path+query URI for upstream HTTP/1.1 request
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let Ok(upstream_uri) = path_and_query.parse::<http::Uri>() else {
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(full_body("Invalid request URI"))
-            .unwrap());
+    let Ok(upstream_uri) = raw_pq.parse::<http::Uri>() else {
+        return finish_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid request URI".into(),
+            host,
+            Some(&route),
+            Some("invalid request URI".into()),
+        );
     };
 
     let mut out_builder = Request::builder()
@@ -1007,8 +1817,15 @@ async fn handle_proxy_request(
         }
         if matches!(
             lower.as_str(),
-            "host" | "x-forwarded-host" | "x-forwarded-proto" | "x-forwarded-for"
-        ) || lower == HOPS_HEADER
+            "host"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+                | "x-forwarded-for"
+                | "x-request-id"
+                | "traceparent"
+        ) || (minted_traceparent && lower == "tracestate")
+            || lower == HOPS_HEADER
+            || lower == PROBE_HEADER
         {
             continue;
         }
@@ -1027,6 +1844,8 @@ async fn handle_proxy_request(
         .header("x-forwarded-host", &orig_host)
         .header("x-forwarded-proto", &forwarded_proto)
         .header("x-forwarded-for", &forwarded_for)
+        .header("x-request-id", &request_id)
+        .header("traceparent", &traceparent)
         .header(
             HeaderName::from_static(HOPS_HEADER),
             HeaderValue::from_str(&(hops + 1).to_string()).unwrap(),
@@ -1039,14 +1858,35 @@ async fn handle_proxy_request(
         let mut upstream_res = match sender.send_request(upstream_req).await {
             Ok(r) => r,
             Err(e) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(full_body(format!(
-                        "502 Bad Gateway — upgrade failed: {e}\n"
-                    )))
-                    .unwrap());
+                return finish_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("502 Bad Gateway — upgrade failed: {e}\n"),
+                    host,
+                    Some(&route),
+                    Some(format!("upgrade failed: {e}")),
+                );
             }
         };
+
+        let ttfb_ms = req_started.elapsed().as_millis() as u64;
+        let effective_request_id = upstream_res
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_valid_request_id)
+            .unwrap_or_else(|| request_id.clone());
+        traffic.record(
+            effective_request_id.clone(),
+            trace_id.clone(),
+            source,
+            method_str,
+            host,
+            &raw_pq,
+            upstream_res.status().as_u16(),
+            ttfb_ms,
+            Some(&route),
+            None,
+        );
 
         if upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut client_res = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
@@ -1075,12 +1915,15 @@ async fn handle_proxy_request(
                     }
                 }
             });
-            return Ok(client_res.body(full_body(Bytes::new())).unwrap());
+            let mut built = client_res.body(full_body(Bytes::new())).unwrap();
+            decorate_proxy_response(built.headers_mut(), &request_id, &traceparent, ttfb_ms);
+            return Ok(built);
         }
 
         // Upstream declined upgrade; stream its normal HTTP response
         let (mut parts, body) = upstream_res.into_parts();
         rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
+        decorate_proxy_response(&mut parts.headers, &request_id, &traceparent, ttfb_ms);
         return Ok(Response::from_parts(parts, body.boxed()));
     }
 
@@ -1093,21 +1936,45 @@ async fn handle_proxy_request(
         .unwrap();
     match sender.send_request(upstream_req).await {
         Ok(upstream_res) => {
+            let ttfb_ms = req_started.elapsed().as_millis() as u64;
+            let effective_request_id = upstream_res
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_valid_request_id)
+                .unwrap_or_else(|| request_id.clone());
+            traffic.record(
+                effective_request_id.clone(),
+                trace_id.clone(),
+                source,
+                method_str,
+                host,
+                &raw_pq,
+                upstream_res.status().as_u16(),
+                ttfb_ms,
+                Some(&route),
+                None,
+            );
             let (mut parts, body) = upstream_res.into_parts();
             parts.headers.remove("transfer-encoding");
             parts.headers.remove("connection");
             parts.headers.remove("keep-alive");
             rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
+            decorate_proxy_response(
+                &mut parts.headers,
+                &effective_request_id,
+                &traceparent,
+                ttfb_ms,
+            );
             Ok(Response::from_parts(parts, body.boxed()))
         }
-        Err(e) => Ok(Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header("content-type", "text/plain; charset=utf-8")
-            .body(full_body(format!(
-                "502 Bad Gateway — upstream `{}` failed: {e}\n",
-                route.service_id
-            )))
-            .unwrap()),
+        Err(e) => finish_error(
+            StatusCode::BAD_GATEWAY,
+            format!("502 Bad Gateway — upstream `{}` failed: {e}\n", route.service_id),
+            host,
+            Some(&route),
+            Some(format!("upstream error: {e}")),
+        ),
     }
 }
 
@@ -1134,6 +2001,7 @@ mod tests {
             https: false,
             is_default_fallback: false,
             cookie_domain: None,
+            deployment_id: None,
         });
         {
             let mut reservations = proxy.reservations.lock().unwrap();
@@ -1147,5 +2015,194 @@ mod tests {
         assert_eq!(proxy.reserved_ports(), HashSet::from([ports[1]]));
         proxy.remove_route_by_pane("routed");
         assert!(proxy.reservations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn server_timing_cors_safety_and_traceparent_validation() {
+        // 1. Valid traceparent preserves trace_id; invalid traceparents are rejected.
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (tp, tid) = parse_valid_traceparent(valid).unwrap();
+        assert_eq!(tp, valid);
+        assert_eq!(tid, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert!(parse_valid_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
+        assert!(parse_valid_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
+        assert!(parse_valid_traceparent("not-a-traceparent").is_none());
+
+        // 2. Non-CORS response: sets X-Request-Id + appends Server-Timing without fabricating ACAO.
+        let mut plain = http::HeaderMap::new();
+        plain.insert("server-timing", HeaderValue::from_static("db;dur=12"));
+        decorate_proxy_response(&mut plain, "rt_abc123", valid, 42);
+        assert_eq!(plain.get("x-request-id").unwrap(), "rt_abc123");
+        let timings: Vec<&str> = plain
+            .get_all("server-timing")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(timings[0], "db;dur=12");
+        assert!(timings[1].contains(&format!("trace;desc=\"{valid}\"")));
+        assert!(timings[1].contains("runtree;dur=42"));
+        assert!(plain.get("access-control-allow-origin").is_none());
+        assert!(plain.get("access-control-expose-headers").is_none());
+
+        // 3. Credentialed CORS response: appends explicit header names, NEVER `*`.
+        let mut cors_creds = http::HeaderMap::new();
+        cors_creds.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static("https://app.example.test"),
+        );
+        cors_creds.insert(
+            "access-control-allow-credentials",
+            HeaderValue::from_static("true"),
+        );
+        cors_creds.insert(
+            "access-control-expose-headers",
+            HeaderValue::from_static("X-Custom"),
+        );
+        decorate_proxy_response(&mut cors_creds, "rt_abc123", valid, 10);
+        let aceh = cors_creds
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!aceh.contains('*'));
+        assert!(aceh.contains("X-Custom"));
+        assert!(aceh.contains("X-Request-Id"));
+        assert!(aceh.contains("Server-Timing"));
+
+        // 4. Existing wildcard ACEH is left untouched.
+        let mut cors_star = http::HeaderMap::new();
+        cors_star.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+        cors_star.insert("access-control-expose-headers", HeaderValue::from_static("*"));
+        decorate_proxy_response(&mut cors_star, "rt_abc123", valid, 5);
+        assert_eq!(
+            cors_star.get("access-control-expose-headers").unwrap(),
+            "*"
+        );
+    }
+
+    #[test]
+    fn traffic_store_segregates_probes_scrubs_secrets_and_filters_status_specs() {
+        let store = TrafficStore::new(Arc::new(EventClock::new()), None);
+        let mut sv = SensitiveValues::default();
+        sv.record_secret("secret-query-token-99");
+        store.register_pane_secrets("pane-1", sv);
+
+        let route = RouteInfo {
+            hostname: "api.localhost".into(),
+            path_prefix: None,
+            url: "http://api.localhost".into(),
+            target_port: 4000,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "dev".into(),
+            service_id: "api".into(),
+            pane_id: Some("pane-1".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: false,
+            cookie_domain: None,
+            deployment_id: Some("run-1".into()),
+        };
+
+        store.record(
+            "rt_real1".into(),
+            "a".repeat(32),
+            TrafficSource::Traffic,
+            "POST".into(),
+            "api.localhost".into(),
+            "/v1/pay?k=secret-query-token-99&ok=1",
+            500,
+            85,
+            Some(&route),
+            None,
+        );
+        // Flood 300 health probes -> must NOT evict the real traffic record.
+        for i in 0..300 {
+            store.record(
+                format!("rt_probe{i}"),
+                "b".repeat(32),
+                TrafficSource::Health,
+                "GET".into(),
+                "api.localhost".into(),
+                "/healthz",
+                200,
+                2,
+                Some(&route),
+                None,
+            );
+        }
+
+        let res = store
+            .query(
+                &TrafficQueryRequest {
+                    status_spec: Some("5xx".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.records.len(), 1);
+        assert_eq!(res.records[0].request_id, "rt_real1");
+        assert_eq!(res.records[0].path, "/v1/pay?k=***REDACTED***&ok=1");
+
+        assert!(matches_status_spec(502, "5xx"));
+        assert!(matches_status_spec(404, "404,500-504"));
+        assert!(matches_status_spec(503, "404,500-504"));
+        assert!(!matches_status_spec(200, ">=400"));
+        assert!(matches_status_spec(400, ">=400"));
+
+        // Invalid status specs fail validation cleanly.
+        assert!(validate_status_spec("5xx").is_ok());
+        assert!(validate_status_spec("404,500-504,>=400").is_ok());
+        assert!(validate_status_spec("").is_err());
+        assert!(validate_status_spec("bogus").is_err());
+        assert!(validate_status_spec("504-500").is_err());
+
+        // Unmatched 404 (`route: None`) still scrubs known secrets via cached union.
+        let unmatched = store.record(
+            "rt_404".into(),
+            "c".repeat(32),
+            TrafficSource::Traffic,
+            "GET".into(),
+            "unknown.localhost".into(),
+            "/missing?k=secret-query-token-99",
+            404,
+            1,
+            None,
+            None,
+        );
+        assert_eq!(unmatched.path, "/missing?k=***REDACTED***");
+
+        // `TrafficRunScope` matches shared-service pairs and rejects `deployment_id: None`.
+        let mut scope = TrafficRunScope::default();
+        scope.service_pairs.insert(("rt-shared-dev".into(), "db".into()));
+        let shared_route = RouteInfo {
+            deployment_id: Some("rt-shared-dev".into()),
+            service_id: "db".into(),
+            ..route.clone()
+        };
+        let shared_rec = store.record(
+            "rt_shared".into(),
+            "d".repeat(32),
+            TrafficSource::Traffic,
+            "GET".into(),
+            "db.localhost".into(),
+            "/ping",
+            200,
+            3,
+            Some(&shared_route),
+            None,
+        );
+        assert!(scope.matches(&shared_rec));
+        assert!(!scope.matches(&unmatched));
+
+        // CORS `ACAC: true` + `ACEH: *` still appends explicit `X-Request-Id, Server-Timing`.
+        let mut hdrs = http::HeaderMap::new();
+        hdrs.insert("access-control-allow-origin", "https://app.test".parse().unwrap());
+        hdrs.insert("access-control-allow-credentials", "true".parse().unwrap());
+        hdrs.insert("access-control-expose-headers", "*".parse().unwrap());
+        decorate_proxy_response(&mut hdrs, "rt_123", "00-11111111111111111111111111111111-1111111111111111-01", 5);
+        let aceh = hdrs["access-control-expose-headers"].to_str().unwrap();
+        assert!(aceh.contains("X-Request-Id") && aceh.contains("Server-Timing"), "{aceh}");
     }
 }

@@ -121,6 +121,7 @@ mod tests {
                     missing_required_env_files: vec![],
                     missing_required_env_vars: vec![],
                     last_verify: None,
+                    cursor: None,
                     services: vec![ServiceRuntimeStatus {
                         environment: "local".into(),
                         ownership: "managed".into(),

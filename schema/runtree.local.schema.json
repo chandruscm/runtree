@@ -76,7 +76,7 @@
           "$ref": "#/$defs/EnvCommandObject"
         }
       ],
-      "description": "Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, hint }`)."
+      "description": "Dynamic environment variable command (plain command string or `{ command, shell, format, ttl, timeout, required, sensitive, hint }`)."
     },
     "EnvCommandFormat": {
       "description": "Output format produced by an `envCommand:` secret/config bootstrap command.",
@@ -188,10 +188,10 @@
         },
         {
           "$ref": "#/$defs/EnvFileObject",
-          "description": "Structured `.env` file entry allowing `required: true` fail-fast enforcement."
+          "description": "Structured `.env` file entry allowing `required: true` fail-fast enforcement and `secret: true` provenance marking."
         }
       ],
-      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required: true` (`{ path: \".env.staging\", required: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`)."
+      "description": "Accepts either a plain `.env` file path (`\".env\"`) or an object with `required` / `secret` (`{ path: \".env.secrets\", required: true, secret: true }`).\nRelative paths resolve against the service `dir` first, falling back to the worktree root (or repo root for `scope: repository`)."
     },
     "EnvFileObject": {
       "additionalProperties": false,

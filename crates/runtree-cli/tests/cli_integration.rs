@@ -3357,10 +3357,13 @@ defaultPreset: ui
         run(&["restart", "--id", b, "-y"], 5)["error"]["code"],
         "RUN_CONFIG_CHANGED"
     );
-    let old_pane = run(&["logs", "app", "--id", b], 0)["paneId"].clone();
-    assert!(old_pane.is_string());
+    let first_logs = run(&["logs", "app", "--id", b], 0);
+    assert_eq!(first_logs["runId"], b);
+    assert_eq!(first_logs["service"], "app");
     fs::write(repo.join("runtree.yaml"), "invalid: [").unwrap();
-    assert_eq!(run(&["logs", "app", "--id", b], 0)["paneId"], old_pane);
+    let second_logs = run(&["logs", "app", "--id", b], 0);
+    assert_eq!(second_logs["runId"], b);
+    assert_eq!(second_logs["service"], "app");
     assert_eq!(
         run(&["status", "--id", b, "--compact"], 0)["deployments"][0]["services"]["app"]["pid"],
         services["app"]["pid"]
@@ -4371,7 +4374,7 @@ defaultPreset: dev
         "restarted"
     );
     let logs = run(&["logs", "api", "-w", "feat/app"], 0);
-    assert!(logs["content"].as_str().unwrap().contains("linked"));
+    assert!(logs.to_string().contains("linked"));
     run(&["stop", "-w", "feat/app"], 0);
 }
 
@@ -4754,12 +4757,7 @@ defaultPreset: local
         "failed restart must preserve the runner"
     );
     let logs = run(&["logs", "api", "-p", "other"], 0);
-    assert!(
-        logs["content"]
-            .as_str()
-            .unwrap()
-            .contains("isolated-runner")
-    );
+    assert!(logs.to_string().contains("isolated-runner"));
     assert_eq!(
         run(&["stop", "api", "-p", "other"], 0)["services"]["api"]["action"],
         "stopped"
@@ -7011,9 +7009,8 @@ defaultPreset: local
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let logs = cli_json(&repo, &state_dir, &["logs", "runner"], 0);
-        if logs["content"]
-            .as_str()
-            .unwrap()
+        if logs
+            .to_string()
             .contains("CUSTOM_BIN_OK PASSTHROUGH=hello_from_cli")
         {
             break;
@@ -7308,7 +7305,7 @@ defaultPreset: local
         "grep should filter non-matching lines: {plain_str}"
     );
 
-    // 3. `runtree logs --grep /listening|migration/i --json` returns structured `lines` array + `matchCount: 2`
+    // 3. `runtree logs --grep /listening|migration/i --json` returns structured hoisted `events` with no duplicate `content`
     let json_logs = Command::new(runtree_bin())
         .args([
             "--state-dir",
@@ -7324,8 +7321,9 @@ defaultPreset: local
         .unwrap();
     assert!(json_logs.status.success());
     let logs_v: Value = serde_json::from_slice(&json_logs.stdout).unwrap();
-    assert_eq!(logs_v["matchCount"], 2);
-    assert_eq!(logs_v["lines"].as_array().unwrap().len(), 2);
+    assert!(logs_v.get("content").is_none());
+    assert_eq!(logs_v["service"], "app");
+    assert_eq!(logs_v["events"].as_array().unwrap().len(), 2);
 
     // 4. `runtree run raw-check` executes `interpolate: false` task preserving literal `${not_expanded}`
     let raw_run = Command::new(runtree_bin())
@@ -14374,3 +14372,745 @@ services:
         "compact dry-run should omit null preset: {dry_json}"
     );
 }
+
+#[test]
+fn logs_summary_checkpoints_filters_ndjson_and_rollback_archive() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    let unused_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: logobs
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      dev:
+        secrets: [API_KEY]
+        env:
+          API_KEY: "secret-log-token-88"
+        command: |
+          sh -c '
+            echo "GET /health 200"
+            echo "{{\"level\":\"info\",\"msg\":\"boot\",\"token\":\"$API_KEY\"}}"
+            echo "GET /health 200"
+            echo "context-before-err"
+            echo "ERROR: db timeout"
+            echo "context-after-err"
+            echo "READY_MARKER"
+            sleep 30
+          '
+  worker:
+    environments:
+      dev:
+        command: |
+          sh -c '
+            echo "worker started"
+            sleep 30
+          '
+  flaky:
+    environments:
+      broken:
+        command: |
+          sh -c '
+            echo "flaky boot log before rollback"
+            exit 1
+          '
+        ready:
+          tcp: "127.0.0.1:{unused_port}"
+          timeout: 3s
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Start multi-service selection and wait for READY_MARKER via `--wait-for`
+    let started = cli_json(&repo, &state, &["start", "api=dev", "worker=dev"], 0);
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    let waited = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--wait-for", "READY_MARKER", "--timeout", "5s"],
+        0,
+    );
+    assert_eq!(waited["settled"], true);
+    assert_eq!(waited["service"], "api");
+    assert!(waited.get("content").is_none());
+
+    // Verify native JSON detection + provenance redaction on the structured JSON line
+    let events = waited["events"].as_array().unwrap();
+    let json_ev = events
+        .iter()
+        .find(|e| e.get("json").is_some())
+        .expect("expected native parsed json event");
+    assert_eq!(json_ev["json"]["msg"], "boot");
+    assert_eq!(json_ev["json"]["token"], "***REDACTED***");
+    assert!(!waited.to_string().contains("secret-log-token-88"));
+
+    // 2. `--summary` returns factual per-service metrics for both services in JSON and --text
+    let summary = cli_json(&repo, &state, &["logs", "--summary"], 0);
+    assert_eq!(summary["runId"], run_id);
+    assert!(summary["cursor"].as_u64().unwrap() > 0);
+    let svcs = summary["services"].as_array().unwrap();
+    assert_eq!(svcs.len(), 2);
+
+    let summary_text = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "logs", "--summary", "--text"])
+        .output()
+        .unwrap();
+    assert!(summary_text.status.success());
+    let summary_str = String::from_utf8_lossy(&summary_text.stdout);
+    assert!(summary_str.starts_with("# run="), "{summary_str}");
+    assert!(summary_str.contains("api"), "{summary_str}");
+    assert!(summary_str.contains("worker"), "{summary_str}");
+
+    // 3. `--exclude` applies BEFORE `-n` tail cap and reports `excludedCount`
+    let excluded = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--exclude", "/health", "-n", "10", "--no-collapse"],
+        0,
+    );
+    assert_eq!(excluded["excludedCount"], 2);
+    assert!(!excluded.to_string().contains("/health"));
+
+    // 4. `--grep` with `-B 1 -A 1` keeps context lines, and `--count` returns counts
+    let ctx_logs = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--grep", "db timeout", "-B", "1", "-A", "1"],
+        0,
+    );
+    let ctx_str = ctx_logs.to_string();
+    assert!(ctx_str.contains("context-before-err"), "{ctx_str}");
+    assert!(ctx_str.contains("ERROR: db timeout"), "{ctx_str}");
+    assert!(ctx_str.contains("context-after-err"), "{ctx_str}");
+
+    let counts = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--grep", "/health", "--count"],
+        0,
+    );
+    assert!(counts["events"].as_array().unwrap().is_empty());
+    assert_eq!(counts["counts"][0]["service"], "api");
+    assert_eq!(counts["counts"][0]["count"], 2);
+
+    // 5. `logs mark` + `logs marks` + `--since-mark` + `--text`
+    let marked = cli_json(
+        &repo,
+        &state,
+        &["logs", "mark", "before-repro", "--note", "repro checkpoint"],
+        0,
+    );
+    assert_eq!(marked["mark"]["name"], "before-repro");
+    let marks_list = cli_json(&repo, &state, &["logs", "marks"], 0);
+    assert!(
+        marks_list["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "before-repro")
+    );
+
+    let text_logs = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--text"])
+        .output()
+        .unwrap();
+    assert!(text_logs.status.success());
+    let text_str = String::from_utf8_lossy(&text_logs.stdout);
+    assert!(text_str.starts_with("# run="), "{text_str}");
+    assert!(text_str.contains("ERROR: db timeout"), "{text_str}");
+
+    // 6. Failed & rolled-back start preserves redacted logs in RollbackArchive!
+    let failed = cli_json(&repo, &state, &["start", "flaky=broken"], 7);
+    let failed_id = failed["error"]["details"]["id"].as_str().unwrap();
+    let rolled_back_logs = cli_json(&repo, &state, &["logs", "--id", failed_id], 0);
+    assert_eq!(rolled_back_logs["retainedAfterRollback"], true);
+    assert!(
+        rolled_back_logs
+            .to_string()
+            .contains("flaky boot log before rollback"),
+        "{rolled_back_logs}"
+    );
+
+    // Clean teardown
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+#[test]
+fn logs_and_traffic_review_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let proxy_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let unused_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("shared_srv.py"),
+        r#"
+import http.server, os
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def address_string(self):
+        return self.client_address[0]
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if self.path.startswith("/fail"):
+            print("SHARED_FAIL_LOG_LINE", flush=True)
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"fail")
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+port = int(os.environ["PORT"])
+print("SHARED_READY", flush=True)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: regapp
+routing:
+  enabled: true
+  https: false
+  port: {proxy_port}
+services:
+  shared:
+    environments:
+      dev:
+        scope: repository
+        command: "python3 shared_srv.py"
+        route:
+          subdomain: shared
+        ready:
+          http: "{{{{ url }}}}/health"
+          timeout: 10s
+  api:
+    environments:
+      dev:
+        dependsOn: [shared]
+        secrets: [APP_SECRET, SECOND_SECRET]
+        env:
+          APP_SECRET: "reg-secret-alpha-11"
+          SECOND_SECRET: "reg-secret-alpha-11"
+        command: |
+          python3 -c '
+          import time, sys
+          print("DUP_LINE", flush=True)
+          print("DUP_LINE", flush=True)
+          print("LONG_" + "x" * 2400 + "_END", flush=True)
+          print("API_READY", flush=True)
+          time.sleep(30)
+          '
+      alt:
+        dependsOn: [shared]
+        command: |
+          sh -c 'echo "ALT_READY"; sleep 30'
+  broken:
+    environments:
+      fail:
+        command: |
+          sh -c 'echo "BROKEN_LOG_LINE"; exit 1'
+        ready:
+          tcp: "127.0.0.1:{unused_port}"
+          timeout: 2s
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Start two distinct runs sharing `shared=dev` (`scope: repository`).
+    let run_a = cli_json(&repo, &state, &["start", "shared=dev", "api=dev"], 0);
+    let run_a_id = run_a["id"].as_str().unwrap().to_string();
+    let run_b = cli_json(&repo, &state, &["start", "shared=dev", "api=alt"], 0);
+    let run_b_id = run_b["id"].as_str().unwrap().to_string();
+
+    let _ = cli_json(
+        &repo,
+        &state,
+        &["logs", "api", "--id", &run_a_id, "--wait-for", "API_READY", "--timeout", "5s"],
+        0,
+    );
+
+    // 2. Shared-service (`scope: repository`) proxy traffic is visible to BOTH Run A and Run B!
+    let status = cli_json(&repo, &state, &["status", "--active", "--compact", "--id", &run_a_id], 0);
+    let shared_url = status["deployments"][0]["services"]["shared"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shared_host = shared_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let hit_fail = || -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let req = format!("GET /fail HTTP/1.1\r\nHost: {shared_host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    let raw_resp = hit_fail();
+    let server_timing_val = raw_resp
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("server-timing:"))
+        .expect("expected Server-Timing header");
+    let traceparent = server_timing_val
+        .split("trace;desc=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let traffic_a = cli_json(&repo, &state, &["traffic", "--id", &run_a_id, "--errors"], 0);
+    let traffic_b = cli_json(&repo, &state, &["traffic", "--id", &run_b_id, "--errors"], 0);
+    assert_eq!(traffic_a["records"].as_array().unwrap().len(), 1, "{traffic_a}");
+    assert_eq!(traffic_b["records"].as_array().unwrap().len(), 1, "{traffic_b}");
+
+    // 3. Passing W3C `Server-Timing: trace;desc` traceparent directly to `logs --request-id` works!
+    let corr_tp = cli_json(
+        &repo,
+        &state,
+        &["logs", "--id", &run_a_id, "--request-id", &traceparent, "--include-proxy"],
+        0,
+    );
+    assert!(
+        corr_tp.to_string().contains("SHARED_FAIL_LOG_LINE"),
+        "traceparent correlation should find shared log: {corr_tp}"
+    );
+
+    // 4. Invalid `--status` fails with INVALID_ARGS (exit 2), and mark validation rejects numeric & `..`.
+    let bad_status = cli_json(&repo, &state, &["traffic", "--id", &run_a_id, "--status", "bogus"], 2);
+    assert_eq!(bad_status["error"]["code"], "INVALID_ARGS");
+    let bad_mark = cli_json(&repo, &state, &["logs", "mark", "12345", "--id", &run_a_id], 2);
+    assert_eq!(bad_mark["error"]["code"], "INVALID_ARGS");
+    let bad_mark2 = cli_json(&repo, &state, &["logs", "mark", "a..b", "--id", &run_a_id], 2);
+    assert_eq!(bad_mark2["error"]["code"], "INVALID_ARGS");
+    let bogus_marks = cli_json(&repo, &state, &["logs", "marks", "--id", "rt-does-not-exist"], 3);
+    assert_eq!(bogus_marks["error"]["code"], "RUN_NOT_FOUND");
+
+    // 5. `logs --plain` preserves duplicate lines and long >2 KiB lines untruncated!
+    let plain_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "--plain"])
+        .output()
+        .unwrap();
+    assert!(plain_out.status.success());
+    let plain_str = String::from_utf8_lossy(&plain_out.stdout);
+    let dup_count = plain_str.lines().filter(|l| *l == "DUP_LINE").count();
+    assert_eq!(dup_count, 2, "plain mode must not silently drop duplicate lines: {plain_str}");
+    assert!(
+        plain_str.contains("_END"),
+        "plain mode must not truncate >2KiB lines at 2048 bytes"
+    );
+
+    // 6. Failing `exec --capture-logs` attaches `capturedLogs` & `cursor` under `--json`,
+    //    honors `--only-stderr`, and preserves exact exit code + clean stdout in non-JSON mode!
+    let exec_fail_json = cli_json(
+        &repo,
+        &state,
+        &[
+            "exec",
+            "--id",
+            &run_a_id,
+            "--capture-logs",
+            "shared",
+            "--settle",
+            "150ms",
+            "--only-stderr",
+            "--",
+            "python3",
+            "-c",
+            &format!(
+                "import sys, urllib.request; print('STDOUT_SHOULD_HIDE'); print('STDERR_KEPT', file=sys.stderr); req=urllib.request.Request('http://127.0.0.1:{proxy_port}/fail', headers={{'Host':'{shared_host}'}}); \ntry:\n urllib.request.urlopen(req)\nexcept Exception:\n pass\nsys.exit(42)"
+            ),
+        ],
+        7,
+    );
+    assert_eq!(exec_fail_json["error"]["code"], "EXEC_FAILED");
+    let details = &exec_fail_json["error"]["details"];
+    assert_eq!(details["processExitCode"], 42);
+    assert!(details.get("stdout").is_none(), "--only-stderr must omit stdout: {details}");
+    assert!(details["stderr"].as_str().unwrap().contains("STDERR_KEPT"));
+    assert!(details["cursor"].as_u64().is_some());
+    assert!(
+        details["capturedLogs"].to_string().contains("SHARED_FAIL_LOG_LINE"),
+        "failing exec --capture-logs must still attach capturedLogs: {details}"
+    );
+
+    let exec_fail_text = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--text",
+            "exec",
+            "--id",
+            &run_a_id,
+            "--capture-logs",
+            "shared",
+            "--settle",
+            "100ms",
+            "--only-stderr",
+            "--",
+            "sh",
+            "-c",
+            "echo OUT_HIDDEN; echo ERR_SHOWN >&2; exit 42",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exec_fail_text.status.code(), Some(42));
+    assert!(
+        String::from_utf8_lossy(&exec_fail_text.stdout).trim().is_empty(),
+        "non-JSON --only-stderr + --capture-logs must keep stdout empty"
+    );
+    let err_str = String::from_utf8_lossy(&exec_fail_text.stderr);
+    assert!(err_str.contains("ERR_SHOWN"), "{err_str}");
+    assert!(err_str.contains("# captured-logs"), "{err_str}");
+
+    // 7. `logs -f --json` emits leading `kind: "meta"` frame + explicit `service` on events!
+    let mut follow_child = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args(["--state-dir", state.to_str().unwrap(), "logs", "api", "--id", &run_a_id, "-f", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(follow_child.stdout.take().unwrap());
+    let mut first_line = String::new();
+    let mut second_line = String::new();
+    use std::io::BufRead as _;
+    reader.read_line(&mut first_line).unwrap();
+    reader.read_line(&mut second_line).unwrap();
+    let _ = follow_child.kill();
+    let _ = follow_child.wait();
+    let meta_val: serde_json::Value = serde_json::from_str(first_line.trim()).unwrap();
+    assert_eq!(meta_val["kind"], "meta");
+    assert_eq!(meta_val["runId"], run_a_id);
+    assert!(meta_val["baseTs"].as_str().is_some());
+    let ev_val: serde_json::Value = serde_json::from_str(second_line.trim()).unwrap();
+    assert_eq!(ev_val["service"], "api", "NDJSON stream must never hoist/omit service: {ev_val}");
+
+    // 8. `env --json` emits matching `secretDigests`, while `env --explain --json` omits `secretDigest`.
+    let env_all = cli_json(&repo, &state, &["env", "api", "--id", &run_a_id, "--json"], 0);
+    assert_eq!(
+        env_all["secretDigests"]["APP_SECRET"],
+        env_all["secretDigests"]["SECOND_SECRET"]
+    );
+    let env_exp = cli_json(
+        &repo,
+        &state,
+        &["env", "api", "--id", &run_a_id, "--explain", "APP_SECRET", "--json"],
+        0,
+    );
+    assert!(env_exp.get("secretDigest").is_none(), "{env_exp}");
+
+    // 9. Rolled-back run is accessible via `prompt debug --id <failed-id>`!
+    let failed = cli_json(&repo, &state, &["start", "broken=fail"], 7);
+    let failed_id = failed["error"]["details"]["id"].as_str().unwrap().to_string();
+    let debug_prompt = cli_json(&repo, &state, &["prompt", "debug", "--id", &failed_id], 0);
+    assert!(
+        debug_prompt["prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("BROKEN_LOG_LINE"),
+        "prompt debug --id should include rolled-back logs: {debug_prompt}"
+    );
+
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+
+#[test]
+fn proxy_traffic_request_id_dual_correlation_verify_request_id_and_exec_capture_logs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let proxy_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("server.py"),
+        r#"
+import http.server, json, os, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def address_string(self):
+        return self.client_address[0]
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        rid = self.headers.get("X-Request-Id", "")
+        tp = self.headers.get("traceparent", "")
+        probe = self.headers.get("x-runtree-probe", "")
+        if self.path.startswith("/health"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(f"probe={probe}".encode())
+            return
+        if self.path.startswith("/boom"):
+            print(json.dumps({"level": "error", "msg": "boom logged", "reqId": rid, "trace": tp}), flush=True)
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"internal failure")
+            return
+        if self.path.startswith("/zero-instr"):
+            # Intentionally logs WITHOUT printing X-Request-Id or traceparent
+            print("zero-instrumentation handler executed", flush=True)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+port = int(os.environ["PORT"])
+print(f"listening on {port}", flush=True)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: corrapp
+routing:
+  enabled: true
+  https: false
+  port: {proxy_port}
+services:
+  api:
+    environments:
+      dev:
+        command: "python3 server.py"
+        route: true
+        secrets: [QUERY_SECRET]
+        env:
+          QUERY_SECRET: "proxy-secret-token-77"
+        ready:
+          http: "{{{{ url }}}}/health"
+          timeout: 10s
+        verify:
+          failing-endpoint:
+            http: "{{{{ url }}}}/boom"
+            status: 200
+presets:
+  dev:
+    api: dev
+defaultPreset: dev
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Start without verify so we can inspect proxy headers, traffic, and verify separately
+    let started = cli_json(&repo, &state, &["start", "--no-verify", "--compact"], 0);
+    assert!(started["cursor"].as_u64().is_some(), "start should emit baseline cursor: {started}");
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+    assert!(
+        status["deployments"][0]["cursor"].as_u64().is_some(),
+        "status --active --compact should emit baseline cursor: {status}"
+    );
+    let api_url = status["deployments"][0]["services"]["api"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api_host = api_url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2. Hit proxied /boom with secret query param; verify X-Request-Id & Server-Timing headers
+    let http_get = |path: &str| -> (u16, std::collections::BTreeMap<String, String>) {
+        use std::io::{Read, Write};
+        let mut stream =
+            std::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}")).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {api_host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let head = raw.split("\r\n\r\n").next().unwrap_or("");
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut headers = std::collections::BTreeMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (status, headers)
+    };
+
+    let (boom_status, boom_headers) = http_get("/boom?k=proxy-secret-token-77&ok=1");
+    assert_eq!(boom_status, 500);
+    let boom_rid = boom_headers
+        .get("x-request-id")
+        .expect("proxy must echo x-request-id")
+        .clone();
+    assert!(boom_rid.starts_with("rt_"), "{boom_rid}");
+    let server_timing = boom_headers
+        .get("server-timing")
+        .expect("proxy must emit W3C Server-Timing");
+    assert!(server_timing.contains("trace;desc=\"00-"), "{server_timing}");
+
+    // 3. `runtree traffic --errors` shows the 500 with scrubbed secret query param and excludes ready probes
+    let traffic = cli_json(&repo, &state, &["traffic", "--errors"], 0);
+    let recs = traffic["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 1, "{traffic}");
+    assert_eq!(recs[0]["requestId"], boom_rid);
+    assert_eq!(recs[0]["path"], "/boom?k=***REDACTED***&ok=1");
+    assert!(!traffic.to_string().contains("proxy-secret-token-77"));
+
+    // 4. `runtree logs --request-id <boom_rid>` correlates exact logged request ID
+    let corr_boom = cli_json(
+        &repo,
+        &state,
+        &["logs", "--request-id", &boom_rid, "--include-proxy"],
+        0,
+    );
+    assert!(corr_boom.to_string().contains("boom logged"), "{corr_boom}");
+
+    // 5. Hit zero-instrumentation endpoint & verify dual time-window correlation works!
+    let (zero_status, zero_headers) = http_get("/zero-instr");
+    assert_eq!(zero_status, 200);
+    let zero_rid = zero_headers.get("x-request-id").unwrap().clone();
+    let _ = cli_json(
+        &repo,
+        &state,
+        &[
+            "logs",
+            "api",
+            "--wait-for",
+            "zero-instrumentation handler executed",
+            "--timeout",
+            "3s",
+        ],
+        0,
+    );
+    let corr_zero = cli_json(&repo, &state, &["logs", "--request-id", &zero_rid], 0);
+    assert!(
+        corr_zero
+            .to_string()
+            .contains("zero-instrumentation handler executed"),
+        "dual correlation should match zero-instrumentation endpoint by time window: {corr_zero}"
+    );
+
+    // 6. `runtree verify` failure includes `requestId`, `--request-id` hint, and bracketed `serviceLogs`
+    let verify_fail = cli_json(&repo, &state, &["verify", "--id", &run_id], 6);
+    let check_rid = verify_fail["error"]["details"]["checks"][0]["requestId"]
+        .as_str()
+        .expect("failing HTTP verify check should carry echoed requestId");
+    assert!(check_rid.starts_with("rt_"), "{check_rid}");
+    assert!(
+        verify_fail["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("--request-id {check_rid}")),
+        "{verify_fail}"
+    );
+
+    // 7. Bracketed `runtree exec --capture-logs all --settle 200ms --max-settle 1s --json`
+    let exec_cap = cli_json(
+        &repo,
+        &state,
+        &[
+            "exec",
+            "-s",
+            "api",
+            "--capture-logs",
+            "all",
+            "--settle",
+            "200ms",
+            "--max-settle",
+            "1s",
+            "--",
+            "python3",
+            "-c",
+            &format!(
+                "import urllib.request; req=urllib.request.Request('http://127.0.0.1:{proxy_port}/zero-instr', headers={{'Host':'{api_host}'}}); print(urllib.request.urlopen(req).read().decode())"
+            ),
+        ],
+        0,
+    );
+    assert_eq!(exec_cap["exitCode"], 0);
+    assert!(exec_cap["stdout"].as_str().unwrap().contains("ok"));
+    assert!(exec_cap["cursor"].as_u64().is_some());
+    assert!(
+        exec_cap["capturedLogs"]
+            .to_string()
+            .contains("zero-instrumentation handler executed"),
+        "bracketed exec --capture-logs should include correlated service logs: {exec_cap}"
+    );
+
+    // Clean teardown
+    cli_json(&repo, &state, &["stop", "--all"], 0);
+}
+

@@ -26,8 +26,16 @@ impl<'a> SelectOption<'a> {
 }
 
 pub fn select(message: &str, options: &[SelectOption<'_>]) -> io::Result<Option<String>> {
+    select_labeled(message, message, options)
+}
+
+pub fn select_labeled(
+    summary: &str,
+    message: &str,
+    options: &[SelectOption<'_>],
+) -> io::Result<Option<String>> {
     let mut flow = Flow::default();
-    let result = flow.select(message, message, options, false)?;
+    let result = flow.select(summary, message, options, false)?;
     flow.finish()?;
     Ok(result)
 }

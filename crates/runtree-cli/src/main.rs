@@ -1,8 +1,10 @@
 mod attach_raw;
 mod init;
+mod logs;
 mod output;
 mod prompts;
 mod target;
+mod traffic;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -52,7 +54,7 @@ use runtree_daemon::live::{
     resolve_service_context, resolve_verify_context, validate_verify_targets,
 };
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, check_managed_reuse, execute_adhoc_captured,
+    StartOptions, StopOptions, check_managed_reuse, execute_adhoc_captured_raw,
     execute_adhoc_passthrough, execute_task, resolve_env_commands_for_config,
     restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments,
     stop_deployment, stop_selection,
@@ -61,8 +63,9 @@ use runtree_daemon::probes::{run_prerequisite_command, run_verify_checks};
 use runtree_daemon::server::run_daemon_server;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{
-    DeploymentStatus, ExitCode, PaneKind, RepoContext, ResolvedDeployment, RouteMode, RpcPushEvent,
-    RunRecord, RuntreeConfig, RuntreeError, RuntreeResult, ServiceOrigin, ServiceScope,
+    DeploymentKey, DeploymentStatus, ExitCode, LogQueryRequest, PaneKind, RepoContext,
+    ResolvedDeployment, RouteMode, RpcPushEvent, RunRecord, RuntreeConfig, RuntreeError,
+    RuntreeResult, ServiceOrigin, ServiceScope,
     ServiceState, WorktreeInfo, build_runtree_json_schema, is_valid_env_key,
     parse_age_duration_secs, parse_duration_ms,
 };
@@ -100,7 +103,8 @@ Core Workflow:
   restart [SERVICES...]  Restart services or a run (--compact)          [alias: rs]
   verify [--check ID]    Run smoke checks or retry one exact check (--compact)
   status                 Inspect runs (--compact, --active, --routes, --logs N) [aliases: ps, ls]
-  logs [SERVICE]         Read or follow (-f) logs (--plain, --tail N, --grep <PAT>)
+  logs [SERVICES...]     Observe, filter, summarize, and checkpoint logs (--summary, --after, --grep, -f)
+  traffic [SERVICE]      Inspect or stream reverse-proxy HTTP traffic (--errors, --status, --request-id, -f)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
   exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
 
@@ -397,25 +401,151 @@ enum Commands {
         compact: bool,
     },
 
-    /// Read clean scrollback logs from a managed service pane
+    /// Observe, filter, summarize, and checkpoint redacted service logs
+    #[command(subcommand_precedence_over_arg = true)]
     Logs {
-        /// Service ID (omit in a TTY to choose interactively)
-        service: Option<String>,
-        /// Number of trailing lines to print
-        #[arg(short = 'n', long, alias = "tail", default_value_t = 80)]
-        lines: usize,
-        /// Stream live output as it arrives
+        #[command(subcommand)]
+        action: Option<logs::LogsAction>,
+        /// Service ID(s) (defaults to all managed services in non-TTY; omit in a TTY to choose)
+        services: Vec<String>,
+        /// Compact factual overview of all services and reverse-proxy traffic
+        #[arg(long, conflicts_with = "follow")]
+        summary: bool,
+        /// Include all managed services in the run
+        #[arg(long)]
+        all: bool,
+        /// Return events strictly after this sequence cursor
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<u64>,
+        /// Return events strictly before this sequence cursor
+        #[arg(long, value_name = "CURSOR", conflicts_with = "follow")]
+        before: Option<u64>,
+        /// Start at a checkpoint mark name or numeric sequence cursor
+        #[arg(long, value_name = "NAME")]
+        since_mark: Option<String>,
+        /// End at a checkpoint mark name or numeric sequence cursor
+        #[arg(long, value_name = "NAME", conflicts_with = "follow")]
+        until_mark: Option<String>,
+        /// Bounded window between two marks or sequence cursors (`A..B`)
+        #[arg(long, value_name = "A..B", conflicts_with = "follow")]
+        between: Option<String>,
+        /// Center output around a sequence number
+        #[arg(long, value_name = "SEQ", conflicts_with = "follow")]
+        around_seq: Option<u64>,
+        /// Center output around an RFC3339 timestamp or Unix epoch ms
+        #[arg(long, value_name = "TS", conflicts_with = "follow")]
+        around_time: Option<String>,
+        /// Half-window duration for --around-seq, --around-time, or --request-id (e.g. `2s`, `500ms`)
+        #[arg(long, value_name = "DUR", conflicts_with = "follow")]
+        window: Option<String>,
+        /// Show only output from the latest process generation per service
+        #[arg(long, conflicts_with = "follow")]
+        since_restart: bool,
+        /// Show output from the last duration (e.g. `30s`, `2m`)
+        #[arg(long, value_name = "DUR")]
+        since: Option<String>,
+        /// Correlate logs matching a proxy X-Request-Id, W3C traceId, or traceparent (plus factual time window)
+        #[arg(long, value_name = "ID", conflicts_with = "follow")]
+        request_id: Option<String>,
+        /// Maximum lines to return (default 80; pass `-n 0` with `-f` for live-only with no backfill)
+        #[arg(short = 'n', long, alias = "tail")]
+        lines: Option<usize>,
+        /// Maximum output byte budget (default 16 KiB in non-TTY)
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<usize>,
+        /// Disable per-line 2 KiB length cap
+        #[arg(long)]
+        no_truncate_lines: bool,
+        /// Keep lines matching regex or `/pattern/i` (repeatable, OR semantics)
+        #[arg(long, value_name = "PATTERN")]
+        grep: Vec<String>,
+        /// Exclude lines matching regex or `/pattern/i` before `-n` tail cap (repeatable)
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Lines of context before each --grep match
+        #[arg(short = 'B', long = "before-context", value_name = "N")]
+        before_context: Option<u32>,
+        /// Lines of context after each --grep match
+        #[arg(short = 'A', long = "after-context", value_name = "N")]
+        after_context: Option<u32>,
+        /// Lines of context before and after each --grep match
+        #[arg(short = 'C', long = "context", value_name = "N")]
+        context: Option<u32>,
+        /// Return per-service match counts and sequence bounds instead of lines
+        #[arg(long, conflicts_with = "follow")]
+        count: bool,
+        /// Collapse consecutive identical lines (default on, except under --plain)
+        #[arg(long, overrides_with = "no_collapse")]
+        collapse: bool,
+        /// Disable collapsing consecutive identical lines
+        #[arg(long, overrides_with = "collapse")]
+        no_collapse: bool,
+        /// Interleave reverse-proxy HTTP records in sequence order
+        #[arg(long)]
+        include_proxy: bool,
+        /// Interleave lifecycle and checkpoint mark events in sequence order
+        #[arg(long)]
+        include_lifecycle: bool,
+        /// Wait until a matching log line appears (bounded by --timeout)
+        #[arg(long, value_name = "PATTERN", conflicts_with = "follow")]
+        wait_for: Option<String>,
+        /// Wait until log output is quiet for duration (bounded by --timeout)
+        #[arg(long, value_name = "DUR", conflicts_with = "follow")]
+        wait_quiet: Option<String>,
+        /// Maximum wait duration for --wait-for or --wait-quiet (default `10s`)
+        #[arg(long, value_name = "DUR", conflicts_with = "follow")]
+        timeout: Option<String>,
+        /// Stream live output (NDJSON in --json, compact lines in --text, raw lines in --plain)
         #[arg(short = 'f', long)]
         follow: bool,
-        /// Strip ANSI escape codes for clean plain-text output (also disables auto-JSON in pipes unless --json is passed)
-        #[arg(long)]
+        /// Raw ANSI-stripped, redacted logical lines with no headers or prefixes
+        #[arg(long, conflicts_with_all = ["count", "summary"])]
         plain: bool,
-        /// Filter log lines by case-insensitive substring or `/regex/` pattern
-        #[arg(long, value_name = "PATTERN")]
-        grep: Option<String>,
         /// Specific split pane name (defaults to runner pane)
         #[arg(long)]
         pane: Option<String>,
+        /// Emit concise minified single-line JSON
+        #[arg(long, global = true)]
+        compact: bool,
+    },
+
+    /// Inspect or stream reverse-proxy HTTP traffic, errors, and request IDs
+    Traffic {
+        /// Optional service ID filter
+        service: Option<String>,
+        /// Filter by HTTP status spec (e.g. `5xx`, `4xx,5xx`, `404`, `500-504`, `>=400`)
+        #[arg(long, value_name = "SPEC")]
+        status: Option<String>,
+        /// Show only error responses (`>=400` or upstream errors)
+        #[arg(long)]
+        errors: bool,
+        /// Filter by exact X-Request-Id
+        #[arg(long, value_name = "ID")]
+        request_id: Option<String>,
+        /// Filter by exact W3C traceId
+        #[arg(long, value_name = "ID")]
+        trace_id: Option<String>,
+        /// Return traffic strictly after this sequence cursor
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<u64>,
+        /// Start at a checkpoint mark name or numeric sequence cursor
+        #[arg(long, value_name = "NAME")]
+        since_mark: Option<String>,
+        /// Show traffic from the last duration (e.g. `30s`, `2m`)
+        #[arg(long, value_name = "DUR")]
+        since: Option<String>,
+        /// Include background ready/health probe requests (excluded by default)
+        #[arg(long)]
+        include_probes: bool,
+        /// Maximum records to return
+        #[arg(short = 'n', long, default_value_t = 100)]
+        limit: u32,
+        /// Stream live proxy traffic (NDJSON in --json, compact lines in --text)
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Emit concise minified single-line JSON
+        #[arg(long)]
+        compact: bool,
     },
 
     /// Execute a one-shot lifecycle task defined under `tasks:`
@@ -460,6 +590,23 @@ enum Commands {
         /// Optional execution timeout (e.g. `30s`, `2m`; defaults to unlimited in passthrough mode, `5m` in --json mode)
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
+        /// Capture redacted daemon log & proxy delta bracketed around this command (`all` or comma-separated services)
+        #[arg(
+            long = "capture-logs",
+            value_name = "SVCS|all",
+            num_args = 0..=1,
+            default_missing_value = "all"
+        )]
+        capture_logs: Option<String>,
+        /// Wait for captured service logs to stay quiet for duration after command exits (e.g. `250ms`)
+        #[arg(long, value_name = "DUR", requires = "capture_logs")]
+        settle: Option<String>,
+        /// Maximum wait duration for --settle (default `2s`)
+        #[arg(long, value_name = "DUR", requires = "capture_logs")]
+        max_settle: Option<String>,
+        /// Omit stdout from piped exec output (show only stderr)
+        #[arg(long)]
+        only_stderr: bool,
         /// Preview resolved directory, command and redacted env without running the command
         #[arg(long)]
         dry_run: bool,
@@ -825,7 +972,9 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "watch" | "taskwatch" | "task.watch" => "TaskWatch",
         "open" => "OpenPreferencesConfig",
         "ports" => "ServicePortsConfig",
-        "env" | "envconfig" | "environment" | "environments" => "EnvironmentConfig",
+        "env" | "envconfig" | "environment" | "environments" | "secrets" | "redaction" => {
+            "EnvironmentConfig"
+        }
         "ready" | "readyconfig" | "readycheck" => "ReadyCheckConfig",
         "health" | "healthconfig" | "healthcheck" | "servicehealthconfig" => "ServiceHealthConfig",
         "verify" | "verifyconfig" | "verifycheck" => "VerifyCheckConfig",
@@ -928,10 +1077,18 @@ fn suggest_doc_section<'a>(
             "routing",
             Some("HTTP routes, named TCP ports and TLS are documented in `routing`."),
         )),
-        "dotenv" | "envfiles" | "secrets" | "exports" => Some((
+        "dotenv" | "envfiles" | "secrets" | "redaction" | "exports" => Some((
             "env",
-            Some("Environment files, exports and redaction are documented in `env`."),
+            Some("Environment files, exports and provenance redaction are documented in `env`."),
         )),
+        "logs" | "log" | "traffic" | "marks" | "mark" | "cursors" | "cursor" | "checkpoints" => {
+            Some((
+                "agents",
+                Some(
+                    "Log summaries, cursors, marks, request correlation and proxy traffic are documented in `agents`.",
+                ),
+            ))
+        }
         "readiness" | "health" | "probes" => Some((
             "ready",
             Some("Readiness and health probes are documented in `ready`."),
@@ -1453,7 +1610,7 @@ fn write_document(text: &str) -> RuntreeResult<ExitCode> {
     }
 }
 
-fn is_tty_interactive(json_flag: bool) -> bool {
+pub(crate) fn is_tty_interactive(json_flag: bool) -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal() && !should_emit_json(json_flag)
 }
 
@@ -1531,6 +1688,10 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
         set_env,
         refresh_env,
         timeout,
+        capture_logs,
+        settle,
+        max_settle,
+        only_stderr,
         dry_run,
         yes,
         command,
@@ -1549,6 +1710,10 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
             &set_env,
             refresh_env,
             timeout.as_deref(),
+            capture_logs.as_deref(),
+            settle.as_deref(),
+            max_settle.as_deref(),
+            only_stderr,
             dry_run,
             yes,
             command,
@@ -1574,6 +1739,10 @@ async fn handle_exec_cmd(
     set_env: &[String],
     refresh_env: bool,
     timeout: Option<&str>,
+    capture_logs: Option<&str>,
+    settle: Option<&str>,
+    max_settle: Option<&str>,
+    only_stderr: bool,
     dry_run: bool,
     yes: bool,
     command: Vec<String>,
@@ -1651,6 +1820,36 @@ async fn handle_exec_cmd(
         &env_overrides,
     )?;
 
+    let settle_ms = settle.map(parse_duration_ms).transpose()?;
+    let max_settle_ms = max_settle.map(parse_duration_ms).transpose()?;
+    let capture_services: Option<Vec<String>> = capture_logs
+        .map(|raw| -> RuntreeResult<Vec<String>> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+                return Ok(Vec::new());
+            }
+            let svcs: Vec<String> = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            for s in &svcs {
+                if !resolved_dep.services.iter().any(|rs| rs.id == *s) {
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_FOUND",
+                        format!("Service \"{s}\" in `--capture-logs` is not part of this selection"),
+                        ExitCode::NotFound,
+                    )
+                    .with_hint(
+                        "Pass `--capture-logs all` or comma-separated service IDs from this selection.",
+                    ));
+                }
+            }
+            Ok(svcs)
+        })
+        .transpose()?;
+
     if dry_run {
         if should_emit_json(g_json) {
             print_json_ok(
@@ -1710,11 +1909,112 @@ async fn handle_exec_cmd(
         )));
     }
 
-    if g_json {
+    // Snapshot daemon cursor before spawning command when `--capture-logs` is requested.
+    let run_key = resolved_dep.run_record().key;
+    let mut start_cursor: Option<u64> = None;
+    if capture_services.is_some() {
+        let mut client = DaemonClient::try_connect().await?.ok_or_else(|| {
+            RuntreeError::new(
+                "DAEMON_NOT_RUNNING",
+                "Cannot capture logs because runtree daemon is not running",
+                ExitCode::NotFound,
+            )
+            .with_hint(
+                "Start the target run first with `runtree start` or omit `--capture-logs`.",
+            )
+        })?;
+        let is_active = client
+            .ping()
+            .await
+            .ok()
+            .is_some_and(|info| info.runs.iter().any(|r| r.key == run_key));
+        if is_active {
+            if let Ok(mark) = client
+                .create_log_mark(
+                    run_key.clone(),
+                    resolved_dep.deployment_id.clone(),
+                    "last-exec".into(),
+                    None,
+                    true,
+                )
+                .await
+            {
+                start_cursor = Some(mark.cursor);
+            } else {
+                start_cursor = client.current_cursor().await.ok();
+            }
+        } else {
+            return Err(RuntreeError::new(
+                "RUN_NOT_FOUND",
+                "Cannot capture logs because no active run matches this selection",
+                ExitCode::NotFound,
+            )
+            .with_hint(
+                "Start the target run first with `runtree start`, or target an active run with `--id <ID>`.",
+            ));
+        }
+    }
+
+    let json_mode = g_json;
+    if json_mode || capture_services.is_some() || only_stderr {
         let effective_timeout = timeout_ms.unwrap_or(5 * 60 * 1_000);
-        let res = execute_adhoc_captured(&resolved_exec, effective_timeout).await?;
-        print_json_ok(
-            json!({
+        let res = execute_adhoc_captured_raw(&resolved_exec, effective_timeout).await?;
+
+        let mut captured_logs = None;
+        let mut end_cursor = None;
+        if let Ok(Some(mut client)) = DaemonClient::try_connect().await {
+            if let Some(svcs) = capture_services {
+                let q = LogQueryRequest {
+                    key: run_key,
+                    run_id: Some(resolved_dep.deployment_id.clone()),
+                    services: svcs,
+                    after_cursor: start_cursor,
+                    include_proxy: true,
+                    collapse: true,
+                    wait_quiet_ms: settle_ms,
+                    timeout_ms: max_settle_ms.or_else(|| settle_ms.map(|s| s.max(2_000))),
+                    ..Default::default()
+                };
+                if let Ok(resp) = client.query_logs(q).await {
+                    end_cursor = Some(resp.next_cursor);
+                    captured_logs = Some(resp);
+                }
+            }
+            if end_cursor.is_none() {
+                end_cursor = client.current_cursor().await.ok();
+            }
+        }
+
+        if json_mode {
+            if res.exit_code != 0 {
+                let display_cmd = res.command.join(" ");
+                let mut err = RuntreeError::new(
+                    "EXEC_FAILED",
+                    format!("Command `{display_cmd}` exited with code {}", res.exit_code),
+                    ExitCode::ServiceExited,
+                )
+                .with_detail("service", json!(res.service))
+                .with_detail("cwd", json!(res.cwd))
+                .with_detail("command", json!(res.command))
+                .with_detail("shell", json!(res.shell))
+                .with_detail("processExitCode", json!(res.exit_code))
+                .with_detail("durationMs", json!(res.duration_ms))
+                .with_detail("stderr", json!(res.stderr));
+                if !only_stderr {
+                    err = err.with_detail("stdout", json!(res.stdout));
+                }
+                if let Some(c) = end_cursor {
+                    err = err.with_detail("cursor", json!(c));
+                }
+                if let Some(ref logs) = captured_logs {
+                    err = err.with_detail(
+                        "capturedLogs",
+                        serde_json::to_value(logs).unwrap_or_else(|_| json!({})),
+                    );
+                }
+                return Err(err);
+            }
+            let mut payload = json!({
                 "worktree": wt.slug,
                 "env": env,
                 "service": res.service,
@@ -1723,12 +2023,37 @@ async fn handle_exec_cmd(
                 "shell": res.shell,
                 "exitCode": res.exit_code,
                 "durationMs": res.duration_ms,
-                "stdout": res.stdout,
                 "stderr": res.stderr,
-            }),
-            &[],
-        );
-        Ok(ExitCode::Ok.as_i32())
+            });
+            if !only_stderr {
+                payload["stdout"] = json!(res.stdout);
+            }
+            if let Some(c) = end_cursor {
+                payload["cursor"] = json!(c);
+            }
+            if let Some(ref logs) = captured_logs {
+                payload["capturedLogs"] = serde_json::to_value(logs).unwrap_or_else(|_| json!({}));
+            }
+            print_json_ok(payload, &[]);
+            Ok(ExitCode::Ok.as_i32())
+        } else {
+            if !only_stderr && !res.stdout.is_empty() {
+                let _ = output::write_stdout(&res.stdout);
+                if !res.stdout.ends_with('\n') {
+                    outln!();
+                }
+            }
+            if !res.stderr.is_empty() {
+                eprint!("{}", res.stderr);
+                if !res.stderr.ends_with('\n') {
+                    eprintln!();
+                }
+            }
+            if let Some(ref logs) = captured_logs {
+                output::print_log_query_stderr(logs);
+            }
+            Ok(res.exit_code)
+        }
     } else {
         execute_adhoc_passthrough(&resolved_exec, timeout_ms).await
     }
@@ -1742,6 +2067,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
     let g_json = cli.json;
     let g_quiet = cli.quiet;
     let g_cfg = cli.config.as_deref();
+    let g_id = cli.selectors.id.first().cloned();
 
     match cli.command {
         Some(Commands::InternalDaemon) => {
@@ -1951,6 +2277,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 service.as_deref(),
                 &wt,
                 g_env,
+                g_id.as_deref(),
                 copy,
                 g_json,
             )
@@ -2693,6 +3020,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     allow_missing_required_env: allow_missing_env,
                     env_command_values: env_cmd_values,
                     missing_env_commands: missing_env_cmds,
+                    env_passthrough: env_passthrough.clone(),
                     ..Default::default()
                 };
                 let mut dry_trace = Some(runtree_core::resolver::EnvironmentTrace::default());
@@ -2914,9 +3242,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             }
                             serde_json::Value::Object(obj)
                         } else {
+                            let effective_tainted =
+                                s.effective_tainted_env_keys(configured || is_external);
                             let redacted_env = resolved.sensitive.redact_env(
                                 &preview_env,
-                                &s.tainted_env_keys,
+                                &effective_tainted,
                                 false,
                             );
                             let env_sources: BTreeMap<String, String> = dry_trace
@@ -2962,9 +3292,8 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 "missingEnvFiles": s.missing_env_files,
                                 "links": resolved.sensitive.redact_links(&s.links),
                             });
-                            if !s.tainted_env_keys.is_empty() {
-                                let digests: BTreeMap<String, String> = s
-                                    .tainted_env_keys
+                            if !effective_tainted.is_empty() {
+                                let digests: BTreeMap<String, String> = effective_tainted
                                     .iter()
                                     .filter_map(|k| {
                                         preview_env
@@ -2981,9 +3310,17 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                                 obj["loadedEnvFiles"] = json!(loaded_files);
                             }
                             if !s.exports.is_empty() {
-                                let mut exp = json!(s.exports);
-                                resolved.sensitive.redact_json_value(&mut exp);
-                                obj["exports"] = exp;
+                                let mut exp_map = serde_json::Map::new();
+                                for (k, v) in &s.exports {
+                                    let mut val = v.clone();
+                                    if let Some(taint) = s.export_taint.get(k) {
+                                        taint.redact_value(&mut val, &resolved.sensitive);
+                                    } else {
+                                        resolved.sensitive.redact_json_value(&mut val);
+                                    }
+                                    exp_map.insert(k.clone(), val);
+                                }
+                                obj["exports"] = serde_json::Value::Object(exp_map);
                             }
                             if !launch_overrides_json.is_empty() {
                                 obj["launchOverrides"] =
@@ -3372,19 +3709,19 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         }
                         if !compact {
                             if !s.exports.is_empty() {
-                                let mut exp = json!(s.exports);
-                                resolved.sensitive.redact_json_value(&mut exp);
-                                if let Some(map) = exp.as_object() {
-                                    output::writeln_stdout("      exports:");
-                                    for (k, v) in map {
-                                        let rendered = match v {
-                                            serde_json::Value::String(s) => s.clone(),
-                                            other => {
-                                                serde_json::to_string(other).unwrap_or_default()
-                                            }
-                                        };
-                                        output::writeln_stdout(&format!("        {k}={rendered}"));
+                                output::writeln_stdout("      exports:");
+                                for (k, v) in &s.exports {
+                                    let mut val = v.clone();
+                                    if let Some(taint) = s.export_taint.get(k) {
+                                        taint.redact_value(&mut val, &resolved.sensitive);
+                                    } else {
+                                        resolved.sensitive.redact_json_value(&mut val);
                                     }
+                                    let rendered = match val {
+                                        serde_json::Value::String(s) => s,
+                                        other => serde_json::to_string(&other).unwrap_or_default(),
+                                    };
+                                    output::writeln_stdout(&format!("        {k}={rendered}"));
                                 }
                             }
                             if let Some(trace) = dry_trace.as_ref() {
@@ -3868,6 +4205,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
 
             validate_verify_targets(&resolved, recorded_run.as_ref(), &panes)?;
 
+            let verify_start_cursor = match DaemonClient::try_connect().await {
+                Ok(Some(mut c)) => c.current_cursor().await.ok(),
+                _ => None,
+            };
             let checks = run_verify_checks(&resolved).await;
             runtree_daemon::orchestrator::record_verify_results(
                 &resolved,
@@ -3877,6 +4218,10 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 all_verify_ids,
             )
             .await;
+            let verify_end_cursor = match DaemonClient::try_connect().await {
+                Ok(Some(mut c)) => c.current_cursor().await.ok(),
+                _ => None,
+            };
             let failed = checks.iter().filter(|c| !c.ok).count();
             let passed = checks.len() - failed;
 
@@ -3891,11 +4236,16 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         shell_arg(&first.id)
                     )
                 };
-                let logs = runtree_daemon::diagnostics::verification_logs(&resolved, &checks).await;
+                let logs = runtree_daemon::diagnostics::verification_logs_since(
+                    &resolved,
+                    &checks,
+                    verify_start_cursor,
+                )
+                .await;
                 let reported_checks =
                     runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
                 if should_emit_json(g_json) {
-                    return Err(RuntreeError::new(
+                    let mut err = RuntreeError::new(
                         "VERIFY_FAILED",
                         format!(
                             "Verification failed for {} ({env}): {failed}/{} check(s) failed",
@@ -3912,7 +4262,11 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                     .with_detail("phase", "verification".into())
                     .with_detail("serviceLogs", json!(logs))
                     .with_detail("checks", json!(reported_checks))
-                    .with_hint(retry));
+                    .with_hint(retry);
+                    if let Some(c) = verify_end_cursor {
+                        err = err.with_detail("cursor", json!(c));
+                    }
+                    return Err(err);
                 }
                 outln!(
                     "Verification failed for {} ({env}) — {passed}/{} passed:",
@@ -3954,30 +4308,32 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                             cloned
                         })
                         .collect();
-                    print_json_ok(
-                        json!({
-                            "compact": true,
-                            "id": resolved.deployment_id,
-                            "worktree": wt.slug,
-                            "env": env,
-                            "passed": passed,
-                            "failed": 0,
-                            "checks": compact_checks,
-                        }),
-                        &[],
-                    );
+                    let mut payload = json!({
+                        "compact": true,
+                        "id": resolved.deployment_id,
+                        "worktree": wt.slug,
+                        "env": env,
+                        "passed": passed,
+                        "failed": 0,
+                        "checks": compact_checks,
+                    });
+                    if let Some(c) = verify_end_cursor {
+                        payload["cursor"] = json!(c);
+                    }
+                    print_json_ok(payload, &[]);
                 } else {
-                    print_json_ok(
-                        json!({
-                            "id": resolved.deployment_id,
-                            "worktree": wt.slug,
-                            "env": env,
-                            "passed": passed,
-                            "failed": 0,
-                            "checks": checks,
-                        }),
-                        &[],
-                    );
+                    let mut payload = json!({
+                        "id": resolved.deployment_id,
+                        "worktree": wt.slug,
+                        "env": env,
+                        "passed": passed,
+                        "failed": 0,
+                        "checks": checks,
+                    });
+                    if let Some(c) = verify_end_cursor {
+                        payload["cursor"] = json!(c);
+                    }
+                    print_json_ok(payload, &[]);
                 }
             } else if !g_quiet {
                 outln!(
@@ -4203,34 +4559,164 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             .await
         }
         Some(Commands::Logs {
-            service,
+            action,
+            services,
+            summary,
+            all,
+            after,
+            before,
+            since_mark,
+            until_mark,
+            between,
+            around_seq,
+            around_time,
+            window,
+            since_restart,
+            since,
+            request_id,
             lines,
+            max_bytes,
+            no_truncate_lines,
+            grep,
+            exclude,
+            before_context,
+            after_context,
+            context,
+            count,
+            collapse,
+            no_collapse,
+            include_proxy,
+            include_lifecycle,
+            wait_for,
+            wait_quiet,
+            timeout,
             follow,
             plain,
-            grep,
             pane,
+            compact,
         }) => {
-            let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
-            let Some(svc_id) = pick_observed_service(
-                &run,
-                "Which service's logs would you like to view?",
-                service.as_deref(),
-                g_json,
-            )?
-            else {
-                return Ok(ExitCode::Ok);
+            let active_run = if g_id.is_some() && g_env.is_none() {
+                None
+            } else {
+                match target::pane_run(&ctx, &wt, g_cfg, g_env).await {
+                    Ok(run) => Some(run),
+                    Err(err)
+                        if matches!(
+                            err.code.as_str(),
+                            "RUN_NOT_FOUND" | "CONFIG_NOT_FOUND" | "SELECTION_REQUIRED"
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
             };
-            handle_logs_cmd(
-                &run,
-                &svc_id,
-                pane.as_deref(),
+            // Canonicalize preset / defaultPreset selection when falling back to rolled-back archives.
+            let fallback_env: Option<String> = if active_run.is_none() && g_id.is_none() {
+                load_config(&wt_path, &repo_root, g_cfg).ok().and_then(|loaded| {
+                    let raw = g_env
+                        .map(str::to_string)
+                        .unwrap_or_else(|| get_default_env_name(&loaded.config));
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        runtree_core::composition::catalog(&loaded.config)
+                            .resolve(&raw)
+                            .ok()
+                            .map(|p| p.key())
+                    }
+                })
+            } else {
+                g_env.map(str::to_string)
+            };
+            let opts = logs::LogsCmdOptions {
+                action,
+                services,
+                summary,
+                all,
+                after,
+                before,
+                since_mark,
+                until_mark,
+                between,
+                around_seq,
+                around_time,
+                window,
+                since_restart,
+                since,
+                request_id,
                 lines,
+                max_bytes,
+                no_truncate_lines,
+                grep,
+                exclude,
+                before_context: before_context.or(context).unwrap_or(0),
+                after_context: after_context.or(context).unwrap_or(0),
+                count,
+                collapse_explicit: collapse,
+                no_collapse,
+                include_proxy,
+                include_lifecycle,
+                wait_for,
+                wait_quiet,
+                timeout,
                 follow,
                 plain,
-                grep.as_deref(),
-                g_json,
-            )
-            .await
+                pane,
+                compact,
+                json_flag: g_json,
+                explicit_id: g_id,
+            };
+            logs::handle_logs_cmd(&ctx, &wt, active_run.as_ref(), fallback_env.as_deref(), opts)
+                .await
+        }
+        Some(Commands::Traffic {
+            service,
+            status,
+            errors,
+            request_id,
+            trace_id,
+            after,
+            since_mark,
+            since,
+            include_probes,
+            limit,
+            follow,
+            compact,
+        }) => {
+            let active_run = if g_id.is_some() && g_env.is_none() {
+                None
+            } else {
+                match target::pane_run(&ctx, &wt, g_cfg, g_env).await {
+                    Ok(run) => Some(run),
+                    Err(err)
+                        if matches!(
+                            err.code.as_str(),
+                            "RUN_NOT_FOUND" | "CONFIG_NOT_FOUND" | "SELECTION_REQUIRED"
+                        ) && g_id.is_some() =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let opts = traffic::TrafficCmdOptions {
+                explicit_id: g_id,
+                service,
+                status,
+                errors,
+                request_id,
+                trace_id,
+                after,
+                since_mark,
+                since,
+                include_probes,
+                limit,
+                follow,
+                compact,
+                json_flag: g_json,
+            };
+            traffic::handle_traffic_cmd(active_run.as_ref(), opts).await
         }
         Some(Commands::Attach { service, pane, raw }) => {
             let run = target::pane_run(&ctx, &wt, g_cfg, g_env).await?;
@@ -4645,21 +5131,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         .with_hint("Inspect `runtree env <service> --json` for available case-sensitive names and check envExclude.")
                 })?;
                 let sources = trace.sources(&svc.id, &key, &resolved.sensitive);
-                let result = resolved.sensitive.redact(value);
                 let is_secret = svc.tainted_env_keys.contains(&key);
                 if should_emit_json(g_json) || format == "json" {
-                    let mut payload = json!({
+                    let payload = json!({
                         "worktree": wt.slug, "env": env, "service": svc.id, "environment": svc.environment,
-                        "variable": key, "value": result, "redacted": true, "secret": is_secret, "sources": sources,
+                        "variable": key, "value": value, "redacted": !reveal, "secret": is_secret, "sources": sources,
                         "basis": "currentConfiguration", "configured": configured,
                     });
-                    if is_secret
-                        && let Some(raw_val) = svc.env.get(&key)
-                        && !raw_val.trim().is_empty()
-                    {
-                        let hasher = runtree_protocol::EphemeralHasher::new();
-                        payload["secretDigest"] = json!(hasher.digest_hex(raw_val));
-                    }
                     print_json_ok(payload, &[]);
                 } else {
                     outln!(
@@ -4667,7 +5145,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                         svc.id,
                         svc.environment
                     );
-                    outln!("{key}={result}");
+                    outln!("{key}={value}");
                     for node in sources {
                         outln!("  {}", node["source"].as_str().unwrap());
                         if let Some(opt_note) = node["optionalNote"].as_str() {
@@ -4923,6 +5401,9 @@ fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
     }
     if let Some(ref lv) = dep.last_verify {
         compact["lastVerify"] = json!(lv);
+    }
+    if let Some(cursor) = dep.cursor {
+        compact["cursor"] = json!(cursor);
     }
     if !dep.tasks.is_empty() {
         compact["tasks"] = json!(dep.tasks);
@@ -5257,186 +5738,6 @@ async fn handle_status_cmd(
     Ok(ExitCode::Ok)
 }
 
-enum GrepMatcher {
-    Substring(String),
-    Regex(regex::Regex),
-}
-
-impl GrepMatcher {
-    fn compile(pattern: &str) -> RuntreeResult<Self> {
-        let trimmed = pattern.trim();
-        if trimmed.len() >= 2 && trimmed.starts_with('/') {
-            if let Some(last_slash) = trimmed[1..].rfind('/') {
-                let body = &trimmed[1..=last_slash];
-                let flags = &trimmed[last_slash + 2..];
-                let mut builder = regex::RegexBuilder::new(body);
-                if flags.contains('i') {
-                    builder.case_insensitive(true);
-                }
-                let re = builder.build().map_err(|e| {
-                    RuntreeError::new(
-                        "INVALID_GREP_PATTERN",
-                        format!("Invalid --grep regex \"{pattern}\": {e}"),
-                        ExitCode::InvalidArgs,
-                    )
-                })?;
-                return Ok(Self::Regex(re));
-            }
-        }
-        Ok(Self::Substring(trimmed.to_ascii_lowercase()))
-    }
-
-    fn is_match(&self, line: &str) -> bool {
-        let clean = strip_ansi_escapes(line);
-        match self {
-            Self::Substring(needle) => clean.to_ascii_lowercase().contains(needle),
-            Self::Regex(re) => re.is_match(&clean),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_logs_cmd(
-    run: &RunRecord,
-    svc_id: &str,
-    pane_name: Option<&str>,
-    lines: usize,
-    follow: bool,
-    plain: bool,
-    grep: Option<&str>,
-    json_flag: bool,
-) -> RuntreeResult<ExitCode> {
-    let matcher = match grep {
-        Some(pat) => Some(GrepMatcher::compile(pat)?),
-        None => None,
-    };
-    let pane_id = find_target_pane_id(run, svc_id, pane_name).await?;
-    let mut client = DaemonClient::connect_or_spawn().await?;
-    // `--plain` explicitly requests unescaped human/grep-friendly plain text even when stdout is piped
-    // (such as inside coding-agent shells); explicit `--json` still wins if both are supplied.
-    let json_mode = if plain && !json_flag {
-        false
-    } else {
-        should_emit_json(json_flag)
-    };
-    let strip_ansi = json_mode || plain;
-    // Fetch a wider scrollback window before filtering when `--grep` is active
-    let fetch_lines = if matcher.is_some() {
-        lines.max(2000)
-    } else {
-        lines
-    };
-    let mut following = follow && !json_mode;
-    let raw = if following {
-        let mut snapshots = client
-            .follow_logs(vec![pane_id.clone()], fetch_lines)
-            .await?;
-        let snapshot = snapshots.pop().ok_or_else(|| {
-            RuntreeError::new("PANE_NOT_FOUND", "Missing log snapshot", ExitCode::NotFound)
-        })?;
-        following = snapshot.pane.running;
-        String::from_utf8_lossy(&B64.decode(snapshot.replay_b64).unwrap_or_default()).into_owned()
-    } else {
-        client.read_logs(&pane_id, fetch_lines, strip_ansi).await?
-    };
-    let scrubbed = raw;
-
-    let filtered_lines: Vec<String> = if let Some(ref m) = matcher {
-        let matched: Vec<String> = scrubbed
-            .lines()
-            .filter(|l| m.is_match(l))
-            .map(|l| {
-                if strip_ansi {
-                    strip_ansi_escapes(l)
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect();
-        let start = matched.len().saturating_sub(lines);
-        matched[start..].to_vec()
-    } else {
-        scrubbed
-            .lines()
-            .map(|l| {
-                if strip_ansi {
-                    strip_ansi_escapes(l)
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect()
-    };
-    let output = filtered_lines.join("\n");
-
-    if json_mode {
-        print_json_ok(
-            json!({
-                "paneId": pane_id,
-                "linesRequested": lines,
-                "grep": grep,
-                "matchCount": filtered_lines.len(),
-                "lines": filtered_lines,
-                "content": output,
-            }),
-            &[],
-        );
-        return Ok(ExitCode::Ok);
-    }
-
-    if !output.is_empty() {
-        outln!("{output}");
-    }
-
-    if following {
-        let mut stdout = io::stdout();
-        while let Some(ev) = client.next_event().await? {
-            match ev {
-                RpcPushEvent::PaneOutput {
-                    pane_id: pid,
-                    data_b64,
-                    ..
-                } if pid == pane_id => {
-                    if let Ok(bytes) = B64.decode(&data_b64) {
-                        for line in String::from_utf8_lossy(&bytes).lines() {
-                            if matcher.as_ref().is_none_or(|m| m.is_match(line)) {
-                                let line = if plain {
-                                    strip_ansi_escapes(line)
-                                } else {
-                                    line.into()
-                                };
-                                if let Err(e) = writeln!(stdout, "{line}") {
-                                    if e.kind() == io::ErrorKind::BrokenPipe {
-                                        return Ok(ExitCode::Ok);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        if let Err(e) = stdout.flush()
-                            && e.kind() == io::ErrorKind::BrokenPipe
-                        {
-                            return Ok(ExitCode::Ok);
-                        }
-                    }
-                }
-                RpcPushEvent::PaneStatus {
-                    pane_id: pid,
-                    running: false,
-                    ..
-                }
-                | RpcPushEvent::PaneRemoved { pane_id: pid }
-                    if pid == pane_id =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(ExitCode::Ok)
-}
-
 fn pick_observed_service(
     run: &RunRecord,
     prompt: &str,
@@ -5466,7 +5767,7 @@ fn pick_observed_service(
     Ok(Some(option.value.to_owned()))
 }
 
-async fn find_target_pane_id(
+pub(crate) async fn find_target_pane_id(
     run: &RunRecord,
     svc_id: &str,
     pane_name: Option<&str>,
@@ -5610,6 +5911,7 @@ async fn handle_prompt_cmd(
     service: Option<&str>,
     wt: &WorktreeInfo,
     env_name: Option<&str>,
+    explicit_id: Option<&str>,
     copy: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
@@ -5638,51 +5940,128 @@ async fn handle_prompt_cmd(
         }
         "debug" => {
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            let env = env_name
+            let raw_env = env_name
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            if env.is_empty() {
+            let env = if !raw_env.is_empty() {
+                runtree_core::composition::catalog(&loaded.config)
+                    .resolve(&raw_env)?
+                    .key()
+            } else if explicit_id.is_some() {
+                String::new()
+            } else {
                 return Err(RuntreeError::new("SELECTION_REQUIRED", "Choose a run to debug.", ExitCode::InvalidArgs)
                     .with_hint("Use `runtree status --active` then `runtree prompt debug --id <id>` or supply --select service=environment."));
-            }
-            let env = runtree_core::composition::catalog(&loaded.config)
-                .resolve(&env)?
-                .key();
-            let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env);
-            let (info, panes, routes) = match DaemonClient::try_connect().await? {
-                Some(mut c) => (
+            };
+            let run_id = explicit_id
+                .map(str::to_string)
+                .unwrap_or_else(|| runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env));
+
+            let mut client_opt = DaemonClient::try_connect().await?;
+            let (info, panes, routes) = match client_opt.as_mut() {
+                Some(c) => (
                     c.ping().await.ok(),
                     c.list_panes().await.unwrap_or_default(),
                     c.list_routes().await.unwrap_or_default(),
                 ),
                 None => (None, vec![], vec![]),
             };
-            let snap = build_workspace_snapshot(
-                ctx,
-                explicit_cfg,
-                info.as_ref(),
-                &panes,
-                &routes,
-                &StatusSnapshotFilter {
-                    worktree_path: Some(wt.path.clone()),
-                    env_name: Some(env.clone()),
-                    ..Default::default()
-                },
-            )?;
-            let status_json = serde_json::to_string_pretty(&snap.status).unwrap_or_default();
+            let status_json = if !env.is_empty() {
+                let snap = build_workspace_snapshot(
+                    ctx,
+                    explicit_cfg,
+                    info.as_ref(),
+                    &panes,
+                    &routes,
+                    &StatusSnapshotFilter {
+                        worktree_path: Some(wt.path.clone()),
+                        env_name: Some(env.clone()),
+                        ..Default::default()
+                    },
+                )?;
+                serde_json::to_string_pretty(&snap.status).unwrap_or_default()
+            } else {
+                serde_json::to_string_pretty(&json!({
+                    "runId": run_id,
+                    "worktree": wt.slug,
+                }))
+                .unwrap_or_default()
+            };
 
-            let recent_logs = if let Some(svc_id) = service {
-                if let Ok(run) = target::pane_run(ctx, wt, explicit_cfg, Some(&env)).await
-                    && let Ok(pid) = find_target_pane_id(&run, svc_id, None).await
+            let recent_logs = if let Some(c) = client_opt.as_mut() {
+                let run_key = DeploymentKey::new(
+                    &ctx.repo_root,
+                    &env,
+                    &wt.path,
+                    ServiceScope::Run,
+                );
+                let svcs: Vec<String> = service.map(|s| vec![s.to_string()]).unwrap_or_default();
+                let mut sections = Vec::new();
+                if let Ok(summary) = c
+                    .summarize_logs(run_key.clone(), Some(run_id.clone()), None)
+                    .await
                 {
-                    if let Ok(mut c) = DaemonClient::connect_or_spawn().await {
-                        c.read_logs(&pid, 60, true).await.ok()
-                    } else {
-                        None
+                    let mut sum_lines = vec![format!(
+                        "# summary run={} cursor={}{}",
+                        summary.run_id,
+                        summary.cursor,
+                        if summary.retained_after_rollback {
+                            " rolled-back"
+                        } else {
+                            ""
+                        }
+                    )];
+                    for s in &summary.services {
+                        let state = format!("{:?}", s.state).to_ascii_lowercase();
+                        let exit_part = s
+                            .exit_code
+                            .map(|code| format!(" exit={code}"))
+                            .unwrap_or_default();
+                        let health_part = s
+                            .health
+                            .map(|h| format!(" health={}", format!("{h:?}").to_ascii_lowercase()))
+                            .unwrap_or_default();
+                        sum_lines.push(format!(
+                            "{} state={state}{exit_part} gen={} lines={} evicted={} last10s={}{health_part}",
+                            s.service,
+                            s.generation,
+                            s.buffered_lines,
+                            s.evicted_lines,
+                            s.lines_last_10s
+                        ));
                     }
-                } else {
-                    None
+                    if summary.proxy.counts.errors > 0 {
+                        sum_lines.push(format!(
+                            "proxy errors={} (4xx={} 5xx={})",
+                            summary.proxy.counts.errors,
+                            summary.proxy.counts.s4xx,
+                            summary.proxy.counts.s5xx
+                        ));
+                    }
+                    sections.push(sum_lines.join("\n"));
                 }
+                if let Ok(resp) = c
+                    .query_logs(LogQueryRequest {
+                        key: run_key,
+                        run_id: Some(run_id.clone()),
+                        services: svcs,
+                        lines: 60,
+                        include_proxy: true,
+                        include_lifecycle: true,
+                        collapse: true,
+                        ..Default::default()
+                    })
+                    .await
+                    && !resp.events.is_empty()
+                {
+                    let lines: Vec<String> = resp
+                        .events
+                        .iter()
+                        .map(output::format_observation_event_text)
+                        .collect();
+                    sections.push(lines.join("\n"));
+                }
+                (!sections.is_empty()).then(|| sections.join("\n\n"))
             } else {
                 None
             };

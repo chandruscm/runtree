@@ -39,6 +39,8 @@ pub struct VerifyCheckResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<HttpProbeTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -48,10 +50,15 @@ pub struct VerifyCheckResult {
 
 impl VerifyCheckResult {
     pub fn retry_hint(&self, run_id: &str) -> String {
-        let retry = format!(
+        let mut retry = format!(
             "After correcting the failure, retry `runtree verify --id {run_id} --check {}`.",
             self.id
         );
+        if let Some(ref rid) = self.request_id {
+            retry = format!(
+                "Inspect correlated logs with `runtree logs --id {run_id} --request-id {rid}`. {retry}"
+            );
+        }
         if self.failure.as_ref().is_some_and(|f| f.kind == "timeout")
             && self
                 .timing
@@ -341,6 +348,7 @@ struct PreparedHttpProbe {
     host_header: Option<String>,
     routing_tld: String,
     timeout: Duration,
+    is_local_proxy: bool,
 }
 
 #[derive(Debug)]
@@ -404,6 +412,7 @@ struct StagedHttpResponse {
     headers: HeaderMap,
     body: String,
     timing: HttpProbeTiming,
+    request_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -412,6 +421,7 @@ struct StagedHttpError {
     message: String,
     timing: HttpProbeTiming,
     http_status: Option<u16>,
+    request_id: Option<String>,
 }
 
 fn is_loopback_pinned_host(host: &str, routing_tld: &str) -> bool {
@@ -467,6 +477,7 @@ fn finalize_timing_error(
         message,
         timing,
         http_status,
+        request_id: None,
     }
 }
 
@@ -479,6 +490,7 @@ async fn execute_staged_http_probe(
     initial_body: Option<&str>,
     body_is_json: bool,
     read_body: bool,
+    sensitive: &SensitiveValues,
 ) -> Result<StagedHttpResponse, StagedHttpError> {
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + probe.timeout;
@@ -488,6 +500,7 @@ async fn execute_staged_http_probe(
     let mut current_body = initial_body.map(str::to_owned);
     let mut active_headers = extra_headers.clone();
     let mut hops = 0usize;
+    let mut captured_request_id: Option<String> = None;
 
     for (k, v) in extra_headers {
         let init_timing = HttpProbeTiming {
@@ -530,10 +543,12 @@ async fn execute_staged_http_probe(
     }
 
     loop {
+        let hop_display_owned;
         let hop_display_url = if hops == 0 {
             display_url
         } else {
-            current_url.as_str()
+            hop_display_owned = sensitive.redact_http_target(&current_url);
+            hop_display_owned.as_str()
         };
         let mut timing = HttpProbeTiming {
             timeout_ms: probe.timeout.as_millis() as u64,
@@ -890,7 +905,13 @@ async fn execute_staged_http_probe(
                     hop_display_url,
                     started,
                 )
-                .await?
+                .await
+                .map_err(|mut err| {
+                    if err.request_id.is_none() {
+                        err.request_id = captured_request_id.clone();
+                    }
+                    err
+                })?
             } else {
                 send_hyper_h1(
                     tls_stream,
@@ -902,11 +923,17 @@ async fn execute_staged_http_probe(
                     hop_display_url,
                     started,
                 )
-                .await?
+                .await
+                .map_err(|mut err| {
+                    if err.request_id.is_none() {
+                        err.request_id = captured_request_id.clone();
+                    }
+                    err
+                })?
             }
         } else {
             let req = build_req(false).map_err(|e| {
-                finalize_timing_error(
+                let mut err = finalize_timing_error(
                     &current_method,
                     hop_display_url,
                     "ttfb",
@@ -915,7 +942,9 @@ async fn execute_staged_http_probe(
                     timing.clone(),
                     started,
                     None,
-                )
+                );
+                err.request_id = captured_request_id.clone();
+                err
             })?;
             send_hyper_h1(
                 tcp_stream,
@@ -927,7 +956,13 @@ async fn execute_staged_http_probe(
                 hop_display_url,
                 started,
             )
-            .await?
+            .await
+            .map_err(|mut err| {
+                if err.request_id.is_none() {
+                    err.request_id = captured_request_id.clone();
+                }
+                err
+            })?
         };
 
         // Follow redirects with origin-aware header hygiene and an explicit hop limit.
@@ -937,8 +972,15 @@ async fn execute_staged_http_probe(
                 .and_then(|v| v.to_str().ok())
             && let Ok(next_url) = parsed.join(loc)
         {
+            if let Some(rid) = resp_headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+            {
+                captured_request_id = Some(rid);
+            }
             if hops >= MAX_HTTP_REDIRECTS {
-                return Err(finalize_timing_error(
+                let mut err = finalize_timing_error(
                     &current_method,
                     hop_display_url,
                     "ttfb",
@@ -947,7 +989,9 @@ async fn execute_staged_http_probe(
                     timing,
                     started,
                     Some(status),
-                ));
+                );
+                err.request_id = captured_request_id;
+                return Err(err);
             }
             let same_origin = parsed.scheme() == next_url.scheme()
                 && parsed.host_str() == next_url.host_str()
@@ -959,6 +1003,7 @@ async fn execute_staged_http_probe(
                         && !k.eq_ignore_ascii_case("proxy-authorization")
                         && !k.eq_ignore_ascii_case("cookie")
                         && !k.eq_ignore_ascii_case("host")
+                        && !k.eq_ignore_ascii_case(crate::proxy::PROBE_HEADER)
                 });
             }
             hops += 1;
@@ -977,6 +1022,13 @@ async fn execute_staged_http_probe(
             continue;
         }
 
+        if let Some(rid) = resp_headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+        {
+            captured_request_id = Some(rid);
+        }
         timing.total_ms = started.elapsed().as_millis() as u64;
         timing.reached_phase = "complete".into();
         return Ok(StagedHttpResponse {
@@ -984,6 +1036,7 @@ async fn execute_staged_http_probe(
             headers: resp_headers,
             body: resp_body,
             timing,
+            request_id: captured_request_id,
         });
     }
 }
@@ -1007,6 +1060,10 @@ async fn read_hyper_response(
 ) -> Result<(u16, HeaderMap, String), StagedHttpError> {
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
+    let resp_request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308)
         && headers.contains_key(http::header::LOCATION);
     let body = if read_body && !is_redirect {
@@ -1016,7 +1073,7 @@ async fn read_hyper_response(
         let mut buf = Vec::new();
         loop {
             let Some(rem) = remaining_budget(deadline) else {
-                return Err(finalize_timing_error(
+                let mut err = finalize_timing_error(
                     method,
                     display_url,
                     "bodyRead",
@@ -1025,13 +1082,15 @@ async fn read_hyper_response(
                     timing.clone(),
                     started,
                     Some(status),
-                ));
+                );
+                err.request_id = resp_request_id;
+                return Err(err);
             };
             match tokio::time::timeout(rem, incoming.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
                         if buf.len().saturating_add(data.len()) > MAX_CAPTURED_OUTPUT_BYTES {
-                            return Err(finalize_timing_error(
+                            let mut err = finalize_timing_error(
                                 method,
                                 display_url,
                                 "bodyRead",
@@ -1042,13 +1101,15 @@ async fn read_hyper_response(
                                 timing.clone(),
                                 started,
                                 Some(status),
-                            ));
+                            );
+                            err.request_id = resp_request_id;
+                            return Err(err);
                         }
                         buf.extend_from_slice(data);
                     }
                 }
                 Ok(Some(Err(e))) => {
-                    return Err(finalize_timing_error(
+                    let mut err = finalize_timing_error(
                         method,
                         display_url,
                         "bodyRead",
@@ -1057,11 +1118,13 @@ async fn read_hyper_response(
                         timing.clone(),
                         started,
                         Some(status),
-                    ));
+                    );
+                    err.request_id = resp_request_id;
+                    return Err(err);
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    return Err(finalize_timing_error(
+                    let mut err = finalize_timing_error(
                         method,
                         display_url,
                         "bodyRead",
@@ -1070,7 +1133,9 @@ async fn read_hyper_response(
                         timing.clone(),
                         started,
                         Some(status),
-                    ));
+                    );
+                    err.request_id = resp_request_id;
+                    return Err(err);
                 }
             }
         }
@@ -1342,11 +1407,33 @@ fn build_container_safe_http_probe(
         }
     }
 
+    let expected_scheme = if proxy_https { "https" } else { "http" };
+    let is_local_proxy = host_header.is_some()
+        || proxy_port.is_some_and(|pp| {
+            url::Url::parse(&target_url).ok().is_some_and(|u| {
+                let scheme_ok = u.scheme() == expected_scheme;
+                let port_ok = u.port_or_known_default() == Some(pp);
+                let host_ok = u.host_str().is_some_and(|h| {
+                    let hl = h.to_ascii_lowercase();
+                    hl == "localhost"
+                        || hl == "127.0.0.1"
+                        || hl == "[::1]"
+                        || hl == "::1"
+                        || hl.ends_with(".localhost")
+                        || (!routing_tld.is_empty()
+                            && (hl == routing_tld.to_ascii_lowercase()
+                                || hl.ends_with(&format!(".{}", routing_tld.to_ascii_lowercase()))))
+                });
+                scheme_ok && port_ok && host_ok
+            })
+        });
+
     PreparedHttpProbe {
         url: target_url,
         host_header,
         routing_tld: routing_tld.to_string(),
         timeout,
+        is_local_proxy,
     }
 }
 
@@ -1873,14 +1960,22 @@ async fn check_probe_once(
         let needs_body = !ready.body_contains.is_empty()
             || !ready.body_not_contains.is_empty()
             || !ready.json.is_empty();
+        let mut probe_headers = ready.headers.clone();
+        if probe.is_local_proxy {
+            probe_headers.insert(
+                crate::proxy::PROBE_HEADER.to_string(),
+                if in_daemon { "health" } else { "ready" }.to_string(),
+            );
+        }
         let resp = execute_staged_http_probe(
             probe,
             ready.http.as_deref().unwrap_or(&probe.url),
             "GET",
-            &ready.headers,
+            &probe_headers,
             None,
             false,
             needs_body,
+            sensitive,
         )
         .await
         .map_err(|e| sensitive.redact(&e.message))?;
@@ -2340,12 +2435,14 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
     for chk in &resolved.verify {
         let started = std::time::Instant::now();
         let mut http_status = None;
+        let mut request_id = None;
         let mut timing = None;
         let mut failure = run_single_verify_check(
             chk,
             resolved,
             default_hostname,
             &mut http_status,
+            &mut request_id,
             &mut timing,
         )
         .await
@@ -2369,6 +2466,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
             ok: failure.is_none(),
             duration_ms: started.elapsed().as_millis() as u64,
             http_status,
+            request_id,
             timing,
             error,
             failure,
@@ -2382,6 +2480,7 @@ async fn run_single_verify_check(
     resolved: &ResolvedDeployment,
     default_hostname: Option<&str>,
     http_status: &mut Option<u16>,
+    request_id_out: &mut Option<String>,
     timing_out: &mut Option<HttpProbeTiming>,
 ) -> Result<(), ProbeFailure> {
     let timeout = Duration::from_millis(chk.timeout_ms.max(1000));
@@ -2390,26 +2489,32 @@ async fn run_single_verify_check(
         let probe = build_container_safe_http_probe(
             raw_url,
             resolved.routing_public_url.as_deref(),
-            Some(resolved.routing_port),
+            resolved.routing_enabled.then_some(resolved.routing_port),
             resolved.routing_https,
             default_hostname,
             &resolved.routing_tld,
             timeout,
         );
+        let mut verify_headers = chk.headers.clone();
+        if probe.is_local_proxy {
+            verify_headers.insert(crate::proxy::PROBE_HEADER.to_string(), "verify".to_string());
+        }
         let resp = match execute_staged_http_probe(
             &probe,
             raw_url,
             &chk.method,
-            &chk.headers,
+            &verify_headers,
             chk.body.as_deref(),
             chk.body_is_json,
             true,
+            &resolved.sensitive,
         )
         .await
         {
             Ok(r) => r,
             Err(err) => {
                 *http_status = err.http_status;
+                *request_id_out = err.request_id;
                 *timing_out = Some(err.timing);
                 return Err(ProbeFailure::new(
                     if err.is_timeout {
@@ -2423,6 +2528,7 @@ async fn run_single_verify_check(
             }
         };
         *http_status = Some(resp.status);
+        *request_id_out = resp.request_id;
         *timing_out = Some(resp.timing);
         evaluate_http_assertions(
             resp.status,
@@ -2572,6 +2678,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -2607,6 +2714,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -2645,6 +2753,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -2694,6 +2803,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .unwrap_or_else(|e| panic!("unexpected probe error: {}", e.message));
@@ -2779,6 +2889,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -2838,6 +2949,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .unwrap_or_else(|e| panic!("cross-origin redirect failed: {}", e.message));
@@ -2895,6 +3007,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .unwrap_or_else(|e| panic!("same-origin redirect failed: {}", e.message));
@@ -2937,6 +3050,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -2958,6 +3072,7 @@ mod tests {
             None,
             false,
             false,
+            &SensitiveValues::default(),
         )
         .await
         .err()
@@ -3134,6 +3249,7 @@ mod tests {
             None,
             false,
             true,
+            &SensitiveValues::default(),
         )
         .await
         .expect("localhost HTTP probe should fall back to IPv6 [::1]");
@@ -3214,6 +3330,7 @@ mod tests {
             ok: false,
             duration_ms: 30_001,
             http_status: None,
+            request_id: None,
             timing: Some(HttpProbeTiming {
                 timeout_ms: 30_000,
                 total_ms: 30_001,

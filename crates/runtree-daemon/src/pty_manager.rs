@@ -15,17 +15,21 @@ use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::resolver::apply_route_environment;
 use runtree_core::runtime::default_interactive_shell;
 use runtree_protocol::{
-    CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind, PaneSnapshot, RestartPolicy,
-    RouteInfo, RouteMode, RpcPushEvent, RuntreeError, RuntreeResult, ServiceHealthState,
-    StartServiceRequest, StartServiceResponse, StopServiceRequest, StopSignal,
+    AnsiStreamRedactor, CreateSplitRequest, ExitCode, HealthAction, PaneInfo, PaneKind,
+    PaneSnapshot, RestartPolicy, RouteInfo, RouteMode, RpcPushEvent, RunRecord, RuntreeError,
+    RuntreeResult, ServiceHealthState, ServiceOrigin, ServiceState, StartServiceRequest,
+    StartServiceResponse, StopServiceRequest, StopSignal,
 };
 
+use crate::observation::{
+    LineFramingProcessor, LiveEvent, ObservationStore, PaneEventRing, PaneObservationSnapshot,
+    StoredEvent,
+};
 use crate::proxy::ProxyManager;
 
 const MAX_REPLAY_BYTES: usize = 512 * 1024;
 const MAX_SHELL_REPLAY_BYTES: usize = 128 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
-const SCROLLBACK_LINES: usize = 5_000;
 
 struct ManagedPane {
     sensitive: runtree_protocol::SensitiveValues,
@@ -37,6 +41,9 @@ struct ManagedPane {
     replay_ring: VecDeque<u8>,
     max_replay_bytes: usize,
     seq: u64,
+    observation: Arc<ObservationStore>,
+    framing: LineFramingProcessor,
+    event_ring: PaneEventRing,
     stop_signal: StopSignal,
     stop_timeout_ms: u64,
     stop_requested: Arc<AtomicBool>,
@@ -304,7 +311,71 @@ impl ManagedPane {
             self.replay_ring.extend(bytes);
         }
         self.seq = self.seq.saturating_add(1);
+        let clock = self.observation.clock();
+        let entries = self.framing.push(bytes, &clock);
+        let has_subs = self.observation.has_live_subscribers();
+        for entry in entries {
+            if has_subs {
+                self.observation.publish_live(LiveEvent {
+                    key: Some(self.info.deployment_key()),
+                    pane_id: Some(self.info.pane_id.clone()),
+                    service_id: Some(self.info.service_id.clone()),
+                    event: StoredEvent::Log(entry.clone()),
+                });
+            }
+            self.event_ring.push(entry);
+        }
         self.seq
+    }
+
+    fn finish_framing(&mut self) {
+        let clock = self.observation.clock();
+        let entries = self.framing.finish(&clock);
+        let has_subs = self.observation.has_live_subscribers();
+        for entry in entries {
+            if has_subs {
+                self.observation.publish_live(LiveEvent {
+                    key: Some(self.info.deployment_key()),
+                    pane_id: Some(self.info.pane_id.clone()),
+                    service_id: Some(self.info.service_id.clone()),
+                    event: StoredEvent::Log(entry.clone()),
+                });
+            }
+            self.event_ring.push(entry);
+        }
+    }
+
+    fn bump_generation(&mut self) -> u32 {
+        let new_gen = self.event_ring.bump_generation();
+        self.framing.set_generation(new_gen);
+        new_gen
+    }
+
+    fn observation_snapshot(&self) -> PaneObservationSnapshot {
+        let state = if self.info.running {
+            ServiceState::Running
+        } else {
+            ServiceState::Stopped
+        };
+        let summary = self.event_ring.summary(
+            self.info.service_id.clone(),
+            state,
+            self.info.exit_code,
+            self.info.health,
+        );
+        PaneObservationSnapshot {
+            service_id: self.info.service_id.clone(),
+            pane_name: self.info.name.clone(),
+            state,
+            exit_code: self.info.exit_code,
+            health: self.info.health,
+            generation: self.event_ring.generation(),
+            min_seq: self.event_ring.min_seq(),
+            last_evicted_seq: self.event_ring.last_evicted_seq(),
+            evicted_lines: self.event_ring.evicted_lines(),
+            entries: self.event_ring.entries().iter().cloned().collect(),
+            summary,
+        }
     }
 
     fn replay_bytes(&self) -> Vec<u8> {
@@ -324,115 +395,117 @@ impl ManagedPane {
         }
     }
 
-    /// Reads the trailing `lines` from this pane's bounded replay buffer.
-    /// When `strip_ansi` is true, renders through a transient `vt100::Parser` lazily on demand
-    /// (avoiding persistent multi-MB VT100 grids and continuous daemon CPU per pane).
+    /// Reads the trailing `lines` from this pane.
+    /// When `strip_ansi` is true, reads settled, already-redacted logical lines from
+    /// `PaneEventRing` (no 80/100-column `vt100` line wrapping!).
+    /// When `strip_ansi` is false, streams `replay_ring` through `AnsiStreamRedactor`
+    /// to preserve SGR color escapes while redacting split secrets and OSC 8 hyperlinks.
     fn read_logs(&self, max_lines: usize, strip_ansi: bool) -> String {
-        let raw = self.replay_bytes();
-        // If ring wrapped mid-UTF-8 codepoint, advance past leading continuation bytes (`10xxxxxx`).
-        let start_byte = raw
-            .iter()
-            .position(|&b| (b & 0xC0) != 0x80)
-            .unwrap_or(raw.len());
-        let slice = &raw[start_byte..];
-
         if strip_ansi {
-            let rows = self.info.rows.max(4);
-            let cols = self.info.cols.max(10);
-            let sb_cap = max_lines.max(rows as usize).min(SCROLLBACK_LINES);
-            let mut parser = vt100::Parser::new(rows, cols, sb_cap);
-            parser.process(slice);
-
-            let rows_usize = rows as usize;
-            let mut collected: Vec<String> = Vec::new();
-            parser.screen_mut().set_scrollback(sb_cap);
-            let max_sb = parser.screen().scrollback();
-
-            if max_sb == 0 {
-                let text = parser.screen().contents();
-                collected.extend(text.lines().map(str::to_string));
-            } else {
-                // Only walk the trailing `max_lines` of scrollback instead of all 5,000 lines
-                let mut offset = max_sb.min(max_lines);
-                while offset > 0 {
-                    parser.screen_mut().set_scrollback(offset);
-                    let chunk = parser.screen().contents();
-                    let take = offset.min(rows_usize);
-                    for line in chunk.lines().take(take) {
-                        collected.push(line.to_string());
-                    }
-                    offset = offset.saturating_sub(rows_usize);
+            let mut collected = self.event_ring.tail_plain_lines(max_lines);
+            if let Some(pending) = self.framing.peek_pending_line() {
+                collected.push(pending);
+                if collected.len() > max_lines {
+                    let drop = collected.len() - max_lines;
+                    collected.drain(..drop);
                 }
-                parser.screen_mut().set_scrollback(0);
-                let tail = parser.screen().contents();
-                collected.extend(tail.lines().map(str::to_string));
             }
-
-            // Trim trailing blank rows from the fixed terminal screen height
-            while collected
-                .last()
-                .map(|l| l.trim().is_empty())
-                .unwrap_or(false)
-            {
-                collected.pop();
-            }
-
-            let start = collected.len().saturating_sub(max_lines);
-            collected[start..].join("\n")
+            collected.join("\n")
         } else {
-            // Preserve ANSI colors from the raw replay buffer, returning last `max_lines`
-            let text = String::from_utf8_lossy(slice);
-            let lines: Vec<&str> = text.lines().collect();
+            let raw = self.replay_bytes();
+            let mut start_byte = if self.replay_ring.len() >= self.max_replay_bytes {
+                // Skip past the first truncated line after ring wrap so a secret split
+                // across the wrap boundary cannot leak its trailing half.
+                match raw.iter().position(|&b| b == b'\n') {
+                    Some(nl) => nl + 1,
+                    None => raw.len(),
+                }
+            } else {
+                0
+            };
+            if start_byte < raw.len() {
+                start_byte += raw[start_byte..]
+                    .iter()
+                    .position(|&b| (b & 0xC0) != 0x80)
+                    .unwrap_or(raw.len() - start_byte);
+            }
+            let mut redactor = self.sensitive.ansi_stream_redactor();
+            let mut rendered = redactor.push(&raw[start_byte..]);
+            if !self.info.running {
+                rendered.push_str(&redactor.finish());
+            } else if let Some(last_nl) = rendered.rfind('\n') {
+                // Withhold any unfinished trailing line while the process is still running.
+                rendered.truncate(last_nl + 1);
+            } else {
+                rendered.clear();
+            }
+            let lines: Vec<&str> = rendered.lines().collect();
             let start = lines.len().saturating_sub(max_lines);
             lines[start..].join("\n")
         }
     }
 }
 
-/// PTY reads can split even a single UTF-8 character, let alone a secret.
-/// Keep unfinished lines in the daemon, including the tail of the snapshot.
+/// Stateful ANSI-preserving streaming redactor for `FollowLogs` (`vte` + `StreamingRedactor`
+/// with SGR color replay and OSC 8 hyperlink scrubbing).
 pub(crate) struct LogStream {
+    redactor: AnsiStreamRedactor,
     sensitive: runtree_protocol::SensitiveValues,
-    pending: Vec<u8>,
+    line_buf: String,
     discarding: bool,
     seq: u64,
 }
 
 impl LogStream {
-    fn lines(&mut self, bytes: &[u8], finish: bool) -> String {
-        let mut output = String::new();
-        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
-            if self.pending.len() + chunk.len() > MAX_REPLAY_BYTES {
-                self.discarding = true;
-                self.pending.clear();
-            }
-            if !self.discarding {
-                self.pending.extend_from_slice(chunk);
-            }
-            if chunk.ends_with(b"\n") {
-                self.flush(&mut output);
-            }
+    fn new(sensitive: runtree_protocol::SensitiveValues, discarding: bool, seq: u64) -> Self {
+        let redactor = sensitive.ansi_stream_redactor();
+        Self {
+            redactor,
+            sensitive,
+            line_buf: String::new(),
+            discarding,
+            seq,
         }
-        if finish && (self.discarding || !self.pending.is_empty()) {
-            self.flush(&mut output);
-        }
-        output
     }
 
-    fn flush(&mut self, output: &mut String) {
+    fn lines(&mut self, bytes: &[u8], finish: bool) -> String {
+        let mut output = String::new();
+        let mut slice = bytes;
         if self.discarding {
-            output.push_str("[runtree] incomplete log line omitted\n");
-            self.discarding = false;
-        } else {
-            let line = String::from_utf8_lossy(&self.pending);
-            output.push_str(
-                &self
-                    .sensitive
-                    .redact_preserving_ansi(line.trim_end_matches(['\r', '\n'])),
-            );
-            output.push('\n');
-            self.pending.clear();
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                output.push_str("[runtree] incomplete log line omitted\n");
+                self.discarding = false;
+                slice = &slice[nl + 1..];
+            } else {
+                if finish {
+                    output.push_str("[runtree] incomplete log line omitted\n");
+                    self.discarding = false;
+                }
+                return output;
+            }
         }
+        if !slice.is_empty() {
+            self.line_buf.push_str(&self.redactor.push(slice));
+        }
+        if finish {
+            self.line_buf.push_str(&self.redactor.finish());
+            self.redactor = self.sensitive.ansi_stream_redactor();
+        }
+        if let Some(last_nl) = self.line_buf.rfind('\n') {
+            output.push_str(&self.line_buf[..=last_nl]);
+            self.line_buf.drain(..=last_nl);
+        }
+        if self.line_buf.len() > MAX_REPLAY_BYTES {
+            self.line_buf.clear();
+            self.discarding = !finish;
+            output.push_str("[runtree] incomplete log line omitted\n");
+        }
+        if finish && !self.line_buf.is_empty() {
+            let rem = std::mem::take(&mut self.line_buf);
+            output.push_str(rem.trim_end_matches('\r'));
+            output.push('\n');
+        }
+        output
     }
 
     pub(crate) fn output(&mut self, event: &RpcPushEvent) -> Option<RpcPushEvent> {
@@ -444,7 +517,8 @@ impl LogStream {
             } if *seq > self.seq => {
                 if *seq != self.seq + 1 {
                     // A lagged subscriber may have lost the start of this line.
-                    self.pending.clear();
+                    self.redactor = self.sensitive.ansi_stream_redactor();
+                    self.line_buf.clear();
                     self.discarding = true;
                 }
                 self.seq = *seq;
@@ -479,6 +553,7 @@ pub struct PtyManager {
     events_tx: broadcast::Sender<RpcPushEvent>,
     lifecycle_tx: Option<tokio::sync::mpsc::UnboundedSender<RunnerLifecycleEvent>>,
     proxy: Arc<ProxyManager>,
+    observation: Arc<ObservationStore>,
     next_id: AtomicU64,
 }
 
@@ -490,8 +565,18 @@ impl PtyManager {
             events_tx,
             lifecycle_tx: None,
             proxy,
+            observation: Arc::new(ObservationStore::new()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_observation(mut self, observation: Arc<ObservationStore>) -> Self {
+        self.observation = observation;
+        self
+    }
+
+    pub fn observation(&self) -> Arc<ObservationStore> {
+        Arc::clone(&self.observation)
     }
 
     pub fn with_lifecycle_tx(
@@ -810,7 +895,10 @@ impl PtyManager {
                     https: route_spec.https,
                     is_default_fallback: route_spec.is_default_fallback,
                     cookie_domain: route_spec.cookie_domain.clone(),
+                    deployment_id: Some(req.deployment_id.clone()),
                 };
+                self.proxy
+                    .register_pane_secrets(&runner_pane_id, req.sensitive.clone());
                 self.proxy.register_route(route.clone());
                 registered_route = Some(route);
             } else {
@@ -834,7 +922,10 @@ impl PtyManager {
                         https: route_spec.https,
                         is_default_fallback: route_spec.is_default_fallback,
                         cookie_domain: route_spec.cookie_domain.clone(),
+                        deployment_id: Some(req.deployment_id.clone()),
                     };
+                    self.proxy
+                        .register_pane_secrets(&runner_pane_id, req.sensitive.clone());
                     self.proxy.register_route(route.clone());
                     if registered_route.is_none() {
                         registered_route = Some(route);
@@ -1259,6 +1350,13 @@ impl PtyManager {
         } else {
             MAX_REPLAY_BYTES
         };
+        let framing = LineFramingProcessor::new(
+            sensitive.clone(),
+            service_id.to_string(),
+            name.to_string(),
+            pane_id.clone(),
+            1,
+        );
         let managed = Arc::new(Mutex::new(ManagedPane {
             sensitive,
             launch: None,
@@ -1268,6 +1366,9 @@ impl PtyManager {
             replay_ring: VecDeque::with_capacity(16 * 1024),
             max_replay_bytes,
             seq: 0,
+            observation: Arc::clone(&self.observation),
+            framing,
+            event_ring: PaneEventRing::new(1),
             stop_signal,
             stop_timeout_ms,
             stop_requested: Arc::clone(&stop_requested),
@@ -1319,6 +1420,9 @@ impl PtyManager {
                 // publish the last bytes first, including any split secrets.
                 // Descendants can hold the slave PTY open after the child exits.
                 let _ = reader_drained.recv_timeout(Duration::from_millis(250));
+                if let Ok(mut g) = waiter_pane.lock() {
+                    g.finish_framing();
+                }
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
@@ -1435,6 +1539,15 @@ impl PtyManager {
                                             g.info.restart_count.saturating_add(1);
                                         g.info.consecutive_failures = 0;
                                         g.info.last_health_error = None;
+                                        let new_gen = g.bump_generation();
+                                        g.observation.record_lifecycle(
+                                            &waiter_deployment,
+                                            Some(restart_svc.clone()),
+                                            Some(new_gen),
+                                            "restarted".into(),
+                                            exit_code,
+                                            None,
+                                        );
                                     }
                                     reader_drained = spawn_reader_thread(
                                         new_reader,
@@ -1485,6 +1598,17 @@ impl PtyManager {
                     if let Some(h) = g.health_task.take() {
                         h.abort();
                     }
+                    if kind == PaneKind::Runner {
+                        let generation = g.event_ring.generation();
+                        g.observation.record_lifecycle(
+                            &waiter_deployment,
+                            Some(restart_svc.clone()),
+                            Some(generation),
+                            "exited".into(),
+                            exit_code,
+                            None,
+                        );
+                    }
                     g.info.pid
                 } else {
                     None
@@ -1514,6 +1638,7 @@ impl PtyManager {
     }
 
     pub async fn stop_service(&self, req: &StopServiceRequest) -> RuntreeResult<()> {
+        let mut is_shared_key = req.deployment.worktree_path.is_none();
         let target_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
@@ -1522,6 +1647,9 @@ impl PtyManager {
                     if g.info.deployment_key() == req.deployment
                         && g.info.service_id == req.service_id
                     {
+                        if g.info.scope != runtree_protocol::ServiceScope::Run {
+                            is_shared_key = true;
+                        }
                         Some(g.info.pane_id.clone())
                     } else {
                         None
@@ -1553,6 +1681,18 @@ impl PtyManager {
         while let Some(res) = join_set.join_next().await {
             if let Ok(Err(e)) = res {
                 return Err(e);
+            }
+        }
+        // Clean up shared-service (`worktree`/`repository`) observation timelines once no panes remain for that key.
+        if is_shared_key {
+            let has_remaining = self
+                .panes
+                .lock()
+                .expect("panes map lock")
+                .values()
+                .any(|p| p.lock().ok().is_some_and(|g| g.info.deployment_key() == req.deployment));
+            if !has_remaining {
+                self.observation.forget_timeline(&req.deployment);
             }
         }
         Ok(())
@@ -1714,13 +1854,103 @@ impl PtyManager {
         })?;
 
         let guard = pane_arc.lock().expect("pane lock");
-        Ok(if strip_ansi {
-            guard.sensitive.redact(&guard.read_logs(lines, true))
-        } else {
-            guard
-                .sensitive
-                .redact_preserving_ansi(&guard.read_logs(lines, false))
-        })
+        Ok(guard.read_logs(lines, strip_ansi))
+    }
+
+    pub fn snapshot_observations_for_run(
+        &self,
+        run: &RunRecord,
+        pane_name: Option<&str>,
+    ) -> Vec<PaneObservationSnapshot> {
+        let mut wanted_keys: BTreeMap<(runtree_protocol::DeploymentKey, String), ()> =
+            BTreeMap::new();
+        for svc_id in run.selections.keys() {
+            if run
+                .origins
+                .get(svc_id)
+                .is_some_and(|o| *o != ServiceOrigin::Runtree)
+            {
+                continue;
+            }
+            if let Some(svc_key) = run.try_service_key(svc_id) {
+                wanted_keys.insert((svc_key, svc_id.clone()), ());
+            }
+        }
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = Vec::new();
+        for pane in map.values() {
+            if let Ok(g) = pane.lock() {
+                let pane_matches = match pane_name {
+                    Some(name) => g.info.name == name,
+                    None => g.info.kind == PaneKind::Runner,
+                };
+                if pane_matches
+                    && wanted_keys.contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
+                {
+                    out.push(g.observation_snapshot());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn pane_ids_for_run(
+        &self,
+        run: &RunRecord,
+        services: &[String],
+        pane_name: Option<&str>,
+    ) -> BTreeSet<String> {
+        let svc_filter: BTreeSet<&str> = services.iter().map(String::as_str).collect();
+        let mut wanted_keys: BTreeMap<(runtree_protocol::DeploymentKey, String), ()> =
+            BTreeMap::new();
+        for svc_id in run.selections.keys() {
+            if !svc_filter.is_empty() && !svc_filter.contains(svc_id.as_str()) {
+                continue;
+            }
+            if run
+                .origins
+                .get(svc_id)
+                .is_some_and(|o| *o != ServiceOrigin::Runtree)
+            {
+                continue;
+            }
+            if let Some(svc_key) = run.try_service_key(svc_id) {
+                wanted_keys.insert((svc_key, svc_id.clone()), ());
+            }
+        }
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = BTreeSet::new();
+        for pane in map.values() {
+            if let Ok(g) = pane.lock() {
+                let pane_matches = match pane_name {
+                    Some(name) => g.info.name == name,
+                    None => g.info.kind == PaneKind::Runner,
+                };
+                if pane_matches
+                    && wanted_keys.contains_key(&(g.info.deployment_key(), g.info.service_id.clone()))
+                {
+                    out.insert(g.info.pane_id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn snapshot_observations_for_service_panes(
+        &self,
+        service_panes: &[(String, String)],
+    ) -> Vec<PaneObservationSnapshot> {
+        let wanted: BTreeSet<&str> = service_panes.iter().map(|(_, pid)| pid.as_str()).collect();
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = Vec::new();
+        for pane in map.values() {
+            if let Ok(g) = pane.lock()
+                && wanted.contains(g.info.pane_id.as_str())
+            {
+                out.push(g.observation_snapshot());
+            }
+        }
+        out
     }
 
     pub(crate) fn follow_logs(
@@ -1742,12 +1972,11 @@ impl PtyManager {
                 )
             })?;
         let guard = pane.lock().expect("pane lock");
-        let mut stream = LogStream {
-            sensitive: guard.sensitive.clone(),
-            pending: Vec::new(),
-            discarding: guard.replay_ring.len() == guard.max_replay_bytes,
-            seq: guard.seq,
-        };
+        let mut stream = LogStream::new(
+            guard.sensitive.clone(),
+            guard.replay_ring.len() == guard.max_replay_bytes,
+            guard.seq,
+        );
         let pane = guard.info.clone();
         let bytes = guard.replay_bytes();
         drop(guard);

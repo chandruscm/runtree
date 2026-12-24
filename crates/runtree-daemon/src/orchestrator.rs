@@ -121,6 +121,8 @@ pub struct StartDeploymentResult {
     pub links: Vec<ResolvedLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify_results: Vec<VerifyCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -852,9 +854,9 @@ pub async fn execute_adhoc_passthrough(
     }
 }
 
-/// Runs an ad-hoc `runtree exec --json` command capturing bounded, secret-scrubbed `stdout` and `stderr`
-/// separately, reaping the full child process group on timeout.
-pub async fn execute_adhoc_captured(
+/// Runs an ad-hoc `runtree exec` command capturing bounded, secret-scrubbed `stdout` and `stderr`
+/// separately, returning `Ok(ExecResult)` regardless of exit status (only failing on spawn, wait, or timeout).
+pub async fn execute_adhoc_captured_raw(
     exec: &ResolvedExec,
     timeout_ms: u64,
 ) -> RuntreeResult<ExecResult> {
@@ -898,25 +900,6 @@ pub async fn execute_adhoc_captured(
     let code = exit_status_to_code(output.status);
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    if !output.status.success() {
-        return Err(RuntreeError::new(
-            "EXEC_FAILED",
-            format!("Command `{display_cmd}` exited with code {code}"),
-            ExitCode::ServiceExited,
-        )
-        .with_detail("service", serde_json::json!(exec.service_id))
-        .with_detail("cwd", serde_json::json!(exec.cwd))
-        .with_detail(
-            "command",
-            serde_json::json!(exec.sensitive.redact_argv(&exec.command)),
-        )
-        .with_detail("shell", serde_json::json!(exec.shell))
-        .with_detail("processExitCode", serde_json::json!(code))
-        .with_detail("durationMs", serde_json::json!(duration_ms))
-        .with_detail("stdout", serde_json::json!(stdout_clean))
-        .with_detail("stderr", serde_json::json!(stderr_clean)));
-    }
-
     Ok(ExecResult {
         service: exec.service_id.clone(),
         cwd: exec.cwd.clone(),
@@ -927,6 +910,32 @@ pub async fn execute_adhoc_captured(
         stdout: stdout_clean,
         stderr: stderr_clean,
     })
+}
+
+/// Runs an ad-hoc `runtree exec --json` command capturing bounded, secret-scrubbed `stdout` and `stderr`
+/// separately, reaping the full child process group on timeout and returning `EXEC_FAILED` on non-zero exit.
+pub async fn execute_adhoc_captured(
+    exec: &ResolvedExec,
+    timeout_ms: u64,
+) -> RuntreeResult<ExecResult> {
+    let res = execute_adhoc_captured_raw(exec, timeout_ms).await?;
+    if res.exit_code != 0 {
+        let display_cmd = res.command.join(" ");
+        return Err(RuntreeError::new(
+            "EXEC_FAILED",
+            format!("Command `{display_cmd}` exited with code {}", res.exit_code),
+            ExitCode::ServiceExited,
+        )
+        .with_detail("service", serde_json::json!(res.service))
+        .with_detail("cwd", serde_json::json!(res.cwd))
+        .with_detail("command", serde_json::json!(res.command))
+        .with_detail("shell", serde_json::json!(res.shell))
+        .with_detail("processExitCode", serde_json::json!(res.exit_code))
+        .with_detail("durationMs", serde_json::json!(res.duration_ms))
+        .with_detail("stdout", serde_json::json!(res.stdout))
+        .with_detail("stderr", serde_json::json!(res.stderr)));
+    }
+    Ok(res)
 }
 
 /// Pre-allocates loopback ports for all routed HTTP services AND arbitrary named TCP `ports:`
@@ -1062,6 +1071,7 @@ pub async fn check_managed_reuse(
 struct LaunchBatch<'a> {
     acquired: Vec<&'a ResolvedService>,
     launched: Vec<&'a ResolvedService>,
+    launched_panes: Vec<(String, String)>,
 }
 
 /// One snapshot for the whole selection: a runner can exit while another
@@ -1199,7 +1209,24 @@ impl<'a> LaunchBatch<'a> {
         Ok(())
     }
 
-    async fn rollback(self, client: &mut DaemonClient, plan: &ResolvedDeployment) {
+    async fn rollback(
+        self,
+        client: &mut DaemonClient,
+        plan: &ResolvedDeployment,
+        reason: Option<String>,
+        archive: bool,
+    ) {
+        if archive && !self.launched_panes.is_empty() {
+            let redacted_reason = reason.map(|r| plan.sensitive.redact(&r));
+            let _ = client
+                .archive_rollback(
+                    plan.run_record().key,
+                    plan.deployment_id.clone(),
+                    self.launched_panes,
+                    redacted_reason,
+                )
+                .await;
+        }
         let mut retained = BTreeSet::new();
         for svc in self.acquired.into_iter().rev() {
             let remaining = release_shared_owner(
@@ -1244,6 +1271,8 @@ impl<'a> LaunchBatch<'a> {
         if !replacing_owned {
             self.launched.push(svc);
         }
+        self.launched_panes
+            .push((svc.id.clone(), started.runner_pane_id.clone()));
         self.claim(resolved, svc)?;
         let mut pending = pending;
         if let Some((pending_run, token)) = pending.as_mut() {
@@ -1272,7 +1301,7 @@ impl<'a> LaunchBatch<'a> {
                 runner_pane_id: Some(&started.runner_pane_id),
                 runner_pid,
                 allocated_port,
-                proxy_port: Some(resolved.routing_port),
+                proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
                 proxy_https: resolved.routing_https,
                 route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
                 public_url: svc
@@ -1455,6 +1484,7 @@ async fn start_prepared(
         }
     };
     inputs.proxy_override = opts.proxy_override;
+    inputs.env_passthrough = opts.env_passthrough.clone();
     let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes);
     let existing_dep = runtime.evaluate(initial);
     if !opts.no_reuse {
@@ -1600,7 +1630,7 @@ async fn start_prepared(
                                         runner_pane_id: runner.map(|p| p.pane_id.as_str()),
                                         runner_pid: ex.pid,
                                         allocated_port: ex.port,
-                                        proxy_port: Some(resolved.routing_port),
+                                        proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
                                         proxy_https: resolved.routing_https,
                                         route_hostname: svc
                                             .route
@@ -1837,7 +1867,9 @@ async fn start_prepared(
     let run_key = match launch_res {
         Ok(key) => key,
         Err(error) => {
-            batch.rollback(&mut client, &resolved).await;
+            batch
+                .rollback(&mut client, &resolved, Some(error.message.clone()), true)
+                .await;
             let _ = client.forget_pending_start(pending_key, start_token).await;
             if has_shared {
                 let _ = client.release_op_lock(&shared_lock).await;
@@ -1853,6 +1885,7 @@ async fn start_prepared(
 
     drop(prepared.locks);
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
+        let verify_start_cursor = client.current_cursor().await.ok();
         let checks = run_verify_checks(&resolved).await;
         let observed_at = chrono::Utc::now().to_rfc3339();
         let check_obs: BTreeMap<String, runtree_protocol::VerifyCheckObservation> = checks
@@ -1886,7 +1919,9 @@ async fn start_prepared(
                 .error
                 .as_deref()
                 .unwrap_or("verification check failed");
-            let logs = crate::diagnostics::verification_logs(&resolved, &checks).await;
+            let logs =
+                crate::diagnostics::verification_logs_since(&resolved, &checks, verify_start_cursor)
+                    .await;
             let ordered_checks = prioritize_failed_checks(&checks);
             return Err(RuntreeError::new(
                 "VERIFY_FAILED",
@@ -1920,6 +1955,7 @@ async fn start_prepared(
     };
 
     startup_logs(&mut client, &mut actions).await;
+    let cursor = client.current_cursor().await.ok();
     Ok(StartDeploymentResult {
         deployment_id: resolved.deployment_id,
         worktree_slug: worktree.slug.clone(),
@@ -1928,6 +1964,7 @@ async fn start_prepared(
         services: actions,
         links: resolved.sensitive.redact_links(&resolved.links),
         verify_results,
+        cursor,
     })
 }
 
@@ -2234,7 +2271,16 @@ pub async fn restart_service_or_deployment_with_refresh(
         }
         .await;
         if let Err(error) = launch {
-            batch.rollback(&mut client, &resolved).await;
+            // Preserve the active run's timeline/marks when rolling back a failed partial restart.
+            let archive_whole_run = previous.is_none();
+            batch
+                .rollback(
+                    &mut client,
+                    &resolved,
+                    Some(error.message.clone()),
+                    archive_whole_run,
+                )
+                .await;
             if let Some(mut prev_rec) = previous {
                 for id in &wanted {
                     prev_rec.startup_readiness.remove(*id);
@@ -2263,6 +2309,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         let _ = client.release_op_lock(&dep_lock).await;
 
         startup_logs(&mut client, &mut results).await;
+        let cursor = client.current_cursor().await.ok();
         return Ok(StartDeploymentResult {
             deployment_id: resolved.deployment_id,
             worktree_slug: worktree.slug.clone(),
@@ -2271,6 +2318,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             services: results,
             links: resolved.sensitive.redact_links(&resolved.links),
             verify_results: vec![],
+            cursor,
         });
     }
 

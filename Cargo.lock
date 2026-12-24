@@ -2175,7 +2175,9 @@ dependencies = [
  "notify",
  "portable-pty",
  "rcgen",
+ "regex",
  "reqwest",
+ "ring",
  "runtree-core",
  "runtree-protocol",
  "rustls",
@@ -2186,7 +2188,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
- "vt100",
+ "vte",
 ]
 
 [[package]]

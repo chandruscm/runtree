@@ -1,6 +1,7 @@
 pub mod client;
 pub mod diagnostics;
 pub mod live;
+pub mod observation;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod probes;
@@ -147,6 +148,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "feat.app.localhost".into(),
@@ -162,6 +164,7 @@ mod tests {
             https: false,
             is_default_fallback: false,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -581,6 +584,7 @@ mod tests {
             https: true,
             is_default_fallback: false,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let ca_pem = std::fs::read(tmp.path().join("tls/ca.pem")).unwrap();
@@ -647,6 +651,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         };
 
         proxy.register_route(mk_route(None, "frontend", frontend_port));
@@ -803,6 +808,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "cloudapp.localhost".into(),
@@ -819,6 +825,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1679,6 +1686,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let mut ws_stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
@@ -1941,6 +1949,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2001,6 +2010,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            deployment_id: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2664,6 +2674,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: Some("myapp.localhost".into()),
+            deployment_id: None,
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

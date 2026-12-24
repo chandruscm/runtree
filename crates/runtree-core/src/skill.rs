@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:10\n{}",
+        "guide:11\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -272,7 +272,9 @@ Replace PAIRS with every required `service=environment` pair. Use explicit choic
 
 In a terminal, use `runtree start -i <service>=<environment>` to complete a selection. Use ↑/↓ and Enter to choose services and environments. Tab cycles through compatible choices. Save a personal copy with `--save-preset NAME` on start.
 
-Target the returned ID: `runtree status --id ID --compact --logs 25 --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
+Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
+
+Observe and debug with `runtree logs --summary --id ID --text`, then narrow with `runtree logs [SERVICES...] --id ID --text` (`--after`, `logs mark`, `--since-mark`, `--between`, `--exclude`, `--grep -B/-A`, `--request-id`, `--plain`), bracket repro commands with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`, and inspect proxied HTTP failures with `runtree traffic --id ID --errors --text` (passing HTTP `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` headers directly into `runtree logs --request-id`).
 
 For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {

@@ -31,7 +31,11 @@ use runtree_protocol::{
     RuntreeError, RuntreeResult, ServerFrame, ServiceScope,
 };
 
-use crate::proxy::ProxyManager;
+use crate::observation::{
+    LiveEvent, ObservationStore, StoredEvent, compile_regexes, event_searchable_text,
+    wait_for_observation,
+};
+use crate::proxy::{ProxyManager, TrafficRunScope, matches_traffic_filter, validate_status_spec};
 use crate::pty_manager::{LogStream, PtyManager};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -263,6 +267,7 @@ struct DaemonCtx {
     started_at: String,
     proxy: Arc<ProxyManager>,
     pty: Arc<PtyManager>,
+    observation: Arc<ObservationStore>,
     locks: Arc<OpLockManager>,
     env_cache: Arc<EnvCommandCache>,
     events_tx: broadcast::Sender<RpcPushEvent>,
@@ -527,10 +532,13 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     }
 
     let (events_tx, _) = broadcast::channel::<RpcPushEvent>(2048);
-    let proxy = Arc::new(ProxyManager::new());
+    let observation = Arc::new(ObservationStore::new());
+    let proxy = Arc::new(ProxyManager::new().with_observation(Arc::clone(&observation)));
     let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
     let pty = Arc::new(
-        PtyManager::new(Arc::clone(&proxy), events_tx.clone()).with_lifecycle_tx(lifecycle_tx),
+        PtyManager::new(Arc::clone(&proxy), events_tx.clone())
+            .with_observation(Arc::clone(&observation))
+            .with_lifecycle_tx(lifecycle_tx),
     );
     let locks = Arc::new(OpLockManager::new());
     let env_cache = Arc::new(EnvCommandCache::new());
@@ -544,6 +552,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         started_at,
         proxy,
         pty,
+        observation,
         locks,
         env_cache,
         runs: Mutex::default(),
@@ -660,7 +669,10 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                         let cleaned = reconcile_deleted_worktrees(&rec_ctx.pty, &rec_ctx.locks).await;
                         rec_ctx.runs.lock().unwrap().retain(|key, run| {
                             let missing = key.worktree_path.as_ref().is_some_and(|p| matches!(Path::new(p).try_exists(), Ok(false)));
-                            if missing { rec_ctx.workers.lock().unwrap().forget(&run.id); }
+                            if missing {
+                                rec_ctx.workers.lock().unwrap().forget(&run.id);
+                                rec_ctx.observation.forget_timeline(key);
+                            }
                             !missing
                         });
                         if cleaned > 0 {
@@ -714,6 +726,8 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     ctx.pty.stop_all_panes().await;
     *ctx.workers.lock().unwrap() = Default::default();
     ctx.runs.lock().unwrap().clear();
+    ctx.observation.clear_all();
+    ctx.proxy.clear_traffic();
     ctx.env_cache.clear();
     ctx.proxy.shutdown().await;
     let sock_still_ours = bound_sock_id
@@ -780,6 +794,209 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+struct EventStreamState {
+    rx: broadcast::Receiver<LiveEvent>,
+    key: runtree_protocol::DeploymentKey,
+    service_keys: BTreeMap<String, runtree_protocol::DeploymentKey>,
+    traffic_scope: TrafficRunScope,
+    pane_ids: std::collections::BTreeSet<String>,
+    services: std::collections::BTreeSet<String>,
+    running_services: std::collections::BTreeSet<String>,
+    hoisted_service: Option<String>,
+    base_ts_ms: i64,
+    last_seq: u64,
+    grep: Vec<regex::Regex>,
+    exclude: Vec<regex::Regex>,
+    include_proxy: bool,
+    include_lifecycle: bool,
+    max_line_bytes: Option<usize>,
+}
+
+impl EventStreamState {
+    fn handle_live(
+        &mut self,
+        live: LiveEvent,
+    ) -> (Option<runtree_protocol::ObservationEvent>, bool) {
+        let mut all_exited = false;
+        if let StoredEvent::Lifecycle(ref lc) = live.event
+            && lc.event == "exited"
+            && let Some(ref svc) = lc.service
+            && live.key.as_ref() == self.service_keys.get(svc)
+            && (self.services.is_empty() || self.services.contains(svc))
+        {
+            self.running_services.remove(svc);
+            if self.running_services.is_empty() {
+                all_exited = true;
+            }
+        }
+        let obs = self.match_and_convert(live);
+        (obs, all_exited)
+    }
+
+    fn match_and_convert(&mut self, live: LiveEvent) -> Option<runtree_protocol::ObservationEvent> {
+        if live.event.seq() <= self.last_seq {
+            return None;
+        }
+        let matches_scope = match &live.event {
+            StoredEvent::Log(l) => {
+                let pane_ok = self.pane_ids.contains(&l.pane_id);
+                let svc_ok = self.services.is_empty() || self.services.contains(&l.service);
+                pane_ok && svc_ok
+            }
+            StoredEvent::Lifecycle(lc) => {
+                if !self.include_lifecycle {
+                    false
+                } else if live.key.as_ref() == Some(&self.key) {
+                    self.services.is_empty()
+                        || lc
+                            .service
+                            .as_deref()
+                            .is_none_or(|s| self.services.contains(s))
+                } else {
+                    lc.service.as_deref().is_some_and(|svc| {
+                        live.key.as_ref() == self.service_keys.get(svc)
+                            && (self.services.is_empty() || self.services.contains(svc))
+                    })
+                }
+            }
+            StoredEvent::Mark(_) => {
+                self.include_lifecycle && live.key.as_ref() == Some(&self.key)
+            }
+            StoredEvent::Proxy(r) => {
+                self.include_proxy
+                    && self.traffic_scope.matches(r)
+                    && (self.services.is_empty()
+                        || r.service
+                            .as_deref()
+                            .is_some_and(|s| self.services.contains(s)))
+            }
+        };
+        if !matches_scope {
+            return None;
+        }
+        let text = event_searchable_text(&live.event);
+        if self.exclude.iter().any(|re| re.is_match(&text)) {
+            return None;
+        }
+        if !self.grep.is_empty() && !self.grep.iter().any(|re| re.is_match(&text)) {
+            return None;
+        }
+        self.last_seq = live.event.seq();
+        Some(live.event.to_observation_event(
+            self.base_ts_ms,
+            self.hoisted_service.as_deref(),
+            self.max_line_bytes,
+        ))
+    }
+}
+
+struct TrafficStreamState {
+    rx: broadcast::Receiver<runtree_protocol::TrafficRecord>,
+    scope: Option<TrafficRunScope>,
+    deployment_id: Option<String>,
+    service: Option<String>,
+    status_spec: Option<String>,
+    errors_only: bool,
+    request_id: Option<String>,
+    trace_id: Option<String>,
+    include_probes: bool,
+    last_seq: u64,
+}
+
+impl TrafficStreamState {
+    fn match_record(
+        &mut self,
+        rec: runtree_protocol::TrafficRecord,
+    ) -> Option<runtree_protocol::TrafficRecord> {
+        if rec.seq <= self.last_seq {
+            return None;
+        }
+        if !matches_traffic_filter(
+            &rec,
+            self.scope.as_ref(),
+            self.deployment_id.as_deref(),
+            self.service.as_deref(),
+            self.status_spec.as_deref(),
+            self.errors_only,
+            self.request_id.as_deref(),
+            self.trace_id.as_deref(),
+            self.include_probes,
+        ) {
+            return None;
+        }
+        self.last_seq = rec.seq;
+        Some(rec)
+    }
+}
+
+fn run_service_keys(
+    run: &runtree_protocol::RunRecord,
+) -> BTreeMap<String, runtree_protocol::DeploymentKey> {
+    let mut keys = BTreeMap::new();
+    for svc_id in run.selections.keys() {
+        if let Some(k) = run.try_service_key(svc_id) {
+            keys.insert(svc_id.clone(), k);
+        }
+    }
+    keys
+}
+
+fn run_traffic_scope(ctx: &DaemonCtx, run: &runtree_protocol::RunRecord) -> TrafficRunScope {
+    let mut scope = TrafficRunScope::default();
+    scope.deployment_ids.insert(run.id.clone());
+    let mut wanted_keys: BTreeMap<(runtree_protocol::DeploymentKey, String), ()> = BTreeMap::new();
+    for (svc_id, svc_env) in &run.selections {
+        scope.service_pairs.insert((run.id.clone(), svc_id.clone()));
+        let svc_scope = run.scopes.get(svc_id).copied().unwrap_or(ServiceScope::Run);
+        if svc_scope == ServiceScope::Worktree
+            && let Some(wt_path) = run.key.worktree_path.as_deref()
+        {
+            let wt_dep_id = runtree_core::composition::run_id(&run.key.repo_root, wt_path, svc_env);
+            scope.service_pairs.insert((wt_dep_id, svc_id.clone()));
+        }
+        if let Some(svc_key) = run.try_service_key(svc_id) {
+            wanted_keys.insert((svc_key, svc_id.clone()), ());
+        }
+    }
+    for pane in ctx.pty.list_panes() {
+        if wanted_keys.contains_key(&(pane.deployment_key(), pane.service_id.clone())) {
+            scope.pane_ids.insert(pane.pane_id.clone());
+            scope
+                .service_pairs
+                .insert((pane.deployment_id.clone(), pane.service_id.clone()));
+        }
+    }
+    for route in ctx.proxy.list_routes() {
+        let Some(svc_env) = run.selections.get(&route.service_id) else {
+            continue;
+        };
+        let svc_scope = run
+            .scopes
+            .get(&route.service_id)
+            .copied()
+            .unwrap_or(ServiceScope::Run);
+        let matches_route = route.repo_root == run.key.repo_root
+            && match svc_scope {
+                ServiceScope::Run => route.deployment_id.as_deref() == Some(run.id.as_str()),
+                ServiceScope::Worktree => {
+                    route.env_name == *svc_env && route.worktree_slug == run.worktree_slug
+                }
+                ServiceScope::Repository => route.env_name == *svc_env,
+            };
+        if matches_route {
+            if let Some(ref pid) = route.pane_id {
+                scope.pane_ids.insert(pid.clone());
+            }
+            if let Some(ref dep_id) = route.deployment_id {
+                scope
+                    .service_pairs
+                    .insert((dep_id.clone(), route.service_id.clone()));
+            }
+        }
+    }
+    scope
+}
+
 async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64) {
     let _conn_guard = ActiveConnGuard {
         ctx: Arc::clone(&ctx),
@@ -789,6 +1006,8 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
     let mut reader = BufReader::new(reader_half);
     let mut line_buf: Vec<u8> = Vec::new();
     let mut event_rx: Option<broadcast::Receiver<RpcPushEvent>> = None;
+    let mut obs_stream: Option<EventStreamState> = None;
+    let mut traffic_stream: Option<TrafficStreamState> = None;
     let mut filter_panes: HashSet<String> = HashSet::new();
     let mut include_lifecycle = false;
     let mut status_only = false;
@@ -797,7 +1016,121 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
     let mut teardown_rx = ctx.teardown_done_rx.clone();
 
     loop {
-        if subscribed {
+        if let Some(t_state) = traffic_stream.as_mut() {
+            tokio::select! {
+                _ = teardown_rx.changed() => {
+                    if *teardown_rx.borrow() {
+                        break;
+                    }
+                }
+                line_res = read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES) => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            ctx.touch_activity();
+                            if !process_client_line(
+                                &line,
+                                &ctx,
+                                conn_id,
+                                &mut writer_half,
+                                &mut subscribed,
+                                &mut event_rx,
+                                &mut obs_stream,
+                                &mut traffic_stream,
+                                &mut filter_panes,
+                                &mut include_lifecycle,
+                                &mut status_only,
+                                &mut log_streams,
+                            ).await {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                rec = t_state.rx.recv() => {
+                    match rec {
+                        Ok(record) => {
+                            if let Some(matched) = t_state.match_record(record) {
+                                let frame = ServerFrame::Event(RpcPushEvent::Traffic(Box::new(matched)));
+                                match tokio::time::timeout(
+                                    SUBSCRIBER_WRITE_TIMEOUT,
+                                    write_frame(&mut writer_half, &frame),
+                                ).await {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        } else if let Some(stream_state) = obs_stream.as_mut() {
+            tokio::select! {
+                _ = teardown_rx.changed() => {
+                    if *teardown_rx.borrow() {
+                        break;
+                    }
+                }
+                line_res = read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES) => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            ctx.touch_activity();
+                            if !process_client_line(
+                                &line,
+                                &ctx,
+                                conn_id,
+                                &mut writer_half,
+                                &mut subscribed,
+                                &mut event_rx,
+                                &mut obs_stream,
+                                &mut traffic_stream,
+                                &mut filter_panes,
+                                &mut include_lifecycle,
+                                &mut status_only,
+                                &mut log_streams,
+                            ).await {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                live_ev = stream_state.rx.recv() => {
+                    match live_ev {
+                        Ok(live) => {
+                            let (obs_opt, all_exited) = stream_state.handle_live(live);
+                            if let Some(obs) = obs_opt {
+                                let frame = ServerFrame::Event(RpcPushEvent::Observation(Box::new(obs)));
+                                match tokio::time::timeout(
+                                    SUBSCRIBER_WRITE_TIMEOUT,
+                                    write_frame(&mut writer_half, &frame),
+                                ).await {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
+                            }
+                            if all_exited {
+                                let done = ServerFrame::Event(RpcPushEvent::PaneStatus {
+                                    pane_id: String::new(),
+                                    running: false,
+                                    pid: None,
+                                    exit_code: None,
+                                });
+                                let _ = tokio::time::timeout(
+                                    SUBSCRIBER_WRITE_TIMEOUT,
+                                    write_frame(&mut writer_half, &done),
+                                ).await;
+                                obs_stream = None;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        } else if subscribed {
             let rx = event_rx.as_mut().expect("event_rx set when subscribed");
             tokio::select! {
                 _ = teardown_rx.changed() => {
@@ -816,6 +1149,8 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut writer_half,
                                 &mut subscribed,
                                 &mut event_rx,
+                                &mut obs_stream,
+                                &mut traffic_stream,
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
@@ -851,7 +1186,9 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                         || filter_panes.contains(&info.pane_id)
                                 }
                                 RpcPushEvent::RoutesChanged
-                                | RpcPushEvent::StartCancelled { .. } => true,
+                                | RpcPushEvent::StartCancelled { .. }
+                                | RpcPushEvent::Observation(_)
+                                | RpcPushEvent::Traffic(_) => true,
                             };
                             if should_send {
                                 let mut output = None;
@@ -907,6 +1244,8 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                 &mut writer_half,
                                 &mut subscribed,
                                 &mut event_rx,
+                                &mut obs_stream,
+                                &mut traffic_stream,
                                 &mut filter_panes,
                                 &mut include_lifecycle,
                                 &mut status_only,
@@ -923,6 +1262,33 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
             }
         }
     }
+}
+
+fn find_active_or_pending_run(
+    ctx: &DaemonCtx,
+    key: &runtree_protocol::DeploymentKey,
+    run_id: Option<&str>,
+) -> Option<runtree_protocol::RunRecord> {
+    let runs = ctx.runs.lock().unwrap();
+    if let Some(id) = run_id {
+        if let Some(r) = runs.values().find(|r| r.id == id) {
+            return Some(r.clone());
+        }
+    } else if let Some(r) = runs.get(key) {
+        return Some(r.clone());
+    }
+    drop(runs);
+    let pending = ctx.pending_starts.lock().unwrap();
+    if let Some(id) = run_id {
+        if let Some(p) = pending.values().find(|p| !p.cancelled && p.run.id == id) {
+            return Some(p.run.clone());
+        }
+    } else if let Some(p) = pending.get(key)
+        && !p.cancelled
+    {
+        return Some(p.run.clone());
+    }
+    None
 }
 
 async fn write_frame(
@@ -943,6 +1309,8 @@ async fn process_client_line(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     subscribed: &mut bool,
     event_rx: &mut Option<broadcast::Receiver<RpcPushEvent>>,
+    obs_stream: &mut Option<EventStreamState>,
+    traffic_stream: &mut Option<TrafficStreamState>,
     filter_panes: &mut HashSet<String>,
     include_lifecycle: &mut bool,
     status_only: &mut bool,
@@ -996,12 +1364,17 @@ async fn process_client_line(
                         runtree_protocol::DeploymentKey,
                         runtree_protocol::RunRecord,
                     > = BTreeMap::new();
+                    let cur = ctx.observation.current_cursor();
                     for (k, r) in runs.iter() {
-                        combined.insert(k.clone(), workers.snapshot(r.clone()));
+                        let mut snap = workers.snapshot(r.clone());
+                        snap.cursor = Some(cur);
+                        combined.insert(k.clone(), snap);
                     }
                     for (k, entry) in pending.iter() {
                         if !entry.cancelled {
-                            combined.insert(k.clone(), entry.run.clone());
+                            let mut snap = entry.run.clone();
+                            snap.cursor = Some(cur);
+                            combined.insert(k.clone(), snap);
                         }
                     }
                     combined.into_values().collect()
@@ -1044,6 +1417,16 @@ async fn process_client_line(
                     let token = ctx.next_start_token.fetch_add(1, Ordering::Relaxed);
                     run.starting = true;
                     run.tasks.clear();
+                    ctx.observation.record_lifecycle(
+                        &run.key,
+                        None,
+                        None,
+                        "starting".into(),
+                        None,
+                        None,
+                    );
+                    ctx.observation
+                        .set_mark(&run.key, "last-start".into(), None, true);
                     pending.insert(
                         run.key.clone(),
                         PendingStartEntry {
@@ -1087,6 +1470,10 @@ async fn process_client_line(
             let mut pending = ctx.pending_starts.lock().unwrap();
             if pending.get(&key).is_some_and(|entry| entry.token == token) {
                 pending.remove(&key);
+                drop(pending);
+                if !ctx.runs.lock().unwrap().contains_key(&key) {
+                    ctx.observation.forget_timeline(&key);
+                }
             }
             Ok(RpcResultData::Ok)
         }
@@ -1173,6 +1560,26 @@ async fn process_client_line(
                             if start_token.is_some() {
                                 pending.remove(&run.key);
                             }
+                            let is_restart = start_token.is_none() && runs.contains_key(&run.key);
+                            ctx.observation.record_lifecycle(
+                                &run.key,
+                                None,
+                                None,
+                                if is_restart { "restarted" } else { "started" }.into(),
+                                None,
+                                None,
+                            );
+                            ctx.observation.set_mark(
+                                &run.key,
+                                if is_restart {
+                                    "last-restart"
+                                } else {
+                                    "last-start"
+                                }
+                                .into(),
+                                None,
+                                true,
+                            );
                             runs.insert(run.key.clone(), run);
                             RpcResultData::Ok
                         })
@@ -1225,6 +1632,16 @@ async fn process_client_line(
                 }
                 run.verify_configured_count = configured_count;
                 run.verify_observed_at = Some(observed_at);
+                ctx.observation.record_lifecycle(
+                    &key,
+                    None,
+                    None,
+                    "verifyCompleted".into(),
+                    None,
+                    None,
+                );
+                ctx.observation
+                    .set_mark(&key, "last-verify".into(), None, true);
             }
             Ok(RpcResultData::Ok)
         }
@@ -1232,6 +1649,7 @@ async fn process_client_line(
             if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {
                 ctx.workers.lock().unwrap().forget(&run.id);
             }
+            ctx.observation.forget_timeline(&key);
             Ok(RpcResultData::Ok)
         }
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),
@@ -1317,6 +1735,8 @@ async fn process_client_line(
                 })
                 .collect::<RuntreeResult<Vec<_>>>();
             snapshots.map(|snapshots| {
+                *obs_stream = None;
+                *traffic_stream = None;
                 *event_rx = Some(rx);
                 *filter_panes = pane_ids.into_iter().collect();
                 *log_streams = Some(streams);
@@ -1326,6 +1746,490 @@ async fn process_client_line(
                 RpcResultData::LogSnapshots(snapshots)
             })
         }
+        RpcMethod::CurrentCursor => Ok(RpcResultData::Cursor {
+            cursor: ctx.observation.current_cursor(),
+        }),
+        RpcMethod::QueryLogs(req) => async {
+            let mut settled = None;
+            let mut settle_wait_ms = None;
+            if req.wait_for.is_some() || req.wait_quiet_ms.is_some() {
+                let wait_re = if let Some(ref pat) = req.wait_for {
+                    Some(
+                        compile_regexes(std::slice::from_ref(pat), "--wait-for")?
+                            .into_iter()
+                            .next()
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                // Subscribe to live events BEFORE scanning the ring to prevent TOCTOU misses.
+                let rx = ctx.observation.subscribe_live();
+                if let Some(run) =
+                    find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref())
+                {
+                    let panes = ctx
+                        .pty
+                        .snapshot_observations_for_run(&run, req.pane_name.as_deref());
+                    let svc_filter: std::collections::BTreeSet<&str> =
+                        req.services.iter().map(String::as_str).collect();
+                    let already_matched = wait_re.as_ref().is_some_and(|re| {
+                        panes.iter().any(|p| {
+                            (svc_filter.is_empty() || svc_filter.contains(p.service_id.as_str()))
+                                && p.entries.iter().any(|e| {
+                                    req.after_cursor.is_none_or(|c| e.seq > c)
+                                        && re.is_match(&e.payload.as_searchable_string())
+                                })
+                        })
+                    });
+                    let running_services: std::collections::BTreeSet<String> = panes
+                        .iter()
+                        .filter(|p| {
+                            p.state == runtree_protocol::ServiceState::Running
+                                && (svc_filter.is_empty()
+                                    || svc_filter.contains(p.service_id.as_str()))
+                        })
+                        .map(|p| p.service_id.clone())
+                        .collect();
+                    if already_matched && req.wait_quiet_ms.is_none() {
+                        settled = Some(true);
+                        settle_wait_ms = Some(0);
+                    } else if running_services.is_empty() {
+                        settled = Some(already_matched);
+                        settle_wait_ms = Some(0);
+                    } else {
+                        let allowed_panes = ctx.pty.pane_ids_for_run(
+                            &run,
+                            &req.services,
+                            req.pane_name.as_deref(),
+                        );
+                        let allowed_services: std::collections::BTreeSet<String> =
+                            req.services.iter().cloned().collect();
+                        let svc_keys = run_service_keys(&run);
+                        let timeout_ms = req.timeout_ms.unwrap_or(10_000);
+                        let (ok, waited) = wait_for_observation(
+                            rx,
+                            &allowed_panes,
+                            &allowed_services,
+                            &svc_keys,
+                            running_services,
+                            wait_re.as_ref(),
+                            already_matched,
+                            req.wait_quiet_ms,
+                            timeout_ms,
+                        )
+                        .await;
+                        settled = Some(ok);
+                        settle_wait_ms = Some(waited);
+                    }
+                }
+            }
+            let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
+            let (active_run_id, panes, proxy_records, service_keys) = match active_run {
+                Some(run) => {
+                    // When `--request-id` is supplied, include traffic from all services in the run
+                    // so downstream service logs can correlate via the upstream route's `trace_id`.
+                    let svcs: std::collections::BTreeSet<String> =
+                        if req.services.is_empty() || req.request_id.is_some() {
+                            run.selections.keys().cloned().collect()
+                        } else {
+                            req.services.iter().cloned().collect()
+                        };
+                    let scope = run_traffic_scope(ctx, &run);
+                    let include_probes = req.request_id.is_some();
+                    let recs = ctx.proxy.records_for_run(&scope, &svcs, include_probes);
+                    let svc_keys = run_service_keys(&run);
+                    (
+                        Some(run.id.clone()),
+                        ctx.pty
+                            .snapshot_observations_for_run(&run, req.pane_name.as_deref()),
+                        recs,
+                        svc_keys,
+                    )
+                }
+                None => (None, Vec::new(), Vec::new(), BTreeMap::new()),
+            };
+            ctx.observation
+                .query_logs(
+                    &req,
+                    active_run_id,
+                    panes,
+                    proxy_records,
+                    &service_keys,
+                    false,
+                )
+                .map(|mut resp| {
+                    resp.settled = settled;
+                    resp.settle_wait_ms = settle_wait_ms;
+                    RpcResultData::LogQuery(Box::new(resp))
+                })
+        }
+        .await,
+        RpcMethod::SummarizeLogs {
+            key,
+            run_id,
+            after_cursor,
+        } => {
+            let active_run = find_active_or_pending_run(ctx, &key, run_id.as_deref());
+            let (active_run_id, panes, proxy_summary) = match active_run {
+                Some(run) => {
+                    let svcs: std::collections::BTreeSet<String> =
+                        run.selections.keys().cloned().collect();
+                    let scope = run_traffic_scope(ctx, &run);
+                    let ps = ctx.proxy.summarize_traffic(&scope, &svcs, after_cursor);
+                    (
+                        Some(run.id.clone()),
+                        ctx.pty.snapshot_observations_for_run(&run, None),
+                        ps,
+                    )
+                }
+                None => (None, Vec::new(), runtree_protocol::ProxySummary::default()),
+            };
+            ctx.observation
+                .summarize_run(&key, run_id.as_deref(), active_run_id, panes, proxy_summary)
+                .map(|s| RpcResultData::LogSummary(Box::new(s)))
+        }
+        RpcMethod::CreateLogMark {
+            key,
+            run_id: _,
+            name,
+            note,
+            auto,
+        } => {
+            let mark = ctx.observation.set_mark(&key, name, note, auto);
+            Ok(RpcResultData::LogMark(mark))
+        }
+        RpcMethod::ListLogMarks { key, run_id } => {
+            let active_run = find_active_or_pending_run(ctx, &key, run_id.as_deref());
+            match ctx.observation.list_marks(
+                &key,
+                run_id.as_deref(),
+                active_run.as_ref().map(|r| r.id.as_str()),
+            ) {
+                Some(marks) => Ok(RpcResultData::LogMarks(marks)),
+                None => Err(RuntreeError::new(
+                    "RUN_NOT_FOUND",
+                    "No active or recently rolled-back run found for log marks",
+                    ExitCode::NotFound,
+                )
+                .with_hint("Run `runtree status --active --compact --json` to list active runs.")),
+            }
+        }
+        RpcMethod::RecordLifecycleEvent {
+            key,
+            run_id: _,
+            service,
+            generation,
+            event,
+            exit_code,
+            detail,
+        } => {
+            let cursor = ctx.observation.record_lifecycle(
+                &key, service, generation, event, exit_code, detail,
+            );
+            Ok(RpcResultData::Cursor { cursor })
+        }
+        RpcMethod::ArchiveRollback {
+            key,
+            run_id,
+            service_panes,
+            reason,
+        } => {
+            let panes = ctx
+                .pty
+                .snapshot_observations_for_service_panes(&service_panes);
+            let mut scope = TrafficRunScope::default();
+            scope.deployment_ids.insert(run_id.clone());
+            let mut svcs = std::collections::BTreeSet::new();
+            for (svc_id, pane_id) in &service_panes {
+                scope.pane_ids.insert(pane_id.clone());
+                scope.service_pairs.insert((run_id.clone(), svc_id.clone()));
+                svcs.insert(svc_id.clone());
+            }
+            let proxy_records = ctx.proxy.records_for_run(&scope, &svcs, false);
+            let proxy_summary = ctx.proxy.summarize_traffic(&scope, &svcs, None);
+            ctx.observation.archive_rollback(
+                key,
+                run_id,
+                panes,
+                proxy_records,
+                proxy_summary,
+                reason,
+            );
+            Ok(RpcResultData::Ok)
+        }
+        RpcMethod::StreamEvents(req) => (|| -> RuntreeResult<RpcResultData> {
+            let rx = ctx.observation.subscribe_live();
+            let grep = compile_regexes(&req.grep, "--grep")?;
+            let exclude = compile_regexes(&req.exclude, "--exclude")?;
+            let active_run = find_active_or_pending_run(ctx, &req.key, req.run_id.as_deref());
+            let (active_run_id, panes, pane_ids, proxy_records, service_keys, traffic_scope) =
+                match active_run {
+                    Some(run) => {
+                        let svcs: std::collections::BTreeSet<String> = if req.services.is_empty() {
+                            run.selections.keys().cloned().collect()
+                        } else {
+                            req.services.iter().cloned().collect()
+                        };
+                        let scope = run_traffic_scope(ctx, &run);
+                        let recs = if req.include_proxy {
+                            ctx.proxy.records_for_run(&scope, &svcs, false)
+                        } else {
+                            Vec::new()
+                        };
+                        let svc_keys = run_service_keys(&run);
+                        (
+                            Some(run.id.clone()),
+                            ctx.pty
+                                .snapshot_observations_for_run(&run, req.pane_name.as_deref()),
+                            ctx.pty
+                                .pane_ids_for_run(&run, &req.services, req.pane_name.as_deref()),
+                            recs,
+                            svc_keys,
+                            scope,
+                        )
+                    }
+                    None => (
+                        None,
+                        Vec::new(),
+                        std::collections::BTreeSet::new(),
+                        Vec::new(),
+                        BTreeMap::new(),
+                        TrafficRunScope::default(),
+                    ),
+                };
+            let init_query = runtree_protocol::LogQueryRequest {
+                key: req.key.clone(),
+                run_id: req.run_id.clone(),
+                services: req.services.clone(),
+                pane_name: req.pane_name.clone(),
+                after_cursor: req.after_cursor,
+                since_mark: req.since_mark.clone(),
+                since_ms: req.since_ms,
+                lines: req.lines,
+                grep: req.grep.clone(),
+                exclude: req.exclude.clone(),
+                collapse: req.collapse,
+                include_proxy: req.include_proxy,
+                include_lifecycle: req.include_lifecycle,
+                max_line_bytes: req.max_line_bytes,
+                ..Default::default()
+            };
+            let running_services: std::collections::BTreeSet<String> = panes
+                .iter()
+                .filter(|p| {
+                    p.state == runtree_protocol::ServiceState::Running
+                        && (req.services.is_empty()
+                            || req.services.iter().any(|s| s == &p.service_id))
+                })
+                .map(|p| p.service_id.clone())
+                .collect();
+            let mut init = ctx.observation.query_logs(
+                &init_query,
+                active_run_id,
+                panes,
+                proxy_records,
+                &service_keys,
+                req.no_hoist_service,
+            )?;
+            if req.zero_backfill {
+                init.events.clear();
+                init.next_cursor = ctx.observation.current_cursor();
+            }
+            let base_ts_ms = chrono::DateTime::parse_from_rfc3339(&init.base_ts)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or_else(|_| Utc::now().timestamp_millis());
+            *subscribed = false;
+            *event_rx = None;
+            *log_streams = None;
+            *traffic_stream = None;
+            let hoisted_service = if req.no_hoist_service {
+                None
+            } else {
+                init.service.clone()
+            };
+            if !running_services.is_empty() {
+                *obs_stream = Some(EventStreamState {
+                    rx,
+                    key: req.key,
+                    service_keys,
+                    traffic_scope,
+                    pane_ids,
+                    services: req.services.into_iter().collect(),
+                    running_services,
+                    hoisted_service: hoisted_service.clone(),
+                    base_ts_ms,
+                    last_seq: init.next_cursor,
+                    grep,
+                    exclude,
+                    include_proxy: req.include_proxy,
+                    include_lifecycle: req.include_lifecycle,
+                    max_line_bytes: match req.max_line_bytes {
+                        Some(0) => None,
+                        Some(n) => Some(n),
+                        None => Some(2048),
+                    },
+                });
+            } else {
+                *obs_stream = None;
+            }
+            Ok(RpcResultData::EventStreamInit {
+                run_id: init.run_id,
+                service: hoisted_service,
+                base_ts: init.base_ts,
+                events: init.events,
+                next_cursor: init.next_cursor,
+            })
+        })(),
+        RpcMethod::QueryTraffic(req) => (|| -> RuntreeResult<RpcResultData> {
+            if let Some(ref spec) = req.status_spec {
+                validate_status_spec(spec)?;
+            }
+            let lookup_key = req.key.clone().unwrap_or_default();
+            let active_run = if req.key.is_some() || req.deployment_id.is_some() {
+                find_active_or_pending_run(ctx, &lookup_key, req.deployment_id.as_deref())
+            } else {
+                None
+            };
+            let min_seq_from_mark = if let Some(ref mark_name) = req.since_mark {
+                if let Ok(seq) = mark_name.trim().parse::<u64>() {
+                    Some(seq)
+                } else if req.key.is_some() || req.deployment_id.is_some() {
+                    let marks = ctx
+                        .observation
+                        .list_marks(
+                            &lookup_key,
+                            req.deployment_id.as_deref(),
+                            active_run.as_ref().map(|r| r.id.as_str()),
+                        )
+                        .unwrap_or_default();
+                    let found = marks
+                        .iter()
+                        .rev()
+                        .find(|m| m.name == mark_name.trim())
+                        .map(|m| m.cursor)
+                        .ok_or_else(|| {
+                            RuntreeError::new(
+                                "MARK_NOT_FOUND",
+                                format!("Log mark \"{mark_name}\" not found"),
+                                ExitCode::NotFound,
+                            )
+                            .with_hint("Run `runtree logs marks` to list available checkpoints.")
+                        })?;
+                    Some(found)
+                } else {
+                    return Err(RuntreeError::new(
+                        "MARK_NOT_FOUND",
+                        format!("Log mark \"{mark_name}\" requires a target run"),
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+            } else {
+                None
+            };
+            let scope = active_run.as_ref().map(|r| run_traffic_scope(ctx, r));
+            let archived_records = if active_run.is_none() {
+                req.deployment_id
+                    .as_deref()
+                    .and_then(|dep_id| ctx.observation.archived_proxy_records(dep_id))
+            } else {
+                None
+            };
+            ctx.proxy
+                .query_traffic(
+                    &req,
+                    scope.as_ref(),
+                    archived_records.as_deref(),
+                    min_seq_from_mark,
+                )
+                .map(|resp| RpcResultData::TrafficQuery(Box::new(resp)))
+        })(),
+        RpcMethod::StreamTraffic(req) => (|| -> RuntreeResult<RpcResultData> {
+            if let Some(ref spec) = req.status_spec {
+                validate_status_spec(spec)?;
+            }
+            let lookup_key = req.key.clone().unwrap_or_default();
+            let active_run = if req.key.is_some() || req.deployment_id.is_some() {
+                find_active_or_pending_run(ctx, &lookup_key, req.deployment_id.as_deref())
+            } else {
+                None
+            };
+            let min_seq_from_mark = if let Some(ref mark_name) = req.since_mark {
+                if let Ok(seq) = mark_name.trim().parse::<u64>() {
+                    Some(seq)
+                } else if req.key.is_some() || req.deployment_id.is_some() {
+                    let marks = ctx
+                        .observation
+                        .list_marks(
+                            &lookup_key,
+                            req.deployment_id.as_deref(),
+                            active_run.as_ref().map(|r| r.id.as_str()),
+                        )
+                        .unwrap_or_default();
+                    let found = marks
+                        .iter()
+                        .rev()
+                        .find(|m| m.name == mark_name.trim())
+                        .map(|m| m.cursor)
+                        .ok_or_else(|| {
+                            RuntreeError::new(
+                                "MARK_NOT_FOUND",
+                                format!("Log mark \"{mark_name}\" not found"),
+                                ExitCode::NotFound,
+                            )
+                            .with_hint("Run `runtree logs marks` to list available checkpoints.")
+                        })?;
+                    Some(found)
+                } else {
+                    return Err(RuntreeError::new(
+                        "MARK_NOT_FOUND",
+                        format!("Log mark \"{mark_name}\" requires a target run"),
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+            } else {
+                None
+            };
+            let scope = active_run.as_ref().map(|r| run_traffic_scope(ctx, r));
+            let rx = ctx.proxy.subscribe_traffic();
+            let init_q = runtree_protocol::TrafficQueryRequest {
+                key: req.key.clone(),
+                deployment_id: req.deployment_id.clone(),
+                service: req.service.clone(),
+                status_spec: req.status_spec.clone(),
+                errors_only: req.errors_only,
+                request_id: req.request_id.clone(),
+                trace_id: req.trace_id.clone(),
+                after_cursor: req.after_cursor,
+                since_mark: None,
+                since_ms: req.since_ms,
+                include_probes: req.include_probes,
+                limit: req.limit,
+            };
+            let init = ctx
+                .proxy
+                .query_traffic(&init_q, scope.as_ref(), None, min_seq_from_mark)?;
+            *subscribed = false;
+            *event_rx = None;
+            *log_streams = None;
+            *obs_stream = None;
+            *traffic_stream = Some(TrafficStreamState {
+                rx,
+                scope,
+                deployment_id: req.deployment_id,
+                service: req.service,
+                status_spec: req.status_spec,
+                errors_only: req.errors_only,
+                request_id: req.request_id,
+                trace_id: req.trace_id,
+                include_probes: req.include_probes,
+                last_seq: init.next_cursor,
+            });
+            Ok(RpcResultData::TrafficStreamInit {
+                records: init.records,
+                next_cursor: init.next_cursor,
+            })
+        })(),
         RpcMethod::SnapshotPane { pane_id } => {
             ctx.pty.snapshot_pane(&pane_id).map(RpcResultData::Snapshot)
         }
@@ -1334,6 +2238,8 @@ async fn process_client_line(
             include_lifecycle: inc_lc,
             status_only: st_only,
         } => {
+            *obs_stream = None;
+            *traffic_stream = None;
             *log_streams = None;
             *filter_panes = pane_ids.into_iter().collect();
             *include_lifecycle = inc_lc;
@@ -1417,6 +2323,8 @@ async fn process_client_line(
         }
     };
 
+    let send_stream_done =
+        matches!(outcome, Ok(RpcResultData::EventStreamInit { .. })) && obs_stream.is_none();
     let resp = match outcome {
         Ok(data) => RpcResponse {
             id: req_id,
@@ -1432,7 +2340,22 @@ async fn process_client_line(
         },
     };
 
-    write_frame(writer, &ServerFrame::Response(resp))
+    if write_frame(writer, &ServerFrame::Response(resp))
         .await
-        .is_ok()
+        .is_err()
+    {
+        return false;
+    }
+    if send_stream_done {
+        let done = ServerFrame::Event(RpcPushEvent::PaneStatus {
+            pane_id: String::new(),
+            running: false,
+            pid: None,
+            exit_code: None,
+        });
+        if write_frame(writer, &done).await.is_err() {
+            return false;
+        }
+    }
+    true
 }

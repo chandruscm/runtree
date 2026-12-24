@@ -7,6 +7,18 @@ pub async fn verification_logs(
     plan: &runtree_protocol::ResolvedDeployment,
     checks: &[crate::probes::VerifyCheckResult],
 ) -> BTreeMap<String, runtree_protocol::LogExcerpt> {
+    verification_logs_since(plan, checks, None).await
+}
+
+/// Captures redacted log excerpts for services related to failed verify checks.
+/// When `since_cursor` is provided, captures strictly the bracketed `[since_cursor..]` delta
+/// emitted during the verify check (falling back to trailing `recent_logs` if the service
+/// emitted nothing during verify, e.g. if it exited earlier).
+pub async fn verification_logs_since(
+    plan: &runtree_protocol::ResolvedDeployment,
+    checks: &[crate::probes::VerifyCheckResult],
+    since_cursor: Option<u64>,
+) -> BTreeMap<String, runtree_protocol::LogExcerpt> {
     let mut logs = BTreeMap::new();
     let related: BTreeSet<_> = plan
         .verify
@@ -31,13 +43,62 @@ pub async fn verification_logs(
         return logs;
     };
     for id in related {
-        if run.origins.get(id) == Some(&runtree_protocol::ServiceOrigin::Runtree)
-            && let Some(pane) = panes.iter().find(|p| {
-                p.kind == runtree_protocol::PaneKind::Runner
-                    && p.service_id == *id
-                    && p.deployment_key() == run.service_key(id)
-            })
-            && let Some(excerpt) = client.recent_logs(&pane.pane_id, FAILURE_LINES).await
+        if run.origins.get(id) != Some(&runtree_protocol::ServiceOrigin::Runtree) {
+            continue;
+        }
+        if let Some(cursor) = since_cursor
+            && let Ok(resp) = client
+                .query_logs(runtree_protocol::LogQueryRequest {
+                    key: key.clone(),
+                    run_id: Some(run.id.clone()),
+                    services: vec![id.clone()],
+                    after_cursor: Some(cursor),
+                    lines: FAILURE_LINES as u32,
+                    collapse: true,
+                    ..Default::default()
+                })
+                .await
+            && !resp.events.is_empty()
+        {
+            let lines: Vec<String> = resp
+                .events
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    runtree_protocol::ObservationEvent::Log {
+                        text: Some(t),
+                        repeat,
+                        ..
+                    } => Some(match repeat {
+                        Some(n) if n > 1 => format!("{t} (x{n})"),
+                        _ => t,
+                    }),
+                    runtree_protocol::ObservationEvent::Log {
+                        json: Some(j),
+                        repeat,
+                        ..
+                    } => serde_json::to_string(&j).ok().map(|s| match repeat {
+                        Some(n) if n > 1 => format!("{s} (x{n})"),
+                        _ => s,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if !lines.is_empty() {
+                logs.insert(
+                    id.clone(),
+                    runtree_protocol::LogExcerpt {
+                        recent_logs: lines,
+                        logs_truncated: resp.truncated || resp.dropped_before_cursor,
+                    },
+                );
+                continue;
+            }
+        }
+        if let Some(pane) = panes.iter().find(|p| {
+            p.kind == runtree_protocol::PaneKind::Runner
+                && p.service_id == *id
+                && p.deployment_key() == run.service_key(id)
+        }) && let Some(excerpt) = client.recent_logs(&pane.pane_id, FAILURE_LINES).await
         {
             logs.insert(id.clone(), excerpt);
         }

@@ -8,14 +8,299 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const REDACTED: &str = "***REDACTED***";
 
+/// Upper bound on secret byte length for lightweight derived encodings (JSON, URL, HTML, shell).
+const MAX_LIGHT_DERIVE_BYTES: usize = 2048;
 /// Upper bound on secret byte length for heavy derived encodings (hex, 3-offset Base64, double-JSON).
 const MAX_HEAVY_DERIVE_BYTES: usize = 512;
+/// Upper bound on a single raw pattern length inserted into the dense DFA.
+const MAX_RAW_PATTERN_BYTES: usize = 16 * 1024;
 /// Upper bound on total expanded patterns compiled into one DFA to prevent DoS from huge cert bundles.
 const MAX_EXPANDED_PATTERNS: usize = 4096;
+/// Hard byte budget for the dense DFA transition table (`u32` entries * 4 bytes) when adding derived encodings.
+const MAX_DFA_TRANSITION_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum line length eligible for fast-path structured JSON parsing.
 const MAX_JSON_LINE_BYTES: usize = 64 * 1024;
 /// Maximum nested JSON-string unwrap depth inside structured JSON logs.
 const MAX_NESTED_JSON_DEPTH: u8 = 3;
+
+/// Tracks secret taint through structured JSON and export trees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExportTaint {
+    #[default]
+    Clean,
+    Tainted,
+    Array(Vec<ExportTaint>),
+    Object {
+        tainted_keys: BTreeSet<String>,
+        values: BTreeMap<String, ExportTaint>,
+    },
+}
+
+impl ExportTaint {
+    pub fn is_tainted(&self) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::Tainted => true,
+            Self::Array(items) => items.iter().any(Self::is_tainted),
+            Self::Object {
+                tainted_keys,
+                values,
+            } => !tainted_keys.is_empty() || values.values().any(Self::is_tainted),
+        }
+    }
+
+    pub fn lookup(&self, dotted_path: &str) -> bool {
+        self.lookup_path(dotted_path).is_tainted()
+    }
+
+    pub fn lookup_path(&self, dotted_path: &str) -> Self {
+        if dotted_path.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Clean => Self::Clean,
+            Self::Tainted => Self::Tainted,
+            Self::Array(items) => {
+                if let Ok(idx) = dotted_path.parse::<usize>() {
+                    return items.get(idx).cloned().unwrap_or(Self::Clean);
+                }
+                if let Some((head, rest)) = dotted_path.split_once('.')
+                    && let Ok(idx) = head.parse::<usize>()
+                {
+                    return items
+                        .get(idx)
+                        .map_or(Self::Clean, |child| child.lookup_path(rest));
+                }
+                Self::Clean
+            }
+            Self::Object { values, .. } => {
+                if let Some(exact) = values.get(dotted_path) {
+                    return exact.clone();
+                }
+                let mut best: Option<(&str, &ExportTaint)> = None;
+                for (k, child) in values {
+                    if dotted_path.len() > k.len()
+                        && dotted_path.starts_with(k.as_str())
+                        && dotted_path.as_bytes()[k.len()] == b'.'
+                        && best.is_none_or(|(bk, _)| k.len() > bk.len())
+                    {
+                        best = Some((k.as_str(), child));
+                    }
+                }
+                if let Some((k, child)) = best {
+                    return child.lookup_path(&dotted_path[k.len() + 1..]);
+                }
+                Self::Clean
+            }
+        }
+    }
+
+    pub fn child(&self, key: &str) -> Self {
+        match self {
+            Self::Clean => Self::Clean,
+            Self::Tainted => Self::Tainted,
+            Self::Array(items) => key
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| items.get(i))
+                .cloned()
+                .unwrap_or(Self::Clean),
+            Self::Object { values, .. } => values.get(key).cloned().unwrap_or(Self::Clean),
+        }
+    }
+
+    pub fn merge_patch(
+        &mut self,
+        base_val: &serde_json::Value,
+        patch_val: &serde_json::Value,
+        patch_taint: Self,
+    ) {
+        if let serde_json::Value::Object(patch_map) = patch_val {
+            match self {
+                Self::Clean | Self::Array(_) => {
+                    *self = Self::Object {
+                        tainted_keys: BTreeSet::new(),
+                        values: BTreeMap::new(),
+                    };
+                }
+                Self::Tainted => {
+                    if let serde_json::Value::Object(base_map) = base_val {
+                        let values = base_map
+                            .keys()
+                            .map(|k| (k.clone(), Self::Tainted))
+                            .collect();
+                        *self = Self::Object {
+                            tainted_keys: BTreeSet::new(),
+                            values,
+                        };
+                    } else {
+                        *self = Self::Object {
+                            tainted_keys: BTreeSet::new(),
+                            values: BTreeMap::new(),
+                        };
+                    }
+                }
+                Self::Object { .. } => {}
+            }
+            if let Self::Object {
+                tainted_keys,
+                values,
+            } = self
+            {
+                for (k, pv) in patch_map {
+                    if pv.is_null() {
+                        values.remove(k);
+                        tainted_keys.remove(k);
+                    } else {
+                        let key_is_tainted = matches!(
+                            &patch_taint,
+                            Self::Object { tainted_keys: ptk, .. } if ptk.contains(k)
+                        );
+                        if key_is_tainted {
+                            tainted_keys.insert(k.clone());
+                        }
+                        let pt = patch_taint.child(k);
+                        let child_base = base_val
+                            .as_object()
+                            .and_then(|m| m.get(k))
+                            .unwrap_or(&serde_json::Value::Null);
+                        if let Some(existing) = values.get_mut(k) {
+                            existing.merge_patch(child_base, pv, pt);
+                            if !existing.is_tainted() {
+                                values.remove(k);
+                            }
+                        } else if pt.is_tainted() {
+                            values.insert(k.clone(), pt);
+                        }
+                    }
+                }
+                if tainted_keys.is_empty() && values.is_empty() {
+                    *self = Self::Clean;
+                }
+            }
+        } else {
+            *self = patch_taint;
+        }
+    }
+
+    pub fn record_tainted_values(
+        &self,
+        val: &serde_json::Value,
+        sensitive: &mut SensitiveValues,
+    ) {
+        match self {
+            Self::Clean => {}
+            Self::Tainted => sensitive.record_secret_json(val),
+            Self::Array(items) => {
+                if let serde_json::Value::Array(vals) = val {
+                    for (t, v) in items.iter().zip(vals.iter()) {
+                        t.record_tainted_values(v, sensitive);
+                    }
+                }
+            }
+            Self::Object {
+                tainted_keys,
+                values,
+            } => {
+                for tk in tainted_keys {
+                    sensitive.record_secret(tk);
+                }
+                if let serde_json::Value::Object(vmap) = val {
+                    for (k, child_taint) in values {
+                        if let Some(child_val) = vmap.get(k) {
+                            child_taint.record_tainted_values(child_val, sensitive);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Redacts a resolved JSON/export value using both provenance taint (redacting even short
+    /// or low-entropy tainted leaves) and global known-secret scanning for untainted leaves.
+    pub fn redact_value(&self, val: &mut serde_json::Value, sensitive: &SensitiveValues) {
+        match self {
+            Self::Clean => {
+                sensitive.redact_json_value(val);
+            }
+            Self::Tainted => redact_tainted_json_leaves(val, sensitive),
+            Self::Array(items) => {
+                if let serde_json::Value::Array(vals) = val {
+                    for (idx, v) in vals.iter_mut().enumerate() {
+                        match items.get(idx) {
+                            Some(t) => t.redact_value(v, sensitive),
+                            None => {
+                                sensitive.redact_json_value(v);
+                            }
+                        }
+                    }
+                } else {
+                    sensitive.redact_json_value(val);
+                }
+            }
+            Self::Object {
+                tainted_keys,
+                values,
+            } => {
+                if let serde_json::Value::Object(map) = val {
+                    let any_key_change = !tainted_keys.is_empty()
+                        || map.keys().any(|k| sensitive.redact(k) != *k);
+                    if any_key_change {
+                        for (k, mut v) in std::mem::take(map) {
+                            let child_taint = values.get(&k).unwrap_or(&Self::Clean);
+                            child_taint.redact_value(&mut v, sensitive);
+                            let out_key = if tainted_keys.contains(&k) {
+                                REDACTED.to_string()
+                            } else {
+                                sensitive.redact(&k)
+                            };
+                            map.insert(out_key, v);
+                        }
+                    } else {
+                        for (k, v) in map.iter_mut() {
+                            let child_taint = values.get(k).unwrap_or(&Self::Clean);
+                            child_taint.redact_value(v, sensitive);
+                        }
+                    }
+                } else {
+                    sensitive.redact_json_value(val);
+                }
+            }
+        }
+    }
+}
+
+fn redact_tainted_json_leaves(val: &mut serde_json::Value, sensitive: &SensitiveValues) {
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.trim().is_empty() {
+                *s = REDACTED.to_string();
+            }
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+            *val = serde_json::Value::String(REDACTED.to_string());
+        }
+        serde_json::Value::Null => {}
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_tainted_json_leaves(item, sensitive);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let any_key_change = map.keys().any(|k| sensitive.redact(k) != *k);
+            if any_key_change {
+                for (k, mut v) in std::mem::take(map) {
+                    redact_tainted_json_leaves(&mut v, sensitive);
+                    map.insert(sensitive.redact(&k), v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    redact_tainted_json_leaves(v, sensitive);
+                }
+            }
+        }
+    }
+}
 
 /// Per-resolution redaction material. Only sent over the private launch RPC,
 /// never included in status, persisted selections or diagnostic Debug output.
@@ -81,18 +366,14 @@ struct CompiledRedactor {
 }
 
 impl CompiledRedactor {
-    fn build(patterns: &[String]) -> Option<Self> {
-        if patterns.is_empty() {
+    fn build(base_patterns: &[String], derived_patterns: &[String]) -> Option<Self> {
+        if base_patterns.is_empty() && derived_patterns.is_empty() {
             return None;
         }
-        let prefilter = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(patterns)
-            .ok()?;
 
         // Assign compact byte equivalence classes (`0` reserved for bytes absent from all patterns).
         let mut seen = [false; 256];
-        for pat in patterns {
+        for pat in base_patterns.iter().chain(derived_patterns.iter()) {
             for &b in pat.as_bytes() {
                 seen[b as usize] = true;
             }
@@ -115,17 +396,24 @@ impl CompiledRedactor {
             next_class
         };
 
-        // Build trie with exact per-state `depths` and `max_match_len`.
+        // Build trie with exact per-state `depths` and `max_match_len`, enforcing a hard
+        // memory budget on derived patterns while always prioritizing raw base secrets.
         const MISSING: u32 = u32::MAX;
+        let max_derived_states = (MAX_DFA_TRANSITION_BYTES / (stride.max(1) * 4)).max(1024);
+        let max_total_states = max_derived_states.saturating_mul(2);
         let mut transitions = vec![MISSING; stride];
         let mut depths = vec![0u32];
         let mut max_match_len = vec![0u32];
         let mut max_pattern_len = 0usize;
+        let mut accepted: Vec<&str> = Vec::with_capacity(base_patterns.len() + derived_patterns.len());
 
-        for pat in patterns {
+        let mut insert_pattern = |pat: &str, state_cap: usize| -> bool {
             let bytes = pat.as_bytes();
             if bytes.is_empty() {
-                continue;
+                return false;
+            }
+            if depths.len().saturating_add(bytes.len()) > state_cap {
+                return false;
             }
             max_pattern_len = max_pattern_len.max(bytes.len());
             let mut cur = 0usize;
@@ -145,7 +433,27 @@ impl CompiledRedactor {
                 }
             }
             max_match_len[cur] = max_match_len[cur].max(bytes.len() as u32);
+            true
+        };
+
+        for pat in base_patterns {
+            if insert_pattern(pat, max_total_states) {
+                accepted.push(pat.as_str());
+            }
         }
+        for pat in derived_patterns {
+            if insert_pattern(pat, max_derived_states) {
+                accepted.push(pat.as_str());
+            }
+        }
+        if accepted.is_empty() {
+            return None;
+        }
+
+        let prefilter = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .build(&accepted)
+            .ok()?;
 
         // Standard Aho-Corasick BFS: expand failure links into a complete dense DFA.
         let mut fail = vec![0u32; depths.len()];
@@ -212,7 +520,7 @@ pub struct StreamingRedactor {
     pending: Vec<u8>,
     pending_base: u64,
     stream_pos: u64,
-    active_match: Option<(u64, u64)>,
+    active_matches: VecDeque<(u64, u64)>,
     utf8_tail: [u8; 4],
     utf8_tail_len: usize,
 }
@@ -225,10 +533,15 @@ impl StreamingRedactor {
             pending: Vec::new(),
             pending_base: 0,
             stream_pos: 0,
-            active_match: None,
+            active_matches: VecDeque::new(),
             utf8_tail: [0u8; 4],
             utf8_tail_len: 0,
         }
+    }
+
+    /// Returns `true` when the redactor is currently holding uncommitted prefix or match bytes.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.active_matches.is_empty()
     }
 
     /// Feeds raw bytes into the streaming redactor, invoking `emit` for every verified
@@ -253,41 +566,41 @@ impl StreamingRedactor {
             let sid_idx = self.sid as usize;
             let match_len = compiled.max_match_len[sid_idx];
             if match_len > 0 {
-                let s = self.stream_pos - match_len as u64;
-                let e = self.stream_pos;
-                match self.active_match {
-                    None => self.active_match = Some((s, e)),
-                    Some((ms, me)) if s <= me => {
-                        self.active_match = Some((ms.min(s), e.max(me)));
-                    }
-                    Some((ms, me)) => {
-                        self.commit_active_match(ms, me, &mut emit);
-                        self.active_match = Some((s, e));
+                let mut s = self.stream_pos - match_len as u64;
+                let mut e = self.stream_pos;
+                while let Some(&(ms, me)) = self.active_matches.back() {
+                    if s <= me {
+                        self.active_matches.pop_back();
+                        s = s.min(ms);
+                        e = e.max(me);
+                    } else {
+                        break;
                     }
                 }
+                self.active_matches.push_back((s, e));
             }
 
             let depth = compiled.depths[sid_idx];
             let safe_frontier = self.stream_pos.saturating_sub(depth as u64);
 
-            if let Some((ms, me)) = self.active_match {
+            while let Some(&(ms, me)) = self.active_matches.front() {
                 if safe_frontier >= me {
+                    self.active_matches.pop_front();
                     self.commit_active_match(ms, me, &mut emit);
-                    self.active_match = None;
-                    if safe_frontier > self.pending_base {
-                        self.flush_plain_up_to(safe_frontier, &mut emit);
-                    }
                 } else {
-                    if safe_frontier >= ms && ms > self.pending_base {
-                        self.flush_plain_up_to(ms, &mut emit);
-                    }
-                    // Keep `pending` strictly bounded even under adversarial continuous overlaps.
-                    if ms <= self.pending_base && me > self.pending_base.saturating_add(max_pat) {
-                        let drop_n = (me - self.pending_base) as usize;
-                        let drop_n = drop_n.min(self.pending.len());
-                        self.pending.drain(..drop_n);
-                        self.pending_base += drop_n as u64;
-                    }
+                    break;
+                }
+            }
+
+            if let Some(&(ms, me)) = self.active_matches.front() {
+                if safe_frontier >= ms && ms > self.pending_base {
+                    self.flush_plain_up_to(ms, &mut emit);
+                }
+                // Keep `pending` strictly bounded even under adversarial continuous overlaps.
+                if ms <= self.pending_base && me > self.pending_base.saturating_add(max_pat) {
+                    let drop_n = ((me - self.pending_base) as usize).min(self.pending.len());
+                    self.pending.drain(..drop_n);
+                    self.pending_base += drop_n as u64;
                 }
             } else if safe_frontier > self.pending_base {
                 self.flush_plain_up_to(safe_frontier, &mut emit);
@@ -295,9 +608,9 @@ impl StreamingRedactor {
         }
     }
 
-    /// Commits any pending active match and flushes all remaining buffered bytes at EOF.
+    /// Commits any pending active matches and flushes all remaining buffered bytes at EOF.
     pub fn finish_segments(&mut self, mut emit: impl FnMut(RedactSegment<'_>)) {
-        if let Some((ms, me)) = self.active_match.take() {
+        while let Some((ms, me)) = self.active_matches.pop_front() {
             self.commit_active_match(ms, me, &mut emit);
         }
         if !self.pending.is_empty() {
@@ -309,6 +622,7 @@ impl StreamingRedactor {
             self.pending_base += self.pending.len() as u64;
             self.pending.clear();
         }
+        self.sid = 0;
     }
 
     fn commit_active_match(&mut self, ms: u64, me: u64, emit: &mut impl FnMut(RedactSegment<'_>)) {
@@ -348,7 +662,13 @@ impl StreamingRedactor {
             RedactSegment::Plain { bytes, .. } => raw_out.extend_from_slice(bytes),
             RedactSegment::Redacted { .. } => raw_out.extend_from_slice(REDACTED.as_bytes()),
         });
-        self.decode_utf8_chunk(&raw_out, out, false);
+        push_utf8_bytes(
+            &raw_out,
+            out,
+            &mut self.utf8_tail,
+            &mut self.utf8_tail_len,
+            false,
+        );
     }
 
     /// Finishes the stream and flushes any remaining text (and any genuinely truncated UTF-8 tail).
@@ -358,51 +678,13 @@ impl StreamingRedactor {
             RedactSegment::Plain { bytes, .. } => raw_out.extend_from_slice(bytes),
             RedactSegment::Redacted { .. } => raw_out.extend_from_slice(REDACTED.as_bytes()),
         });
-        self.decode_utf8_chunk(&raw_out, out, true);
-    }
-
-    fn decode_utf8_chunk(&mut self, chunk: &[u8], out: &mut String, eof: bool) {
-        let mut buf: Vec<u8>;
-        let slice: &[u8] = if self.utf8_tail_len > 0 {
-            buf = Vec::with_capacity(self.utf8_tail_len + chunk.len());
-            buf.extend_from_slice(&self.utf8_tail[..self.utf8_tail_len]);
-            buf.extend_from_slice(chunk);
-            self.utf8_tail_len = 0;
-            &buf
-        } else {
-            chunk
-        };
-
-        let mut rest = slice;
-        while !rest.is_empty() {
-            match std::str::from_utf8(rest) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        // SAFETY: guaranteed valid UTF-8 by `Utf8Error::valid_up_to`.
-                        let valid = unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
-                        out.push_str(valid);
-                    }
-                    rest = &rest[valid_up_to..];
-                    if let Some(invalid_len) = err.error_len() {
-                        out.push('\u{FFFD}');
-                        rest = &rest[invalid_len..];
-                    } else if eof {
-                        out.push('\u{FFFD}');
-                        break;
-                    } else {
-                        let len = rest.len().min(4);
-                        self.utf8_tail[..len].copy_from_slice(&rest[..len]);
-                        self.utf8_tail_len = len;
-                        break;
-                    }
-                }
-            }
-        }
+        push_utf8_bytes(
+            &raw_out,
+            out,
+            &mut self.utf8_tail,
+            &mut self.utf8_tail_len,
+            true,
+        );
     }
 }
 
@@ -410,6 +692,7 @@ impl StreamingRedactor {
 struct AnsiTag {
     clean_pos: u64,
     is_sgr: bool,
+    is_osc8_close: bool,
     seq: String,
 }
 
@@ -434,6 +717,14 @@ struct AnsiPerformer {
 }
 
 impl AnsiPerformer {
+    fn push_tag(&mut self, tag: AnsiTag) {
+        if !self.redactor.has_pending() && self.tags.is_empty() && self.utf8_len == 0 {
+            self.out.push_str(&tag.seq);
+        } else {
+            self.tags.push_back(tag);
+        }
+    }
+
     fn flush_segments_into_out(&mut self, bytes: &[u8]) {
         let tags = &mut self.tags;
         let out = &mut self.out;
@@ -454,7 +745,7 @@ impl AnsiPerformer {
         self.redactor.finish_segments(|seg| {
             emit_ansi_segment(seg, tags, out, utf8_buf, utf8_len);
         });
-        // Flush any remaining trailing ANSI tags (e.g. final reset `\x1b[0m`)
+        // Flush any remaining trailing ANSI tags (e.g. final reset `\x1b[0m` or OSC 8 close)
         while let Some(tag) = tags.pop_front() {
             out.push_str(&tag.seq);
         }
@@ -465,7 +756,13 @@ impl AnsiPerformer {
     }
 }
 
-fn push_utf8_bytes(bytes: &[u8], out: &mut String, tail: &mut [u8; 4], tail_len: &mut usize) {
+fn push_utf8_bytes(
+    bytes: &[u8],
+    out: &mut String,
+    tail: &mut [u8; 4],
+    tail_len: &mut usize,
+    eof: bool,
+) {
     let mut owned;
     let slice: &[u8] = if *tail_len > 0 {
         owned = Vec::with_capacity(*tail_len + bytes.len());
@@ -493,6 +790,9 @@ fn push_utf8_bytes(bytes: &[u8], out: &mut String, tail: &mut [u8; 4], tail_len:
                 if let Some(bad) = e.error_len() {
                     out.push('\u{FFFD}');
                     rest = &rest[bad..];
+                } else if eof {
+                    out.push('\u{FFFD}');
+                    break;
                 } else {
                     let len = rest.len().min(4);
                     tail[..len].copy_from_slice(&rest[..len]);
@@ -523,17 +823,17 @@ fn emit_ansi_segment(
                 let rel = tag.clean_pos.saturating_sub(start) as usize;
                 let rel = rel.min(bytes.len());
                 if rel > cursor {
-                    push_utf8_bytes(&bytes[cursor..rel], out, utf8_buf, utf8_len);
+                    push_utf8_bytes(&bytes[cursor..rel], out, utf8_buf, utf8_len, false);
                     cursor = rel;
                 }
                 out.push_str(&tag.seq);
             }
             if cursor < bytes.len() {
-                push_utf8_bytes(&bytes[cursor..], out, utf8_buf, utf8_len);
+                push_utf8_bytes(&bytes[cursor..], out, utf8_buf, utf8_len, false);
             }
         }
         RedactSegment::Redacted { start, end } => {
-            // Emit any tags strictly at or before the start of the redacted span.
+            // Emit any tags at or before the start of the redacted span.
             while let Some(front) = tags.front() {
                 if front.clean_pos > start {
                     break;
@@ -542,20 +842,20 @@ fn emit_ansi_segment(
                 out.push_str(&tag.seq);
             }
             out.push_str(REDACTED);
-            // Replay excised SGR sequences inside `(start, end]` after `***REDACTED***`
-            // so terminal colors never desync; drop non-SGR sequences inside the span.
-            let mut replay_sgr = Vec::new();
+            // Replay excised SGR and OSC 8 closing sequences strictly inside `(start, end)`
+            // right after `***REDACTED***`; preserve tags at `clean_pos == end` for what follows.
+            let mut replay = Vec::new();
             while let Some(front) = tags.front() {
-                if front.clean_pos > end {
+                if front.clean_pos >= end {
                     break;
                 }
                 let tag = tags.pop_front().expect("checked front");
-                if tag.is_sgr {
-                    replay_sgr.push(tag.seq);
+                if tag.is_sgr || tag.is_osc8_close {
+                    replay.push(tag.seq);
                 }
             }
-            for sgr in replay_sgr {
-                out.push_str(&sgr);
+            for seq in replay {
+                out.push_str(&seq);
             }
         }
     }
@@ -583,7 +883,7 @@ impl vte::Perform for AnsiPerformer {
         ignore: bool,
         action: char,
     ) {
-        if ignore || action != 'm' {
+        if ignore || action != 'm' || !intermediates.is_empty() {
             return;
         }
         let mut seq = String::from("\x1b[");
@@ -600,13 +900,11 @@ impl vte::Perform for AnsiPerformer {
                 seq.push_str(&p.to_string());
             }
         }
-        for &b in intermediates {
-            seq.push(b as char);
-        }
         seq.push(action);
-        self.tags.push_back(AnsiTag {
+        self.push_tag(AnsiTag {
             clean_pos: self.clean_pos,
             is_sgr: true,
+            is_osc8_close: false,
             seq,
         });
     }
@@ -623,33 +921,46 @@ impl vte::Perform for AnsiPerformer {
                     .get(1)
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .unwrap_or_default();
-                let uri = params
-                    .get(2)
-                    .map(|p| String::from_utf8_lossy(p).into_owned())
-                    .unwrap_or_default();
+                let uri = if params.len() > 2 {
+                    params[2..]
+                        .iter()
+                        .map(|p| String::from_utf8_lossy(p))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                } else {
+                    String::new()
+                };
+                let is_osc8_close = uri.is_empty();
                 let scrubbed_meta = self.sensitive.redact(&meta);
                 let scrubbed_uri = if uri.is_empty() {
                     uri
                 } else {
                     self.sensitive.redact_http_target(&uri)
                 };
-                self.tags.push_back(AnsiTag {
+                self.push_tag(AnsiTag {
                     clean_pos: self.clean_pos,
                     is_sgr: false,
+                    is_osc8_close,
                     seq: format!("\x1b]8;{scrubbed_meta};{scrubbed_uri}{terminator}"),
                 });
             }
             // OSC 0 / 2 window title
             b"0" | b"2" => {
                 let code = if first == b"0" { "0" } else { "2" };
-                let title = params
-                    .get(1)
-                    .map(|p| String::from_utf8_lossy(p).into_owned())
-                    .unwrap_or_default();
+                let title = if params.len() > 1 {
+                    params[1..]
+                        .iter()
+                        .map(|p| String::from_utf8_lossy(p))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                } else {
+                    String::new()
+                };
                 let scrubbed_title = self.sensitive.redact(&title);
-                self.tags.push_back(AnsiTag {
+                self.push_tag(AnsiTag {
                     clean_pos: self.clean_pos,
                     is_sgr: false,
+                    is_osc8_close: false,
                     seq: format!("\x1b]{code};{scrubbed_title}{terminator}"),
                 });
             }
@@ -712,26 +1023,30 @@ impl SensitiveValues {
             return;
         }
         let mut changed = false;
-        let mut add = |candidate: &str| {
-            if is_globally_redactable(candidate) && self.raw.insert(candidate.to_owned()) {
-                changed = true;
-            }
-        };
+        self.record_secret_leaf(value, 0, &mut changed);
+        if changed {
+            self.reset_compiled();
+        }
+    }
 
-        add(value);
+    fn record_secret_leaf(&mut self, value: &str, depth: u8, changed: &mut bool) {
+        if is_globally_redactable(value) && self.raw.insert(value.to_owned()) {
+            *changed = true;
+        }
         let trimmed = value.trim();
-        if trimmed != value {
-            add(trimmed);
+        if trimmed != value && is_globally_redactable(trimmed) && self.raw.insert(trimmed.into()) {
+            *changed = true;
         }
 
         // Multiline handling: structured JSON leaves vs PEM body lines vs generic multiline.
-        if trimmed.starts_with(['{', '['])
+        if depth < MAX_NESTED_JSON_DEPTH
+            && trimmed.starts_with(['{', '['])
             && trimmed.len() <= MAX_JSON_LINE_BYTES
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed)
         {
-            self.collect_secret_json_leaves(&json, &mut changed);
+            self.collect_secret_json_leaves(&json, depth + 1, changed);
         } else if value.contains('\n') || value.contains('\r') {
-            self.collect_multiline_secret_parts(value, &mut changed);
+            self.collect_multiline_secret_parts(value, changed);
         }
 
         // Reverse / unwrapped provenance: DSN password when the DSN itself is a secret.
@@ -740,14 +1055,14 @@ impl SensitiveValues {
             && let Some(pw) = url.password()
         {
             if is_globally_redactable(pw) && self.raw.insert(pw.to_owned()) {
-                changed = true;
+                *changed = true;
             }
             if let Some(decoded) = percent_decode_utf8(pw, false)
                 && decoded != pw
                 && is_globally_redactable(&decoded)
                 && self.raw.insert(decoded)
             {
-                changed = true;
+                *changed = true;
             }
         }
 
@@ -758,7 +1073,7 @@ impl SensitiveValues {
             && is_globally_redactable(&decoded)
             && self.raw.insert(decoded)
         {
-            changed = true;
+            *changed = true;
         }
 
         // Reverse / unwrapped provenance: printable-UTF-8 Base64/Base64URL-decoded value.
@@ -768,56 +1083,39 @@ impl SensitiveValues {
                     && is_globally_redactable(&decoded)
                     && self.raw.insert(decoded)
                 {
-                    changed = true;
+                    *changed = true;
                 }
             }
-        }
-
-        if changed {
-            self.reset_compiled();
         }
     }
 
     /// Recursively records all string leaves of a provenance-secret JSON value.
     pub fn record_secret_json(&mut self, value: &serde_json::Value) {
         let mut changed = false;
-        self.collect_secret_json_leaves(value, &mut changed);
+        self.collect_secret_json_leaves(value, 0, &mut changed);
         if changed {
             self.reset_compiled();
         }
     }
 
-    fn collect_secret_json_leaves(&mut self, value: &serde_json::Value, changed: &mut bool) {
+    fn collect_secret_json_leaves(
+        &mut self,
+        value: &serde_json::Value,
+        depth: u8,
+        changed: &mut bool,
+    ) {
         match value {
             serde_json::Value::String(s) => {
-                if is_globally_redactable(s) && self.raw.insert(s.clone()) {
-                    *changed = true;
-                }
-                let trimmed = s.trim();
-                if trimmed != s && is_globally_redactable(trimmed) && self.raw.insert(trimmed.into())
-                {
-                    *changed = true;
-                }
-                if s.contains('\n') || s.contains('\r') {
-                    self.collect_multiline_secret_parts(s, changed);
-                }
-                if trimmed.contains("://")
-                    && let Ok(url) = url::Url::parse(trimmed)
-                    && let Some(pw) = url.password()
-                    && is_globally_redactable(pw)
-                    && self.raw.insert(pw.to_owned())
-                {
-                    *changed = true;
-                }
+                self.record_secret_leaf(s, depth, changed);
             }
             serde_json::Value::Array(items) => {
                 for v in items {
-                    self.collect_secret_json_leaves(v, changed);
+                    self.collect_secret_json_leaves(v, depth, changed);
                 }
             }
             serde_json::Value::Object(map) => {
                 for v in map.values() {
-                    self.collect_secret_json_leaves(v, changed);
+                    self.collect_secret_json_leaves(v, depth, changed);
                 }
             }
             _ => {}
@@ -851,8 +1149,8 @@ impl SensitiveValues {
     fn compiled(&self) -> Option<Arc<CompiledRedactor>> {
         self.compiled
             .get_or_init(|| {
-                let patterns = expand_all_patterns(&self.raw);
-                CompiledRedactor::build(&patterns).map(Arc::new)
+                let (base, derived) = expand_all_patterns(&self.raw);
+                CompiledRedactor::build(&base, &derived).map(Arc::new)
             })
             .clone()
     }
@@ -1054,7 +1352,9 @@ impl SensitiveValues {
         };
 
         // Handle full URLs (`scheme://authority/path`) vs origin-form (`/path`)
-        let scrubbed_base = if let Some(scheme_idx) = before_query.find("://") {
+        let scrubbed_base = if let Some(scheme_idx) = before_query.find("://")
+            && is_valid_uri_scheme(&before_query[..scheme_idx])
+        {
             let after_scheme = &before_query[scheme_idx + 3..];
             let (authority, path) = match after_scheme.find('/') {
                 Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
@@ -1129,22 +1429,20 @@ impl SensitiveValues {
             return String::new();
         }
         let raw_redacted = self.redact(comp);
-        if raw_redacted != comp {
-            return raw_redacted;
-        }
-        // Check 1st and 2nd percent-decoded passes (preserving `+` in paths, decoding `+` in queries).
-        if let Some(d1) = percent_decode_utf8(comp, form_plus) {
+        // Check 1st and 2nd percent-decoded passes (preserving `+` in paths, decoding `+` in queries),
+        // running against `raw_redacted` so mixed raw + encoded secrets in one component are both caught.
+        if let Some(d1) = percent_decode_lossy(&raw_redacted, form_plus) {
             if self.redact(&d1) != d1 {
                 return REDACTED.to_string();
             }
             if d1.contains('%')
-                && let Some(d2) = percent_decode_utf8(&d1, form_plus)
+                && let Some(d2) = percent_decode_lossy(&d1, form_plus)
                 && self.redact(&d2) != d2
             {
                 return REDACTED.to_string();
             }
         }
-        comp.to_owned()
+        raw_redacted
     }
 
     pub fn redact_error(&self, mut err: crate::RuntreeError) -> crate::RuntreeError {
@@ -1158,28 +1456,39 @@ impl SensitiveValues {
         err
     }
 
-    /// Retains only secrets whose raw or derived encodings appear in `text`.
+    /// Retains only secrets whose raw or derived encodings appear in `text`,
+    /// preserving reverse-provenance children (such as decoded DSN passwords) of kept secrets.
     pub fn relevant_to(&self, text: &str) -> Self {
         if self.raw.is_empty() || text.is_empty() {
             return Self::default();
         }
-        let mut kept = BTreeSet::new();
+        let mut out = Self::default();
         for secret in &self.raw {
             if !is_globally_redactable(secret) {
                 continue;
             }
             let mut single = BTreeSet::new();
             single.insert(secret.clone());
-            let patterns = expand_all_patterns(&single);
-            if patterns.iter().any(|p| text.contains(p.as_str())) {
-                kept.insert(secret.clone());
+            let (base, derived) = expand_all_patterns(&single);
+            if base
+                .iter()
+                .chain(derived.iter())
+                .any(|p| text.contains(p.as_str()))
+            {
+                out.record_secret(secret);
             }
         }
-        Self {
-            raw: kept,
-            compiled: Arc::new(OnceLock::new()),
-        }
+        out
     }
+}
+
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 /// Returns whether a secret value is specific enough for unanchored global
@@ -1190,7 +1499,7 @@ pub fn is_globally_redactable(value: &str) -> bool {
     if trimmed.len() < 8 {
         return false;
     }
-    if !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+    if !trimmed.chars().any(char::is_alphanumeric) {
         return false;
     }
     let first = trimmed.as_bytes()[0];
@@ -1214,157 +1523,196 @@ fn is_pem_boilerplate(line: &str) -> bool {
         || line.starts_with("DEK-Info:")
 }
 
-fn expand_all_patterns(raw: &BTreeSet<String>) -> Vec<String> {
-    let mut set = BTreeSet::new();
+/// Multi-pass expansion:
+/// 1. Base variants (raw, trimmed, LF/CRLF) for every secret so raw plaintext is never starved.
+/// 2. Lightweight derived variants (JSON, single URL, HTML, shell/debug) up to `MAX_EXPANDED_PATTERNS`.
+/// 3. Heavy derived variants (double-JSON, double-URL, ADR 0297 Base64/Base64URL, hex) up to remaining cap.
+fn expand_all_patterns(raw: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    let mut base_set = BTreeSet::new();
     for secret in raw {
-        if set.len() >= MAX_EXPANDED_PATTERNS {
+        expand_base_variants(secret, &mut base_set);
+    }
+
+    let mut derived_set = BTreeSet::new();
+    let cap = MAX_EXPANDED_PATTERNS.saturating_sub(base_set.len());
+    for secret in raw {
+        if derived_set.len() >= cap {
             break;
         }
-        expand_single_secret(secret, &mut set);
+        expand_light_derived(secret, &base_set, &mut derived_set, cap);
     }
-    set.into_iter().collect()
+    for secret in raw {
+        if derived_set.len() >= cap {
+            break;
+        }
+        expand_heavy_derived(secret, &base_set, &mut derived_set, cap);
+    }
+
+    (
+        base_set.into_iter().collect(),
+        derived_set.into_iter().collect(),
+    )
 }
 
-fn push_pattern(set: &mut BTreeSet<String>, p: String) {
-    if set.len() < MAX_EXPANDED_PATTERNS && !p.is_empty() {
-        set.insert(p);
+fn push_derived(base: &BTreeSet<String>, out: &mut BTreeSet<String>, cap: usize, p: String) {
+    if out.len() < cap && !p.is_empty() && !base.contains(&p) {
+        out.insert(p);
     }
 }
 
-fn expand_single_secret(secret: &str, out: &mut BTreeSet<String>) {
-    if !is_globally_redactable(secret) {
+fn expand_base_variants(secret: &str, out: &mut BTreeSet<String>) {
+    if !is_globally_redactable(secret) || secret.len() > MAX_RAW_PATTERN_BYTES {
         return;
     }
-
-    // 1. Raw, trimmed, and PTY ONLCR (`\r\n` <-> `\n`) variants.
-    let mut base_variants = Vec::with_capacity(4);
-    base_variants.push(secret.to_owned());
+    out.insert(secret.to_owned());
     let trimmed = secret.trim();
     if trimmed != secret && is_globally_redactable(trimmed) {
-        base_variants.push(trimmed.to_owned());
+        out.insert(trimmed.to_owned());
     }
     if secret.contains('\n') {
         let lf = secret.replace("\r\n", "\n");
         let crlf = lf.replace('\n', "\r\n");
-        if lf != secret && is_globally_redactable(&lf) {
-            base_variants.push(lf);
+        if lf != secret && is_globally_redactable(&lf) && lf.len() <= MAX_RAW_PATTERN_BYTES {
+            out.insert(lf);
         }
-        if crlf != secret && is_globally_redactable(&crlf) {
-            base_variants.push(crlf);
+        if crlf != secret && is_globally_redactable(&crlf) && crlf.len() <= MAX_RAW_PATTERN_BYTES {
+            out.insert(crlf);
         }
     }
+}
 
-    for v in &base_variants {
-        push_pattern(out, v.clone());
+fn expand_light_derived(
+    secret: &str,
+    base: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+    cap: usize,
+) {
+    if !is_globally_redactable(secret) || secret.len() > MAX_LIGHT_DERIVE_BYTES {
+        return;
     }
-
     let v = secret;
-    let allow_heavy = v.len() <= MAX_HEAVY_DERIVE_BYTES;
 
-    // 2. JSON escaping dialects (standard, Go HTML-safe, PHP/Ruby slash, double-JSON).
+    // JSON escaping dialects (standard, Go HTML-safe, PHP/Ruby slash).
     if let Ok(json_quoted) = serde_json::to_string(v) {
         let json_inner = &json_quoted[1..json_quoted.len() - 1];
         if json_inner != v {
-            push_pattern(out, json_inner.to_owned());
+            push_derived(base, out, cap, json_inner.to_owned());
         }
-        // Go `encoding/json` default `SetEscapeHTML(true)`
         if json_inner.contains(['<', '>', '&']) {
             let go_json = json_inner
                 .replace('<', r"\u003c")
                 .replace('>', r"\u003e")
                 .replace('&', r"\u0026");
-            push_pattern(out, go_json);
+            push_derived(base, out, cap, go_json);
         }
-        // PHP / Ruby JSON slash escaping
         if json_inner.contains('/') {
-            push_pattern(out, json_inner.replace('/', r"\/"));
-        }
-        // Double-JSON-escaped (JSON inside JSON string)
-        if allow_heavy
-            && let Ok(double_quoted) = serde_json::to_string(json_inner)
-        {
-            let double_inner = &double_quoted[1..double_quoted.len() - 1];
-            if double_inner != json_inner && double_inner != v {
-                push_pattern(out, double_inner.to_owned());
-            }
+            push_derived(base, out, cap, json_inner.replace('/', r"\/"));
         }
     }
 
-    // 3. URL percent-encoding (4 dialects: form `+`, RFC 3986 `%20`, lowercase `%xx`, double `%25`).
+    // Single-pass URL percent-encoding (form `+`, RFC 3986 `%20`, lowercase `%xx`).
     let form_upper: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
     let rfc3986_upper = rfc3986_encode(v.as_bytes(), false);
     for enc in [&form_upper, &rfc3986_upper] {
         if enc != v {
-            push_pattern(out, enc.clone());
+            push_derived(base, out, cap, enc.clone());
             let lower = lowercase_percent_hex(enc);
             if lower != *enc {
-                push_pattern(out, lower);
-            }
-            if allow_heavy && enc.contains('%') {
-                let dbl = enc.replace('%', "%25");
-                push_pattern(out, dbl.clone());
-                let dbl_lower = lowercase_percent_hex(&dbl);
-                if dbl_lower != dbl {
-                    push_pattern(out, dbl_lower);
-                }
+                push_derived(base, out, cap, lower);
             }
         }
     }
 
-    // 4. HTML / XML entity escaping.
+    // HTML / XML entity escaping.
     if v.contains(['&', '<', '>', '"', '\'']) {
-        let html_39 = escape_html_entities(v, "&#39;");
-        push_pattern(out, html_39);
+        push_derived(base, out, cap, escape_html_entities(v, "&#39;"));
         if v.contains('\'') {
-            push_pattern(out, escape_html_entities(v, "&#x27;"));
-            push_pattern(out, escape_html_entities(v, "&apos;"));
+            push_derived(base, out, cap, escape_html_entities(v, "&#x27;"));
+            push_derived(base, out, cap, escape_html_entities(v, "&apos;"));
         }
     }
 
-    // 5. Shell & debug escaping (`sh -x` single-quote, Rust `{:?}`, backslash).
+    // Shell & debug escaping (`sh -x` single-quote, Rust `{:?}`, backslash).
     if v.contains('\'') {
-        push_pattern(out, v.replace('\'', r"'\''"));
+        push_derived(base, out, cap, v.replace('\'', r"'\''"));
     }
     let rust_dbg = format!("{v:?}");
     let rust_dbg_inner = &rust_dbg[1..rust_dbg.len() - 1];
     if rust_dbg_inner != v {
-        push_pattern(out, rust_dbg_inner.to_owned());
+        push_derived(base, out, cap, rust_dbg_inner.to_owned());
     }
     if v.contains(['\\', '"', '\'', '$', '`', '\n', '\r', '\t']) {
-        push_pattern(out, backslash_escape(v));
+        push_derived(base, out, cap, backslash_escape(v));
     }
+}
 
-    // 6. GitHub Actions ADR 0297 3-offset Base64 & Base64URL.
-    if allow_heavy {
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::URL_SAFE,
-        ] {
-            add_adr0297_base64_variants(v.as_bytes(), engine, out);
+fn expand_heavy_derived(
+    secret: &str,
+    base: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+    cap: usize,
+) {
+    if !is_globally_redactable(secret) || secret.len() > MAX_HEAVY_DERIVE_BYTES {
+        return;
+    }
+    let v = secret;
+
+    // Double-JSON-escaped (JSON inside JSON string).
+    if let Ok(json_quoted) = serde_json::to_string(v) {
+        let json_inner = &json_quoted[1..json_quoted.len() - 1];
+        if let Ok(double_quoted) = serde_json::to_string(json_inner) {
+            let double_inner = &double_quoted[1..double_quoted.len() - 1];
+            if double_inner != json_inner && double_inner != v {
+                push_derived(base, out, cap, double_inner.to_owned());
+            }
         }
     }
 
-    // 7. Hex encoding (lower & upper) strictly for `8..=256` bytes.
+    // Double URL percent-encoding (`%` -> `%25`).
+    let form_upper: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+    let rfc3986_upper = rfc3986_encode(v.as_bytes(), false);
+    for enc in [&form_upper, &rfc3986_upper] {
+        if enc != v && enc.contains('%') {
+            let dbl = enc.replace('%', "%25");
+            push_derived(base, out, cap, dbl.clone());
+            let dbl_lower = lowercase_percent_hex(&dbl);
+            if dbl_lower != dbl {
+                push_derived(base, out, cap, dbl_lower);
+            }
+        }
+    }
+
+    // GitHub Actions ADR 0297 3-offset Base64 & Base64URL.
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::URL_SAFE,
+    ] {
+        add_adr0297_base64_variants(v.as_bytes(), engine, base, out, cap);
+    }
+
+    // Hex encoding (lower & upper) strictly for `8..=256` bytes.
     if (8..=256).contains(&v.len()) {
         let (hex_lo, hex_hi) = encode_hex_pair(v.as_bytes());
-        push_pattern(out, hex_lo);
-        push_pattern(out, hex_hi);
+        push_derived(base, out, cap, hex_lo);
+        push_derived(base, out, cap, hex_hi);
     }
 }
 
 fn add_adr0297_base64_variants<E: base64::Engine>(
     bytes: &[u8],
     engine: &E,
+    base: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
+    cap: usize,
 ) {
     // Full padded and unpadded encodings
     let full = engine.encode(bytes);
     if full.len() >= 8 {
-        push_pattern(out, full.clone());
+        push_derived(base, out, cap, full.clone());
     }
     let unpadded = full.trim_end_matches('=');
     if unpadded.len() >= 8 && unpadded != full {
-        push_pattern(out, unpadded.to_owned());
+        push_derived(base, out, cap, unpadded.to_owned());
     }
 
     // Shift 0 invariant: strip `=` and 1 volatile trailing char if padded.
@@ -1375,7 +1723,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
         unpadded
     };
     if s0.len() >= 8 {
-        push_pattern(out, s0.to_owned());
+        push_derived(base, out, cap, s0.to_owned());
     }
 
     // Shift 1 invariant: prepend 1 dummy byte, drop first 2 chars, strip `=` (+1 if padded).
@@ -1388,7 +1736,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
     if t1.len() > 2 {
         let end1 = if had_pad1 { t1.len() - 1 } else { t1.len() };
         if end1 > 2 && end1 - 2 >= 8 {
-            push_pattern(out, t1[2..end1].to_owned());
+            push_derived(base, out, cap, t1[2..end1].to_owned());
         }
     }
 
@@ -1402,7 +1750,7 @@ fn add_adr0297_base64_variants<E: base64::Engine>(
     if t2.len() > 3 {
         let end2 = if had_pad2 { t2.len() - 1 } else { t2.len() };
         if end2 > 3 && end2 - 3 >= 8 {
-            push_pattern(out, t2[3..end2].to_owned());
+            push_derived(base, out, cap, t2[3..end2].to_owned());
         }
     }
 }
@@ -1447,7 +1795,7 @@ fn lowercase_percent_hex(s: &str) -> String {
     out
 }
 
-fn percent_decode_utf8(input: &str, form_plus: bool) -> Option<String> {
+fn percent_decode_bytes(input: &str, form_plus: bool) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut changed = false;
@@ -1469,10 +1817,17 @@ fn percent_decode_utf8(input: &str, form_plus: bool) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    if !changed {
-        return None;
-    }
+    changed.then_some(out)
+}
+
+fn percent_decode_utf8(input: &str, form_plus: bool) -> Option<String> {
+    let out = percent_decode_bytes(input, form_plus)?;
     String::from_utf8(out).ok()
+}
+
+fn percent_decode_lossy(input: &str, form_plus: bool) -> Option<String> {
+    let out = percent_decode_bytes(input, form_plus)?;
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1762,5 +2117,145 @@ mod tests {
         assert_eq!(d1a.len(), 8);
         assert_eq!(d1a, d1b);
         assert_ne!(d1a, d2);
+    }
+
+    #[test]
+    fn streaming_multi_line_pem_and_nested_secrets_never_leak_or_emit_non_monotonic_segments() {
+        let mut sv = SensitiveValues::default();
+        let pem_begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let pem_end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let multi = format!(
+            "{pem_begin}\nFIRST_LINE_123456\nshort_sec\nTHIRD_LINE_123456\nFOURTH_LINE_12345\n{pem_end}"
+        );
+        sv.record_secret(&multi);
+
+        // Push byte-by-byte and assert strictly monotonic disjoint segments & zero plaintext leak.
+        let input = format!("prefix {multi} suffix");
+        let mut r = sv.streaming_redactor();
+        let mut segs: Vec<(bool, u64, u64)> = Vec::new();
+        let mut out = String::new();
+        let mut collect = |seg: RedactSegment<'_>| match seg {
+            RedactSegment::Plain { start, bytes } => {
+                segs.push((false, start, start + bytes.len() as u64));
+                out.push_str(&String::from_utf8_lossy(bytes));
+            }
+            RedactSegment::Redacted { start, end } => {
+                segs.push((true, start, end));
+                out.push_str(REDACTED);
+            }
+        };
+        for chunk in input.as_bytes().chunks(1) {
+            r.push_segments(chunk, &mut collect);
+        }
+        r.finish_segments(&mut collect);
+
+        assert!(!out.contains("short_sec"), "middle short line leaked: {out}");
+        assert!(!out.contains("FIRST_LINE_123456"), "{out}");
+        assert!(!out.contains("FOURTH_LINE_12345"), "{out}");
+        assert_eq!(out, format!("prefix {REDACTED} suffix"));
+        for pair in segs.windows(2) {
+            assert!(
+                pair[0].2 <= pair[1].1,
+                "segments must be strictly monotonic and disjoint: {segs:?}"
+            );
+        }
+
+        // Reuse after `finish_segments` resets `sid = 0` cleanly.
+        let mut out2 = String::new();
+        r.push_utf8(b"after finish clean", &mut out2);
+        r.finish_utf8(&mut out2);
+        assert_eq!(out2, "after finish clean");
+    }
+
+    #[test]
+    fn expand_all_patterns_never_starves_later_raw_secrets_and_caps_dfa_budget() {
+        let mut sv = SensitiveValues::default();
+        // Insert 260 Base64-like uppercase lines sorting BEFORE lowercase secrets.
+        for i in 0..260 {
+            sv.record_secret(&format!("AAA_PEM_LINE_{i:04}_ABCDEFGHIJKLMNOPQRSTUVWX"));
+        }
+        sv.record_secret("tok_late_lowercase_secret_99");
+        // Also insert a 24 KiB blob; must compile cleanly without blowing up memory.
+        sv.record_secret(&format!("HUGE_{}", "Xy9!".repeat(6000)));
+
+        let out = sv.redact("leaked=tok_late_lowercase_secret_99");
+        assert_eq!(out, format!("leaked={REDACTED}"));
+    }
+
+    #[test]
+    fn ansi_stream_redactor_preserves_osc8_close_semicolons_and_drops_private_csi() {
+        let mut sv = SensitiveValues::default();
+        sv.record_secret("MyS3cr3tKey#42");
+
+        // OSC 8 link whose entire text is a secret must preserve closing `\x1b]8;;\x07`.
+        let link = "\x1b]8;;https://example.test/app;jsessionid=MyS3cr3tKey#42\x07MyS3cr3tKey#42\x1b]8;;\x07 after";
+        let out = sv.redact_preserving_ansi(link);
+        assert!(!out.contains("MyS3cr3tKey#42"), "{out:?}");
+        assert!(out.contains(";jsessionid="), "URI semicolon truncated: {out:?}");
+        assert!(
+            out.contains(&format!("{REDACTED}\x1b]8;;\x07 after")),
+            "OSC 8 closing tag was dropped: {out:?}"
+        );
+
+        // OSC 2 title containing `;` is not truncated, and private CSI `\x1b[>4;2m` is dropped.
+        let title_and_priv = "\x1b]2;a;b;MyS3cr3tKey#42\x07\x1b[>4;2mhello";
+        let out2 = sv.redact_preserving_ansi(title_and_priv);
+        assert!(out2.contains(&format!("\x1b]2;a;b;{REDACTED}\x07")), "{out2:?}");
+        assert!(!out2.contains(">m"), "private CSI was mangled: {out2:?}");
+        assert!(out2.ends_with("hello"), "{out2:?}");
+    }
+
+    #[test]
+    fn http_target_relevant_to_json_leaves_and_unicode_redaction() {
+        let mut sv = SensitiveValues::default();
+        sv.record_secret("MySec&ret/1");
+        sv.record_secret("FirstSec!1");
+        sv.record_secret("postgres://admin:p%40ss%2Fw!rd@db:5432/app");
+        sv.record_secret("пароль_секрет_99");
+        sv.record_secret_json(&serde_json::json!({
+            "dsn": "postgres://u:json_pw%2199@db:5432/app"
+        }));
+
+        // Origin-form path containing `://` still scrubs segments before `://`.
+        let origin_path = "/proxy/MySec%26ret%2F1/https://example.test";
+        let scrubbed_origin = sv.redact_http_target(origin_path);
+        assert!(!scrubbed_origin.contains("MySec"), "{scrubbed_origin}");
+
+        // Invalid UTF-8 `%FF` cannot bypass partial percent-decoded scrubbing.
+        let bad_utf8 = "/items?q=%FFMySec%26ret/1";
+        assert_eq!(sv.redact_http_target(bad_utf8), format!("/items?q={REDACTED}"));
+
+        // Two secrets in one component (one raw + one partially encoded) are both caught.
+        let dual = "/items?q=FirstSec!1_MySec%26ret/1";
+        assert_eq!(sv.redact_http_target(dual), format!("/items?q={REDACTED}"));
+
+        // `relevant_to` preserves reverse-derived decoded DSN password when parent DSN matches.
+        let rel = sv.relevant_to("DATABASE_URL=postgres://admin:p%40ss%2Fw!rd@db:5432/app");
+        assert_eq!(rel.redact("pw=p@ss/w!rd"), format!("pw={REDACTED}"));
+
+        // JSON-nested DSN password percent-decoding & non-ASCII Unicode secret work.
+        assert_eq!(sv.redact("pw=json_pw!99"), format!("pw={REDACTED}"));
+        assert_eq!(sv.redact("u=пароль_секрет_99"), format!("u={REDACTED}"));
+    }
+
+    #[test]
+    fn observation_event_lifecycle_exit_code_camel_case_and_request_defaults() {
+        let ev = crate::ObservationEvent::Lifecycle {
+            seq: 5,
+            dt_ms: 12,
+            service: Some("api".into()),
+            generation: Some(2),
+            event: "exited".into(),
+            exit_code: Some(1),
+            detail: None,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["exitCode"], 1);
+        assert!(v.get("exit_code").is_none());
+        assert_eq!(v["gen"], 2);
+        assert_eq!(v["dtMs"], 12);
+
+        assert!(crate::LogQueryRequest::default().collapse);
+        assert!(crate::EventStreamRequest::default().collapse);
     }
 }

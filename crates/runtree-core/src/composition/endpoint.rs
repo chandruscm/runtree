@@ -18,7 +18,7 @@ fn invalid_url(path: &str) -> RuntreeError {
     )
     .with_detail("field", path.into())
     .with_detail("phase", "endpoint".into())
-    .with_hint("Use a string export with a hostname and no credentials or secret parameters.")
+    .with_hint("Use a string export with a hostname and no embedded URL credentials.")
 }
 
 fn eval_public_expr(
@@ -43,13 +43,28 @@ fn eval_public_expr(
                 let Some(export_key) = r.export_key() else {
                     return Err(endpoint_context_error(path));
                 };
-                if let Some(pats) = secret_exports.get(&r.service)
-                    && (matches_secret_pattern(export_key, pats)
-                        || export_key
-                            .split('.')
-                            .any(|seg| matches_secret_pattern(seg, pats)))
-                {
-                    return Err(endpoint_context_error(path));
+                if let Some(pats) = secret_exports.get(&r.service) {
+                    let top_key = exports
+                        .get(&r.service)
+                        .and_then(|svc_exports| {
+                            if svc_exports.contains_key(export_key) {
+                                Some(export_key)
+                            } else {
+                                svc_exports
+                                    .keys()
+                                    .filter(|k| {
+                                        export_key.len() > k.len()
+                                            && export_key.starts_with(k.as_str())
+                                            && export_key.as_bytes()[k.len()] == b'.'
+                                    })
+                                    .max_by_key(|k| k.len())
+                                    .map(String::as_str)
+                            }
+                        })
+                        .unwrap_or_else(|| export_key.split('.').next().unwrap_or(export_key));
+                    if matches_secret_pattern(top_key, pats) {
+                        return Err(endpoint_context_error(path));
+                    }
                 }
                 if r.optional && !selections.contains_key(&r.service) {
                     continue;

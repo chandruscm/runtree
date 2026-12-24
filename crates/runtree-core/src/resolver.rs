@@ -198,6 +198,8 @@ pub struct ResolveOptions {
     pub env_command_values: BTreeMap<String, BTreeMap<String, String>>,
     /// Scope labels of `envCommand:` entries that failed while `allow_missing_required_env` was active (or `required: false`).
     pub missing_env_commands: Vec<String>,
+    /// Additional host environment variable names forwarded via CLI `--env-passthrough`.
+    pub env_passthrough: Vec<String>,
 }
 
 /// Empty means a selection is required; never pick an arbitrary preset.
@@ -596,6 +598,14 @@ impl ServiceEndpointRef {
     }
 }
 
+type ServiceExportTaints = BTreeMap<String, BTreeMap<String, crate::composition::ExportTaint>>;
+
+struct ResolvedEnvFiles {
+    vars: BTreeMap<String, String>,
+    missing: Vec<String>,
+    secret_keys: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TemplateCtx<'a> {
     contexts: crate::composition::ContextInputs<'a>,
@@ -621,7 +631,7 @@ struct TemplateCtx<'a> {
     env_map: &'a BTreeMap<String, String>,
     env_tainted: &'a BTreeSet<String>,
     secret_patterns: &'a [String],
-    service_export_taint: &'a BTreeMap<String, BTreeMap<String, crate::composition::ExportTaint>>,
+    service_export_taint: &'a ServiceExportTaints,
     taint_flag: Option<&'a std::cell::Cell<bool>>,
     missing_required_vars: Option<&'a std::cell::RefCell<BTreeSet<String>>>,
 }
@@ -1021,24 +1031,15 @@ fn eval_template_expr(
 }
 
 fn is_export_path_tainted(
-    service_export_taint: &BTreeMap<String, BTreeMap<String, crate::composition::ExportTaint>>,
+    service_export_taint: &ServiceExportTaints,
     service_id: &str,
     export_path: &str,
 ) -> bool {
-    let Some(taints) = service_export_taint.get(service_id) else {
-        return false;
-    };
-    if let Some(exact) = taints.get(export_path) {
-        return exact.is_tainted();
-    }
-    if let Some((head, rest)) = export_path.split_once('.') {
-        return taints.get(head).is_some_and(|t| t.lookup(rest));
-    }
-    false
+    lookup_export_taint(service_export_taint, service_id, export_path).is_tainted()
 }
 
 fn lookup_export_taint(
-    service_export_taint: &BTreeMap<String, BTreeMap<String, crate::composition::ExportTaint>>,
+    service_export_taint: &ServiceExportTaints,
     service_id: &str,
     export_path: &str,
 ) -> crate::composition::ExportTaint {
@@ -1048,13 +1049,18 @@ fn lookup_export_taint(
     if let Some(exact) = taints.get(export_path) {
         return exact.clone();
     }
-    if let Some((head, rest)) = export_path.split_once('.')
-        && let Some(mut cur) = taints.get(head).cloned()
-    {
-        for seg in rest.split('.') {
-            cur = cur.child(seg);
+    let mut best: Option<(&str, &crate::composition::ExportTaint)> = None;
+    for (k, taint) in taints {
+        if export_path.len() > k.len()
+            && export_path.starts_with(k.as_str())
+            && export_path.as_bytes()[k.len()] == b'.'
+            && best.is_none_or(|(bk, _)| k.len() > bk.len())
+        {
+            best = Some((k.as_str(), taint));
         }
-        return cur;
+    }
+    if let Some((k, taint)) = best {
+        return taint.lookup_path(&export_path[k.len() + 1..]);
     }
     crate::composition::ExportTaint::Clean
 }
@@ -1212,11 +1218,23 @@ fn lookup_standalone_value(
     }
 }
 
+fn interpolate_probe_string(raw: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<String> {
+    let flag = std::cell::Cell::new(false);
+    let rendered = interpolate_string(raw, &ctx.with_taint(&flag))?;
+    if flag.get() {
+        ctx.sensitive.borrow_mut().record_secret(&rendered);
+    }
+    Ok(rendered)
+}
+
 fn interpolate_json_value(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
 ) -> RuntreeResult<serde_json::Value> {
-    let (rendered, _) = render_json(val, ctx, false, None)?;
+    let (rendered, taint) = render_json(val, ctx, false, None)?;
+    if taint.is_tainted() {
+        taint.record_tainted_values(&rendered, &mut ctx.sensitive.borrow_mut());
+    }
     Ok(rendered)
 }
 
@@ -1244,6 +1262,7 @@ fn render_json(
         }
         serde_json::Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
+            let mut elem_taints = Vec::with_capacity(arr.len());
             let mut any_tainted = false;
             for (i, v) in arr.iter().enumerate() {
                 let child = trace
@@ -1253,10 +1272,11 @@ fn render_json(
                 if rt.is_tainted() {
                     any_tainted = true;
                 }
+                elem_taints.push(rt);
                 out.push(rv);
             }
             let t = if any_tainted {
-                crate::composition::ExportTaint::Tainted
+                crate::composition::ExportTaint::Array(elem_taints)
             } else {
                 crate::composition::ExportTaint::Clean
             };
@@ -1264,6 +1284,7 @@ fn render_json(
         }
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
+            let mut tainted_keys = BTreeSet::new();
             let mut taint_map = BTreeMap::new();
             let mut seen = BTreeMap::new();
             for (i, (k, v)) in map.iter().enumerate() {
@@ -1285,22 +1306,23 @@ fn render_json(
                     (&mut **changes, format!("{path}[{i}]"))
                 });
                 let (rv, rt) = render_json(v, ctx, render_keys, child)?;
-                let effective_taint = if key_tainted {
-                    crate::composition::ExportTaint::Tainted
-                } else {
-                    rt
-                };
-                if effective_taint.is_tainted() {
-                    taint_map.insert(key.clone(), effective_taint);
+                if key_tainted {
+                    tainted_keys.insert(key.clone());
+                }
+                if rt.is_tainted() {
+                    taint_map.insert(key.clone(), rt);
                 } else {
                     taint_map.remove(&key);
                 }
                 out.insert(key, rv);
             }
-            let t = if taint_map.is_empty() {
+            let t = if tainted_keys.is_empty() && taint_map.is_empty() {
                 crate::composition::ExportTaint::Clean
             } else {
-                crate::composition::ExportTaint::Object(taint_map)
+                crate::composition::ExportTaint::Object {
+                    tainted_keys,
+                    values: taint_map,
+                }
             };
             Ok((serde_json::Value::Object(out), t))
         }
@@ -1434,7 +1456,7 @@ fn apply_env_json_and_patch(
                 changes,
             );
         }
-        base_taint.merge_patch(&rendered_patch, patch_taint);
+        base_taint.merge_patch(&base_val, &rendered_patch, patch_taint);
         json_merge_patch(&mut base_val, rendered_patch);
         if runtree_protocol::matches_secret_pattern(k, base_ctx.secret_patterns) {
             base_taint = crate::composition::ExportTaint::Tainted;
@@ -1678,7 +1700,7 @@ fn resolve_env_files(
     mut preview: Option<&mut EnvFilePreview<'_>>,
     sensitive: &runtree_protocol::SensitiveValues,
     mut trace: Option<(&mut EnvironmentTrace, &str, &str)>,
-) -> RuntreeResult<(BTreeMap<String, String>, Vec<String>, BTreeSet<String>)> {
+) -> RuntreeResult<ResolvedEnvFiles> {
     let [worktree, main] = *allowed_roots;
     let mut out = BTreeMap::new();
     let mut missing = Vec::new();
@@ -1807,7 +1829,11 @@ fn resolve_env_files(
             }
         }
     }
-    Ok((out, missing, secret_keys))
+    Ok(ResolvedEnvFiles {
+        vars: out,
+        missing,
+        secret_keys,
+    })
 }
 
 fn merge_query_params(raw_url: &str, extra_query: &BTreeMap<String, String>) -> String {
@@ -1874,6 +1900,9 @@ fn resolve_link_target(
                 let qv = interpolate_string(v, &ctx.with_taint(&qflag))?;
                 if qflag.get() {
                     ctx.sensitive.borrow_mut().record_secret(&qv);
+                    if !runtree_protocol::is_globally_redactable(&qv) {
+                        flag.set(true);
+                    }
                 }
                 interpolated_query.insert(k.clone(), qv);
             }
@@ -1882,7 +1911,14 @@ fn resolve_link_target(
                 ctx.sensitive.borrow_mut().record_secret(&final_url);
             }
             let label = match obj.label.as_deref() {
-                Some(l) => interpolate_string(l, ctx)?,
+                Some(l) => {
+                    let lflag = std::cell::Cell::new(false);
+                    let rendered = interpolate_string(l, &ctx.with_taint(&lflag))?;
+                    if lflag.get() {
+                        ctx.sensitive.borrow_mut().record_secret(&rendered);
+                    }
+                    rendered
+                }
                 None => id.to_string(),
             };
             let app = resolve_preferred_app(&final_url, obj.app.as_deref(), open_prefs);
@@ -2217,8 +2253,7 @@ pub fn resolve_inputs(
     let empty_tctx_env = BTreeMap::new();
     let empty_tctx_tainted = BTreeSet::new();
     let sensitive = std::cell::RefCell::new(runtree_protocol::SensitiveValues::default());
-    let mut service_export_taint: BTreeMap<String, BTreeMap<String, crate::composition::ExportTaint>> =
-        BTreeMap::new();
+    let mut service_export_taint: ServiceExportTaints = BTreeMap::new();
     let contexts = crate::composition::ContextInputs {
         definitions: &config.contexts,
         bindings: &selection.contexts,
@@ -2344,6 +2379,7 @@ pub fn resolve_inputs(
                 let s = interpolate_string(source.as_str().unwrap(), &ctx.with_taint(&flag))
                     .map_err(|e| e.with_detail("field", field.into()))?;
                 let t = if flag.get() {
+                    sensitive.borrow_mut().record_secret(&s);
                     crate::composition::ExportTaint::Tainted
                 } else {
                     crate::composition::ExportTaint::Clean
@@ -2405,15 +2441,26 @@ pub fn resolve_inputs(
                         tainted: expr_tainted,
                         coalesce,
                     } => {
+                        let is_secret = expr_tainted
+                            || runtree_protocol::matches_secret_pattern(key, &base_svc.secrets);
                         if let Some(t) = trace.as_deref_mut() {
-                            if let Some(res) = coalesce {
+                            if let Some(mut res) = coalesce {
+                                if is_secret
+                                    && let crate::template::CoalesceTerm::Literal(ref lit) =
+                                        res.chosen_term
+                                    && !lit.trim().is_empty()
+                                {
+                                    let raw_display = res.chosen_term.display_label();
+                                    res.label = res.label.replace(
+                                        &raw_display,
+                                        &format!("\"{}\"", runtree_protocol::REDACTED),
+                                    );
+                                }
                                 t.env_coalesce(step_path, svc_id, key, &res);
                             } else {
                                 t.step(step_path, step_val, base_svc);
                             }
                         }
-                        let is_secret = expr_tainted
-                            || runtree_protocol::matches_secret_pattern(key, &base_svc.secrets);
                         if is_secret {
                             tainted.insert(key.clone());
                             sensitive.borrow_mut().record_secret(&value);
@@ -2490,7 +2537,11 @@ pub fn resolve_inputs(
                     })?;
             }
             let mut svc_unexpanded_env_files = BTreeMap::new();
-            let (base_file_vars, base_missing, file_secret_keys) = resolve_env_files(
+            let ResolvedEnvFiles {
+                vars: base_file_vars,
+                missing: base_missing,
+                secret_keys: file_secret_keys,
+            } = resolve_env_files(
                 &svc_cwd_path,
                 service_base_root,
                 &base_svc.dir,
@@ -2574,9 +2625,19 @@ pub fn resolve_inputs(
                 }
             }
 
-            // Record any host envPassthrough / inheritEnv values explicitly declared in `secrets:`.
+            // Record any pre-seeded `svc_env` or host `envPassthrough` / `inheritEnv` values explicitly declared in `secrets:`.
             if !base_svc.secrets.is_empty() {
-                for key in &base_svc.env_passthrough {
+                for (key, val) in &svc_env {
+                    if runtree_protocol::matches_secret_pattern(key, &base_svc.secrets) {
+                        svc_tainted.insert(key.clone());
+                        sensitive.borrow_mut().record_secret(val);
+                    }
+                }
+                for key in base_svc
+                    .env_passthrough
+                    .iter()
+                    .chain(options.env_passthrough.iter())
+                {
                     if runtree_protocol::matches_secret_pattern(key, &base_svc.secrets)
                         && let Ok(val) = std::env::var(key)
                     {
@@ -2608,7 +2669,7 @@ pub fn resolve_inputs(
         }
         let PendingServiceEnv {
             env: svc_env,
-            tainted: mut svc_tainted,
+            tainted: svc_tainted,
             json_taints: _,
             explicit: svc_explicit_keys,
             missing_files: svc_missing_files,
@@ -2659,18 +2720,21 @@ pub fn resolve_inputs(
                 if let Some(ref static_val) = configured
                     && static_val != &effective
                 {
+                    let display_val =
+                        if svc_tainted.contains(&key) && !static_val.trim().is_empty() {
+                            runtree_protocol::REDACTED
+                        } else {
+                            static_val.as_str()
+                        };
                     if provisional {
                         runtime_notes.push(format!(
-                            "{key}={static_val} from config/.env will be overridden dynamically at runtime by {target}"
+                            "{key}={display_val} from config/.env will be overridden dynamically at runtime by {target}"
                         ));
                     } else {
                         runtime_notes.push(format!(
-                            "{key}={static_val} from config/.env will be overridden at launch to {effective} by {target}"
+                            "{key}={display_val} from config/.env will be overridden at launch to {effective} by {target}"
                         ));
                     }
-                }
-                if !runtree_protocol::matches_secret_pattern(&key, &base_svc.secrets) {
-                    svc_tainted.remove(&key);
                 }
                 launch_overrides.insert(
                     key,
@@ -2762,22 +2826,22 @@ pub fn resolve_inputs(
             .map(|r| -> RuntreeResult<ResolvedReadyCheck> {
                 let mut headers = BTreeMap::new();
                 for (k, v) in &r.headers {
-                    headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                    headers.insert(k.clone(), interpolate_probe_string(v, &tctx)?);
                 }
                 let mut response_headers = BTreeMap::new();
                 for (k, v) in &r.response_headers {
-                    response_headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                    response_headers.insert(k.clone(), interpolate_probe_string(v, &tctx)?);
                 }
                 let mut body_contains = Vec::new();
                 if let Some(sv) = &r.body_contains {
                     for s in sv.to_vec() {
-                        body_contains.push(interpolate_string(&s, &tctx)?);
+                        body_contains.push(interpolate_probe_string(&s, &tctx)?);
                     }
                 }
                 let mut body_not_contains = Vec::new();
                 if let Some(sv) = &r.body_not_contains {
                     for s in sv.to_vec() {
-                        body_not_contains.push(interpolate_string(&s, &tctx)?);
+                        body_not_contains.push(interpolate_probe_string(&s, &tctx)?);
                     }
                 }
                 let mut json = BTreeMap::new();
@@ -2785,27 +2849,27 @@ pub fn resolve_inputs(
                     json.insert(k.clone(), interpolate_json_value(v, &tctx)?);
                 }
                 let tcp = match r.tcp.as_deref() {
-                    Some(s) => Some(interpolate_string(s, &tctx)?),
+                    Some(s) => Some(interpolate_probe_string(s, &tctx)?),
                     None => None,
                 };
                 let tcp_send = match r.tcp_send.as_deref() {
-                    Some(s) if r.interpolate => Some(interpolate_string(s, &tctx)?),
+                    Some(s) if r.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                     Some(s) => Some(s.to_string()),
                     None => None,
                 };
                 let tcp_expect = match r.tcp_expect.as_deref() {
-                    Some(s) if r.interpolate => Some(interpolate_string(s, &tctx)?),
+                    Some(s) if r.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                     Some(s) => Some(s.to_string()),
                     None => None,
                 };
                 let http = match r.http.as_deref() {
-                    Some(s) => Some(interpolate_string(s, &tctx)?),
+                    Some(s) => Some(interpolate_probe_string(s, &tctx)?),
                     None => None,
                 };
                 // Defer command interpolation when `envFrom` targets another service (resolved after loop).
                 let command = match r.command.as_deref() {
                     Some(s) if r.env_from.is_some() => Some(s.to_string()),
-                    Some(s) if r.interpolate => Some(interpolate_string(s, &tctx)?),
+                    Some(s) if r.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                     Some(s) => Some(s.to_string()),
                     None => None,
                 };
@@ -2900,22 +2964,22 @@ pub fn resolve_inputs(
                     }
                     let mut headers = BTreeMap::new();
                     for (k, v) in &h.headers {
-                        headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                        headers.insert(k.clone(), interpolate_probe_string(v, &tctx)?);
                     }
                     let mut response_headers = BTreeMap::new();
                     for (k, v) in &h.response_headers {
-                        response_headers.insert(k.clone(), interpolate_string(v, &tctx)?);
+                        response_headers.insert(k.clone(), interpolate_probe_string(v, &tctx)?);
                     }
                     let mut body_contains = Vec::new();
                     if let Some(sv) = &h.body_contains {
                         for s in sv.to_vec() {
-                            body_contains.push(interpolate_string(&s, &tctx)?);
+                            body_contains.push(interpolate_probe_string(&s, &tctx)?);
                         }
                     }
                     let mut body_not_contains = Vec::new();
                     if let Some(sv) = &h.body_not_contains {
                         for s in sv.to_vec() {
-                            body_not_contains.push(interpolate_string(&s, &tctx)?);
+                            body_not_contains.push(interpolate_probe_string(&s, &tctx)?);
                         }
                     }
                     let mut json = BTreeMap::new();
@@ -2923,26 +2987,26 @@ pub fn resolve_inputs(
                         json.insert(k.clone(), interpolate_json_value(v, &tctx)?);
                     }
                     let tcp = match h.tcp.as_deref() {
-                        Some(s) => Some(interpolate_string(s, &tctx)?),
+                        Some(s) => Some(interpolate_probe_string(s, &tctx)?),
                         None => None,
                     };
                     let tcp_send = match h.tcp_send.as_deref() {
-                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) if h.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                         Some(s) => Some(s.to_string()),
                         None => None,
                     };
                     let tcp_expect = match h.tcp_expect.as_deref() {
-                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) if h.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                         Some(s) => Some(s.to_string()),
                         None => None,
                     };
                     let http = match h.http.as_deref() {
-                        Some(s) => Some(interpolate_string(s, &tctx)?),
+                        Some(s) => Some(interpolate_probe_string(s, &tctx)?),
                         None => None,
                     };
                     let command = match h.command.as_deref() {
                         Some(s) if h.env_from.is_some() => Some(s.to_string()),
-                        Some(s) if h.interpolate => Some(interpolate_string(s, &tctx)?),
+                        Some(s) if h.interpolate => Some(interpolate_probe_string(s, &tctx)?),
                         Some(s) => Some(s.to_string()),
                         None => None,
                     };
@@ -3079,6 +3143,7 @@ pub fn resolve_inputs(
             endpoint: endpoint.cloned(),
             managed,
             exports,
+            export_taint: service_export_taint.get(svc_id).cloned().unwrap_or_default(),
             dir: base_svc.dir.clone(),
             cwd: svc_cwd,
             command,
@@ -3093,6 +3158,7 @@ pub fn resolve_inputs(
             allocated_ports: service_alloc_ports.remove(svc_id).unwrap_or_default(),
             env: svc_env,
             tainted_env_keys: svc_tainted,
+            secret_patterns: base_svc.secrets.clone(),
             explicit_env_keys: svc_explicit_keys,
             env_passthrough: base_svc.env_passthrough.clone(),
             env_exclude: base_svc.env_exclude.clone(),
@@ -3126,6 +3192,12 @@ pub fn resolve_inputs(
         let src_ep = service_endpoints
             .get(&env_from_id)
             .or_else(|| service_endpoints.get(&resolved_services[svc_idx].id));
+        let mut merged_tainted = resolved_services[svc_idx].tainted_env_keys.clone();
+        let mut merged_secrets = resolved_services[svc_idx].secret_patterns.clone();
+        if let Some(target_svc) = resolved_services.iter().find(|s| s.id == env_from_id) {
+            merged_tainted.extend(target_svc.tainted_env_keys.iter().cloned());
+            merged_secrets.extend(target_svc.secret_patterns.iter().cloned());
+        }
         let rendered_cmd = match raw_cmd_opt {
             Some(ref raw) if should_interpolate => {
                 let r_tctx = TemplateCtx {
@@ -3150,13 +3222,13 @@ pub fn resolve_inputs(
                     service_ports: src_ep.map(|e| &e.ports),
                     service_endpoints: &service_endpoints,
                     env_map: &merged_env,
-                    env_tainted: &empty_tctx_tainted,
-                    secret_patterns: &[],
+                    env_tainted: &merged_tainted,
+                    secret_patterns: &merged_secrets,
                     service_export_taint: &service_export_taint,
                     taint_flag: None,
                     missing_required_vars: missing_vars_sink,
                 };
-                Some(interpolate_string(raw, &r_tctx)?)
+                Some(interpolate_probe_string(raw, &r_tctx)?)
             }
             other => other,
         };
@@ -3174,13 +3246,13 @@ pub fn resolve_inputs(
 
     // Post-pass: resolve explicit `health.envFrom`
     for (svc_idx, env_from_id, raw_cmd_opt, should_interpolate) in pending_health_env_from {
-        let target_env = resolved_services
-            .iter()
-            .find(|s| s.id == env_from_id)
-            .map(|s| s.env.clone());
         let mut merged_env = resolved_services[svc_idx].env.clone();
-        if let Some(te) = target_env {
-            merged_env.extend(te);
+        let mut merged_tainted = resolved_services[svc_idx].tainted_env_keys.clone();
+        let mut merged_secrets = resolved_services[svc_idx].secret_patterns.clone();
+        if let Some(target_svc) = resolved_services.iter().find(|s| s.id == env_from_id) {
+            merged_env.extend(target_svc.env.clone());
+            merged_tainted.extend(target_svc.tainted_env_keys.iter().cloned());
+            merged_secrets.extend(target_svc.secret_patterns.iter().cloned());
         }
         let src_ep = service_endpoints
             .get(&env_from_id)
@@ -3209,13 +3281,13 @@ pub fn resolve_inputs(
                     service_ports: src_ep.map(|e| &e.ports),
                     service_endpoints: &service_endpoints,
                     env_map: &merged_env,
-                    env_tainted: &empty_tctx_tainted,
-                    secret_patterns: &[],
+                    env_tainted: &merged_tainted,
+                    secret_patterns: &merged_secrets,
                     service_export_taint: &service_export_taint,
                     taint_flag: None,
                     missing_required_vars: missing_vars_sink,
                 };
-                Some(interpolate_string(raw, &r_tctx)?)
+                Some(interpolate_probe_string(raw, &r_tctx)?)
             }
             other => other,
         };
@@ -3304,10 +3376,14 @@ pub fn resolve_inputs(
             crate::composition::check_related_services(&chk, &selection.selections);
         related_services.extend(check_owners.remove(&check_id));
         let mut chk_env = env_resolved.clone();
+        let mut chk_tainted = BTreeSet::new();
+        let mut chk_secrets = Vec::new();
         let mut src_ep: Option<&ServiceEndpointRef> = None;
         if let Some(ref env_from) = chk.env_from {
             if let Some(svc) = resolved_services.iter().find(|s| &s.id == env_from) {
                 chk_env.extend(svc.env.clone());
+                chk_tainted.extend(svc.tainted_env_keys.iter().cloned());
+                chk_secrets.extend(svc.secret_patterns.iter().cloned());
             }
             src_ep = service_endpoints.get(env_from);
         }
@@ -3333,8 +3409,8 @@ pub fn resolve_inputs(
             service_ports: src_ep.map(|e| &e.ports),
             service_endpoints: &service_endpoints,
             env_map: &chk_env,
-            env_tainted: &empty_tctx_tainted,
-            secret_patterns: &[],
+            env_tainted: &chk_tainted,
+            secret_patterns: &chk_secrets,
             service_export_taint: &service_export_taint,
             taint_flag: None,
             missing_required_vars: missing_vars_sink,
@@ -3351,17 +3427,17 @@ pub fn resolve_inputs(
         };
         let mut headers = BTreeMap::new();
         for (k, v) in &chk.headers {
-            headers.insert(k.clone(), interpolate_string(v, &chk_tctx)?);
+            headers.insert(k.clone(), interpolate_probe_string(v, &chk_tctx)?);
         }
         let mut response_headers = BTreeMap::new();
         for (k, v) in &chk.response_headers {
-            response_headers.insert(k.clone(), interpolate_string(v, &chk_tctx)?);
+            response_headers.insert(k.clone(), interpolate_probe_string(v, &chk_tctx)?);
         }
         let (body, body_is_json) = match &chk.body {
             None => (None, false),
             Some(serde_json::Value::String(s)) => {
                 let rendered = if chk.interpolate {
-                    interpolate_string(s, &chk_tctx)?
+                    interpolate_probe_string(s, &chk_tctx)?
                 } else {
                     s.clone()
                 };
@@ -3380,13 +3456,13 @@ pub fn resolve_inputs(
         let mut body_contains = Vec::new();
         if let Some(sv) = &chk.body_contains {
             for s in sv.to_vec() {
-                body_contains.push(interpolate_string(&s, &chk_tctx)?);
+                body_contains.push(interpolate_probe_string(&s, &chk_tctx)?);
             }
         }
         let mut body_not_contains = Vec::new();
         if let Some(sv) = &chk.body_not_contains {
             for s in sv.to_vec() {
-                body_not_contains.push(interpolate_string(&s, &chk_tctx)?);
+                body_not_contains.push(interpolate_probe_string(&s, &chk_tctx)?);
             }
         }
         let mut json = BTreeMap::new();
@@ -3394,12 +3470,12 @@ pub fn resolve_inputs(
             json.insert(k.clone(), interpolate_json_value(v, &chk_tctx)?);
         }
         let command = match chk.command.as_deref() {
-            Some(s) if chk.interpolate => Some(interpolate_string(s, &chk_tctx)?),
+            Some(s) if chk.interpolate => Some(interpolate_probe_string(s, &chk_tctx)?),
             Some(s) => Some(s.to_string()),
             None => None,
         };
         let http = match chk.http.as_deref() {
-            Some(s) => Some(interpolate_string(s, &chk_tctx)?),
+            Some(s) => Some(interpolate_probe_string(s, &chk_tctx)?),
             None => None,
         };
         resolved_verify.push(ResolvedVerifyCheck {
@@ -3627,7 +3703,11 @@ fn resolve_task_context(
 
     let empty_task_env = BTreeMap::new();
     let empty_task_tainted = BTreeSet::new();
-    let empty_export_taint = BTreeMap::new();
+    let task_export_taint: ServiceExportTaints = services
+        .iter()
+        .filter(|s| !s.export_taint.is_empty())
+        .map(|s| (s.id.clone(), s.export_taint.clone()))
+        .collect();
     let mut task_tainted: BTreeSet<String> = task_cfg
         .env_from
         .as_deref()
@@ -3637,6 +3717,14 @@ fn resolve_task_context(
     let mut task_json_taints = BTreeMap::new();
     let sensitive =
         std::cell::RefCell::new(deployment.map(|d| d.sensitive.clone()).unwrap_or_default());
+    if !task_cfg.secrets.is_empty() {
+        for (key, val) in &env_map {
+            if runtree_protocol::matches_secret_pattern(key, &task_cfg.secrets) {
+                task_tainted.insert(key.clone());
+                sensitive.borrow_mut().record_secret(val);
+            }
+        }
+    }
     for key in &task_cfg.env_passthrough {
         if !env_map.contains_key(key)
             && let Ok(val) = std::env::var(key)
@@ -3687,7 +3775,7 @@ fn resolve_task_context(
         env_map: &empty_task_env,
         env_tainted: &empty_task_tainted,
         secret_patterns: &task_cfg.secrets,
-        service_export_taint: &empty_export_taint,
+        service_export_taint: &task_export_taint,
         taint_flag: None,
         missing_required_vars: None,
     };
@@ -3699,7 +3787,11 @@ fn resolve_task_context(
         };
         *path = interpolate_string(path, &base_task_tctx.with_env(&env_map, &task_tainted))?;
     }
-    let (task_file_vars, _, task_file_secrets) = resolve_env_files(
+    let ResolvedEnvFiles {
+        vars: task_file_vars,
+        secret_keys: task_file_secrets,
+        ..
+    } = resolve_env_files(
         &task_cwd_path,
         wt_path,
         &task_cfg.dir,

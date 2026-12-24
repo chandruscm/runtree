@@ -5161,6 +5161,7 @@ services:
             verify_observed_at: None,
             verify_stale_reason: None,
             starting: true,
+            cursor: None,
         };
         let daemon_info = runtree_protocol::DaemonInfo {
             runs: vec![pending_run],
@@ -5486,5 +5487,203 @@ services:
             .redact_env(&web.env, &web.tainted_env_keys, false);
         assert_eq!(web_redacted["CONSUMED_SECRET"], runtree_protocol::REDACTED);
         assert_eq!(web_redacted["CONSUMED_PUBLIC"], "hello");
+    }
+
+    #[test]
+    fn taint_fixes_merge_patch_arrays_computed_keys_exports_tasks_overrides_and_probes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join(".env.secrets"),
+            "SECRET_BLOB={\"apiKey\":\"blob-secret-99\",\"keep\":1}\nOVERRIDDEN_PIN=9876\nSHORT_PIN=4321\n",
+        )
+        .unwrap();
+        let yaml = r#"
+version: 1
+project: taintcheck
+services:
+  api:
+    environments:
+      local:
+        command: "./api"
+        route:
+          portVar: OVERRIDDEN_PIN
+        envFiles:
+          - path: ".env.secrets"
+            secret: true
+        secrets: [PIN_NUM, FALLBACK_PIN]
+        env:
+          FALLBACK_PIN: "{{ services.absent?.exports.pin ?? '9876' }}"
+          PUBLIC_ORIGIN_COPY: "{{ origin }}"
+        envJson:
+          PIN_NUM: 9876
+          MIXED_ARR:
+            - "http://public.example.test"
+            - "{{ env.SHORT_PIN }}"
+          KEY_OBJ:
+            "key-{{ env.SHORT_PIN }}": "https://clean-value.example.test"
+        envJsonPatch:
+          SECRET_BLOB:
+            apiUrl: "{{ origin }}"
+        exports:
+          shortPin: "{{ env.SHORT_PIN }}"
+          "auth.cfg":
+            token: "{{ env.SHORT_PIN }}"
+          mixedArr:
+            - "https://public-export.example.test"
+            - "{{ env.SHORT_PIN }}"
+          dynMap:
+            "dyn-{{ env.SHORT_PIN }}": "https://clean-export-val.example.test"
+        links:
+          admin:
+            url: "https://admin.example.test/login"
+            label: "Login {{ env.SHORT_PIN }}"
+            query:
+              pin: "{{ env.SHORT_PIN }}"
+        ready:
+          http: "{{ origin }}/health"
+          headers:
+            Authorization: "Bearer {{ env.SHORT_PIN }}"
+        verify:
+          check-auth:
+            http: "{{ origin }}/check"
+            headers:
+              X-Auth: "Token-{{ env.SHORT_PIN }}"
+  absent:
+    environments:
+      local:
+        exports:
+          pin: "never-selected"
+  consumer:
+    environments:
+      local:
+        command: "./consumer"
+        dependsOn: [api]
+        env:
+          FLAT_DOTTED_SECRET: "{{ services.api.exports.auth.cfg.token }}"
+          CLEAN_EXPORT: "{{ services.api.exports.mixedArr.0 }}"
+tasks:
+  use-export:
+    envFrom: api
+    secrets: [PUBLIC_ORIGIN_COPY]
+    command: "./task"
+    env:
+      TASK_PIN: "{{ services.api.exports.shortPin }}"
+      TASK_HEADER: "Bearer {{ services.api.exports.shortPin }}"
+"#;
+        fs::write(root.join("runtree.yaml"), yaml).unwrap();
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        let wt = WorktreeInfo {
+            path: root.to_string_lossy().into(),
+            head: "abc".into(),
+            branch: Some("main".into()),
+            slug: "main".into(),
+            is_main: true,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: AgentOrigin::Main,
+        };
+        let mut trace = resolver::EnvironmentTrace::default();
+        let resolved = resolver::resolve_inputs(
+            &cfg,
+            &wt,
+            "api=local,consumer=local",
+            &wt.path,
+            &resolver::ResolveOptions::default(),
+            None,
+            Some(&mut trace),
+        )
+        .unwrap();
+
+        let api = resolved.services.iter().find(|s| s.id == "api").unwrap();
+        let consumer = resolved.services.iter().find(|s| s.id == "consumer").unwrap();
+
+        // 1. `envJsonPatch` inserting public `{{ origin }}` into a `.env.secrets` blob does NOT poison `sensitive`.
+        let api_origin = api.origin_url().unwrap();
+        assert_eq!(resolved.sensitive.redact(&api_origin), api_origin);
+        assert!(!resolved.sensitive.redact("blob-secret-99").contains("blob-secret-99"));
+
+        // 2. Arrays and computed keys do NOT poison sibling clean strings / clean values,
+        //    while computed export keys themselves ARE recorded.
+        assert_eq!(
+            resolved.sensitive.redact("http://public.example.test"),
+            "http://public.example.test"
+        );
+        assert_eq!(
+            resolved.sensitive.redact("https://clean-value.example.test"),
+            "https://clean-value.example.test"
+        );
+        assert_eq!(
+            resolved.sensitive.redact("https://public-export.example.test"),
+            "https://public-export.example.test"
+        );
+        assert_eq!(
+            resolved.sensitive.redact("https://clean-export-val.example.test"),
+            "https://clean-export-val.example.test"
+        );
+        assert_eq!(
+            resolved.sensitive.redact("dyn-4321"),
+            runtree_protocol::REDACTED
+        );
+
+        // 3. Flat dotted export key (`auth.cfg.token`) propagates taint; clean array item does not.
+        assert!(consumer.tainted_env_keys.contains("FLAT_DOTTED_SECRET"));
+        assert!(!consumer.tainted_env_keys.contains("CLEAN_EXPORT"));
+
+        // 4. `launch_overrides` preserves configured taint (and redacts `runtime_notes`), clears effective taint.
+        assert!(api.tainted_env_keys.contains("OVERRIDDEN_PIN"));
+        assert!(!api.effective_tainted_env_keys(false).contains("OVERRIDDEN_PIN"));
+        assert!(api.effective_tainted_env_keys(true).contains("OVERRIDDEN_PIN"));
+        assert!(
+            !api.runtime_notes.join("\n").contains("9876"),
+            "short secret leaked in runtime_notes: {:?}",
+            api.runtime_notes
+        );
+
+        // 5. Derived probe headers & detailed link short query/label secrets are recorded.
+        assert_eq!(
+            resolved.sensitive.redact("Bearer 4321"),
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(
+            resolved.sensitive.redact("Token-4321"),
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(
+            resolved.sensitive.redact("Login 4321"),
+            runtree_protocol::REDACTED
+        );
+        let admin_link = resolved.links.iter().find(|l| l.id == "admin").unwrap();
+        let redacted_links = resolved.sensitive.redact_links(std::slice::from_ref(admin_link));
+        assert!(!redacted_links[0].url.contains("4321"), "{:?}", redacted_links[0]);
+        assert!(!redacted_links[0].label.contains("4321"), "{:?}", redacted_links[0]);
+
+        // 6. Short `coalesce` fallback literal is redacted in `EnvironmentTrace`.
+        let fallback_src = trace
+            .compact_source("api", "FALLBACK_PIN", &resolved.sensitive)
+            .unwrap();
+        assert!(!fallback_src.contains("9876"), "short fallback leaked: {fallback_src}");
+
+        // 7. Short tainted export propagates into `resolve_task` AND `task.secrets` taints inherited `envFrom` vars.
+        let task = resolver::resolve_task(&cfg, &resolved, "use-export").unwrap();
+        assert!(task.tainted_env_keys.contains("TASK_PIN"));
+        assert!(task.tainted_env_keys.contains("TASK_HEADER"));
+        assert!(task.tainted_env_keys.contains("PUBLIC_ORIGIN_COPY"));
+        assert_eq!(
+            task.sensitive.redact("Bearer 4321"),
+            runtree_protocol::REDACTED
+        );
+
+        // 8. `ExportTaint::redact_value` redacts short tainted exports regardless of length.
+        let mut pin_val = api.exports["shortPin"].clone();
+        api.export_taint["shortPin"].redact_value(&mut pin_val, &resolved.sensitive);
+        assert_eq!(pin_val, serde_json::json!(runtree_protocol::REDACTED));
+
+        // 9. `inspect config` redacts numeric literals under `secrets:`.
+        let loaded = config::load_config(root, root, None).unwrap();
+        let view = loaded.effective_config_view(Some("api"), Some("local")).unwrap();
+        assert_eq!(view["envJson"]["PIN_NUM"], runtree_protocol::REDACTED);
     }
 }

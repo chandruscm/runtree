@@ -137,6 +137,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                     Commands::Stop { .. }
                         | Commands::Restart { .. }
                         | Commands::Logs { .. }
+                        | Commands::Traffic { .. }
                         | Commands::Attach { .. }
                         | Commands::Env { .. }
                         | Commands::Open { .. }
@@ -165,9 +166,13 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         return Ok(Some(plan.key()));
     }
     let services: &[String] = match &cli.command {
-        Some(Commands::Stop { services, .. } | Commands::Restart { services, .. }) => services,
         Some(
-            Commands::Logs { service, .. }
+            Commands::Stop { services, .. }
+            | Commands::Restart { services, .. }
+            | Commands::Logs { services, .. },
+        ) => services,
+        Some(
+            Commands::Traffic { service, .. }
             | Commands::Attach { service, .. }
             | Commands::Env { service, .. }
             | Commands::Shell { service, .. }
@@ -207,10 +212,22 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     });
     match runs.as_slice() {
         [] if explicit => {
-            Err(
-                RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
-                    .with_hint("List active IDs with `runtree status --active --compact --json`."),
-            )
+            if matches!(
+                cli.command,
+                Some(Commands::Logs { .. } | Commands::Traffic { .. })
+            ) || matches!(
+                &cli.command,
+                Some(Commands::Prompt { kind, .. }) if kind.eq_ignore_ascii_case("debug")
+            ) {
+                // Allow `runtree logs --id <rolled-back-id>`, `runtree traffic --id <id>`,
+                // and `runtree prompt debug --id <rolled-back-id>` to query daemon stores directly.
+                Ok(None)
+            } else {
+                Err(
+                    RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
+                        .with_hint("List active IDs with `runtree status --active --compact --json`."),
+                )
+            }
         }
         [] => Ok(None),
         [run] => {
@@ -223,6 +240,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                     Commands::Stop { .. }
                         | Commands::Status { .. }
                         | Commands::Logs { .. }
+                        | Commands::Traffic { .. }
                         | Commands::Attach { .. }
                 )
             ) {

@@ -1914,9 +1914,8 @@ pub fn run_post_remove_hooks(
             deleted_slot,
             Some(repo_root),
         );
-        let display = cmd.clone();
         if show_progress {
-            eprintln!("  running postRemove for `{deleted_slug}`: `{display}`...");
+            eprintln!("  running postRemove for `{deleted_slug}`: `{cmd}`...");
         }
         let (code, output) = run_shell_hook_with_timeout(
             "POST_REMOVE",
@@ -1930,18 +1929,18 @@ pub fn run_post_remove_hooks(
             let mut err = RuntreeError::new(
                 "POST_REMOVE_FAILED",
                 format!(
-                    "postRemove hook \"{display}\" for `{deleted_slug}` exited with code {code}"
+                    "postRemove hook \"{cmd}\" for `{deleted_slug}` exited with code {code}"
                 ),
                 ExitCode::GeneralError,
             )
-            .with_detail("command", serde_json::json!(display))
+            .with_detail("command", serde_json::json!(cmd))
             .with_detail("exitCode", serde_json::json!(code));
             if !output.is_empty() {
                 err = err.with_detail("output", serde_json::json!(output));
             }
             return Err(err);
         }
-        ran.push(display);
+        ran.push(cmd);
     }
     Ok(ran)
 }
@@ -2155,7 +2154,6 @@ pub fn remove_worktree(
                     slot,
                     Some(&ctx.repo_root),
                 );
-                let display = cmd.clone();
                 let (code, output) = run_shell_hook_with_timeout(
                     "PRE_REMOVE",
                     &cmd,
@@ -2167,10 +2165,10 @@ pub fn remove_worktree(
                 if code != 0 && !force {
                     let mut err = RuntreeError::new(
                         "PRE_REMOVE_FAILED",
-                        format!("preRemove hook \"{display}\" exited with code {code}"),
+                        format!("preRemove hook \"{cmd}\" exited with code {code}"),
                         ExitCode::GeneralError,
                     )
-                    .with_detail("command", serde_json::json!(display))
+                    .with_detail("command", serde_json::json!(cmd))
                     .with_detail("exitCode", serde_json::json!(code));
                     if !output.is_empty() {
                         err = err.with_detail("output", serde_json::json!(output));
@@ -2179,7 +2177,7 @@ pub fn remove_worktree(
                         "Pass `--force` to remove the worktree even if preRemove fails.",
                     ));
                 }
-                pre_remove_ran.push(display);
+                pre_remove_ran.push(cmd);
             }
         }
     }
