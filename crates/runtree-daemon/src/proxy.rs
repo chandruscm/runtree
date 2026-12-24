@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 
 use runtree_protocol::{
@@ -51,6 +51,9 @@ fn full_body(data: impl Into<Bytes>) -> ProxyBody {
 struct ActiveListener {
     settings: EnsureProxyRequest,
     shutdown_tx: Option<watch::Sender<bool>>,
+    accept_tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    conn_limit: Arc<Semaphore>,
 }
 
 pub fn listener_settings(dep: &ResolvedDeployment) -> EnsureProxyRequest {
@@ -971,9 +974,15 @@ impl ProxyManager {
             if check_listener(&active.settings, req, has_routes)? {
                 return Ok((true, req.https, req.port));
             }
-            // Restart listener cleanly if mode/bind/port changed
-            if let Some(tx) = guard.take().and_then(|mut a| a.shutdown_tx.take()) {
-                let _ = tx.send(true);
+            // Restart listener cleanly if mode/bind/port changed; await accept loops so the
+            // old TcpListener drops before rebinding the same port.
+            if let Some(mut old) = guard.take() {
+                if let Some(tx) = old.shutdown_tx.take() {
+                    let _ = tx.send(true);
+                }
+                for handle in old.accept_tasks {
+                    let _ = handle.await;
+                }
             }
         }
 
@@ -999,11 +1008,24 @@ impl ProxyManager {
         })?;
 
         let tls_acceptor = if req.https {
-            let cfg = build_tls_server_config_in(
-                req.cert_path.as_deref(),
-                req.key_path.as_deref(),
-                self.tls_dir_override.as_deref(),
-            )?;
+            let cert_path = req.cert_path.clone();
+            let key_path = req.key_path.clone();
+            let tls_dir_override = self.tls_dir_override.clone();
+            let cfg = tokio::task::spawn_blocking(move || {
+                build_tls_server_config_in(
+                    cert_path.as_deref(),
+                    key_path.as_deref(),
+                    tls_dir_override.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CONFIG_ERROR",
+                    format!("TLS configuration task failed: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
             Some(TlsAcceptor::from(cfg))
         } else {
             None
@@ -1024,7 +1046,7 @@ impl ProxyManager {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
 
-        spawn_proxy_accept_loop(
+        let mut accept_tasks = vec![spawn_proxy_accept_loop(
             tcp_listener,
             Arc::clone(&routes),
             Arc::clone(&traffic),
@@ -1034,7 +1056,7 @@ impl ProxyManager {
             bind_is_loopback,
             Arc::clone(&conn_limit),
             shutdown_rx.clone(),
-        );
+        )];
 
         // Dual-stack loopback: when binding default IPv4 `127.0.0.1`, also bind best-effort `[::1]`
         // on the same port so clients resolving `*.localhost` to `::1` first (Linux `systemd-resolved`,
@@ -1042,7 +1064,7 @@ impl ProxyManager {
         if bind_host == "127.0.0.1" {
             let v6_addr = format!("[::1]:{bound_port}");
             if let Ok(v6_listener) = TcpListener::bind(&v6_addr).await {
-                spawn_proxy_accept_loop(
+                accept_tasks.push(spawn_proxy_accept_loop(
                     v6_listener,
                     Arc::clone(&routes),
                     Arc::clone(&traffic),
@@ -1052,7 +1074,7 @@ impl ProxyManager {
                     true,
                     Arc::clone(&conn_limit),
                     shutdown_rx,
-                );
+                ));
             }
         }
 
@@ -1064,17 +1086,32 @@ impl ProxyManager {
                 ..req.clone()
             },
             shutdown_tx: Some(shutdown_tx),
+            accept_tasks,
+            #[cfg(test)]
+            conn_limit,
         });
 
         Ok((true, is_https, bound_port))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn available_conn_permits(&self) -> Option<usize> {
+        self.listener
+            .lock()
+            .await
+            .as_ref()
+            .map(|a| a.conn_limit.available_permits())
+    }
+
     pub async fn shutdown(&self) {
         let mut guard = self.listener.lock().await;
-        if let Some(mut active) = guard.take()
-            && let Some(tx) = active.shutdown_tx.take()
-        {
-            let _ = tx.send(true);
+        if let Some(mut active) = guard.take() {
+            if let Some(tx) = active.shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
+            for handle in active.accept_tasks {
+                let _ = handle.await;
+            }
         }
     }
 }
@@ -1090,7 +1127,7 @@ fn spawn_proxy_accept_loop(
     bind_is_loopback: bool,
     conn_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1117,9 +1154,10 @@ fn spawn_proxy_accept_loop(
                     let traffic_ref = Arc::clone(&traffic);
                     let tld_ref = Arc::clone(&tld_arc);
                     let acceptor = tls_acceptor.clone();
+                    let conn_limit_ref = Arc::clone(&conn_limit);
                     let mut conn_shutdown_rx = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        let _permit = permit;
+                        let conn_permit = Arc::new(Mutex::new(Some(permit)));
                         let mut builder = auto::Builder::new(TokioExecutor::new());
                         builder
                             .http1()
@@ -1137,6 +1175,8 @@ fn spawn_proxy_accept_loop(
                             };
                             let io = TokioIo::new(tls_stream);
                             let req_shutdown = conn_shutdown_rx.clone();
+                            let svc_permit = Arc::clone(&conn_permit);
+                            let svc_limit = Arc::clone(&conn_limit_ref);
                             let svc = service_fn(move |req| {
                                 handle_proxy_request(
                                     req,
@@ -1146,6 +1186,8 @@ fn spawn_proxy_accept_loop(
                                     remote_addr,
                                     true,
                                     bind_is_loopback,
+                                    Arc::clone(&svc_limit),
+                                    Arc::clone(&svc_permit),
                                     req_shutdown.clone(),
                                 )
                             });
@@ -1161,6 +1203,8 @@ fn spawn_proxy_accept_loop(
                         } else {
                             let io = TokioIo::new(stream);
                             let req_shutdown = conn_shutdown_rx.clone();
+                            let svc_permit = Arc::clone(&conn_permit);
+                            let svc_limit = Arc::clone(&conn_limit_ref);
                             let svc = service_fn(move |req| {
                                 handle_proxy_request(
                                     req,
@@ -1170,6 +1214,8 @@ fn spawn_proxy_accept_loop(
                                     remote_addr,
                                     is_https,
                                     bind_is_loopback,
+                                    Arc::clone(&svc_limit),
+                                    Arc::clone(&svc_permit),
                                     req_shutdown.clone(),
                                 )
                             });
@@ -1187,7 +1233,7 @@ fn spawn_proxy_accept_loop(
                 }
             }
         }
-    });
+    })
 }
 
 impl Default for ProxyManager {
@@ -1615,6 +1661,8 @@ async fn handle_proxy_request(
     remote_addr: SocketAddr,
     is_https: bool,
     bind_is_loopback: bool,
+    conn_limit: Arc<Semaphore>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let req_started = Instant::now();
@@ -1667,8 +1715,12 @@ async fn handle_proxy_request(
         let mut resp = Response::builder()
             .status(status)
             .header("content-type", "text/plain; charset=utf-8")
-            .body(full_body(body))
-            .unwrap();
+            .body(full_body(body.clone()))
+            .unwrap_or_else(|_| {
+                let mut fallback = Response::new(full_body(body));
+                *fallback.status_mut() = status;
+                fallback
+            });
         decorate_proxy_response(resp.headers_mut(), &request_id, &traceparent, ttfb_ms);
         Ok(resp)
     };
@@ -1954,13 +2006,26 @@ async fn handle_proxy_request(
         .header("traceparent", &traceparent)
         .header(
             HeaderName::from_static(HOPS_HEADER),
-            HeaderValue::from_str(&(hops + 1).to_string()).unwrap(),
+            HeaderValue::from_str(&(hops + 1).to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
         );
 
     if upgrade {
         // Capture client upgrade handle BEFORE sending empty body upstream
         let client_upgrade = hyper::upgrade::on(&mut req);
-        let upstream_req = out_builder.body(full_body(Bytes::new())).unwrap();
+        let upstream_req = match out_builder.body(full_body(Bytes::new())) {
+            Ok(r) => r,
+            Err(e) => {
+                return finish_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("502 Bad Gateway — failed building upgrade request: {e}\n"),
+                    host,
+                    Some(&route),
+                    Some(format!("failed building upgrade request: {e}")),
+                    Some(&route_secrets),
+                );
+            }
+        };
         let mut upstream_res = match sender.send_request(upstream_req).await {
             Ok(r) => r,
             Err(e) => {
@@ -1986,8 +2051,8 @@ async fn handle_proxy_request(
             effective_request_id.clone(),
             trace_id.clone(),
             source,
-            method_str,
-            host,
+            method_str.clone(),
+            host.clone(),
             &raw_pq,
             upstream_res.status().as_u16(),
             ttfb_ms,
@@ -2010,8 +2075,39 @@ async fn handle_proxy_request(
                 }
                 client_res = client_res.header(k, v);
             }
+            let mut built = match client_res.body(full_body(Bytes::new())) {
+                Ok(r) => r,
+                Err(e) => {
+                    return finish_error(
+                        StatusCode::BAD_GATEWAY,
+                        format!("502 Bad Gateway — failed building upgrade response: {e}\n"),
+                        host,
+                        Some(&route),
+                        Some(format!("failed building upgrade response: {e}")),
+                        Some(&route_secrets),
+                    );
+                }
+            };
+            // Transfer the outer connection's semaphore permit into the upgraded tunnel task so
+            // active WebSockets stay bounded by `MAX_CONCURRENT_PROXY_CONNS`.
+            let Some(ws_permit) = conn_permit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .or_else(|| Arc::clone(&conn_limit).try_acquire_owned().ok())
+            else {
+                return finish_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "503 Service Unavailable — proxy connection limit reached\n".to_string(),
+                    host,
+                    Some(&route),
+                    Some("proxy connection limit reached".to_string()),
+                    Some(&route_secrets),
+                );
+            };
             let upstream_upgrade = hyper::upgrade::on(&mut upstream_res);
             tokio::spawn(async move {
+                let _ws_permit = ws_permit;
                 if let Ok((client_io, upstream_io)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
                 {
@@ -2023,7 +2119,6 @@ async fn handle_proxy_request(
                     }
                 }
             });
-            let mut built = client_res.body(full_body(Bytes::new())).unwrap();
             decorate_proxy_response(
                 built.headers_mut(),
                 &effective_request_id,
@@ -2051,10 +2146,22 @@ async fn handle_proxy_request(
     // Standard HTTP/1.1 + SSE streaming path (zero buffering).
     // Send `Connection: close` on single-use upstream connections so local dev servers
     // (Node/Vite/FastAPI) immediately reclaim sockets instead of holding idle keep-alive FDs.
-    let upstream_req = out_builder
+    let upstream_req = match out_builder
         .header(CONNECTION, "close")
         .body(req.into_body().boxed())
-        .unwrap();
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return finish_error(
+                StatusCode::BAD_GATEWAY,
+                format!("502 Bad Gateway — failed building upstream request: {e}\n"),
+                host,
+                Some(&route),
+                Some(format!("failed building upstream request: {e}")),
+                Some(&route_secrets),
+            );
+        }
+    };
     match sender.send_request(upstream_req).await {
         Ok(upstream_res) => {
             let ttfb_ms = req_started.elapsed().as_millis() as u64;
@@ -2378,5 +2485,159 @@ mod tests {
             3,
         );
         assert_eq!(bad_hdrs["x-request-id"].to_str().unwrap(), "rt_fixed_id");
+    }
+
+    #[tokio::test]
+    async fn ensure_listening_restarts_cleanly_on_same_port_without_eaddrinuse() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proxy = ProxyManager::with_tls_dir(tmp.path().join("tls"));
+
+        let (_, _, port) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: None,
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .expect("initial HTTP bind");
+
+        // Rapidly switch HTTP -> HTTPS -> HTTP on the exact same port with no sleep.
+        let (_, is_https, rebound_https) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: true,
+                port,
+                bind: None,
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .expect("restart to HTTPS on same port");
+        assert!(is_https);
+        assert_eq!(rebound_https, port);
+
+        let (_, is_https_2, rebound_http) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port,
+                bind: None,
+                tld: Some("localtest".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .expect("restart back to HTTP on same port");
+        assert!(!is_https_2);
+        assert_eq!(rebound_http, port);
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_retains_connection_permit_until_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Minimal mock upstream that accepts an HTTP/1.1 Upgrade and echoes until EOF.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .await;
+                let mut buf = [0u8; 64];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let proxy = ProxyManager::new();
+        let (_, _, proxy_port) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+        proxy.register_route(RouteInfo {
+            hostname: "ws.localhost".into(),
+            path_prefix: None,
+            url: format!("http://ws.localhost:{proxy_port}"),
+            target_port: upstream_port,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "ws".into(),
+            pane_id: Some("pane-ws".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: None,
+            deployment_id: None,
+        });
+
+        assert_eq!(
+            proxy.available_conn_permits().await,
+            Some(MAX_CONCURRENT_PROXY_CONNS)
+        );
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: ws.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 512];
+        let n = client.read(&mut resp).await.unwrap();
+        let header = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            header.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {header}"
+        );
+
+        // Verify the tunnel is live and holding a permit after `serve_connection_with_upgrades` returns.
+        client.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        assert_eq!(
+            proxy.available_conn_permits().await,
+            Some(MAX_CONCURRENT_PROXY_CONNS - 1)
+        );
+
+        // Closing the client releases the permit promptly.
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if proxy.available_conn_permits().await == Some(MAX_CONCURRENT_PROXY_CONNS) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "WebSocket permit was not released after disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        proxy.shutdown().await;
+        let _ = upstream_task.await;
     }
 }
