@@ -1013,7 +1013,10 @@ impl ProxyManager {
         let traffic = Arc::clone(&self.traffic);
         let tld_arc = Arc::new(tld.clone());
         let is_https = req.https;
-        let bound_port = req.port;
+        let bound_port = tcp_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(req.port);
         let bind_is_loopback = bind_host
             .parse::<std::net::IpAddr>()
             .map(|ip| ip.is_loopback())
@@ -1037,7 +1040,7 @@ impl ProxyManager {
         // on the same port so clients resolving `*.localhost` to `::1` first (Linux `systemd-resolved`,
         // macOS Safari, Node `undici`, `curl`) connect immediately without ECONNREFUSED or Happy Eyeballs stalls.
         if bind_host == "127.0.0.1" {
-            let v6_addr = format!("[::1]:{}", req.port);
+            let v6_addr = format!("[::1]:{bound_port}");
             if let Ok(v6_listener) = TcpListener::bind(&v6_addr).await {
                 spawn_proxy_accept_loop(
                     v6_listener,

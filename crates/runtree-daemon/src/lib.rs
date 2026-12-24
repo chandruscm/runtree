@@ -136,11 +136,10 @@ mod tests {
         let upstream_b = spawn_echo_http_server("hello-feat").await;
 
         let proxy = proxy::ProxyManager::new();
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: None,
                 tld: None,
                 cert_path: None,
@@ -568,11 +567,10 @@ mod tests {
         let tls_dir = tmp.path().join("tls");
         let upstream = spawn_echo_http_server("hello-tls-sni").await;
         let proxy = proxy::ProxyManager::with_tls_dir(tls_dir.clone());
-        let tls_port = ephemeral_port();
-        proxy
+        let (_, _, tls_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: true,
-                port: tls_port,
+                port: 0,
                 bind: None,
                 tld: None,
                 cert_path: None,
@@ -629,11 +627,10 @@ mod tests {
         let ws_port = spawn_echo_http_server("ws-server").await;
 
         let proxy = proxy::ProxyManager::new();
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: None,
                 tld: None,
                 cert_path: None,
@@ -789,11 +786,10 @@ mod tests {
         let api_port = spawn_header_echo_server("backend").await;
 
         let proxy = proxy::ProxyManager::new();
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: Some("0.0.0.0".into()),
                 tld: Some("localhost".into()),
                 cert_path: None,
@@ -1667,11 +1663,10 @@ print(msg)
     async fn proxy_shutdown_cancels_active_websocket_tunnel() {
         let upstream_port = spawn_echo_http_server("ws-cancel").await;
         let proxy = proxy::ProxyManager::new();
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: None,
                 tld: None,
                 cert_path: None,
@@ -1811,11 +1806,10 @@ print(msg)
         std::fs::create_dir_all(&vanished_wt).unwrap();
 
         let proxy = Arc::new(proxy::ProxyManager::new());
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: None,
                 tld: None,
                 cert_path: None,
@@ -1990,11 +1984,10 @@ print(msg)
         let fe_port = spawn_header_echo_server("loopback-fe").await;
 
         let proxy = proxy::ProxyManager::new();
-        let proxy_port = ephemeral_port();
-        proxy
+        let (_, _, proxy_port) = proxy
             .ensure_listening(&EnsureProxyRequest {
                 https: false,
-                port: proxy_port,
+                port: 0,
                 bind: Some("127.0.0.1".into()),
                 tld: Some("localhost".into()),
                 cert_path: None,
