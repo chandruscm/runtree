@@ -6,7 +6,7 @@ Thanks for your interest in contributing to runtree! Bug reports, documentation 
 
 - **Check existing issues and PRs** first to avoid duplicating work.
 - **Discuss larger changes before coding.** For new `runtree.yaml` primitives, CLI surface changes, or architectural refactors, please open an issue first to align on the design.
-- **Read the project's design principles first.** [AGENTS.md](./AGENTS.md) is the authoritative reference for runtree's product philosophy, architecture, implementation conventions, and verification expectations. For user-facing CLI/TUI text, prompts, or docs, also follow [.agents/skills/runtree-ux/SKILL.md](./.agents/skills/runtree-ux/SKILL.md).
+- **Read the project's design principles first.** [AGENTS.md](./AGENTS.md) is the authoritative reference for runtree's product philosophy, architecture, implementation conventions, and verification expectations. Follow [.agents/skills/runtree-rust/SKILL.md](./.agents/skills/runtree-rust/SKILL.md) when writing or reviewing Rust code under `crates/`, and [.agents/skills/runtree-ux/SKILL.md](./.agents/skills/runtree-ux/SKILL.md) for user-facing CLI/TUI text, prompts, or docs.
 
 ## Repository Layout
 

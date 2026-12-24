@@ -41,6 +41,8 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 
 ## Design principles
 
+- Before writing, reviewing, refactoring or auditing Rust code under `crates/`,
+  follow [runtree-rust](.agents/skills/runtree-rust/SKILL.md).
 - Before adding, changing or reviewing user-facing text, interactive sequences,
   keyboard controls, terminal layouts or rendering, follow
   [runtree-ux](.agents/skills/runtree-ux/SKILL.md). Check the affected CLI,
