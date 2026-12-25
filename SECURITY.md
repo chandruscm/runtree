@@ -6,7 +6,7 @@ Security fixes are applied to `main` and released on the latest minor version li
 
 | Version | Supported |
 | --- | --- |
-| Latest `0.1.x` / `main` | Yes |
+| Latest `0.2.x` / `main` | Yes |
 | Older prereleases | No |
 
 ## Reporting a Vulnerability

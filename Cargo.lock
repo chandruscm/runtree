@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "runtree-cli"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "runtree-core"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "runtree-daemon"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "runtree-protocol"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "runtree-tui"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
