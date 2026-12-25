@@ -751,7 +751,7 @@ fn logs_and_traffic_review_regressions() {
     fs::write(
         repo.join("shared_srv.py"),
         r#"
-import http.server, os
+import http.server, os, socketserver
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def address_string(self):
@@ -774,9 +774,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 port = int(os.environ["PORT"])
-print("SHARED_READY", flush=True)
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+with Server(("127.0.0.1", port), Handler) as httpd:
+    print("SHARED_READY", flush=True)
+    httpd.serve_forever()
 "#,
     )
     .unwrap();
@@ -1167,7 +1172,7 @@ fn proxy_traffic_request_id_dual_correlation_verify_request_id_and_exec_capture_
     fs::write(
         repo.join("server.py"),
         r#"
-import http.server, json, os, sys
+import http.server, json, os, socketserver, sys
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def address_string(self):
@@ -1201,9 +1206,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 port = int(os.environ["PORT"])
-print(f"listening on {port}", flush=True)
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+with Server(("127.0.0.1", port), Handler) as httpd:
+    print(f"listening on {port}", flush=True)
+    httpd.serve_forever()
 "#,
     )
     .unwrap();
