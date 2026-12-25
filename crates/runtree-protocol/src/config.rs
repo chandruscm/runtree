@@ -674,7 +674,7 @@ pub struct VerifyCheckConfig {
     /// HTTP/HTTPS URL template checked after all services are ready (e.g. `"{{ services.client.url }}/"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<String>,
-    /// HTTP method for `http` verification checks (default `"GET"`).
+    /// HTTP method for `http` verification checks (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`; default `"GET"`).
     #[serde(default = "default_http_method")]
     pub method: String,
     /// Optional HTTP request headers (supports `{{ ... }}` templates).

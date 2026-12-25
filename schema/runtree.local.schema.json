@@ -2622,7 +2622,7 @@
         },
         "method": {
           "default": "GET",
-          "description": "HTTP method for `http` verification checks (default `\"GET\"`).",
+          "description": "HTTP method for `http` verification checks (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`; default `\"GET\"`).",
           "type": "string",
           "x-runtree": {
             "phase": "config",

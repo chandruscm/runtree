@@ -630,9 +630,10 @@ services (including `envFrom`) are selected. Skipped project checks appear in co
 Normal startup runs checks after readiness. Use `--no-verify` to skip them or `runtree verify --id ID`
 to run them on demand.
 
-- `http` supports `method`, `headers`, `body`, `status`, `responseHeaders` (case-insensitive header
-  names matched against exact trimmed values), `bodyContains` (single string or list),
-  `bodyNotContains` (single string or list) and `json`. Structured request bodies are serialized
+- `http` supports `method` (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`; default `GET`),
+  `headers`, `body`, `status`, `responseHeaders` (case-insensitive header names matched against
+  exact trimmed values), `bodyContains` (single string or list), `bodyNotContains` (single string
+  or list) and `json`. Structured request bodies are serialized
   as JSON. JSON assertions use dot paths with exact values or matchers such as `{"$exists": true}`,
   `{"$nonEmpty": true}`, `{"$ne": null}` and `{"$contains": "ok"}`.
   HTTP verification results include staged `timing` (`timeoutMs`, `totalMs`, `reachedPhase`,

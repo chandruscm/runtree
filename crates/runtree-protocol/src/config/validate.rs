@@ -1319,12 +1319,12 @@ fn validate_verify_check(
     let method_upper = check.method.trim().to_ascii_uppercase();
     if !matches!(
         method_upper.as_str(),
-        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
     ) {
         return Err(RuntreeError::new(
             "CONFIG_INVALID",
             format!(
-                "{path}.method is unsupported (expected GET, HEAD, POST, PUT, PATCH, or DELETE)"
+                "{path}.method is unsupported (expected GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS)"
             ),
             ExitCode::InvalidArgs,
         ));

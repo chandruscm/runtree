@@ -1319,4 +1319,58 @@ mod tests {
             "15s"
         );
     }
+
+    #[test]
+    fn verify_accepts_options_method() {
+        let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "p",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "./serve",
+                            "route": true,
+                            "verify": {
+                                "cors": {
+                                    "http": "{{ origin }}/api",
+                                    "method": "OPTIONS",
+                                    "status": 204
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let bad: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "p",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "./serve",
+                            "verify": {
+                                "bad": {
+                                    "http": "http://127.0.0.1:8080/api",
+                                    "method": "TRACE"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let err = bad.validate().unwrap_err();
+        assert!(
+            err.message.contains("OPTIONS"),
+            "expected OPTIONS in unsupported method error: {}",
+            err.message
+        );
+    }
 }

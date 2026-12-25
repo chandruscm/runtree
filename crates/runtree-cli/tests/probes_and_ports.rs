@@ -1006,3 +1006,88 @@ services:
         &["stop", "--id", &run_id, "--compact", "--json"],
     );
 }
+
+#[test]
+fn verify_http_options_preflight_succeeds() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    fs::write(
+        repo.join("cors_server.py"),
+        r#"import http.server, socketserver, sys
+port = int(sys.argv[1])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", ""))
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), Handler) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: cors-options-verify
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 cors_server.py {{ port }}"
+        route: true
+        ready:
+          http: "{{ origin }}/"
+          timeout: "5s"
+          interval: "100ms"
+        verify:
+          cors_preflight:
+            http: "{{ origin }}/v1/items"
+            method: OPTIONS
+            headers:
+              Origin: "http://app.example.test"
+              Access-Control-Request-Method: "POST"
+            status: 204
+            responseHeaders:
+              access-control-allow-origin: "http://app.example.test"
+              access-control-allow-methods: "GET, POST, OPTIONS"
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let (code, started) = run_json(
+        &state,
+        &repo,
+        &["start", "api=local", "--compact", "--json"],
+    );
+    assert_eq!(code, 0, "expected OPTIONS verify start to pass: {started}");
+    assert_eq!(started["verify"]["status"], "passed");
+
+    let run_id = started["id"].as_str().unwrap();
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", run_id, "--compact", "--json"],
+    );
+}
