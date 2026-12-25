@@ -761,9 +761,17 @@ services:
         "expected CRASH_MARKER_LINE in recentLogs: {logs}"
     );
     let crash_hint = crash_err["error"]["hint"].as_str().unwrap_or("");
+    let crash_id = crash_err["error"]["details"]["id"]
+        .as_str()
+        .expect("rolled-back error should include deployment id");
     assert!(
         crash_hint.contains("error.details.recentLogs"),
         "expected rollback hint directing to error.details.recentLogs: {crash_hint}"
+    );
+    assert!(
+        crash_hint.contains(&format!("runtree logs --id {crash_id} --text"))
+            && crash_hint.contains(&format!("runtree prompt debug --id {crash_id}")),
+        "expected rollback hint directing to logs/debug with run id: {crash_hint}"
     );
 }
 

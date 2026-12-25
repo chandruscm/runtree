@@ -1430,12 +1430,15 @@ tasks:
     assert_eq!(details["processExitCode"], 42);
     assert_eq!(details["runnerAvailable"], false);
     assert!(details["recentLogs"].to_string().contains("worker-stopped"));
+    let run_id = details["id"].as_str().unwrap();
+    let hint = failure["error"]["hint"].as_str().unwrap();
     assert!(
-        !failure["error"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("runtree logs")
+        hint.contains(&format!("runtree logs --id {run_id} --text")),
+        "expected rollback hint directing to retained logs by id: {hint}"
     );
+    let archived = cli_json(repo, &state, &["logs", "--id", run_id, "--compact"], 0);
+    assert_eq!(archived["retainedAfterRollback"], true);
+    assert!(archived.to_string().contains("worker-stopped"));
     let status = cli_json(repo, &state, &["status", "--compact"], 0);
     assert_eq!(status["deployments"], serde_json::json!([]));
 }

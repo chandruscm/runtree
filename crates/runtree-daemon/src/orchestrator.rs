@@ -1276,10 +1276,13 @@ async fn launch_error(
             });
             error = error.with_detail("runnerAvailable", available.into());
             if !available {
-                let rollback_note = "The failed runner pane was rolled back; inspect the captured startup diagnostics in `error.details.recentLogs`.";
+                let rollback_note = format!(
+                    "The failed runner pane was rolled back; inspect `error.details.recentLogs`, or query the 15-minute in-RAM crash archive with `runtree logs --id {} --text` or `runtree prompt debug --id {}`.",
+                    plan.deployment_id, plan.deployment_id
+                );
                 error.hint = Some(match error.hint.take() {
                     Some(existing) if !existing.is_empty() => format!("{existing} {rollback_note}"),
-                    _ => rollback_note.to_string(),
+                    _ => rollback_note,
                 });
             }
         }
