@@ -121,10 +121,11 @@ For systematic crate-by-crate audits, also read
 - **Size-smart types:** Box large enum variants and large `Err` types so common
   variants and `Result` stack frames stay small. Note that `Box<T>` preserves
   `serde` JSON wire format and `schemars` JSON Schema output.
-- **Keep modules navigable:** Avoid adding unrelated logic to already-large
-  monoliths (`crates/runtree-cli/src/main.rs`, `crates/runtree-core/src/lib.rs`,
-  `crates/runtree-core/src/resolver.rs`, `crates/runtree-daemon/src/probes.rs`,
-  `crates/runtree-cli/tests/cli_integration.rs`). Extract focused submodules and
+- **Keep modules navigable:** Keep subcommands, resolution stages, TUI handlers,
+  and integration tests in focused domain modules (such as
+  `crates/runtree-cli/src/*.rs`, `crates/runtree-core/src/resolver/*.rs`,
+  `crates/runtree-tui/src/app/*.rs`, and `crates/runtree-cli/tests/*.rs`). Avoid
+  growing large monoliths (such as `crates/runtree-daemon/src/probes.rs`) and
   replace 8+ argument functions with small typed parameter structs when touching
   those areas.
 - **Exhaustive matching:** Prefer explicit enum variants over catch-all `_` arms

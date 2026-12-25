@@ -1,0 +1,2079 @@
+mod common;
+
+use common::*;
+use serde_json::Value;
+use std::fs;
+use std::net::TcpListener;
+use std::process::Command;
+use tempfile::TempDir;
+
+#[test]
+fn live_tasks_watch_recover_share_schedule_and_stop_with_their_consumers() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("input/nested")).unwrap();
+    let source = repo.join("input/nested/item");
+    fs::write(&source, "initial").unwrap();
+    fs::write(repo.join("manifest"), "initial").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: triggers
+contexts: {channel: {first: {values: {dest: output}}}}
+services:
+  app:
+    environments:
+      dev: {command: sleep 40, prepare: [sync, refresh, alert], bind: {channel: first}}
+  extra:
+    environments:
+      dev: {exports: {value: choice}, bind: {channel: first}}
+tasks:
+  sync:
+    scope: worktree
+    secrets: [SYNC_TOKEN]
+    env: { SYNC_TOKEN: "hidden-test-value" }
+    watch: {paths: [input], debounce: 80ms}
+    check: cmp -s input/nested/item {{ contexts.channel.values.dest }} || exit 1
+    command: |
+      test ! -f blocked || { echo "blocked TOKEN=$SYNC_TOKEN"; exit 3; }
+      mkdir exclusive || { touch overlap; exit 1; }
+      trap 'rmdir exclusive' EXIT
+      sleep 0.1
+      cp input/nested/item {{ contexts.channel.values.dest }}
+      echo ran >> log
+  refresh:
+    scope: worktree
+    interval: 200ms
+    command: echo {{ contexts.channel.name }} >> ticks
+  alert:
+    scope: worktree
+    watch: {paths: manifest, notifyOnly: true}
+    check: cmp -s manifest baseline || exit 1
+    command: cp manifest baseline
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| cli_json(repo, &state, args, 0);
+    let status = || run(&["status", "--active", "--compact"])["deployments"][0]["tasks"].clone();
+    let read = |file: &str| fs::read_to_string(repo.join(file)).unwrap_or_default();
+    let wait = |test: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !test() {
+            assert!(start.elapsed().as_secs() < 6, "{}", status());
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+    };
+    let a = run(&["start", "app=dev"]);
+    let b = run(&["start", "app=dev", "extra=dev"]);
+    assert_eq!(status()["sync"]["owners"], 2);
+    assert_eq!(status()["refresh"]["scheduled"], true);
+    fs::write(repo.join("blocked"), "").unwrap();
+    fs::write(&source, "blocked").unwrap();
+    wait(&|| status()["sync"]["status"] == "failed");
+    assert_eq!(status()["sync"]["failurePhase"], "execution");
+    let failure = &status()["sync"]["failure"];
+    assert_eq!(failure["details"]["processExitCode"], 3);
+    assert_eq!(failure["details"]["output"], "blocked TOKEN=***REDACTED***");
+    fs::remove_file(repo.join("blocked")).unwrap();
+    fs::write(repo.join("next"), "changed").unwrap();
+    fs::rename(repo.join("next"), repo.join("manifest")).unwrap();
+    for i in 0..15 {
+        fs::write(&source, i.to_string()).unwrap();
+    }
+    wait(&|| read("output") == "14" && read("ticks").lines().count() > 2);
+    assert!(read("ticks").lines().all(|line| line == "first"));
+    wait(&|| status()["alert"]["status"] == "pending");
+    assert!(status()["sync"].get("failure").is_none());
+    assert_eq!(read("baseline"), "initial");
+    assert_eq!(read("log").lines().count(), 2);
+    run(&["stop", "--id", a["id"].as_str().unwrap()]);
+    assert_eq!(status()["sync"]["owners"], 1);
+    fs::write(&source, "survived").unwrap();
+    wait(&|| read("output") == "survived");
+    assert!(!repo.join("overlap").exists());
+    fs::remove_file(repo.join("runtree.yaml")).unwrap();
+    run(&["stop", "--id", b["id"].as_str().unwrap()]);
+    let ticks = read("ticks");
+    fs::write(&source, "stopped").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(read("output"), "survived");
+    assert_eq!(read("ticks"), ticks);
+}
+
+#[test]
+fn task_edits_preflight_shared_owners_and_swap_only_after_success() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_preparation_repo(repo);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = repo.join("runtree.yaml");
+    let original = r#"
+version: 1
+project: reconcile
+services:
+  app:
+    environments:
+      dev: {command: sleep 50, prepare: [first, sync]}
+  extra:
+    environments:
+      dev: {exports: {value: another}}
+tasks:
+  first: {command: touch evaluated}
+  sync:
+    scope: worktree
+    check: test -f output && cmp -s original output
+    watch: [original]
+    command: |
+      if test -f delay; then touch running; sleep 0.6; touch finished; fi
+      cp original output
+"#;
+    let edited = original
+        .replace("original", "updated")
+        .replace(
+            "cp updated",
+            "test ! -f running || test -f finished || exit 8\n      cp updated",
+        )
+        .replace(
+            "watch: [updated]",
+            "watch: [updated]\n    env: {API_TOKEN: secret-marker-9032}",
+        );
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    let start = |code| run(&["start", "app=dev", "--compact"], code);
+    let wait = |name: &str, value: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while fs::read_to_string(repo.join(name)).ok().as_deref() != Some(value) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {name}={value}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    };
+    fs::write(&config, original).unwrap();
+    fs::write(repo.join("original"), "one").unwrap();
+    fs::write(repo.join("updated"), "new").unwrap();
+    let a = start(0);
+    let b = run(&["start", "app=dev", "extra=dev"], 0);
+    fs::remove_file(repo.join("evaluated")).unwrap();
+    fs::write(&config, &edited).unwrap();
+    let conflict = start(5);
+    assert_eq!(conflict["error"]["code"], "TASK_CONFIG_CHANGED");
+    assert!(!conflict.to_string().contains("secret-marker"));
+    let details = &conflict["error"]["details"];
+    let owners = details["owners"].as_array().unwrap();
+    assert!(owners.contains(&a["id"]) && owners.contains(&b["id"]));
+    for field in ["check.command", "command", "watch.paths", "env"] {
+        assert!(
+            details["changedFields"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(field))
+        );
+    }
+    assert!(!repo.join("evaluated").exists());
+    run(&["stop", "--id", b["id"].as_str().unwrap()], 0);
+    run(&["wt", "setup", "app=dev"], 5);
+    assert!(!repo.join("evaluated").exists());
+    fs::write(
+        &config,
+        edited.replace("test -f output && cmp -s updated output", "exit 2"),
+    )
+    .unwrap();
+    assert_eq!(start(7)["error"]["code"], "TASK_CHECK_FAILED");
+    // A second watch fails to open *after* the replacement has been staged.
+    // Reused services skip the hook, so this fails at subscription commit.
+    let bad_watch = edited.replace(
+        "prepare: [first, sync]",
+        "prepare: [first, sync], afterReady: [zzz]",
+    );
+    fs::write(
+        &config,
+        format!("{bad_watch}\n  zzz: {{dir: absent, command: 'true', watch: [input]}}\n"),
+    )
+    .unwrap();
+    assert_eq!(start(1)["error"]["code"], "TASK_WATCH_FAILED");
+    wait("output", "new");
+    fs::write(repo.join("original"), "old still works").unwrap();
+    wait("output", "old still works");
+    fs::write(repo.join("delay"), "").unwrap();
+    fs::write(repo.join("original"), "in flight").unwrap();
+    wait("running", "");
+    fs::write(&config, edited).unwrap();
+    let same = start(0);
+    assert_eq!(same["id"], a["id"]);
+    assert!(a["services"]["app"]["pid"].is_number());
+    assert_eq!(same["services"]["app"]["pid"], a["services"]["app"]["pid"]);
+    wait("output", "new");
+    fs::write(repo.join("updated"), "replaced").unwrap();
+    wait("output", "replaced");
+    run(&["stop", "--id", a["id"].as_str().unwrap()], 0);
+}
+
+#[test]
+fn targeted_restart_preflights_shared_after_ready_tasks_before_stopping_service() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_preparation_repo(repo);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = repo.join("runtree.yaml");
+    let base = r#"
+version: 1
+project: restart-preflight
+contexts: {channel: {first: {values: {label: original}}}}
+tasks:
+  watch_after:
+    scope: worktree
+    watch: [watched]
+    command: "echo {{ contexts.channel.values.label }}"
+services:
+  app:
+    environments:
+      dev:
+        bind: {channel: first}
+        command: "sleep 60"
+        afterReady: [watch_after]
+  extra:
+    environments:
+      dev:
+        exports: {flag: "1"}
+"#;
+    fs::write(repo.join("watched"), "v1").unwrap();
+    fs::write(&config, base).unwrap();
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+
+    let a = run(&["start", "app=dev", "--compact"], 0);
+    let b = run(&["start", "app=dev", "extra=dev", "--compact"], 0);
+    let pid_before = a["services"]["app"]["pid"].as_u64().unwrap();
+
+    // Mutate the shared afterReady subscription so a targeted restart conflicts with run `b`.
+    fs::write(&config, base.replace("label: original", "label: changed")).unwrap();
+    let conflict = run(&["restart", "app", "--id", a["id"].as_str().unwrap()], 5);
+    assert_eq!(conflict["error"]["code"], "TASK_CONFIG_CHANGED");
+
+    let status = run(
+        &["status", "--id", a["id"].as_str().unwrap(), "--compact"],
+        0,
+    );
+    assert_eq!(
+        status["deployments"][0]["services"]["app"]["pid"]
+            .as_u64()
+            .unwrap(),
+        pid_before,
+        "conflicting targeted restart must not stop or replace the running service"
+    );
+
+    run(&["stop", "--id", b["id"].as_str().unwrap()], 0);
+    run(&["stop", "--id", a["id"].as_str().unwrap()], 0);
+}
+
+#[test]
+fn selected_preparation_serializes_checks_before_env_files_without_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    init_preparation_repo(repo);
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: preparation
+tasks:
+  materialize:
+    scope: worktree
+    check: "echo observed >> checks; test -f generated"
+    command: "echo ran >> log; sleep 0.2; echo INPUT=ready > generated"
+  dangerous: {command: touch unexpected, confirm: true}
+services:
+  app:
+    environments:
+      local:
+        prepare: [materialize]
+        envFiles: [{path: generated, required: true}]
+        command: sleep 40
+        ready: {command: 'test "$INPUT" = ready'}
+      protected: {prepare: [dangerous], command: sleep 40}
+  second:
+    environments:
+      dev: {prepare: [materialize], exports: {label: test}}
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str], code| cli_json(repo, &state, args, code);
+    run(&["wt", "setup", "app=protected"], 4);
+    let protected = run(&["wt", "setup", "app=protected", "--dry-run"], 0);
+    let suggestion = protected["nextActions"][0].as_str().unwrap();
+    assert!(suggestion.contains("app=protected") && !suggestion.contains("--yes"));
+    let files = run(&["wt", "setup", "--dry-run"], 0);
+    assert!(
+        files["nextActions"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("runtree start -i ")
+    );
+    let dry = run(&["wt", "setup", "app=local", "second=dev", "--dry-run"], 0);
+    assert!(
+        dry["nextActions"][0]
+            .as_str()
+            .unwrap()
+            .contains("app=local second=dev")
+    );
+    assert_eq!(dry["prepare"].as_array().unwrap().len(), 1);
+    assert!(!repo.join("checks").exists() && !repo.join("unexpected").exists());
+    std::thread::scope(|s| {
+        s.spawn(|| run(&["wt", "setup", "app=local"], 0));
+        s.spawn(|| run(&["wt", "setup", "second=dev"], 0));
+    });
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(), "ran\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("checks"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    let clean_state = repo.join("empty");
+    let _guard2 = DaemonGuard::for_state_dir(&clean_state);
+    let fresh = cli_json(repo, &clean_state, &["wt", "setup", "app=local"], 0);
+    assert_eq!(fresh["prepare"][0]["status"], "skipped");
+    fs::remove_file(repo.join("generated")).unwrap();
+    let start = run(&["start", "app=local", "second=dev", "--compact"], 0);
+    assert_eq!(start["tasks"]["materialize"]["status"], "completed");
+    assert_eq!(fs::read_to_string(repo.join("log")).unwrap(), "ran\nran\n");
+    run(&["stop", "--id", start["id"].as_str().unwrap()], 0);
+}
+
+#[test]
+fn task_checks_observe_external_changes_and_recheck_only_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: checks
+services: {app: {environments: {dev: {command: sleep 40}}}}
+presets: {dev: {app: dev}}
+defaultPreset: dev
+tasks:
+  materialize:
+    check:
+      command: |
+        test -f supplied && exit 3
+        exit 8
+      skipOn: [3]
+      runOn: [8]
+    command: touch supplied
+  broken: {check: "exit 2", command: touch unexpected}
+  timeout: {check: {command: "echo checking; sleep 5", timeout: 300ms}, command: touch unexpected}
+  slow:
+    secrets: [SLOW_TOKEN]
+    env: { SLOW_TOKEN: "hidden-test-value" }
+    command: "echo waiting TOKEN=$SLOW_TOKEN >&2; sleep 5"
+    timeout: 300ms
+  signal: {command: "echo interrupted; kill -TERM $$"}
+  unsatisfied: {check: "echo still-missing >&2; exit 1", command: echo trial >> attempts}
+  posterror: {check: "test ! -f changed || exit 8; exit 1", command: touch changed}
+  badwork: {command: "echo wrong >&2; exit 8"}
+  verbose:
+    secrets: [VERBOSE_TOKEN]
+    env: { VERBOSE_TOKEN: "private-value" }
+    command: |
+      head -c 2200000 /dev/zero | tr '\000' x
+      echo last-stdout
+      printf '\033[31mlast-stderr\033[0m TOKEN=%s\n' "$VERBOSE_TOKEN" >&2
+      exit 22
+"#,
+    )
+    .unwrap();
+    let run = |task: &str, code| cli_json(repo, &state, &["run", task], code);
+    fs::write(repo.join("supplied"), "external").unwrap();
+    assert_eq!(run("materialize", 0)["status"], "skipped");
+    fs::remove_file(repo.join("supplied")).unwrap();
+    assert_eq!(run("materialize", 0)["status"], "completed");
+    for task in ["broken", "timeout"] {
+        let failed = run(task, 7);
+        if task == "timeout" {
+            assert!(
+                failed["error"]["details"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("checking")
+            );
+        }
+        assert_eq!(failed["error"]["code"], "TASK_CHECK_FAILED");
+        assert_eq!(failed["error"]["details"]["phase"], "check");
+        assert_eq!(
+            failed["error"]["details"]["field"],
+            format!("tasks.{task}.check")
+        );
+    }
+    let post = run("posterror", 7);
+    let timeout = run("slow", 6);
+    assert_eq!(timeout["error"]["code"], "TASK_TIMEOUT");
+    assert!(
+        timeout["error"]["details"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("waiting TOKEN=***REDACTED***")
+    );
+    let signal = run("signal", 7);
+    assert_eq!(signal["error"]["details"]["output"], "interrupted");
+    assert!(signal["error"]["details"]["processExitCode"].is_null());
+    assert_eq!(post["error"]["details"]["phase"], "validation");
+    assert_eq!(post["error"]["details"]["processExitCode"], 8);
+    assert_eq!(run("badwork", 7)["error"]["details"]["phase"], "execution");
+    let verbose = run("verbose", 7);
+    let details = &verbose["error"]["details"];
+    assert_eq!(details["outputTruncated"], true);
+    let text = details["output"].as_str().unwrap();
+    assert!(text.len() <= 8192 && text.contains("last-stdout\nlast-stderr"));
+    assert!(!text.contains("private-value") && !text.contains('\x1b'));
+    assert!(!repo.join("unexpected").exists());
+    let failed = run("unsatisfied", 7);
+    assert_eq!(failed["error"]["code"], "TASK_VALIDATION_FAILED");
+    assert_eq!(failed["error"]["details"]["output"], "still-missing");
+    assert_eq!(failed["error"]["details"]["processExitCode"], 1);
+    assert_eq!(
+        fs::read_to_string(repo.join("attempts")).unwrap(),
+        "trial\n"
+    );
+}
+
+#[test]
+fn empty_interpolated_commands_and_duplicate_checks_fail_before_launch() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    let config = r#"
+version: 1
+project: validation
+services:
+  app:
+    environments:
+      dev:
+        command: "{{ env.APP_RUNNER }}"
+        envCommand: 'echo "APP_RUNNER=sleep 30"'
+        verify: {health: {command: "true"}}
+presets: {dev: {app: dev}}
+defaultPreset: dev
+"#;
+    for (yaml, code) in [
+        (config.replace("sleep 30", ""), "EMPTY_SERVICE_COMMAND"),
+        (
+            format!("{config}\nverify: {{app.health: {{command: 'false'}}}}\n"),
+            "DUPLICATE_VERIFY_CHECK",
+        ),
+    ] {
+        fs::write(root.join("runtree.yaml"), yaml).unwrap();
+        for args in [&["start", "--dry-run"][..], &["start"], &["restart", "app"]] {
+            assert_eq!(cli_json(root, &state, args, 2)["error"]["code"], code);
+        }
+    }
+    fs::write(root.join("runtree.yaml"), config).unwrap();
+    let result = cli_json(root, &state, &["start"], 0);
+    assert_eq!(result["services"]["app"]["action"], "started");
+    assert_eq!(
+        cli_json(root, &state, &["start"], 0)["services"]["app"]["action"],
+        "reused"
+    );
+}
+
+#[test]
+fn verification_reports_runner_exit_without_discarding_the_failed_check() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: observing
+services:
+  app:
+    environments:
+      local:
+        command: "touch up; until test -f quit; do sleep 0.02; done; echo stopped; exit 33"
+        ready: {command: test -f up}
+        verify:
+          inspect: {command: "touch quit; sleep 0.5; exit 9"}
+  other:
+    environments:
+      local: {command: "echo unrelated; sleep 40"}
+"#,
+    )
+    .unwrap();
+    let result = cli_json(repo, &state, &["start", "app=local", "other=local"], 6);
+    let err = &result["error"];
+    assert_eq!(err["code"], "VERIFY_FAILED");
+    assert!(
+        err["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--check app.inspect")
+    );
+    let details = &err["details"];
+    assert_eq!(details["checks"][0]["failure"]["processExitCode"], 9);
+    assert_eq!(details["runRecorded"], true);
+    let rows = details["services"].as_array().unwrap();
+    let app = rows.iter().find(|row| row["serviceId"] == "app").unwrap();
+    assert_eq!(app["state"], "stopped");
+    assert_eq!(app["processExitCode"], 33);
+    assert_eq!(details["serviceLogs"]["app"]["recentLogs"][0], "stopped");
+    assert!(details["serviceLogs"].get("other").is_none());
+}
+
+#[test]
+fn end_to_end_rich_ready_json_verify_smoke_task_file_logs_grep_and_init_diff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    let scripts_dir = repo.join("scripts");
+    fs::create_dir_all(&scripts_dir).unwrap();
+
+    let proxy_port = free_port();
+    let ready_flag = tmp.path().join("page_healthy");
+    let task_marker = tmp.path().join("file_task_ran");
+
+    // Task backed by `file:` (non-executable .sh dispatched cleanly with zero YAML quoting!)
+    fs::write(
+        scripts_dir.join("setup.sh"),
+        format!(
+            "echo \"FILE_TASK_OK project=$RUNTREE_PROJECT\" > '{}'\n",
+            task_marker.display()
+        ),
+    )
+    .unwrap();
+
+    // Test server returning rich JSON on `/api/health` and an initially broken `/` page
+    fs::write(
+        repo.join("app.py"),
+        format!(
+            r#"
+import http.server, os, socketserver
+port = int(os.environ.get("PORT", "8000"))
+flag_path = {flag:?}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/health":
+            body = b'{{"status":"ok","info":{{"database":{{"status":"up"}}}}}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+        elif os.path.exists(flag_path):
+            body = b"<html>APP_HEALTHY_OK</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+        else:
+            body = b"<html>Something went wrong: missing migration</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+print("\x1b[31mERROR migration table missing\x1b[0m", flush=True)
+print("\x1b[32mINFO server listening cleanly\x1b[0m", flush=True)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    httpd.serve_forever()
+"#,
+            flag = ready_flag.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: v4e2e
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: {proxy_port}
+services:
+  app:
+    environments:
+      local:
+        command: "python3 app.py"
+        beforeStart: [file-setup]
+        route: true
+        ready:
+          http: "{{{{ internalUrl }}}}/api/health"
+          json:
+            status: "ok"
+            info.database.status: "up"
+          timeout: 15s
+tasks:
+  file-setup:
+    envFrom: app
+    shell: sh
+    file: scripts/setup.sh
+  raw-check:
+    envFrom: app
+    interpolate: false
+    command: "python3 -c 'print(\"RAW_LITERAL_${{not_expanded}}\")'"
+verify:
+  app-home:
+    http: "{{{{ services.app.url }}}}/"
+    status: 200
+    bodyNotContains: "Something went wrong"
+presets:
+  local:
+    app: local
+defaultPreset: local
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. `runtree start` passes `file-setup` + `ready.json`, then FAILS `verify.app-home` (exit 6, VERIFY_FAILED)
+    //    while keeping `app` running so logs/verify can be inspected immediately!
+    let start_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        start_out.status.code(),
+        Some(6),
+        "expected exit 6 (VERIFY_FAILED), got {:?}: {}",
+        start_out.status.code(),
+        String::from_utf8_lossy(&start_out.stdout)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_json["error"]["code"], "VERIFY_FAILED");
+    let failed = &start_json["error"]["details"];
+    assert_eq!(
+        failed["checks"][0]["failure"]["field"],
+        "verify.app-home.bodyNotContains[0]"
+    );
+    assert_eq!(failed["checks"][0]["failure"]["kind"], "assertion");
+    assert_eq!(failed["checks"][0]["httpStatus"], 200);
+    let id = failed["id"].as_str().unwrap();
+    assert!(
+        start_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--id {id} --check app-home"))
+    );
+    assert!(
+        start_json["error"]["details"]["checks"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Something went wrong")
+    );
+    assert!(
+        fs::read_to_string(&task_marker)
+            .unwrap()
+            .contains("FILE_TASK_OK project=v4e2e"),
+        "file-backed beforeStart task should have executed with RUNTREE_PROJECT"
+    );
+
+    // 2. `runtree logs --plain --grep migration` returns ANSI-stripped plain text matching the migration line
+    let plain_logs = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "app",
+            "--plain",
+            "--grep",
+            "migration",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(plain_logs.status.success());
+    let plain_str = String::from_utf8_lossy(&plain_logs.stdout);
+    assert!(
+        !plain_str.trim_start().starts_with('{'),
+        "logs --plain must emit raw plain text even when piped (not JSON!): {plain_str}"
+    );
+    assert!(
+        plain_str.contains("ERROR migration table missing"),
+        "got: {plain_str}"
+    );
+    assert!(
+        !plain_str.contains("\x1b["),
+        "plain logs must strip ANSI: {plain_str:?}"
+    );
+    assert!(
+        !plain_str.contains("INFO server listening"),
+        "grep should filter non-matching lines: {plain_str}"
+    );
+
+    // 3. `runtree logs --grep /listening|migration/i --json` returns structured hoisted `events` with no duplicate `content`
+    let json_logs = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "logs",
+            "app",
+            "--grep",
+            "/listening|migration/i",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(json_logs.status.success());
+    let logs_v: Value = serde_json::from_slice(&json_logs.stdout).unwrap();
+    assert!(logs_v.get("content").is_none());
+    assert_eq!(logs_v["service"], "app");
+    assert_eq!(logs_v["events"].as_array().unwrap().len(), 2);
+
+    // 4. `runtree run raw-check` executes `interpolate: false` task preserving literal `${not_expanded}`
+    let raw_run = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "run",
+            "raw-check",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(raw_run.status.success());
+    let raw_v: Value = serde_json::from_slice(&raw_run.stdout).unwrap();
+    assert_eq!(raw_v["output"], "RAW_LITERAL_${not_expanded}");
+
+    // 5. Flip the page healthy and run `runtree verify --json` -> exits 0!
+    fs::write(&ready_flag, "ok").unwrap();
+    let verify_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "verify",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        verify_ok.status.success(),
+        "verify should pass after fixing page: {}",
+        String::from_utf8_lossy(&verify_ok.stdout)
+    );
+    let verify_v: Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(verify_v["passed"], 1);
+    assert_eq!(verify_v["failed"], 0);
+
+    // 6. `runtree init --agents-only --force --yes --json` reports `created` then `unchanged`
+    let init1 = Command::new(runtree_bin())
+        .args(["init", "--agents-only", "--force", "--yes", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(init1.status.success());
+    let init1_v: Value = serde_json::from_slice(&init1.stdout).unwrap();
+    assert_eq!(init1_v["changes"][0]["status"], "created");
+
+    let init2 = Command::new(runtree_bin())
+        .args(["init", "--agents-only", "--force", "--yes", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(init2.status.success());
+    let init2_v: Value = serde_json::from_slice(&init2.stdout).unwrap();
+    assert_eq!(init2_v["changes"][0]["status"], "unchanged");
+
+    // 7. Clean stop & daemon shutdown
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse_and_doc_sections()
+{
+    use std::net::TcpListener;
+
+    // 1. `runtree docs --section list` & `--section routing` & invalid section
+    let list_out = Command::new(runtree_bin())
+        .args(["docs", "--section", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_v: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let sections = list_v["sections"].as_array().unwrap();
+    assert!(sections.iter().any(|s| s == "routing"));
+    assert!(sections.iter().any(|s| s == "tasks"));
+
+    let sec_out = Command::new(runtree_bin())
+        .args(["docs", "--section", "routing"])
+        .output()
+        .unwrap();
+    assert!(sec_out.status.success());
+    let sec_str = String::from_utf8_lossy(&sec_out.stdout);
+    assert!(sec_str.contains("route.paths"));
+    assert!(!sec_str.contains("Semantic Exit Codes"));
+
+    let bad_sec = Command::new(runtree_bin())
+        .args(["docs", "--section", "does-not-exist", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sec.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad_sec.stdout).contains("SECTION_NOT_FOUND"));
+
+    // 2. Repo with `.env`, top-level `env:`, inline `shell: python3 -c` multiline task,
+    //    and a `scope: repository` service whose detect port is externally bound!
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(&repo).unwrap();
+
+    // Hold an external TCP listener to simulate already-running Postgres/Redis
+    let ext_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ext_port = ext_listener.local_addr().unwrap().port();
+    let marker = tmp.path().join("no_reuse_ran");
+
+    fs::write(
+        repo.join(".env"),
+        "UNUSED_DOTENV_A=aaa\nUNUSED_DOTENV_B=bbb\nAPP_URL=http://localhost:3000\nCORS_ORIGIN=http://localhost:3000/?key=private-marker\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: v5e2e
+routing:
+  enabled: true
+  https: false
+  tld: localhost
+  port: 1356
+services:
+  infra:
+    environments:
+      local:
+        envFiles: [.env]
+        command: "sh -c 'echo RAN_OWN_CMD > \"{marker}\" && sleep 20'"
+        scope: repository
+        reuseExternal:
+          port: {ext_port}
+          matchCwd: false
+  web:
+    environments:
+      local:
+        envFiles: [.env]
+        command: "sh -c 'sleep 20'"
+        route: true
+        env:
+          APP_URL: "{{{{ url }}}}"
+          REDIS_DB: "{{{{ worktree.slot % 16 }}}}"
+tasks:
+  inline-py:
+    envFrom: web
+    shell: python3 -c
+    interpolate: false
+    command: |
+      import os
+      db = os.environ.get("SCRATCH_DB", "missing")
+      print("INLINE_PY_OK db=" + db + " literal=${{keep}} quotes='a'\"b\"")
+presets:
+  local:
+    infra: local
+    web: local
+defaultPreset: local
+"#,
+            marker = marker.display(),
+            ext_port = ext_port,
+        ),
+    )
+    .unwrap();
+
+    // 3. `runtree start --dry-run --compact --json`:
+    //    omits inherited env values and flags infra `wouldReuse`!
+    let dry_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--dry-run",
+            "--compact",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_out.status.code(),
+        Some(0),
+        "expected exit 0 dry-run: {}",
+        String::from_utf8_lossy(&dry_out.stdout)
+    );
+    let dry_v: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_v["compact"], true);
+    assert_eq!(dry_out.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_eq!(dry_v["verify"]["count"], 0);
+    assert!(dry_v.get("runtreeEnv").is_none());
+    assert!(!dry_v.to_string().contains("private-marker"));
+    let web_svc = &dry_v["services"]["web"];
+    assert!(web_svc["url"].is_string());
+    for field in ["env", "command", "route"] {
+        assert!(web_svc.get(field).is_none());
+    }
+    let full = cli_json(&repo, &state_dir, &["start", "--dry-run"], 0);
+    assert_eq!(full["id"], dry_v["id"]);
+    assert_eq!(full["services"]["web"]["env"]["APP_URL"], web_svc["url"]);
+    assert!(full["services"]["web"]["command"].is_string());
+    assert!(full["services"]["web"]["route"].is_object());
+
+    let infra_svc = &dry_v["services"]["infra"];
+    assert_eq!(infra_svc["wouldReuse"], true);
+    assert_eq!(infra_svc["ownership"], "external");
+
+    // 4. `runtree run inline-py --set SCRATCH_DB=throwaway_db --json` runs inline python3 with ZERO extra files!
+    let run_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "run",
+            "inline-py",
+            "--set",
+            "SCRATCH_DB=throwaway_db",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "inline-py task failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_v: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(
+        run_v["output"],
+        "INLINE_PY_OK db=throwaway_db literal=${keep} quotes='a'\"b\""
+    );
+
+    // 5. Explicitly start infra's own command instead of reusing the listener.
+    let start_no_reuse = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "infra=local",
+            "--no-external-reuse",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_no_reuse.status.success(),
+        "start --no-external-reuse failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_no_reuse.stdout),
+        String::from_utf8_lossy(&start_no_reuse.stderr)
+    );
+    let start_v: Value = serde_json::from_slice(&start_no_reuse.stdout).unwrap();
+    assert_eq!(start_v["services"]["infra"]["action"], "started");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        marker.is_file(),
+        "--no-external-reuse should have executed infra's own command"
+    );
+
+    drop(ext_listener);
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_v6_schema_aliases_staging_doctor_tcp_probes_and_after_ready() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("v6-repo");
+    let state_dir = tmp.path().join("state");
+    let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
+    fs::create_dir_all(repo.join("apps/server")).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    // 1. Schema aliases (`WorktreeConfig` -> `WorktreeHooksConfig`) & fuzzy Did-you-mean suggestion
+    let alias_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "WorktreeConfig", "--compact"])
+        .output()
+        .unwrap();
+    assert!(alias_out.status.success());
+    let alias_v: Value = serde_json::from_slice(&alias_out.stdout).unwrap();
+    assert_eq!(alias_v["definition"], "WorktreeHooksConfig");
+
+    let fuzzy_out = Command::new(runtree_bin())
+        .args(["docs", "--schema", "WorktreeConfg", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(fuzzy_out.status.code(), Some(3));
+    let fuzzy_txt = String::from_utf8_lossy(&fuzzy_out.stdout);
+    assert!(
+        fuzzy_txt.contains("Did you mean: WorktreeHooksConfig"),
+        "expected fuzzy suggestion, got: {fuzzy_txt}"
+    );
+
+    // 2. Setup repo with mock Redis RESP server, server with `afterReady: [seed]` + `verify:`,
+    //    optional missing `.env.qa`, and required missing `.env.staging`!
+    let proxy_port = free_port();
+    let resp_port = free_port();
+    let seed_marker = repo.join("seeded.txt");
+
+    // Local helper module inside apps/server to prove `ready.dir: apps/server` + `ready.envFrom: server` works
+    fs::write(
+        repo.join("apps/server/probe_helper.py"),
+        "import os, sys\nassert os.environ.get('SERVER_PROBE_TOKEN') == 'tok_v6'\nprint('HELPER_OK')\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("mock_resp.py"),
+        format!(
+            r#"import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', {resp_port}))
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    data = c.recv(64)
+    if b'PING' in data:
+        c.sendall(b'+PONG\r\n')
+    c.close()
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("apps/server/api.py"),
+        format!(
+            r#"import http.server, json, os, socketserver
+port = int(os.environ.get('PORT', '8080'))
+marker = {marker_repr}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{{"status":"ok"}}')
+        elif self.path == '/seeded':
+            ok = os.path.isfile(marker)
+            self.send_response(200 if ok else 503); self.end_headers()
+            self.wfile.write(json.dumps({{"seeded": ok}}).encode())
+    def do_POST(self):
+        if self.path == '/seed':
+            with open(marker, 'w') as f: f.write('seeded')
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{{"ok":true}}')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
+    httpd.serve_forever()
+"#,
+            marker_repr = serde_json::to_string(seed_marker.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"version: 1
+project: v6e2e
+routing:
+  enabled: true
+  port: {proxy_port}
+services:
+  cache:
+    environments:
+      local:
+        command: "python3 mock_resp.py"
+        scope: repository
+        reuseExternal: {{ port: {resp_port}, matchCwd: false }}
+        ready:
+          tcp: "127.0.0.1:{resp_port}"
+          tcpSend: "PING\r\n"
+          tcpExpect: "+PONG"
+          dir: apps/server
+          envFrom: server
+          command: "python3 probe_helper.py"
+          timeout: 15s
+  server:
+    environments:
+      local:
+        dir: apps/server
+        command: "python3 api.py"
+        dependsOn: [cache]
+        afterReady: [seed]
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+      qa:
+        envFiles: [".env.qa"]
+        dir: apps/server
+        command: "python3 api.py"
+
+        afterReady: [seed]
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+      staging:
+        confirm: true
+        envFiles: [{{"path": ".env.staging", "required": true}}]
+        afterReady: []
+        dir: apps/server
+        command: "python3 api.py"
+
+        route: true
+        env:
+          SERVER_PROBE_TOKEN: "tok_v6"
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          json: {{ status: "ok" }}
+          timeout: 15s
+tasks:
+  seed:
+    envFrom: server
+    shell: python3 -c
+    interpolate: false
+    command: |
+      import os, urllib.request
+      url = os.environ['RUNTREE_INTERNAL_URL_SERVER'] + '/seed'
+      req = urllib.request.Request(url, method='POST')
+      with urllib.request.urlopen(req) as r:
+          assert r.status == 200
+          print('SEED_TASK_OK')
+verify:
+  check-seeded:
+    http: "{{{{ services.server.url }}}}/seeded"
+    status: 200
+    json: {{ seeded: true }}
+presets:
+  local:
+    cache: local
+    server: local
+  qa:
+    server: qa
+  staging:
+    server: staging
+defaultPreset: local
+"#
+    );
+    fs::write(repo.join("runtree.yaml"), yaml).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 3. `doctor --json` (default local env): stays healthy: true, flags missing `.env.qa` in `missingEnvFilesByEnv`,
+    //    puts non-targeted missing required `.env.staging` in `unconfiguredEnvs` (NOT `envErrorsByEnv`)!
+    let doc_local = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        doc_local.status.success(),
+        "doctor local should be healthy: {}",
+        String::from_utf8_lossy(&doc_local.stdout)
+    );
+    let doc_v: Value = serde_json::from_slice(&doc_local.stdout).unwrap();
+    assert_eq!(doc_v["healthy"], true);
+    assert_eq!(
+        doc_v["checks"]["missingEnvFilesByEnv"]["qa"],
+        serde_json::json!([".env.qa"])
+    );
+    assert_eq!(
+        doc_v["checks"]["envErrorsByEnv"],
+        serde_json::json!({}),
+        "non-targeted staging guard should not pollute envErrorsByEnv: {doc_v}"
+    );
+    assert_eq!(
+        doc_v["checks"]["unconfiguredEnvs"]["staging"]["expectedLocally"],
+        serde_json::json!(true),
+        "expected staging under unconfiguredEnvs: {doc_v}"
+    );
+    assert!(
+        doc_v["checks"]["unconfiguredEnvs"]["staging"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".env.staging"),
+        "expected staging required env message in unconfiguredEnvs: {doc_v}"
+    );
+
+    // 4. `doctor -p staging --json` reports staging under `envErrorsByEnv`,
+    //    and `start -p staging --dry-run --json` exits with code 2.
+    let doc_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "doctor",
+            "-p",
+            "staging",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!doc_stg.status.success());
+    let doc_stg_v: Value = serde_json::from_slice(&doc_stg.stdout).unwrap();
+    assert_eq!(doc_stg_v["healthy"], false);
+    assert!(
+        doc_stg_v["checks"]["envErrorsByEnv"]["staging"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".env.staging"),
+        "targeted staging check must report in envErrorsByEnv: {doc_stg_v}"
+    );
+
+    let dry_stg = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-p",
+            "staging",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(dry_stg.status.code(), Some(2));
+    let dry_stg_v: Value = serde_json::from_slice(&dry_stg.stdout).unwrap();
+    assert_eq!(dry_stg_v["error"]["code"], "REQUIRED_ENV_FILE_MISSING");
+
+    // 5. Live `runtree start -p local --json`:
+    //    - `cache` passes `tcpSend: "PING\r\n"` / `tcpExpect: "+PONG"` + `ready.dir: apps/server` + `ready.envFrom: server`!
+    //    - `server` passes `ready.http` + `json`, then automatically runs `afterReady: [seed]`!
+    //    - `verify.check-seeded` passes because `afterReady` ran BEFORE `verify:`!
+    let start_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "-p",
+            "local",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "v6 live start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_v: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_v["tasksRan"][0]["taskId"], "seed");
+    assert_eq!(start_v["verifyResults"][0]["id"], "check-seeded");
+    assert_eq!(start_v["verifyResults"][0]["ok"], true);
+    assert!(
+        seed_marker.is_file(),
+        "afterReady seed task should have run"
+    );
+
+    let stop_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let daemon_stop = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "daemon",
+            "stop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(daemon_stop.status.success());
+}
+
+#[test]
+fn e2e_exec_adhoc_service_and_deployment_commands() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let runtree_home = tmp.path().join("runtree-home");
+    let repo = tmp.path().join("exec-repo");
+    fs::create_dir_all(repo.join("apps/api")).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state_dir);
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let proxy_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("apps/api/server.py"),
+        r#"import http.server, os, socketserver
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+Server(("127.0.0.1", port), H).serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: execapp
+routing:
+  port: {proxy_port}
+services:
+  api:
+    environments:
+      local:
+        envCommand:
+          format: json
+          ttl: 10m
+          command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
+        dir: apps/api
+        command: python3 server.py
+        route: true
+        envExclude: [BLOCKED_VAR]
+        env:
+          ROOT_ENV_VAR: "root_hello"
+          ENV_SCOPE_VAR: "local-only"
+          SERVICE_TAG: "api-svc"
+          PORT: "3100"
+          HOST: "configured-host"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{{{ origin }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/"
+          timeout: 15s
+      staging:
+        envCommand:
+          format: json
+          ttl: 10m
+          command: 'printf ''{{"API_SECRET":"top-secret-exec","REGIONS":{{"eu":"old","us":"https://us.example"}}}}'''
+        confirm: true
+        dir: apps/api
+        command: python3 server.py
+        route: true
+        envExclude: [BLOCKED_VAR]
+        env:
+          ROOT_ENV_VAR: "root_hello"
+          SERVICE_TAG: "api-svc"
+          PORT: "3100"
+          HOST: "configured-host"
+        envJsonPatch:
+          REGIONS:
+            eu: "{{{{ origin }}}}"
+        ready:
+          http: "{{{{ internalUrl }}}}/"
+          timeout: 15s
+presets:
+  local:
+    api: local
+  staging:
+    api: staging
+defaultPreset: local
+"#
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // Start `api` so live route port is allocated and `envCommand` is warm in daemon RAM cache
+    let start = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "start",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stdout)
+    );
+    let start_v: Value = serde_json::from_slice(&start.stdout).unwrap();
+    let live_port = start_v["services"]["api"]["port"].as_u64().unwrap();
+    let vars = cli_json(&repo, &state_dir, &["env", "api"], 0);
+    assert_eq!(vars["variables"]["PORT"], live_port.to_string());
+    assert_eq!(vars["variables"]["HOST"], "127.0.0.1");
+
+    // 1. Passthrough mode (`-s api`, no `--json`): streams raw stdout (even when piped!), runs in `apps/api`,
+    //    injects live RUNTREE_PORT_API, envCommand, envJsonPatch, --set override, and strips host+env `envExclude`.
+    let pass_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-s",
+            "api",
+            "--set",
+            "CLI_OVERRIDE=yes123",
+            "--",
+            "python3",
+            "-c",
+            r#"import json, os; print(json.dumps({
+                "cwd": os.path.basename(os.getcwd()),
+                "port": os.environ.get("RUNTREE_PORT_API"),
+                "secret": os.environ.get("API_SECRET"),
+                "regions": json.loads(os.environ.get("REGIONS", "{}")),
+                "cli": os.environ.get("CLI_OVERRIDE"),
+                "blocked": os.environ.get("BLOCKED_VAR"),
+                "tag": os.environ.get("SERVICE_TAG"),
+            }))"#,
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .env("BLOCKED_VAR", "from-host-shell")
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "exec passthrough failed: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_v: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_v["cwd"], "api");
+    assert_eq!(pass_v["port"], live_port.to_string());
+    assert_eq!(pass_v["secret"], "top-secret-exec");
+    assert_eq!(pass_v["regions"]["us"], "https://us.example");
+    assert_eq!(
+        pass_v["regions"]["eu"],
+        format!(
+            "http://{}.execapp.localhost:{proxy_port}",
+            start_v["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(pass_v["cli"], "yes123");
+    assert!(
+        pass_v["blocked"].is_null(),
+        "envExclude must strip both inherited & host BLOCKED_VAR"
+    );
+    assert_eq!(pass_v["tag"], "api-svc");
+
+    // 2. Passthrough preserves exact non-zero child exit code (42) with zero spurious wrapper output
+    let exit_42 = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "x",
+            "-s",
+            "api",
+            "--",
+            "python3",
+            "-c",
+            "import sys; print('raw-line'); sys.exit(42)",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(exit_42.status.code(), Some(42));
+    assert_eq!(String::from_utf8_lossy(&exit_42.stdout).trim(), "raw-line");
+
+    // 3. `--shell 'sh -c'` expands resolved env vars & pipes; omitted `-s` runs in worktree root with deployment env
+    let root_shell = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--shell",
+            "sh -c",
+            "--",
+            "printf '%s|%s|%s' \"$(basename \"$PWD\")\" \"$ENV_SCOPE_VAR\" \"$RUNTREE_PORT_API\"",
+        ])
+        .current_dir(repo.join("apps/api"))
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(root_shell.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&root_shell.stdout),
+        format!("exec-repo||{live_port}")
+    );
+
+    // 4. Explicit `--json` captures & scrubs stdout/stderr separately, and returns exit 7 EXEC_FAILED on failure
+    let json_ok = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--json",
+            "-s",
+            "api",
+            "--shell",
+            "sh -c",
+            "--",
+            "echo \"DATABASE_URL=postgres://u:$API_SECRET@127.0.0.1:5432/db\"; echo 'err-note' >&2",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(json_ok.status.success());
+    let json_ok_v: Value = serde_json::from_slice(&json_ok.stdout).unwrap();
+    assert_eq!(json_ok_v["ok"], true);
+    assert_eq!(json_ok_v["service"], "api");
+    assert_eq!(json_ok_v["exitCode"], 0);
+    assert!(
+        json_ok_v["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("***REDACTED***")
+    );
+    assert_eq!(json_ok_v["stderr"], "err-note");
+
+    let json_fail = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "--json",
+            "-s",
+            "api",
+            "--shell",
+            "sh -c",
+            "--",
+            "echo 'bad-stderr' >&2; exit 5",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(json_fail.status.code(), Some(7));
+    let json_fail_v: Value = serde_json::from_slice(&json_fail.stdout).unwrap();
+    assert_eq!(json_fail_v["ok"], false);
+    assert_eq!(json_fail_v["error"]["code"], "EXEC_FAILED");
+    assert_eq!(json_fail_v["error"]["details"]["processExitCode"], 5);
+    assert_eq!(json_fail_v["error"]["details"]["stderr"], "bad-stderr");
+
+    // 5. Protected staging env enforces `confirm: true` (exit 4) unless `--yes` or `--dry-run` is passed
+    let stg_blocked = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-p",
+            "staging",
+            "-s",
+            "api",
+            "--",
+            "echo",
+            "nope",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(stg_blocked.status.code(), Some(4));
+
+    let stg_dry = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-p",
+            "staging",
+            "-s",
+            "api",
+            "--dry-run",
+            "--json",
+            "--",
+            "echo",
+            "preview",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stg_dry.status.success());
+    let dry_v: Value = serde_json::from_slice(&stg_dry.stdout).unwrap();
+    assert_eq!(dry_v["dryRun"], true);
+    assert_eq!(dry_v["confirmRequired"], true);
+    assert_ne!(dry_v["variables"]["API_SECRET"], "top-secret-exec");
+
+    let stg_yes = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-p",
+            "staging",
+            "-s",
+            "api",
+            "--yes",
+            "--",
+            "echo",
+            "confirmed",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stg_yes.status.success());
+    assert_eq!(String::from_utf8_lossy(&stg_yes.stdout).trim(), "confirmed");
+
+    // 6. `--timeout` kills slow child process group and returns EXEC_TIMEOUT (exit 6)
+    let to_out = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "exec",
+            "-s",
+            "api",
+            "--timeout",
+            "200ms",
+            "--",
+            "sleep",
+            "10",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert_eq!(to_out.status.code(), Some(6));
+    let to_v: Value = serde_json::from_slice(&to_out.stdout).unwrap();
+    assert_eq!(to_v["error"]["code"], "EXEC_TIMEOUT");
+
+    // Clean shutdown
+    let stop_all = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "stop",
+            "--all",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("RUNTREE_HOME", &runtree_home)
+        .output()
+        .unwrap();
+    assert!(stop_all.status.success());
+}
+
+#[test]
+fn targeted_verify_runs_only_the_requested_check_and_redacts_before_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: retry
+services:
+  app:
+    environments:
+      dev:
+        command: sleep 40
+        env: {API_TOKEN: private-marker-never-print-this-value}
+        verify:
+          inspect:
+            command: |
+              printf '%0220d%s' 0 "$API_TOKEN" >&2
+              exit 9
+verify:
+  inspect: {command: touch unrelated}
+"#,
+    )
+    .unwrap();
+    let run = cli_json(repo, &state, &["start", "app=dev", "--no-verify"], 0);
+    let retry = |name: &str, code| {
+        cli_json(
+            repo,
+            &state,
+            &[
+                "verify",
+                "--id",
+                run["id"].as_str().unwrap(),
+                "--check",
+                name,
+            ],
+            code,
+        )
+    };
+    assert_eq!(
+        retry("missing", 3)["error"]["code"],
+        "VERIFY_CHECK_NOT_FOUND"
+    );
+    let failed = retry("app.inspect", 6);
+    assert!(!failed.to_string().contains("private-marker"));
+    let checks = failed["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(
+        checks[0]["failure"]["field"],
+        "services.app.environments.dev.verify.inspect.command"
+    );
+    assert_eq!(checks[0]["failure"]["processExitCode"], 9);
+    assert!(!repo.join("unrelated").exists());
+    assert_eq!(retry("inspect", 0)["passed"], 1);
+    assert!(repo.join("unrelated").exists());
+}
+
+#[test]
+fn status_tracks_ephemeral_last_verify_partial_retries_and_restart_staleness() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let flag_b = repo.join("check_b_ok");
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: verify-track
+services:
+  app:
+    environments:
+      local:
+        command: "python3 -c 'import time; time.sleep(60)'"
+        ready:
+          command: "true"
+        verify:
+          check_a:
+            command: "true"
+          check_b:
+            command: "test -f '{}'"
+"#,
+            flag_b.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Initial start fails check_b and retains the run
+    let start_err = cli_json(&repo, &state, &["start", "app=local", "--compact"], 6);
+    assert_eq!(start_err["error"]["code"], "VERIFY_FAILED");
+    let run_id = start_err["error"]["details"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Passive status immediately reveals startupReadiness and failed lastVerify on retained run
+    let st1 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    let dep1 = &st1["deployments"][0];
+    assert_eq!(dep1["services"]["app"]["startupReadiness"], "passed");
+    assert_eq!(dep1["lastVerify"]["status"], "failed");
+    assert_eq!(dep1["lastVerify"]["passed"], 1);
+    assert_eq!(dep1["lastVerify"]["failed"], 1);
+    assert_eq!(dep1["lastVerify"]["configured"], 2);
+    assert_eq!(
+        dep1["lastVerify"]["failedChecks"],
+        serde_json::json!(["app.check_b"])
+    );
+    assert!(dep1["lastVerify"].get("stale").is_none());
+
+    // 3. Fix check_b and run targeted verify --check app.check_b -> merges to passed (2/2)
+    fs::write(&flag_b, "ok").unwrap();
+    let v_ok = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &run_id, "--check", "app.check_b"],
+        0,
+    );
+    assert_eq!(v_ok["passed"], 1);
+    let st2 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st2["deployments"][0]["lastVerify"]["status"], "passed");
+    assert_eq!(st2["deployments"][0]["lastVerify"]["passed"], 2);
+    assert_eq!(st2["deployments"][0]["lastVerify"]["failed"], 0);
+
+    // 4. Targeted restart skips verify and marks lastVerify stale
+    cli_json(
+        &repo,
+        &state,
+        &["restart", "app", "--id", &run_id, "--compact"],
+        0,
+    );
+    let st3 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st3["deployments"][0]["lastVerify"]["stale"], true);
+    assert_eq!(
+        st3["deployments"][0]["lastVerify"]["staleReason"],
+        "service-restarted"
+    );
+
+    // 4b. A partial targeted verify after restart keeps stale true until all checks are re-run
+    cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &run_id, "--check", "app.check_b"],
+        0,
+    );
+    let st3b = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st3b["deployments"][0]["lastVerify"]["stale"], true);
+
+    // 5. Full verify clears staleness
+    cli_json(&repo, &state, &["verify", "--id", &run_id], 0);
+    let st4 = cli_json(
+        &repo,
+        &state,
+        &["status", "--id", &run_id, "--active", "--compact"],
+        0,
+    );
+    assert_eq!(st4["deployments"][0]["lastVerify"]["status"], "passed");
+    assert!(st4["deployments"][0]["lastVerify"].get("stale").is_none());
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id], 0);
+}
+
+#[test]
+fn verify_failure_orders_failed_checks_first_and_dry_run_aligns_origin_url_and_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let proxy_port = free_port();
+
+    install_loopback_server(&repo);
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os
+from loopback import serve
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/a", "/b"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"fail")
+    def log_message(self, *args): pass
+serve(port, H)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: phase-order
+routing:
+  mode: direct
+  port: {proxy_port}
+  https: false
+services:
+  app:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route:
+          path: /app
+        prerequisites:
+          py:
+            command: "python3 --version"
+        ready:
+          http: "{{{{ origin }}}}/a"
+          status: 200
+        verify:
+          a_pass:
+            http: "{{{{ origin }}}}/a"
+            status: 200
+          b_pass:
+            http: "{{{{ origin }}}}/b"
+            status: 200
+          z_fail:
+            http: "{{{{ origin }}}}/fail"
+            status: 200
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. explain --compact & --text expose prerequisite and verify counts
+    let exp_compact = cli_json(&repo, &state, &["explain", "app=local", "--compact"], 0);
+    assert_eq!(exp_compact["prerequisitesCount"], 1);
+    assert_eq!(exp_compact["verifyCount"], 3);
+    assert!(exp_compact.get("preset").is_none());
+
+    let exp_text = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "explain",
+            "app=local",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    let exp_stdout = String::from_utf8_lossy(&exp_text.stdout);
+    assert!(
+        exp_stdout.contains("Checks (prerequisites): 1 configured"),
+        "{exp_stdout}"
+    );
+    assert!(
+        exp_stdout.contains("Checks (verify): 3 configured"),
+        "{exp_stdout}"
+    );
+
+    // 2. Full start --dry-run aligns top-level originUrl with compact dry-run & exposes validation.inputs
+    let dry_full = cli_json(&repo, &state, &["start", "app=local", "--dry-run"], 0);
+    let dry_compact = cli_json(
+        &repo,
+        &state,
+        &["start", "app=local", "--dry-run", "--compact"],
+        0,
+    );
+    assert!(dry_compact.get("preset").is_none());
+    assert_eq!(
+        dry_full["services"]["app"]["originUrl"],
+        dry_compact["services"]["app"]["originUrl"]
+    );
+    assert_eq!(
+        dry_full["services"]["app"]["url"],
+        "http://localhost:<app-port>/app"
+    );
+    assert_eq!(
+        dry_full["services"]["app"]["originUrl"],
+        "http://localhost:<app-port>"
+    );
+    assert!(dry_full["validation"]["inputs"]["checked"].is_array());
+    assert!(dry_full["validation"]["inputs"]["configured"].is_array());
+    assert!(dry_full["validation"]["inputs"]["unchecked"].is_array());
+
+    // 3. VERIFY_FAILED puts z_fail (failing) at index 0 with full timing, and strips timing on a_pass/b_pass
+    let fail = cli_json(&repo, &state, &["start", "app=local", "--compact"], 6);
+    assert_eq!(fail["error"]["code"], "VERIFY_FAILED");
+    let run_id = fail["error"]["details"]["id"].as_str().unwrap().to_string();
+    let checks = fail["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["id"], "app.z_fail");
+    assert_eq!(checks[0]["ok"], false);
+    assert!(checks[0]["timing"]["totalMs"].is_u64());
+    assert_eq!(checks[1]["ok"], true);
+    assert!(checks[1].get("timing").is_none());
+    assert_eq!(checks[2]["ok"], true);
+    assert!(checks[2].get("timing").is_none());
+
+    // Standalone verify failure also orders failing check first
+    let v_fail = cli_json(&repo, &state, &["verify", "--id", &run_id], 6);
+    let v_checks = v_fail["error"]["details"]["checks"].as_array().unwrap();
+    assert_eq!(v_checks[0]["id"], "app.z_fail");
+    assert!(v_checks[0]["timing"]["totalMs"].is_u64());
+    assert!(v_checks[1].get("timing").is_none());
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}

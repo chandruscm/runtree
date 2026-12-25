@@ -126,7 +126,7 @@ Review and commit both generated diffs with the configuration change.
 
 - **Resolution:** Test invalid selections, ordering, cycles, interpolation and redaction in protocol and core.
   Compare `start --dry-run --json` with live selections, allowing for dynamic ports. Use arbitrary executable names to catch tool-specific behavior.
-- **CLI and daemon:** Cover exit codes and JSON on success and failure in `crates/runtree-cli/tests/cli_integration.rs`.
+- **CLI and daemon:** Cover exit codes and JSON on success and failure in the domain test binaries under `crates/runtree-cli/tests/` (sharing harness helpers in `crates/runtree-cli/tests/common/mod.rs`).
   Use free ports and `.no_proxy()` on local `reqwest` clients. Declare `DaemonGuard` after `TempDir` so it drops first. Use `ChildGuard` for external fixtures.
 - **Ownership:** Run two selections in one checkout and repeat in a linked worktree. Check distinct run IDs, ports and PIDs for isolated processes,
   shared PID reuse, exact `stop --id` targeting, last-owner cleanup and external process survival after forced stops.
