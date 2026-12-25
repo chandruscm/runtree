@@ -70,6 +70,18 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     }
     let preset = args.preset.first();
     let id = args.id.first();
+    if matches!(
+        cli.command,
+        Some(
+            Commands::Daemon { .. }
+                | Commands::Status {
+                    all_repos: true,
+                    ..
+                }
+        )
+    ) {
+        return Ok(None);
+    }
     if let Some(preset) = preset {
         if !runtree_protocol::is_valid_identifier(preset) {
             return Err(RuntreeError::new(
@@ -79,11 +91,19 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             ));
         }
         if !args.select.is_empty()
-            || matches!(&cli.command, Some(Commands::Start { services, .. } | Commands::Explain { services, .. }) if !services.is_empty())
+            || matches!(
+                &cli.command,
+                Some(
+                    Commands::Start { services, .. }
+                        | Commands::Explain { services, .. }
+                        | Commands::Prepare { services, .. }
+                ) if !services.is_empty()
+            )
+            || matches!(&cli.command, Some(Commands::Prepare { all: true, .. }))
         {
             return Err(RuntreeError::new(
                 "SELECTION_CONFLICT",
-                "A preset cannot be combined with individual selections",
+                "A preset cannot be combined with individual selections or --all",
                 ExitCode::InvalidArgs,
             ).with_hint(format!(
                 "List every service=environment explicitly or edit a copy with `runtree start -i -p {preset}`."
@@ -91,7 +111,11 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         }
     }
     let explicit = id.is_some();
-    if (explicit || matches!(cli.command, Some(Commands::Stop { all: true, .. })))
+    if (explicit
+        || matches!(
+            cli.command,
+            Some(Commands::Stop { all: true, .. } | Commands::Prepare { all: true, .. })
+        ))
         && (preset.is_some() || !args.select.is_empty())
     {
         return Err(RuntreeError::new(
@@ -104,6 +128,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         cli.command,
         Some(
             Commands::Start { .. }
+                | Commands::Prepare { .. }
                 | Commands::Explain { .. }
                 | Commands::Inspect { .. }
                 | Commands::Stop { all: true, .. }
@@ -136,6 +161,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 Some(
                     Commands::Stop { .. }
                         | Commands::Restart { .. }
+                        | Commands::Wait { .. }
                         | Commands::Logs { .. }
                         | Commands::Traffic { .. }
                         | Commands::Attach { .. }

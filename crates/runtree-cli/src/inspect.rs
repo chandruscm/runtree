@@ -35,6 +35,7 @@ pub(crate) async fn handle_explain_cmd(
             services,
             compact,
             verbose,
+            no_tls,
         } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
@@ -111,6 +112,9 @@ pub(crate) async fn handle_explain_cmd(
                         "launchWaves": plan.launch_waves(),
                         "confirmRequired": !plan.protected.is_empty(),
                     });
+                    if no_tls {
+                        payload["routingHttps"] = json!(false);
+                    }
                     if let Some(preset) = &plan.preset {
                         payload["preset"] = json!(preset);
                     }
@@ -161,6 +165,9 @@ pub(crate) async fn handle_explain_cmd(
                         "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                         "userConfigWarnings": loaded.user_config_warnings,
                     });
+                    if no_tls {
+                        payload["routingHttps"] = json!(false);
+                    }
                     if !plan.contexts.is_empty() {
                         payload["contexts"] = json!(plan.contexts);
                     }
@@ -179,6 +186,9 @@ pub(crate) async fn handle_explain_cmd(
                 }
             } else if !g_quiet {
                 output::print_explanation(&wt.slug, &id, &loaded.config, &plan, verbose);
+                if no_tls {
+                    outln!("Routing TLS: disabled (--no-tls)");
+                }
                 for id in &plan.startup_order {
                     let env = plan.environment(&loaded.config.services, id);
                     for (phase, tasks) in task_phases(env) {

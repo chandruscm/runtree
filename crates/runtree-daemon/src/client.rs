@@ -1058,6 +1058,7 @@ fn spawn_detached_daemon(home: &Path) -> RuntreeResult<u32> {
         "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS",
         "RUNTREE_DAEMON_WATCHDOG_MS",
         "RUNTREE_DAEMON_RECONCILE_MS",
+        "RUNTREE_DAEMON_TELEMETRY_MS",
     ] {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);

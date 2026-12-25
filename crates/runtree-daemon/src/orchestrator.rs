@@ -457,6 +457,12 @@ pub struct Preparation {
     locks: BTreeMap<String, runtree_core::worktree_state::WorktreeLockGuard>,
 }
 
+impl Preparation {
+    pub fn into_results(self) -> Vec<TaskExecutionResult> {
+        self.results
+    }
+}
+
 /// Fails fast with `PORT_IN_USE` before running expensive `prepare` tasks when any
 /// non-reused managed service in `plan` declares a fixed `route.appPort` or fixed named
 /// `ports.<name>` already held by another runtree deployment or (unless eligible for
@@ -637,6 +643,71 @@ pub async fn prepare_with_progress(
         prepared.results.push(result);
     }
     Ok(prepared)
+}
+
+/// Evaluates an explicit deduplicated list of `prepare:` task IDs (used by `runtree prepare --all`)
+/// without spawning the background daemon.
+pub async fn prepare_task_ids_with_progress(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    ids: &[&str],
+    progress: impl Fn(&str, &str),
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let selection = "__prepare_all__";
+    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, selection);
+    let keys: BTreeSet<_> = ids
+        .iter()
+        .map(|id| {
+            runtree_core::resolver::task_lock_key(
+                config.tasks[*id].scope,
+                id,
+                &ctx.repo_root,
+                wt,
+                &run_id,
+            )
+        })
+        .collect();
+    let mut locks = BTreeMap::new();
+    for key in keys {
+        locks.insert(key.clone(), lock_task(key).await?);
+    }
+    if let Ok(wt_data_dir) = runtree_core::paths::worktree_data_dir(&wt.path) {
+        tokio::task::spawn_blocking(move || runtree_core::paths::ensure_scratch_dir(&wt_data_dir))
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+    }
+    let mut client = DaemonClient::try_connect().await?;
+    let mut results = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let task =
+            runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, selection, id)?;
+        if let Some(client) = &mut client {
+            crate::triggers::preflight(client, &run_id, config, &task, false).await?;
+        }
+        let result = evaluate_locked(&locks[&task.lock_key], &task, false, |status| {
+            progress(id, status)
+        })
+        .await
+        .map_err(|error| {
+            error
+                .with_detail("trigger", "prepare".into())
+                .with_detail("id", run_id.clone().into())
+                .with_detail("worktree", wt.slug.clone().into())
+        })?;
+        progress(id, result.status);
+        results.push(result);
+    }
+    Ok(results)
 }
 
 /// Hold the same OS lock across check, execution and validation, even across clients.
@@ -2082,12 +2153,38 @@ pub async fn restart_service_or_deployment(
 pub async fn restart_service_or_deployment_with_refresh(
     ctx: &RepoContext,
     config: &RuntreeConfig,
+    config_path: &Path,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    services: &[String],
+    wait_ready: bool,
+    refresh_env: bool,
+) -> RuntreeResult<StartDeploymentResult> {
+    Box::pin(restart_service_or_deployment_with_options(
+        ctx,
+        config,
+        config_path,
+        worktree,
+        env_name,
+        services,
+        wait_ready,
+        refresh_env,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn restart_service_or_deployment_with_options(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
     _config_path: &Path,
     worktree: &WorktreeInfo,
     env_name: &str,
     services: &[String],
     wait_ready: bool,
     refresh_env: bool,
+    tls_override: Option<bool>,
 ) -> RuntreeResult<StartDeploymentResult> {
     let plan = runtree_core::composition::catalog(config).resolve(env_name)?;
     for id in services {
@@ -2106,6 +2203,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         &ctx.repo_root,
         &ResolveOptions {
             allow_missing_required_env: true,
+            tls_override,
             ..Default::default()
         },
     )?;
@@ -2164,7 +2262,10 @@ pub async fn restart_service_or_deployment_with_refresh(
             None
         };
         let existing_panes = client.list_panes().await?;
-        let mut inputs = ResolveOptions::default();
+        let mut inputs = ResolveOptions {
+            tls_override,
+            ..Default::default()
+        };
         let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
         let existing = runtime.evaluate(&initial);
         for s in &existing.services {
@@ -2413,6 +2514,7 @@ pub async fn restart_service_or_deployment_with_refresh(
     let inputs = ResolveOptions {
         env_command_values,
         missing_env_commands,
+        tls_override,
         ..Default::default()
     };
     let validated = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
@@ -2455,7 +2557,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             run_verify: wait_ready,
             no_reuse: false,
             proxy_override: None,
-            tls_override: None,
+            tls_override,
             preset: initial.preset.clone(),
             env_passthrough: vec![],
             progress: Default::default(),

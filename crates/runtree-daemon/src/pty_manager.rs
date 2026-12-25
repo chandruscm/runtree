@@ -65,6 +65,19 @@ pub(crate) struct MemoryLimitBreach {
     pub stop_timeout_ms: u64,
 }
 
+/// Checks whether the current OS/sandbox allows allocating a pseudo-terminal (`openpty`).
+/// Must be called from a blocking context (e.g., `tokio::task::spawn_blocking`).
+pub fn probe_pty_available() -> bool {
+    native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .is_ok()
+}
+
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
 
 /// Normalizes a `PATH` string for launch-compatibility fingerprinting: removes empty

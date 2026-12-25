@@ -1130,13 +1130,38 @@ pub(crate) async fn handle_doctor_cmd(
                 serde_json::to_value(prereq_list).unwrap(),
             );
         }
+        let pty_available =
+            tokio::task::spawn_blocking(runtree_daemon::pty_manager::probe_pty_available)
+                .await
+                .unwrap_or(false);
+        let (socket_path, socket_fallback) = runtree_core::paths::daemon_socket_path_info()
+            .map(|(p, fb)| (Some(p.to_string_lossy().to_string()), fb))
+            .unwrap_or((None, false));
+        let (ca_bundle_path, ca_bundle_exists) = runtree_core::paths::ca_bundle_path()
+            .map(|p| {
+                let exists = p.is_file();
+                (Some(p.to_string_lossy().to_string()), exists)
+            })
+            .unwrap_or((None, false));
+        let mut runtime_json = serde_json::to_value(&runtime_env).unwrap_or_else(|_| json!({}));
+        if let Some(map) = runtime_json.as_object_mut() {
+            map.insert("ptyAvailable".into(), json!(pty_available));
+            if let Some(ref sp) = socket_path {
+                map.insert("socketPath".into(), json!(sp));
+            }
+            map.insert("socketFallback".into(), json!(socket_fallback));
+            if let Some(ref cbp) = ca_bundle_path {
+                map.insert("caBundlePath".into(), json!(cbp));
+            }
+            map.insert("caBundleExists".into(), json!(ca_bundle_exists));
+        }
         print_json_status(
             healthy,
             json!({
                 "version": VERSION,
                 "healthy": healthy,
                 "isGitRepo": ctx.is_git_repo,
-                "runtime": runtime_env,
+                "runtime": runtime_json,
                 "sandboxRestricted": sandbox_restricted,
                 "sandboxWarning": sandbox_warning,
                 "zeroExternalDependencies": true,
@@ -1145,6 +1170,14 @@ pub(crate) async fn handle_doctor_cmd(
             &[],
         );
     } else {
+        let pty_available =
+            tokio::task::spawn_blocking(runtree_daemon::pty_manager::probe_pty_available)
+                .await
+                .unwrap_or(false);
+        let socket_info = runtree_core::paths::daemon_socket_path_info().ok();
+        let ca_bundle_info = runtree_core::paths::ca_bundle_path()
+            .ok()
+            .map(|p| (p.to_string_lossy().to_string(), p.is_file()));
         outln!("runtree doctor (v{VERSION})");
         outln!(
             "  {} git: {}{}",
@@ -1175,6 +1208,27 @@ pub(crate) async fn handle_doctor_cmd(
                 .map(|u| format!(", preview: {u}"))
                 .unwrap_or_default()
         );
+        outln!(
+            "  runtime: pty={}{}",
+            if pty_available {
+                "available"
+            } else {
+                "unavailable (pipe fallback)"
+            },
+            socket_info
+                .as_ref()
+                .map(|(p, fb)| if *fb {
+                    format!(", socket={} (short fallback)", p.display())
+                } else {
+                    format!(", socket={}", p.display())
+                })
+                .unwrap_or_default()
+        );
+        if let Some((ref bundle_path, exists)) = ca_bundle_info
+            && exists
+        {
+            outln!("  ca bundle: {bundle_path}");
+        }
         outln!(
             "  {} daemon: {}",
             if daemon_info.is_some() {

@@ -20,14 +20,15 @@ use runtree_daemon::live::{
     resolve_service_context, resolve_verify_context, validate_verify_targets,
 };
 use runtree_daemon::orchestrator::{
-    StartOptions, StopOptions, check_managed_reuse, execute_task,
-    restart_service_or_deployment_with_refresh, start_deployment, stop_all_deployments,
+    StartOptions, StopOptions, check_managed_reuse, execute_task, prepare_task_ids_with_progress,
+    restart_service_or_deployment_with_options, start_deployment, stop_all_deployments,
     stop_deployment, stop_selection,
 };
 use runtree_daemon::probes::run_verify_checks;
 use runtree_protocol::{
     ExitCode, RepoContext, ResolvedDeployment, RpcPushEvent, RuntreeConfig, RuntreeError,
-    RuntreeResult, ServiceOrigin, ServiceState, WorktreeInfo, is_valid_env_key,
+    RuntreeResult, ServiceOrigin, ServiceState, StdioMode, WaitSettledRequest, WorktreeInfo,
+    is_valid_env_key, parse_duration_ms,
 };
 
 use crate::output::{self, lifecycle_json, outln, print_json_ok, should_emit_json};
@@ -35,6 +36,307 @@ use crate::output::{self, lifecycle_json, outln, print_json_ok, should_emit_json
 use crate::cli_args::Commands;
 use crate::worktree::task_preview;
 use crate::{RunContext, eval_env_commands_cli, is_tty_interactive, prompts, selector_arg, target};
+
+pub(crate) async fn handle_prepare_cmd(
+    run: RunContext<'_>,
+    cmd: Commands,
+) -> RuntreeResult<ExitCode> {
+    let commands = run.commands();
+    let RunContext {
+        ctx,
+        wt,
+        wt_path,
+        repo_root,
+        g_env,
+        g_json,
+        g_quiet,
+        g_cfg,
+        select,
+        ..
+    } = run;
+
+    let Commands::Prepare {
+        services,
+        all,
+        dry_run,
+        from_example,
+        yes,
+        compact,
+    } = cmd
+    else {
+        unreachable!()
+    };
+
+    let loaded = load_config(wt_path, repo_root, g_cfg)?;
+    let prefix = commands.for_worktree(wt_path);
+
+    let (plan_opt, prep_ids): (Option<runtree_core::composition::Composition>, Vec<String>) = if all
+    {
+        let mut seen = BTreeSet::new();
+        let mut ids = Vec::new();
+        for svc in loaded.config.services.values() {
+            for env_cfg in svc.environments.values() {
+                for task_id in &env_cfg.prepare {
+                    if seen.insert(task_id.clone()) {
+                        ids.push(task_id.clone());
+                    }
+                }
+            }
+        }
+        if !dry_run && !yes {
+            let protected_tasks: Vec<String> = ids
+                .iter()
+                .filter(|id| {
+                    loaded
+                        .config
+                        .tasks
+                        .get(*id)
+                        .is_some_and(|t| t.confirm.unwrap_or(false))
+                })
+                .cloned()
+                .collect();
+            if !protected_tasks.is_empty() {
+                return Err(RuntreeError::new(
+                    "CONFIRMATION_REQUIRED",
+                    "One or more preparation tasks require confirmation.",
+                    ExitCode::ConfirmationRequired,
+                )
+                .with_detail("protectedTasks", json!(protected_tasks))
+                .with_hint(format!(
+                    "Review with `{prefix} prepare --all --dry-run`, or if authorized run `{prefix} prepare --all --yes`."
+                )));
+            }
+        }
+        (None, ids)
+    } else {
+        let catalog = runtree_core::composition::catalog(&loaded.config);
+        let request = target::composition_request(&catalog, g_env, services, select)?;
+        let plan = catalog.compose(&request)?;
+        if !dry_run && !yes && !plan.protected.is_empty() {
+            let selection = plan.key().replace(',', " ");
+            return Err(RuntreeError::new(
+                "CONFIRMATION_REQUIRED",
+                format!("Selection \"{}\" requires confirmation.", plan.key()),
+                ExitCode::ConfirmationRequired,
+            )
+            .with_detail("protected", json!(plan.protected))
+            .with_hint(format!(
+                "Review with `{prefix} prepare {selection} --dry-run`, or if authorized run `{prefix} prepare {selection} --yes`."
+            )));
+        }
+        let ids: Vec<String> = plan
+            .preparation(&loaded.config)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        (Some(plan), ids)
+    };
+
+    let hydration = if loaded.config.worktree.auto_hydrate || from_example {
+        Some(hydrate_worktree(
+            ctx,
+            &loaded.config,
+            Some(&loaded.config_path),
+            wt,
+            &HydrateOptions {
+                force: false,
+                only: None,
+                dry_run,
+                progress: output::stderr_progress_sink(
+                    !dry_run && !should_emit_json(g_json) && !g_quiet,
+                ),
+                allow_main: from_example,
+                from_example,
+            },
+        )?)
+        .filter(|r| r.status != "skipped-main")
+    } else {
+        None
+    };
+
+    let id_refs: Vec<&str> = prep_ids.iter().map(String::as_str).collect();
+    let tasks_ran = if dry_run {
+        None
+    } else if let Some(ref plan) = plan_opt {
+        let prepared = runtree_daemon::orchestrator::prepare_with_progress(
+            ctx,
+            &loaded.config,
+            wt,
+            plan,
+            false,
+            |id, status| {
+                if !should_emit_json(g_json) && !g_quiet && matches!(status, "checking" | "running")
+                {
+                    output::err_outln!("  {status} task {id}");
+                }
+            },
+        )
+        .await?;
+        Some(prepared.into_results())
+    } else {
+        let results =
+            prepare_task_ids_with_progress(ctx, &loaded.config, wt, &id_refs, |id, status| {
+                if !should_emit_json(g_json) && !g_quiet && matches!(status, "checking" | "running")
+                {
+                    output::err_outln!("  {status} task {id}");
+                }
+            })
+            .await?;
+        Some(results)
+    };
+
+    if should_emit_json(g_json) {
+        let tasks_json = match (&tasks_ran, compact) {
+            (None, _) => json!(task_preview(&loaded.config, &id_refs)),
+            (Some(results), true) => json!(
+                results
+                    .iter()
+                    .map(|t| json!({
+                        "taskId": t.task_id,
+                        "status": t.status,
+                        "durationMs": t.duration_ms,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+            (Some(results), false) => json!(results),
+        };
+        let mut payload = json!({
+            "dryRun": dry_run,
+            "worktree": wt.slug,
+            "all": all,
+            "hydration": hydration.as_ref().map(|h| {
+                if compact {
+                    output::compact_setup(h)
+                } else {
+                    json!(h)
+                }
+            }),
+            "tasksRan": tasks_json,
+        });
+        if let Some(ref plan) = plan_opt {
+            payload["selections"] = json!(plan.selections);
+            if let Some(ref preset) = plan.preset {
+                payload["preset"] = json!(preset);
+            }
+        }
+        if compact {
+            payload["compact"] = json!(true);
+        }
+        print_json_ok(payload, &[]);
+    } else if !g_quiet {
+        let label = if dry_run {
+            "Dry run prepare"
+        } else {
+            "Prepared"
+        };
+        if all {
+            outln!("{label} {} (--all)", wt.slug);
+        } else if let Some(ref plan) = plan_opt {
+            outln!("{label} {} ({})", wt.slug, plan.key());
+        }
+        if let Some(ref setup) = hydration {
+            if dry_run {
+                if !setup.would_copy.is_empty() {
+                    outln!("  would copy: {}", setup.would_copy.join(", "));
+                }
+                if !setup.would_clone.is_empty() {
+                    outln!("  would clone: {}", setup.would_clone.join(", "));
+                }
+                if !setup.would_symlink.is_empty() {
+                    outln!("  would symlink: {}", setup.would_symlink.join(", "));
+                }
+            } else if setup.status == "hydrated" {
+                outln!(
+                    "  ✓ worktree hydration ({} copied, {} cloned, {} symlinked · {}ms)",
+                    setup.copied.len(),
+                    setup.cloned.len(),
+                    setup.symlinked.len(),
+                    setup.duration_ms
+                );
+            }
+        }
+        match &tasks_ran {
+            None => {
+                if prep_ids.is_empty() {
+                    outln!("  (no prepare tasks configured)");
+                } else {
+                    for id in &prep_ids {
+                        outln!("  would evaluate prepare task `{id}`");
+                    }
+                }
+            }
+            Some(results) => {
+                if results.is_empty() {
+                    outln!("  (no prepare tasks configured)");
+                } else {
+                    for t in results {
+                        outln!("  ✓ task {} {} ({}ms)", t.task_id, t.status, t.duration_ms);
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExitCode::Ok)
+}
+
+pub(crate) async fn handle_wait_cmd(run: RunContext<'_>, cmd: Commands) -> RuntreeResult<ExitCode> {
+    let RunContext {
+        ctx,
+        wt,
+        g_env,
+        g_json,
+        g_quiet,
+        g_cfg,
+        ..
+    } = run;
+    let Commands::Wait { timeout, compact } = cmd else {
+        unreachable!()
+    };
+    let timeout_ms = parse_duration_ms(&timeout)?;
+    let active_run = target::pane_run(ctx, wt, g_cfg, g_env).await?;
+    let mut client = DaemonClient::try_connect().await?.ok_or_else(|| {
+        RuntreeError::new(
+            "DAEMON_NOT_RUNNING",
+            "runtree daemon is not running",
+            ExitCode::NotFound,
+        )
+        .with_hint("Start a run first with `runtree start` before waiting for settle.")
+    })?;
+    let resp = client
+        .wait_settled(WaitSettledRequest {
+            key: active_run.key,
+            timeout_ms,
+        })
+        .await?;
+    if should_emit_json(g_json) {
+        let mut payload = json!({
+            "runId": resp.run_id,
+            "settled": resp.settled,
+            "waitedMs": resp.waited_ms,
+            "stale": resp.stale,
+            "staleServices": resp.stale_services,
+            "cursor": resp.cursor,
+        });
+        if compact {
+            payload["compact"] = json!(true);
+        }
+        print_json_ok(payload, &[]);
+    } else if !g_quiet {
+        let stale_note = if resp.stale {
+            let names: Vec<&str> = resp.stale_services.keys().map(String::as_str).collect();
+            format!(" [stale: {}]", names.join(", "))
+        } else {
+            String::new()
+        };
+        outln!(
+            "Run {} settled ({}ms, cursor={}){stale_note}",
+            resp.run_id,
+            resp.waited_ms,
+            resp.cursor
+        );
+    }
+    Ok(ExitCode::Ok)
+}
 
 pub(crate) async fn handle_start_cmd(
     run: RunContext<'_>,
@@ -69,6 +371,7 @@ pub(crate) async fn handle_start_cmd(
             no_tasks,
             no_setup,
             no_verify,
+            no_tls,
             proxy,
             foreground,
             env_passthrough,
@@ -97,6 +400,7 @@ pub(crate) async fn handle_start_cmd(
                     (no_tasks, " --no-tasks"),
                     (no_wait, " --no-wait"),
                     (no_verify, " --no-verify"),
+                    (no_tls, " --no-tls"),
                     (proxy, " --proxy"),
                     (refresh_env, " --refresh-env"),
                 ] {
@@ -273,6 +577,7 @@ pub(crate) async fn handle_start_cmd(
                 };
                 let mut inputs = ResolveOptions {
                     proxy_override: if proxy { Some(true) } else { None },
+                    tls_override: no_tls.then_some(false),
                     allocated_ports,
                     allocated_named_ports,
                     allow_missing_required_env: allow_missing_env,
@@ -546,6 +851,8 @@ pub(crate) async fn handle_start_cmd(
                                 "dependsOn": s.depends_on,
                                 "beforeStart": s.before_start,
                                 "afterReady": s.after_ready,
+                                "beforeStop": s.before_stop,
+                                "afterStop": s.after_stop,
                                 "route": s.route,
                                 "ports": ports,
                                 "restart": s.restart,
@@ -557,6 +864,12 @@ pub(crate) async fn handle_start_cmd(
                                 "missingEnvFiles": s.missing_env_files,
                                 "links": resolved.sensitive.redact_links(&s.links),
                             });
+                            if s.stdio != StdioMode::Auto {
+                                obj["stdio"] = json!(s.stdio);
+                            }
+                            if let Some(ref limits) = s.limits {
+                                obj["limits"] = json!(limits);
+                            }
                             if !effective_tainted.is_empty() {
                                 let digests: BTreeMap<String, String> = effective_tainted
                                     .iter()
@@ -642,7 +955,13 @@ pub(crate) async fn handle_start_cmd(
                         let lifecycle: BTreeSet<_> = resolved
                             .services
                             .iter()
-                            .flat_map(|s| s.before_start.iter().chain(&s.after_ready))
+                            .flat_map(|s| {
+                                s.before_start
+                                    .iter()
+                                    .chain(&s.after_ready)
+                                    .chain(&s.before_stop)
+                                    .chain(&s.after_stop)
+                            })
                             .map(String::as_str)
                             .collect();
                         if !lifecycle.is_empty() {
@@ -691,10 +1010,20 @@ pub(crate) async fn handle_start_cmd(
                     } else {
                         payload["env"] = json!(resolved.env_name);
                         payload["startupOrder"] = json!(plan.startup_order);
-                        payload["routing"] = json!({
+                        if let Some(ref run_dir) = resolved.run_dir {
+                            payload["runDir"] = json!(run_dir);
+                        }
+                        if let Some(ref wt_data_dir) = resolved.worktree_data_dir {
+                            payload["worktreeDataDir"] = json!(wt_data_dir);
+                        }
+                        let mut routing_json = json!({
                             "enabled": resolved.routing_enabled, "https": resolved.routing_https,
                             "port": resolved.routing_port, "tld": resolved.routing_tld,
                         });
+                        if let Some(ref ca_bundle) = resolved.routing_ca_bundle {
+                            routing_json["caBundle"] = json!(ca_bundle);
+                        }
+                        payload["routing"] = routing_json;
                         payload["verify"] = json!(resolved.verify.iter().map(|v| json!({
                             "id": v.id, "description": v.description,
                             "http": v.http.as_deref().map(|u| resolved.sensitive.redact_http_target(u)),
@@ -933,6 +1262,18 @@ pub(crate) async fn handle_start_cmd(
                                 s.after_ready.join(", ")
                             ));
                         }
+                        if !s.before_stop.is_empty() {
+                            output::writeln_stdout(&format!(
+                                "      beforeStop:  [{}]",
+                                s.before_stop.join(", ")
+                            ));
+                        }
+                        if !s.after_stop.is_empty() {
+                            output::writeln_stdout(&format!(
+                                "      afterStop:   [{}]",
+                                s.after_stop.join(", ")
+                            ));
+                        }
                         if let Some(st) = reusable(&s.id) {
                             if st.origin == ServiceOrigin::External {
                                 output::writeln_stdout(&format!(
@@ -1106,7 +1447,7 @@ pub(crate) async fn handle_start_cmd(
                     run_verify: !no_wait && !no_verify,
                     no_reuse,
                     proxy_override: if proxy { Some(true) } else { None },
-                    tls_override: None,
+                    tls_override: no_tls.then_some(false),
                     preset: plan.preset.clone(),
                     env_passthrough: env_passthrough.clone(),
                     progress: output::stderr_progress_sink(!should_emit_json(g_json) && !g_quiet),
@@ -1376,6 +1717,7 @@ pub(crate) async fn handle_restart_cmd(
             compact,
             no_wait,
             yes,
+            no_tls,
             refresh_env,
         } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
@@ -1422,7 +1764,7 @@ pub(crate) async fn handle_restart_cmd(
             } else {
                 None
             };
-            let res = Box::pin(restart_service_or_deployment_with_refresh(
+            let res = Box::pin(restart_service_or_deployment_with_options(
                 ctx,
                 &loaded.config,
                 &loaded.config_path,
@@ -1431,6 +1773,7 @@ pub(crate) async fn handle_restart_cmd(
                 &services,
                 !no_wait,
                 refresh_env,
+                no_tls.then_some(false),
             ))
             .await?;
             if should_emit_json(g_json) {
