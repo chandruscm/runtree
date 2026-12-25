@@ -2249,17 +2249,42 @@ impl PtyManager {
                 .collect()
         };
 
+        let service_deadline = req
+            .timeout_override_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
         let run_hooks = !req.force && !req.skip_hooks;
         if run_hooks && !before_stop.is_empty() {
+            let before_deadline = service_deadline.map(|dl| {
+                let total_ms = req.timeout_override_ms.unwrap_or(0);
+                let pane_reserve_ms = (total_ms / 2).clamp(250, 1_500).min(total_ms);
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                let before_budget =
+                    remaining.saturating_sub(Duration::from_millis(pane_reserve_ms));
+                tokio::time::Instant::now() + before_budget
+            });
             execute_teardown_hooks(
                 &self.observation,
                 &req.deployment,
                 &req.service_id,
                 "before-stop",
                 before_stop,
+                before_deadline,
             )
             .await;
         }
+
+        // Compute pane stop budget, reserving a small slice for `after_stop` only when plenty of budget remains.
+        let pane_timeout_override_ms = service_deadline.map(|dl| {
+            let remaining_ms = dl
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            if run_hooks && !after_stop.is_empty() && remaining_ms > 600 {
+                let after_reserve = (remaining_ms / 4).min(500);
+                remaining_ms.saturating_sub(after_reserve).max(200)
+            } else {
+                remaining_ms.max(100)
+            }
+        });
 
         // Stop all panes for this service (`runner` + companion `shell` splits) concurrently
         let mut join_set = tokio::task::JoinSet::new();
@@ -2277,6 +2302,7 @@ impl PtyManager {
                     lifecycle_tx.as_ref(),
                     &pane_id,
                     force,
+                    pane_timeout_override_ms,
                 )
                 .await
             });
@@ -2294,6 +2320,7 @@ impl PtyManager {
                 &req.service_id,
                 "after-stop",
                 after_stop,
+                service_deadline,
             )
             .await;
         }
@@ -2325,6 +2352,7 @@ impl PtyManager {
             self.lifecycle_tx.as_ref(),
             pane_id,
             force,
+            None,
         )
         .await
     }
@@ -2348,6 +2376,7 @@ impl PtyManager {
                     lifecycle_tx.as_ref(),
                     &id,
                     false,
+                    None,
                 )
                 .await;
             });
@@ -2673,11 +2702,31 @@ async fn execute_teardown_hooks(
     service_id: &str,
     phase: &str,
     hooks: Vec<runtree_protocol::TeardownHookSpec>,
+    deadline: Option<tokio::time::Instant>,
 ) {
     for mut spec in hooks {
         // Rehydrate provenance-only sensitive values stripped by `#[serde(skip)]` over RPC.
         spec.task.sensitive = spec.sensitive.clone();
         let task_id = spec.task.id.clone();
+        let hook_budget = if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+            if remaining < Duration::from_millis(50) {
+                observation.record_lifecycle(
+                    deployment,
+                    Some(service_id.to_string()),
+                    None,
+                    format!("{phase}-skipped"),
+                    None,
+                    Some(format!("task={task_id}: shutdown timeout budget exhausted")),
+                );
+                break;
+            }
+            let remaining_ms = (remaining.as_millis() as u64).max(1);
+            spec.task.timeout_ms = spec.task.timeout_ms.min(remaining_ms);
+            Some(remaining)
+        } else {
+            None
+        };
         observation.record_lifecycle(
             deployment,
             Some(service_id.to_string()),
@@ -2686,7 +2735,26 @@ async fn execute_teardown_hooks(
             None,
             Some(format!("task={task_id}")),
         );
-        if let Err(err) = crate::orchestrator::execute_task(&spec.task).await {
+        let res = match hook_budget {
+            Some(budget) => match tokio::time::timeout(
+                budget.saturating_add(Duration::from_millis(100)),
+                crate::orchestrator::execute_task(&spec.task),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(RuntreeError::new(
+                    "TEARDOWN_HOOK_TIMEOUT",
+                    format!(
+                        "Teardown hook `{task_id}` exceeded bounded shutdown budget ({}ms)",
+                        budget.as_millis()
+                    ),
+                    ExitCode::ReadyTimeout,
+                )),
+            },
+            None => crate::orchestrator::execute_task(&spec.task).await,
+        };
+        if let Err(err) = res {
             let redacted = spec.sensitive.redact_error(err);
             let detail = format!("task={task_id}: {}", redacted.message);
             observation.record_lifecycle(
@@ -2855,6 +2923,7 @@ async fn stop_and_remove_pane_inner(
     lifecycle_tx: Option<&tokio::sync::mpsc::Sender<RunnerLifecycleEvent>>,
     pane_id: &str,
     force: bool,
+    timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<()> {
     let pane_arc = {
         let map = panes.lock().unwrap_or_else(|e| e.into_inner());
@@ -2912,7 +2981,8 @@ async fn stop_and_remove_pane_inner(
 
         if force {
             signal_process_tree(pid, &tracked, Signal::SIGKILL);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let wait_ms = timeout_override_ms.map(|m| m.min(200)).unwrap_or(200);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
             while tokio::time::Instant::now() < deadline
                 && tree_still_alive(&pane_arc, pid, &tracked)
             {
@@ -2922,7 +2992,10 @@ async fn stop_and_remove_pane_inner(
             // Interactive shells (`zsh`/`bash`) ignore SIGTERM and SIGINT by POSIX design.
             // Sending SIGHUP terminates an idle debug shell in <5ms instead of burning a 3.4s timeout.
             signal_process_tree(pid, &tracked, Signal::SIGHUP);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let hup_wait_ms = timeout_override_ms
+                .map(|m| ((m * 2) / 3).clamp(50, 500))
+                .unwrap_or(500);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(hup_wait_ms);
             while tokio::time::Instant::now() < deadline
                 && tree_still_alive(&pane_arc, pid, &tracked)
             {
@@ -2941,23 +3014,52 @@ async fn stop_and_remove_pane_inner(
                     }
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGKILL);
+                let kill_wait_ms = timeout_override_ms
+                    .map(|m| m.saturating_sub(hup_wait_ms).clamp(50, 150))
+                    .unwrap_or(150);
+                let kill_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(kill_wait_ms);
+                while tokio::time::Instant::now() < kill_deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             }
         } else {
             let first_sig = match stop_signal {
                 StopSignal::SIGINT => Signal::SIGINT,
                 StopSignal::SIGTERM => Signal::SIGTERM,
             };
+            let (grace_wait_ms, term_wait_ms, kill_wait_ms) = match timeout_override_ms {
+                Some(budget_ms) => {
+                    let kill_ms = (budget_ms / 5).clamp(50, 200);
+                    if first_sig != Signal::SIGTERM {
+                        let term_ms = (budget_ms / 4).clamp(50, 400);
+                        let grace_ms = budget_ms
+                            .saturating_sub(term_ms.saturating_add(kill_ms))
+                            .min(stop_timeout_ms.min(15_000));
+                        (grace_ms, term_ms, kill_ms)
+                    } else {
+                        let grace_ms = budget_ms
+                            .saturating_sub(kill_ms)
+                            .min(stop_timeout_ms.min(15_000));
+                        (grace_ms, 0, kill_ms)
+                    }
+                }
+                None => (stop_timeout_ms.min(15_000), 400, 200),
+            };
             signal_process_tree(pid, &tracked, first_sig);
 
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_millis(stop_timeout_ms.min(15_000));
-            while tokio::time::Instant::now() < deadline
-                && tree_still_alive(&pane_arc, pid, &tracked)
-            {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            if grace_wait_ms > 0 {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_wait_ms);
+                while tokio::time::Instant::now() < deadline
+                    && tree_still_alive(&pane_arc, pid, &tracked)
+                {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
             }
 
-            if tree_still_alive(&pane_arc, pid, &tracked) {
+            if term_wait_ms > 0 && tree_still_alive(&pane_arc, pid, &tracked) {
                 if let Ok(extra) = tokio::task::spawn_blocking(move || {
                     SystemProcessSnapshot::capture_descendants(&[pid])
                 })
@@ -2970,7 +3072,8 @@ async fn stop_and_remove_pane_inner(
                     }
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGTERM);
-                let term_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                let term_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(term_wait_ms);
                 while tokio::time::Instant::now() < term_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -2990,7 +3093,8 @@ async fn stop_and_remove_pane_inner(
                     }
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGKILL);
-                let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                let kill_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(kill_wait_ms);
                 while tokio::time::Instant::now() < kill_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -3478,5 +3582,79 @@ mod tests {
         );
         assert!(prev_cr);
         assert_eq!(normalize_pipe_crlf(b"\nd\n", &mut prev_cr), b"\nd\r\n");
+    }
+
+    #[tokio::test]
+    async fn stop_service_honors_timeout_override_and_kills_stubborn_process_promptly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proxy = Arc::new(ProxyManager::new());
+        let (tx, _rx) = broadcast::channel(64);
+        let mgr = PtyManager::new(proxy, tx);
+
+        // Trap SIGTERM and sleep 30s; configured stop_timeout_ms is 10_000ms,
+        // but bounded timeout_override_ms = 500ms must escalate to SIGKILL well under 2s.
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let started = mgr
+            .start_service(StartServiceRequest {
+                deployment_id: "dep-bounded-stop".into(),
+                repo_root: repo.clone(),
+                worktree_slug: "main".into(),
+                worktree_path: repo.clone(),
+                env_name: "stubborn=local".into(),
+                service_id: "stubborn".into(),
+                scope: ServiceScope::Run,
+                cwd: repo.clone(),
+                command: "/bin/sh -c 'trap \"\" TERM; sleep 30'".into(),
+                caller_path: std::env::var("PATH").ok(),
+                caller_env: BTreeMap::new(),
+                env: BTreeMap::new(),
+                sensitive: SensitiveValues::default(),
+                stop_signal: StopSignal::SIGTERM,
+                stop_timeout_ms: 10_000,
+                restart: RestartPolicy::Never,
+                max_restarts: 0,
+                route: None,
+                allocated_ports: BTreeMap::new(),
+                splits: vec![],
+                health: None,
+                stdio: runtree_protocol::StdioMode::Pipe,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("stubborn service starts");
+        let pid = started.panes[0].pid.expect("pid");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let t0 = Instant::now();
+        mgr.stop_service(&StopServiceRequest {
+            deployment: runtree_protocol::DeploymentKey::new(
+                &repo,
+                "stubborn=local",
+                &repo,
+                ServiceScope::Run,
+            ),
+            service_id: "stubborn".into(),
+            force: false,
+            skip_hooks: false,
+            timeout_override_ms: Some(500),
+        })
+        .await
+        .expect("bounded stop succeeds");
+
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "expected bounded stop well below 10s stop_timeout_ms, took {elapsed:?}"
+        );
+        assert_eq!(mgr.pane_count(), 0);
+        // Confirm child process was actually killed.
+        assert!(
+            !pid_is_alive(pid),
+            "stubborn process {pid} survived SIGKILL"
+        );
     }
 }

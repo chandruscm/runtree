@@ -9,6 +9,17 @@ use runtree_protocol::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Computes the per-wave stop timeout budget from remaining total shutdown time
+/// and the number of stop waves still left (including the current wave).
+pub(crate) fn compute_wave_budget_ms(remaining_ms: u64, remaining_waves: usize) -> u64 {
+    let waves = remaining_waves.max(1) as u64;
+    remaining_ms
+        .saturating_div(waves)
+        .max(250)
+        .min(remaining_ms.max(100))
+}
 
 /// Compute reverse startup waves from the graph at launch, not today's YAML.
 fn stop_waves(run: &RunRecord, requested: &[String]) -> Vec<Vec<String>> {
@@ -40,15 +51,27 @@ fn stop_waves(run: &RunRecord, requested: &[String]) -> Vec<Vec<String>> {
 pub async fn stop_deployment(
     ctx: &RepoContext,
     config: &RuntreeConfig,
-    _config_path: &Path,
+    config_path: &Path,
     worktree: &WorktreeInfo,
     selector: &str,
     opts: &StopOptions,
 ) -> RuntreeResult<StopDeploymentResult> {
+    stop_deployment_bounded(ctx, config, config_path, worktree, selector, opts, None).await
+}
+
+pub async fn stop_deployment_bounded(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    _config_path: &Path,
+    worktree: &WorktreeInfo,
+    selector: &str,
+    opts: &StopOptions,
+    timeout_override_ms: Option<u64>,
+) -> RuntreeResult<StopDeploymentResult> {
     let key = runtree_core::composition::catalog(config)
         .resolve(selector)?
         .key();
-    stop_selection(ctx, worktree, &key, Some(config), opts).await
+    stop_selection_bounded(ctx, worktree, &key, Some(config), opts, timeout_override_ms).await
 }
 
 const CANCEL_WAIT_LOCK_MS: u64 = 10_000;
@@ -57,12 +80,20 @@ async fn cancel_pending_start(
     client: &mut DaemonClient,
     run: RunRecord,
     opts: &StopOptions,
+    timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<StopDeploymentResult> {
+    let deadline = timeout_override_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let cancel_lock_wait_ms = deadline
+        .map(|dl| {
+            let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+            rem.min(CANCEL_WAIT_LOCK_MS)
+        })
+        .unwrap_or(CANCEL_WAIT_LOCK_MS);
     let cancel_resp = client.cancel_start(run.key.clone()).await?;
     if !cancel_resp.cancelled {
         // The pending start may have finished committing right before cancel arrived.
         client
-            .acquire_op_lock(&run.key.lock_key(), "stop", CANCEL_WAIT_LOCK_MS)
+            .acquire_op_lock(&run.key.lock_key(), "stop", cancel_lock_wait_ms)
             .await?;
         if let Some(committed) = client
             .ping()
@@ -71,7 +102,9 @@ async fn cancel_pending_start(
             .into_iter()
             .find(|r| r.key == run.key && !r.starting)
         {
-            return stop_locked(client, committed, opts).await;
+            let remaining_ms =
+                deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64);
+            return stop_locked_with_timeout(client, committed, opts, remaining_ms).await;
         }
         return Ok(StopDeploymentResult {
             deployment_id: run.id,
@@ -84,8 +117,14 @@ async fn cancel_pending_start(
 
     let snapshot_run = cancel_resp.run.unwrap_or(run);
     // Wait for the aborted start to complete rollback and release its op locks.
+    let rollback_lock_wait_ms = deadline
+        .map(|dl| {
+            let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+            rem.min(CANCEL_WAIT_LOCK_MS)
+        })
+        .unwrap_or(CANCEL_WAIT_LOCK_MS);
     client
-        .acquire_op_lock(&snapshot_run.key.lock_key(), "stop", CANCEL_WAIT_LOCK_MS)
+        .acquire_op_lock(&snapshot_run.key.lock_key(), "stop", rollback_lock_wait_ms)
         .await?;
     let has_shared = !cancel_resp.acquired_shared.is_empty()
         || snapshot_run
@@ -93,11 +132,17 @@ async fn cancel_pending_start(
             .values()
             .any(|s| *s != ServiceScope::Run);
     if has_shared {
+        let shared_lock_wait_ms = deadline
+            .map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+                rem.min(CANCEL_WAIT_LOCK_MS)
+            })
+            .unwrap_or(CANCEL_WAIT_LOCK_MS);
         client
             .acquire_op_lock(
                 &DeploymentKey::shared_operation_lock(&snapshot_run.key.repo_root),
                 "stop",
-                CANCEL_WAIT_LOCK_MS,
+                shared_lock_wait_ms,
             )
             .await?;
     }
@@ -117,7 +162,8 @@ async fn cancel_pending_start(
     }
     let panes = client.list_panes().await?;
     let mut launched_ids = BTreeSet::new();
-    for (svc_key, svc_id) in &cancel_resp.launched_services {
+    let total_launched = cancel_resp.launched_services.len().max(1);
+    for (idx, (svc_key, svc_id)) in cancel_resp.launched_services.iter().enumerate() {
         launched_ids.insert(svc_id.clone());
         if kept_shared.contains(svc_id) {
             continue;
@@ -126,13 +172,17 @@ async fn cancel_pending_start(
             .iter()
             .any(|p| p.service_id == *svc_id && p.deployment_key() == *svc_key);
         if still_exists {
+            let svc_timeout_override_ms = deadline.map(|dl| {
+                let remaining_ms = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+                compute_wave_budget_ms(remaining_ms, total_launched.saturating_sub(idx))
+            });
             let _ = client
                 .stop_service(StopServiceRequest {
                     deployment: svc_key.clone(),
                     service_id: svc_id.clone(),
                     force: opts.force,
                     skip_hooks: opts.force,
-                    timeout_override_ms: None,
+                    timeout_override_ms: svc_timeout_override_ms,
                 })
                 .await;
         }
@@ -242,6 +292,17 @@ pub async fn stop_selection(
     config: Option<&RuntreeConfig>,
     opts: &StopOptions,
 ) -> RuntreeResult<StopDeploymentResult> {
+    stop_selection_bounded(ctx, wt, selection, config, opts, None).await
+}
+
+pub async fn stop_selection_bounded(
+    ctx: &RepoContext,
+    wt: &WorktreeInfo,
+    selection: &str,
+    config: Option<&RuntreeConfig>,
+    opts: &StopOptions,
+    timeout_override_ms: Option<u64>,
+) -> RuntreeResult<StopDeploymentResult> {
     let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Run);
     if let Some(mut client) = DaemonClient::try_connect().await? {
         client.ensure_compatible().await?;
@@ -255,6 +316,7 @@ pub async fn stop_selection(
             opts,
             &key,
             &dep_lock,
+            timeout_override_ms,
         )
         .await;
         release_stop_locks(&mut client, &ctx.repo_root, &dep_lock).await;
@@ -279,6 +341,7 @@ async fn stop_selection_connected(
     opts: &StopOptions,
     key: &DeploymentKey,
     dep_lock: &str,
+    timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<StopDeploymentResult> {
     if let Some(run) = client
         .ping()
@@ -287,7 +350,7 @@ async fn stop_selection_connected(
         .into_iter()
         .find(|r| r.key == *key && r.starting)
     {
-        return cancel_pending_start(client, run, opts).await;
+        return cancel_pending_start(client, run, opts, timeout_override_ms).await;
     }
     match client.acquire_op_lock(dep_lock, "stop", 0).await {
         Ok(()) => {}
@@ -307,7 +370,7 @@ async fn stop_selection_connected(
                 .into_iter()
                 .find(|r| r.key == *key && r.starting)
             {
-                return cancel_pending_start(client, run, opts).await;
+                return cancel_pending_start(client, run, opts, timeout_override_ms).await;
             }
             return Err(err);
         }
@@ -320,7 +383,7 @@ async fn stop_selection_connected(
         .into_iter()
         .find(|r| r.key == *key)
     {
-        return stop_locked(client, run, opts).await;
+        return stop_locked_with_timeout(client, run, opts, timeout_override_ms).await;
     }
     // A listener can be observed before any run is started. Never infer
     // shared ownership from a matching service in an unrelated run.
@@ -345,7 +408,7 @@ async fn stop_selection_connected(
                 run.origins.insert(svc.id, svc.origin);
             }
         }
-        return stop_locked(client, run, opts).await;
+        return stop_locked_with_timeout(client, run, opts, timeout_override_ms).await;
     }
     Ok(StopDeploymentResult {
         deployment_id: runtree_core::composition::run_id(&ctx.repo_root, &wt.path, selection),
@@ -359,8 +422,17 @@ async fn stop_selection_connected(
 /// The caller holds the exact run lock until disconnection (also across a full restart).
 pub(crate) async fn stop_locked(
     client: &mut DaemonClient,
+    run: RunRecord,
+    opts: &StopOptions,
+) -> RuntreeResult<StopDeploymentResult> {
+    stop_locked_with_timeout(client, run, opts, None).await
+}
+
+pub(crate) async fn stop_locked_with_timeout(
+    client: &mut DaemonClient,
     mut run: RunRecord,
     opts: &StopOptions,
+    timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<StopDeploymentResult> {
     for id in &opts.services {
         if !run.selections.contains_key(id) {
@@ -389,7 +461,15 @@ pub(crate) async fn stop_locked(
     let panes = client.list_panes().await?;
     let mut actions = Vec::new();
     let mut cleaned_panes = 0;
-    for wave in waves {
+    let deadline =
+        timeout_override_ms.map(|total_ms| Instant::now() + Duration::from_millis(total_ms));
+    let total_waves = waves.len();
+    for (wave_idx, wave) in waves.into_iter().enumerate() {
+        let remaining_waves = total_waves.saturating_sub(wave_idx).max(1);
+        let wave_budget_ms = deadline.map(|dl| {
+            let remaining_ms = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+            compute_wave_budget_ms(remaining_ms, remaining_waves)
+        });
         let mut jobs = tokio::task::JoinSet::new();
         for id in wave {
             let scope = run.scopes[&id];
@@ -449,7 +529,7 @@ pub(crate) async fn stop_locked(
                 service_id: id,
                 force: opts.force,
                 skip_hooks: opts.force,
-                timeout_override_ms: None,
+                timeout_override_ms: wave_budget_ms,
             };
             jobs.spawn(async move {
                 let mut connection = DaemonClient::try_connect().await?.ok_or_else(|| {
@@ -507,10 +587,20 @@ pub async fn stop_all_deployments(
     worktree_path: Option<&str>,
     opts: &StopOptions,
 ) -> RuntreeResult<Vec<StopDeploymentResult>> {
+    stop_all_deployments_bounded(ctx, worktree_path, opts, None).await
+}
+
+pub async fn stop_all_deployments_bounded(
+    ctx: &RepoContext,
+    worktree_path: Option<&str>,
+    opts: &StopOptions,
+    timeout_override_ms: Option<u64>,
+) -> RuntreeResult<Vec<StopDeploymentResult>> {
     let Some(mut client) = DaemonClient::try_connect().await? else {
         return Ok(vec![]);
     };
     client.ensure_compatible().await?;
+    let deadline = timeout_override_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let mut results = Vec::new();
     for run in client.ping().await?.runs {
         if run.key.repo_root != ctx.repo_root
@@ -535,7 +625,10 @@ pub async fn stop_all_deployments(
         conn.ensure_compatible().await?;
         let repo_root = run.key.repo_root.clone();
         let dep_lock = run.key.lock_key();
-        let step_result = stop_single_run_in_batch(&mut conn, run, &selected, &dep_lock).await;
+        let remaining_ms =
+            deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let step_result =
+            stop_single_run_in_batch(&mut conn, run, &selected, &dep_lock, remaining_ms).await;
         // Explicitly release locks before the next iteration opens a fresh connection;
         // relying on socket EOF cleanup races with `acquire_op_lock(..., wait_ms: 0)`.
         release_stop_locks(&mut conn, &repo_root, &dep_lock).await;
@@ -551,9 +644,12 @@ async fn stop_single_run_in_batch(
     run: RunRecord,
     selected: &StopOptions,
     dep_lock: &str,
+    timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<Option<StopDeploymentResult>> {
     if run.starting {
-        return cancel_pending_start(conn, run, selected).await.map(Some);
+        return cancel_pending_start(conn, run, selected, timeout_override_ms)
+            .await
+            .map(Some);
     }
     conn.acquire_op_lock(dep_lock, "stop", 0).await?;
     if let Some(current) = conn
@@ -564,13 +660,33 @@ async fn stop_single_run_in_batch(
         .find(|r| r.key == run.key)
     {
         if current.starting {
-            cancel_pending_start(conn, current, selected)
+            cancel_pending_start(conn, current, selected, timeout_override_ms)
                 .await
                 .map(Some)
         } else {
-            stop_locked(conn, current, selected).await.map(Some)
+            stop_locked_with_timeout(conn, current, selected, timeout_override_ms)
+                .await
+                .map(Some)
         }
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_budget_splits_remaining_time_and_clamps_bounds() {
+        assert_eq!(compute_wave_budget_ms(6_000, 3), 2_000);
+        assert_eq!(compute_wave_budget_ms(4_000, 2), 2_000);
+        assert_eq!(compute_wave_budget_ms(500, 1), 500);
+        // Small per-wave slices respect the 250ms floor when total remaining allows it.
+        assert_eq!(compute_wave_budget_ms(600, 4), 250);
+        // Exhausted budgets still keep a 100ms minimum ceiling for forced termination.
+        assert_eq!(compute_wave_budget_ms(120, 3), 120);
+        assert_eq!(compute_wave_budget_ms(50, 2), 100);
+        assert_eq!(compute_wave_budget_ms(0, 1), 100);
     }
 }

@@ -629,6 +629,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
 
 /// Runs the persistent `runtree` background PTY & reverse-proxy daemon on `~/.runtree/daemon.sock`.
 pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
+    crate::subreaper::enable_if_requested();
     let home = runtree_home_dir()?;
     ensure_secure_dir(&home)?;
 
@@ -1100,6 +1101,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     // Graceful teardown: stop all child PTYs, clear ephemeral state, close reverse proxy, remove socket + meta
     drop(listener);
     ctx.pty.stop_all_panes().await;
+    crate::subreaper::reap_orphaned_children();
     *ctx.workers.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     ctx.runs.lock().unwrap_or_else(|e| e.into_inner()).clear();
     ctx.run_last_activity

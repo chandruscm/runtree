@@ -1,4 +1,5 @@
 mod attach_raw;
+mod ci;
 mod cli_args;
 mod daemon_cmd;
 mod docs;
