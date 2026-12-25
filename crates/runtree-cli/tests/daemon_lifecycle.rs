@@ -765,3 +765,318 @@ services:
         "expected rollback hint directing to error.details.recentLogs: {crash_hint}"
     );
 }
+
+#[test]
+fn deep_state_dir_uses_short_socket_fallback_and_isolates_daemons() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: deep-sock
+routing: { enabled: false }
+services:
+  app:
+    environments:
+      local: { command: "sleep 30" }
+"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    let deep_a = tmp
+        .path()
+        .join("a".repeat(45))
+        .join("b".repeat(45))
+        .join("state-alpha-very-deep-dir");
+    let deep_b = tmp
+        .path()
+        .join("a".repeat(45))
+        .join("b".repeat(45))
+        .join("state-bravo-very-deep-dir");
+    fs::create_dir_all(&deep_a).unwrap();
+    fs::create_dir_all(&deep_b).unwrap();
+    assert!(deep_a.to_string_lossy().len() > 115);
+    assert!(deep_b.to_string_lossy().len() > 115);
+
+    let _guard_a = DaemonGuard::for_state_dir(&deep_a);
+    let _guard_b = DaemonGuard::for_state_dir(&deep_b);
+
+    let start_a = cli_json(&repo, &deep_a, &["start", "app=local", "--compact"], 0);
+    let start_b = cli_json(&repo, &deep_b, &["start", "app=local", "--compact"], 0);
+    assert_eq!(start_a["ok"], true);
+    assert_eq!(start_b["ok"], true);
+
+    let st_a = cli_json(&repo, &deep_a, &["daemon", "status"], 0);
+    let st_b = cli_json(&repo, &deep_b, &["daemon", "status"], 0);
+    assert_eq!(st_a["daemon"]["socketFallback"], true);
+    assert_eq!(st_b["daemon"]["socketFallback"], true);
+    assert_ne!(
+        st_a["daemon"]["socketPath"], st_b["daemon"]["socketPath"],
+        "distinct deep state dirs must use distinct short fallback sockets"
+    );
+    assert_ne!(
+        st_a["daemon"]["pid"], st_b["daemon"]["pid"],
+        "distinct deep state dirs must run isolated daemons"
+    );
+
+    let doc_a = cli_json(&repo, &deep_a, &["doctor"], 0);
+    assert_eq!(doc_a["runtime"]["socketFallback"], true);
+}
+
+#[test]
+fn recycled_pid_snapshot_recovery_connects_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    init_git_repo(&repo);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: snapshot-recover
+routing: { enabled: false }
+services:
+  app:
+    environments:
+      local: { command: "sleep 30" }
+"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    // Simulate a VM snapshot restore: stale Unix socket file (ConnectionRefused),
+    // unlocked daemon.lock, and daemon.json containing our OWN live PID (recycled PID!).
+    let sock_path = state.join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    drop(listener);
+    fs::write(state.join("daemon.lock"), "").unwrap();
+    fs::write(
+        state.join("daemon.json"),
+        serde_json::json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": 1,
+            "socketPath": sock_path.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let started = cli_json(&repo, &state, &["start", "app=local", "--compact"], 0);
+    assert_eq!(started["ok"], true);
+    let st = cli_json(&repo, &state, &["daemon", "status"], 0);
+    assert_eq!(st["running"], true);
+    assert_ne!(
+        st["daemon"]["pid"].as_u64(),
+        Some(std::process::id() as u64)
+    );
+}
+
+#[test]
+fn pipe_stdio_mode_captures_output_redacts_omits_force_color_and_rejects_raw_attach() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: pipe-stdio
+routing: { enabled: false }
+services:
+  piped:
+    environments:
+      local:
+        stdio: pipe
+        secrets: [PIPE_SECRET]
+        env:
+          PIPE_SECRET: "hidden-pipe-secret-99"
+        command: |
+          sh -c '
+            sleep 60 &
+            echo $! > child.pid
+            echo "STDOUT_OK FORCE_COLOR=${FORCE_COLOR:-unset} SECRET=$PIPE_SECRET"
+            echo "STDERR_OK SECRET=$PIPE_SECRET" >&2
+            wait
+          '
+  env_override:
+    environments:
+      local:
+        command: |
+          sh -c '
+            echo "ENV_PIPE FORCE_COLOR=${FORCE_COLOR:-unset}"
+            sleep 60
+          '
+"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    let start = cli_json(&repo, &state, &["start", "piped=local", "--compact"], 0);
+    let run_id = start["id"].as_str().unwrap().to_string();
+
+    // Wait for child.pid and logs.
+    for _ in 0..40 {
+        if repo.join("child.pid").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let child_pid: i32 = fs::read_to_string(repo.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Status compact JSON shows transport: "pipe", and full status confirms no companion shell split.
+    let status_compact = cli_json(&repo, &state, &["status", "--id", &run_id, "--compact"], 0);
+    assert_eq!(
+        status_compact["deployments"][0]["services"]["piped"]["transport"],
+        "pipe"
+    );
+    let status_full = cli_json(&repo, &state, &["status", "--id", &run_id], 0);
+    let panes = status_full["worktrees"][0]["deployments"][0]["services"]["piped"]["panes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        panes.len(),
+        1,
+        "pipe mode should not spawn a companion shell split: {panes:?}"
+    );
+
+    // Logs capture both stdout and stderr, omit FORCE_COLOR, and redact PIPE_SECRET.
+    let logs = cli_json(&repo, &state, &["logs", "piped", "--id", &run_id], 0);
+    let joined = logs.to_string();
+    assert!(
+        joined.contains("STDOUT_OK FORCE_COLOR=unset SECRET=***REDACTED***"),
+        "expected stdout without FORCE_COLOR and redacted secret: {joined}"
+    );
+    assert!(
+        joined.contains("STDERR_OK SECRET=***REDACTED***"),
+        "expected stderr with redacted secret: {joined}"
+    );
+    assert!(
+        !joined.contains("hidden-pipe-secret-99"),
+        "secret must never leak in pipe logs: {joined}"
+    );
+
+    // `attach --raw` rejects pipe pane with PANE_NOT_A_PTY (exit 2).
+    let attach_err = cli_json(
+        &repo,
+        &state,
+        &["attach", "piped", "--id", &run_id, "--raw"],
+        2,
+    );
+    assert_eq!(attach_err["error"]["code"], "PANE_NOT_A_PTY");
+
+    // Stopping reaps the entire process group (child subprocess exits).
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+    let mut reaped = false;
+    for _ in 0..40 {
+        let alive = Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            reaped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        reaped,
+        "pipe-mode child process group (pid {child_pid}) should be reaped on stop"
+    );
+
+    // Also test RUNTREE_STDIO=pipe env override on a default (auto) service.
+    let env_start = cli_json_with_env(
+        &repo,
+        &state,
+        &["start", "env_override=local", "--compact"],
+        &[("RUNTREE_STDIO", "pipe")],
+        0,
+    );
+    let env_id = env_start["id"].as_str().unwrap().to_string();
+    let env_st = cli_json(&repo, &state, &["status", "--id", &env_id, "--compact"], 0);
+    assert_eq!(
+        env_st["deployments"][0]["services"]["env_override"]["transport"],
+        "pipe"
+    );
+    cli_json(&repo, &state, &["stop", "--id", &env_id, "--compact"], 0);
+}
+
+#[test]
+fn cross_repo_active_runs_via_daemon_runs_and_status_all_repos() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-alpha");
+    let repo_b = tmp.path().join("repo-beta");
+    let outside = tmp.path().join("not-a-repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    fs::create_dir(&repo_a).unwrap();
+    fs::create_dir(&repo_b).unwrap();
+    fs::create_dir(&outside).unwrap();
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    fs::write(
+        repo_a.join("runtree.yaml"),
+        "version: 1\nproject: alpha\nrouting: { enabled: false }\nservices:\n  a: { environments: { local: { command: 'sleep 40' } } }\n",
+    )
+    .unwrap();
+    commit_all(&repo_a, "init alpha");
+
+    fs::write(
+        repo_b.join("runtree.yaml"),
+        "version: 1\nproject: beta\nrouting: { enabled: false }\nservices:\n  b: { environments: { local: { command: 'sleep 40' } } }\n",
+    )
+    .unwrap();
+    commit_all(&repo_b, "init beta");
+
+    let start_a = cli_json(&repo_a, &state, &["start", "a=local", "--compact"], 0);
+    let id_a = start_a["id"].as_str().unwrap().to_string();
+    let start_b = cli_json(&repo_b, &state, &["start", "b=local", "--compact"], 0);
+    let id_b = start_b["id"].as_str().unwrap().to_string();
+
+    // Both `runtree daemon runs --all-repos --json` and `runtree status --all-repos --json`
+    // must work from outside any Git repository and list both repos' active runs!
+    let daemon_runs = cli_json(&outside, &state, &["daemon", "runs", "--all-repos"], 0);
+    assert_eq!(daemon_runs["daemonRunning"], true);
+    assert_eq!(daemon_runs["runCount"], 2);
+    let ids: Vec<&str> = daemon_runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&id_a.as_str()));
+    assert!(ids.contains(&id_b.as_str()));
+
+    let status_all = cli_json(&outside, &state, &["status", "--all-repos", "--compact"], 0);
+    assert_eq!(status_all["allRepos"], true);
+    assert_eq!(status_all["runCount"], 2);
+    let roots: Vec<&str> = status_all["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repoRoot"].as_str().unwrap())
+        .collect();
+    assert!(roots.iter().any(|r| r.ends_with("repo-alpha")));
+    assert!(roots.iter().any(|r| r.ends_with("repo-beta")));
+
+    cli_json(&repo_a, &state, &["stop", "--id", &id_a, "--compact"], 0);
+    cli_json(&repo_b, &state, &["stop", "--id", &id_b, "--compact"], 0);
+}

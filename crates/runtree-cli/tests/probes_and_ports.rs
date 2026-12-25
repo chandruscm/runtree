@@ -563,3 +563,272 @@ services:
 
     drop(ext_listener);
 }
+
+#[test]
+fn loopback_pinned_ready_health_and_verify_probes_with_public_url() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"LOOPBACK_PROBE_OK"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with Server(("127.0.0.1", int(os.environ["PORT"])), Handler) as s:
+    s.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let proxy_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: loopback-probes
+routing:
+  mode: proxy
+  https: false
+  port: {proxy_port}
+services:
+  proxied:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route: true
+        ready:
+          http: "{{{{ origin }}}}/health"
+          bodyContains: "LOOPBACK_PROBE_OK"
+          timeout: 10s
+        health:
+          http: "{{{{ origin }}}}/health"
+          interval: 1s
+          timeout: 2s
+        verify:
+          check:
+            http: "{{{{ origin }}}}/info"
+            bodyContains: "LOOPBACK_PROBE_OK"
+  direct_svc:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route:
+          mode: direct
+        ready:
+          http: "{{{{ origin }}}}/health"
+          bodyContains: "LOOPBACK_PROBE_OK"
+          timeout: 10s
+        health:
+          http: "{{{{ origin }}}}/health"
+          interval: 1s
+          timeout: 2s
+        verify:
+          check:
+            http: "{{{{ origin }}}}/info"
+            bodyContains: "LOOPBACK_PROBE_OK"
+"#
+        ),
+    )
+    .unwrap();
+
+    // Non-existent `.invalid` public preview URL with `{port}` — all 3 probes (ready, health, verify)
+    // must stay pinned to loopback 127.0.0.1 and pass in both proxy and direct modes!
+    let out = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_PUBLIC_URL", "https://{port}-nonexistent.invalid")
+        .args([
+            "start",
+            "proxied=local",
+            "direct_svc=local",
+            "--compact",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "loopback-pinned start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run_id = started["id"].as_str().unwrap().to_string();
+    assert_eq!(started["verify"]["status"], "passed");
+    assert_eq!(started["verify"]["passed"], 2);
+
+    // Wait for continuous health monitor to record `healthy` on BOTH proxied and direct services.
+    let mut both_healthy = false;
+    for _ in 0..40 {
+        let (_, st) = run_json(
+            &state,
+            &repo,
+            &["status", "--id", &run_id, "--compact", "--json"],
+        );
+        let p_h = st["deployments"][0]["services"]["proxied"]["health"].as_str();
+        let d_h = st["deployments"][0]["services"]["direct_svc"]["health"].as_str();
+        if p_h == Some("healthy") && d_h == Some("healthy") {
+            both_healthy = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        both_healthy,
+        "continuous health probes must stay loopback-pinned and reach healthy for proxy & direct"
+    );
+
+    // Standalone `runtree verify` must also stay loopback-pinned and pass.
+    let v_out = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_PUBLIC_URL", "https://{port}-nonexistent.invalid")
+        .args(["verify", "--id", &run_id, "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(v_out.status.code(), Some(0));
+
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", &run_id, "--compact", "--json"],
+    );
+}
+
+#[test]
+fn live_process_telemetry_and_memory_limit_actions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: telemetry-limits
+routing: { enabled: false }
+services:
+  warn_svc:
+    environments:
+      local:
+        command: "python3 -c 'buf = bytearray(8 * 1024 * 1024); import time; time.sleep(30)'"
+        limits:
+          maxMemory: "1Mi"
+          action: warn
+  stop_svc:
+    environments:
+      local:
+        command: "python3 -c 'buf = bytearray(8 * 1024 * 1024); import time; time.sleep(30)'"
+        limits:
+          maxMemory: "1Mi"
+          action: stop
+"#,
+    )
+    .unwrap();
+
+    // Launch with fast 150ms telemetry interval so tests finish quickly and deterministically.
+    let start_warn = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_TELEMETRY_MS", "150")
+        .args(["start", "warn_svc=local", "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(start_warn.status.code(), Some(0));
+    let warn_v: Value = serde_json::from_slice(&start_warn.stdout).unwrap();
+    let warn_id = warn_v["id"].as_str().unwrap().to_string();
+
+    // Poll until telemetry reports rssBytes > 0, processCount >= 1, and memoryLimitExceeded: true while still running.
+    let mut warn_observed = false;
+    for _ in 0..40 {
+        let (_, st) = run_json(
+            &state,
+            &repo,
+            &["status", "--id", &warn_id, "--compact", "--json"],
+        );
+        let svc = &st["deployments"][0]["services"]["warn_svc"];
+        if svc["rssBytes"].as_u64().unwrap_or(0) > 0
+            && svc["processCount"].as_u64().unwrap_or(0) >= 1
+            && svc["memoryLimitExceeded"] == true
+            && svc["state"] == "running"
+        {
+            warn_observed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        warn_observed,
+        "expected live rssBytes, processCount >= 1, and memoryLimitExceeded=true on warn_svc"
+    );
+
+    let (_, warn_logs) = run_json(
+        &state,
+        &repo,
+        &["logs", "--id", &warn_id, "--include-lifecycle", "--json"],
+    );
+    assert!(
+        warn_logs.to_string().contains("memory-limit-exceeded"),
+        "expected memory-limit-exceeded lifecycle event: {warn_logs}"
+    );
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", &warn_id, "--compact", "--json"],
+    );
+
+    // Now test `action: stop` stops the over-limit process cleanly without auto-restarting.
+    let start_stop = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_TELEMETRY_MS", "150")
+        .args(["start", "stop_svc=local", "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(start_stop.status.code(), Some(0));
+    let stop_v: Value = serde_json::from_slice(&start_stop.stdout).unwrap();
+    let stop_id = stop_v["id"].as_str().unwrap().to_string();
+
+    let mut stopped_by_limit = false;
+    for _ in 0..40 {
+        let (_, st) = run_json(
+            &state,
+            &repo,
+            &["status", "--id", &stop_id, "--compact", "--json"],
+        );
+        let svc = &st["deployments"][0]["services"]["stop_svc"];
+        if svc["state"] == "stopped" {
+            stopped_by_limit = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        stopped_by_limit,
+        "expected limits.action: stop to stop over-limit service"
+    );
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", &stop_id, "--compact", "--json"],
+    );
+}
