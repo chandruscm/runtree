@@ -526,9 +526,11 @@ fn only_explicit_settings_can_expose_the_proxy() {
         "CODESPACE_NAME" | "E2B_SANDBOX_ID" | "DEVCONTAINER" => Some("example".into()),
         _ => None,
     };
-    let local = runtime::detect_runtime_environment_from(env, true, None, None);
+    let local = runtime::detect_runtime_environment_from(env, true, None, None, None);
     assert_eq!(local.effective_bind, "127.0.0.1");
     assert!(local.public_url.is_none());
+    assert!(local.public_domain.is_none());
+    assert_eq!(local.public_scheme, "https");
     assert!(!local.is_headless);
     let overrides = |name: &str| match name {
         "RUNTREE_BIND" => Some("127.0.0.1".into()),
@@ -539,6 +541,7 @@ fn only_explicit_settings_can_expose_the_proxy() {
         overrides,
         false,
         Some("https://other.example.com"),
+        None,
         Some("0.0.0.0"),
     );
     assert_eq!(remote.effective_bind, "127.0.0.1");

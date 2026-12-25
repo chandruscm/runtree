@@ -191,6 +191,69 @@ pub(super) fn http_origin_to_ws(origin: &str) -> String {
     }
 }
 
+/// Public exposure options resolved from environment variables and `routing` config.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PublicRouteOptions<'a> {
+    pub public_url: Option<&'a str>,
+    pub public_domain: Option<&'a str>,
+    pub public_scheme: &'a str,
+}
+
+impl<'a> PublicRouteOptions<'a> {
+    pub fn from_public_url(public_url: Option<&'a str>) -> Self {
+        Self {
+            public_url,
+            public_domain: None,
+            public_scheme: "https",
+        }
+    }
+}
+
+/// Flattens multi-label proxy route names (e.g. `["local", "feat-auth", "api.myproj"]`) into a
+/// single RFC-1035 DNS label (`<= 63` chars) compatible with single-level wildcard TLS certificates
+/// (`*.<publicDomain>`).
+pub fn flatten_wildcard_label(labels: &[String]) -> String {
+    let joined = labels.join("-");
+    let mut clean = String::with_capacity(joined.len());
+    let mut prev_dash = false;
+    for ch in joined.chars() {
+        if ch.is_ascii_alphanumeric() {
+            clean.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !clean.is_empty() {
+            clean.push('-');
+            prev_dash = true;
+        }
+    }
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        return "app".to_string();
+    }
+    if clean.len() <= 63 {
+        return clean;
+    }
+    let full_hash = crate::worktree_state::fnv1a64_hex(&clean);
+    let hash8 = &full_hash[..8];
+    let prefix = clean[..54].trim_end_matches('-');
+    if prefix.is_empty() {
+        format!("app-{hash8}")
+    } else {
+        format!("{prefix}-{hash8}")
+    }
+}
+
+/// Expands `{port}` and `{host}` in a `RUNTREE_PUBLIC_URL` / `routing.publicUrl` template and trims
+/// any trailing slash.
+pub fn expand_public_url_with_host(template: &str, port_str: &str, host: &str) -> String {
+    template
+        .replace("{port}", port_str)
+        .replace("{host}", host)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// Expands `{port}` in a `RUNTREE_PUBLIC_URL` / `routing.publicUrl` template and trims any trailing slash.
 pub fn expand_public_url(template: &str, port_str: &str) -> String {
     template
@@ -283,7 +346,7 @@ pub fn compute_route_spec(
         service_route,
         allocated_port,
         is_default_fallback,
-        public_origin,
+        PublicRouteOptions::from_public_url(public_origin),
         None,
     )
 }
@@ -298,7 +361,7 @@ pub fn compute_route_spec_with_tls(
     service_route: &ServiceRouteConfig,
     allocated_port: Option<u16>,
     is_default_fallback: bool,
-    public_origin: Option<&str>,
+    public_opts: PublicRouteOptions<'_>,
     https_override: Option<bool>,
 ) -> Option<ResolvedRouteSpec> {
     let (
@@ -371,15 +434,15 @@ pub fn compute_route_spec_with_tls(
             Some(p) => format!("{local_origin}{p}"),
             None => local_origin.clone(),
         };
-        let resolved_public_origin =
-            public_origin
-                .filter(|raw| raw.contains("{port}"))
-                .map(|raw| {
-                    let port_str = effective_port
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| port_preview(service_id, None));
-                    expand_public_url(raw, &port_str)
-                });
+        let resolved_public_origin = public_opts
+            .public_url
+            .filter(|raw| raw.contains("{port}"))
+            .map(|raw| {
+                let port_str = effective_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| port_preview(service_id, None));
+                expand_public_url_with_host(raw, &port_str, &hostname)
+            });
         let origin = resolved_public_origin
             .clone()
             .unwrap_or_else(|| local_origin.clone());
@@ -454,10 +517,30 @@ pub fn compute_route_spec_with_tls(
         format!("{scheme}://{hostname}:{proxy_port}")
     };
 
-    let resolved_public_origin = if is_default_fallback {
-        public_origin.map(|raw| expand_public_url(raw, &proxy_port.to_string()))
+    let public_scheme = match public_opts.public_scheme {
+        "http" | "https" => public_opts.public_scheme,
+        _ => "https",
+    };
+    let (resolved_public_origin, public_hostname) = if let Some(domain) = public_opts.public_domain
+    {
+        let pub_host = format!("{}.{domain}", flatten_wildcard_label(&labels));
+        let origin = format!("{public_scheme}://{pub_host}");
+        (Some(origin), Some(pub_host))
+    } else if let Some(raw) = public_opts.public_url.filter(|u| u.contains("{host}")) {
+        let expanded = expand_public_url_with_host(raw, &proxy_port.to_string(), &route_name);
+        let pub_host = url::Url::parse(&expanded)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+        (Some(expanded), pub_host)
+    } else if is_default_fallback {
+        (
+            public_opts
+                .public_url
+                .map(|raw| expand_public_url(raw, &proxy_port.to_string())),
+            None,
+        )
     } else {
-        None
+        (None, None)
     };
     let origin = resolved_public_origin
         .clone()
@@ -492,7 +575,7 @@ pub fn compute_route_spec_with_tls(
         mode: RouteMode::Proxy,
         route_name,
         hostname,
-        public_hostname: None,
+        public_hostname,
         path: entry_path,
         paths,
         origin,
@@ -605,5 +688,273 @@ pub(super) fn resolve_link_target(
                 service_id: service_id.map(str::to_string),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> RuntreeConfig {
+        serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: myproj
+routing:
+  enabled: true
+  https: false
+  port: 1356
+  tld: localhost
+services: {}
+"#,
+        )
+        .expect("valid sample config")
+    }
+
+    fn sample_worktree(slug: &str, is_main: bool) -> WorktreeInfo {
+        WorktreeInfo {
+            path: format!("/repo/{slug}"),
+            head: "deadbeef".into(),
+            branch: Some(slug.into()),
+            slug: slug.into(),
+            is_main,
+            is_detached: false,
+            is_locked: false,
+            is_prunable: false,
+            origin: if is_main {
+                runtree_protocol::AgentOrigin::Main
+            } else {
+                runtree_protocol::AgentOrigin::Git
+            },
+        }
+    }
+
+    #[test]
+    fn flatten_wildcard_label_handles_dots_punctuation_empty_and_over_63_chars() {
+        assert_eq!(
+            flatten_wildcard_label(&["local".into(), "myproj".into()]),
+            "local-myproj"
+        );
+        assert_eq!(
+            flatten_wildcard_label(&["local".into(), "feat-auth".into(), "api.myproj".into()]),
+            "local-feat-auth-api-myproj"
+        );
+        assert_eq!(
+            flatten_wildcard_label(&["  A__B ".into(), "..C..D--".into()]),
+            "a-b-c-d"
+        );
+        assert_eq!(flatten_wildcard_label(&[]), "app");
+        assert_eq!(flatten_wildcard_label(&["---".into(), "...".into()]), "app");
+
+        // > 63 chars gets deterministically truncated with an 8-hex-char FNV-1a suffix <= 63 chars
+        let long_a = vec![
+            "feature-very-long-environment-name".into(),
+            "worktree-branch-slug-with-extra-segments".into(),
+            "api.myproj".into(),
+        ];
+        let flat_a = flatten_wildcard_label(&long_a);
+        let flat_a2 = flatten_wildcard_label(&long_a);
+        assert_eq!(flat_a, flat_a2);
+        assert!(flat_a.len() <= 63, "label too long: {flat_a}");
+        assert!(
+            flat_a
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        );
+        assert!(
+            flat_a
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        );
+        let suffix = flat_a.rsplit('-').next().unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Distinct long inputs sharing the first 54 chars get distinct hashes.
+        let mut long_b = long_a.clone();
+        long_b[2] = "web.myproj".into();
+        let flat_b = flatten_wildcard_label(&long_b);
+        assert!(flat_b.len() <= 63);
+        assert_ne!(flat_a, flat_b);
+    }
+
+    #[test]
+    fn compute_route_spec_with_public_domain_applies_to_all_proxy_services_and_rewrites() {
+        let cfg = sample_config();
+        let wt = sample_worktree("feat-auth", false);
+        let opts = PublicRouteOptions {
+            public_url: None,
+            public_domain: Some("preview.acme.dev"),
+            public_scheme: "https",
+        };
+
+        let web = compute_route_spec_with_tls(
+            &cfg,
+            "web",
+            &wt,
+            "local",
+            false,
+            &ServiceRouteConfig::Enabled(true),
+            Some(4001),
+            false, // non-fallback still receives public_domain
+            opts,
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(web.hostname, "local.feat-auth.myproj.localhost");
+        assert_eq!(
+            web.public_hostname.as_deref(),
+            Some("local-feat-auth-myproj.preview.acme.dev")
+        );
+        assert_eq!(
+            web.origin,
+            "https://local-feat-auth-myproj.preview.acme.dev"
+        );
+        assert_eq!(
+            web.ws_origin,
+            "wss://local-feat-auth-myproj.preview.acme.dev"
+        );
+        assert_eq!(web.url, "https://local-feat-auth-myproj.preview.acme.dev");
+        assert_eq!(
+            web.public_url.as_deref(),
+            Some("https://local-feat-auth-myproj.preview.acme.dev")
+        );
+        assert_eq!(
+            web.local_url.as_deref(),
+            Some("http://local.feat-auth.myproj.localhost:1356")
+        );
+
+        let api_cfg: ServiceRouteConfig =
+            serde_yaml_ng::from_str("subdomain: api\npath: /v1\n").unwrap();
+        let api = compute_route_spec_with_tls(
+            &cfg,
+            "api",
+            &wt,
+            "local",
+            false,
+            &api_cfg,
+            Some(4002),
+            false,
+            PublicRouteOptions {
+                public_url: None,
+                public_domain: Some("preview.acme.dev"),
+                public_scheme: "http",
+            },
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(
+            api.public_hostname.as_deref(),
+            Some("local-feat-auth-api-myproj.preview.acme.dev")
+        );
+        assert_eq!(
+            api.origin,
+            "http://local-feat-auth-api-myproj.preview.acme.dev"
+        );
+        assert_eq!(
+            api.ws_origin,
+            "ws://local-feat-auth-api-myproj.preview.acme.dev"
+        );
+        assert_eq!(
+            api.url,
+            "http://local-feat-auth-api-myproj.preview.acme.dev/v1"
+        );
+        assert_eq!(
+            api.local_url.as_deref(),
+            Some("http://local.feat-auth.api.myproj.localhost:1356/v1")
+        );
+
+        let rewrites = loopback_rewrites_for_routes([&web, &api]);
+        assert_eq!(rewrites.len(), 2);
+        assert!(rewrites.iter().any(|rw| {
+            rw.public_origin == web.origin
+                && rw.local_scheme == "http"
+                && rw.local_port == 1356
+                && rw.host_header.as_deref() == Some("local.feat-auth.myproj.localhost:1356")
+                && rw.is_local_proxy
+        }));
+        assert!(rewrites.iter().any(|rw| {
+            rw.public_origin == api.origin
+                && rw.local_port == 1356
+                && rw.host_header.as_deref() == Some("local.feat-auth.api.myproj.localhost:1356")
+        }));
+    }
+
+    #[test]
+    fn compute_route_spec_with_host_template_and_static_public_url() {
+        let cfg = sample_config();
+        let wt = sample_worktree("main", true);
+
+        // `{host}` template expands for every proxy-routed service (even non-fallback).
+        let api_cfg: ServiceRouteConfig = serde_yaml_ng::from_str("subdomain: api\n").unwrap();
+        let api = compute_route_spec_with_tls(
+            &cfg,
+            "api",
+            &wt,
+            "local",
+            false,
+            &api_cfg,
+            Some(4010),
+            false,
+            PublicRouteOptions {
+                public_url: Some("https://{host}.sandbox.example.test:{port}"),
+                public_domain: None,
+                public_scheme: "https",
+            },
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(api.route_name, "local.api.myproj");
+        assert_eq!(
+            api.public_hostname.as_deref(),
+            Some("local.api.myproj.sandbox.example.test")
+        );
+        assert_eq!(
+            api.origin,
+            "https://local.api.myproj.sandbox.example.test:1356"
+        );
+        assert_eq!(
+            api.local_url.as_deref(),
+            Some("http://local.api.myproj.localhost:1356")
+        );
+
+        // Static / `{port}`-only publicUrl still applies only to `is_default_fallback` and
+        // leaves `public_hostname` as `None`.
+        let non_fallback = compute_route_spec_with_tls(
+            &cfg,
+            "api",
+            &wt,
+            "local",
+            false,
+            &api_cfg,
+            Some(4010),
+            false,
+            PublicRouteOptions::from_public_url(Some("https://{port}-sbx.example.test")),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(non_fallback.public_hostname, None);
+        assert_eq!(non_fallback.public_url, None);
+
+        let fallback = compute_route_spec_with_tls(
+            &cfg,
+            "web",
+            &wt,
+            "local",
+            false,
+            &ServiceRouteConfig::Enabled(true),
+            Some(4011),
+            true,
+            PublicRouteOptions::from_public_url(Some("https://{port}-sbx.example.test")),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(fallback.public_hostname, None);
+        assert_eq!(
+            fallback.public_url.as_deref(),
+            Some("https://1356-sbx.example.test")
+        );
     }
 }

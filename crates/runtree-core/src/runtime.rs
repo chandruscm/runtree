@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use runtree_protocol::{RoutingGlobalConfig, StdioMode, valid_public_url_template};
+use runtree_protocol::{
+    RoutingGlobalConfig, StdioMode, is_valid_public_domain, valid_public_url_template,
+};
+
+fn default_public_scheme() -> String {
+    "https".to_string()
+}
 
 /// Networking preferences and desktop availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +19,10 @@ pub struct RuntimeEnvironmentInfo {
     pub effective_bind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_domain: Option<String>,
+    #[serde(default = "default_public_scheme")]
+    pub public_scheme: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_override: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +40,24 @@ where
 
 fn trim_trailing_slash(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
+}
+
+fn normalize_public_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("*.")
+        .unwrap_or(trimmed)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    is_valid_public_domain(&stripped).then_some(stripped)
+}
+
+fn parse_public_scheme(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "http" => Some("http".to_string()),
+        "https" => Some("https".to_string()),
+        _ => None,
+    }
 }
 
 fn parse_tls_override(raw: &str) -> Option<bool> {
@@ -54,6 +82,7 @@ pub fn detect_runtime_environment_from<F>(
     get_env: F,
     is_macos: bool,
     cfg_public_url: Option<&str>,
+    cfg_public_domain: Option<&str>,
     cfg_bind: Option<&str>,
 ) -> RuntimeEnvironmentInfo
 where
@@ -66,6 +95,12 @@ where
         .or_else(|| cfg_public_url.map(str::to_string))
         .map(|u| trim_trailing_slash(&u))
         .filter(|u| valid_public_url_template(u));
+    let public_domain = non_empty_env(&get_env, "RUNTREE_PUBLIC_DOMAIN")
+        .or_else(|| cfg_public_domain.map(str::to_string))
+        .and_then(|d| normalize_public_domain(&d));
+    let public_scheme = non_empty_env(&get_env, "RUNTREE_PUBLIC_SCHEME")
+        .and_then(|s| parse_public_scheme(&s))
+        .unwrap_or_else(default_public_scheme);
     let tls_override = non_empty_env(&get_env, "RUNTREE_TLS").and_then(|v| parse_tls_override(&v));
     let stdio_override =
         non_empty_env(&get_env, "RUNTREE_STDIO").and_then(|v| parse_stdio_override(&v));
@@ -92,6 +127,8 @@ where
         default_bind,
         effective_bind,
         public_url,
+        public_domain,
+        public_scheme,
         tls_override,
         stdio_override,
     }
@@ -103,6 +140,7 @@ pub fn detect_runtime_environment(routing: &RoutingGlobalConfig) -> RuntimeEnvir
         |k| std::env::var(k).ok(),
         cfg!(target_os = "macos"),
         routing.public_url.as_deref(),
+        routing.public_domain.as_deref(),
         routing.bind.as_deref(),
     )
 }
@@ -136,23 +174,76 @@ mod tests {
             "RUNTREE_PUBLIC_URL" => Some("https://{port}-sbx.example.test/".into()),
             _ => None,
         };
-        let info = detect_runtime_environment_from(env, false, None, None);
+        let info = detect_runtime_environment_from(env, false, None, None, None);
         assert_eq!(info.tls_override, Some(false));
         assert_eq!(info.stdio_override, Some(StdioMode::Pipe));
         assert_eq!(
             info.public_url.as_deref(),
             Some("https://{port}-sbx.example.test")
         );
+        assert_eq!(info.public_domain, None);
+        assert_eq!(info.public_scheme, "https");
+
+        let host_env = |k: &str| match k {
+            "RUNTREE_PUBLIC_URL" => Some("https://{host}.example.test/".into()),
+            _ => None,
+        };
+        let host_info = detect_runtime_environment_from(host_env, false, None, None, None);
+        assert_eq!(
+            host_info.public_url.as_deref(),
+            Some("https://{host}.example.test")
+        );
 
         let bad_env = |k: &str| match k {
             "RUNTREE_TLS" => Some("maybe".into()),
             "RUNTREE_STDIO" => Some("invalid".into()),
-            "RUNTREE_PUBLIC_URL" => Some("https://{host}.example.test".into()),
+            "RUNTREE_PUBLIC_URL" => Some("https://{unknown}.example.test".into()),
+            "RUNTREE_PUBLIC_SCHEME" => Some("ftp".into()),
             _ => None,
         };
-        let bad = detect_runtime_environment_from(bad_env, false, None, None);
+        let bad = detect_runtime_environment_from(bad_env, false, None, None, None);
         assert_eq!(bad.tls_override, None);
         assert_eq!(bad.stdio_override, None);
         assert_eq!(bad.public_url, None);
+        assert_eq!(bad.public_scheme, "https");
+    }
+
+    #[test]
+    fn parses_public_domain_and_scheme_with_env_precedence() {
+        let env = |k: &str| match k {
+            "RUNTREE_PUBLIC_DOMAIN" => Some("  *.Preview.Acme.Dev. ".into()),
+            "RUNTREE_PUBLIC_SCHEME" => Some("HTTP".into()),
+            _ => None,
+        };
+        let info =
+            detect_runtime_environment_from(env, true, None, Some("fallback.example.test"), None);
+        assert_eq!(info.public_domain.as_deref(), Some("preview.acme.dev"));
+        assert_eq!(info.public_scheme, "http");
+
+        let cfg_only = detect_runtime_environment_from(
+            |_| None,
+            true,
+            None,
+            Some("*.staging.example.test."),
+            None,
+        );
+        assert_eq!(
+            cfg_only.public_domain.as_deref(),
+            Some("staging.example.test")
+        );
+        assert_eq!(cfg_only.public_scheme, "https");
+
+        let invalid_env = |k: &str| match k {
+            "RUNTREE_PUBLIC_DOMAIN" => Some("https://preview.acme.dev".into()),
+            _ => None,
+        };
+        let invalid = detect_runtime_environment_from(
+            invalid_env,
+            true,
+            None,
+            Some("fallback.example.test"),
+            None,
+        );
+        assert_eq!(invalid.public_domain, None);
     }
 }

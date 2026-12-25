@@ -8,7 +8,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use ring::rand::{SecureRandom, SystemRandom};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ pub const PROBE_HEADER: &str = "x-runtree-probe";
 const MAX_HOPS: u8 = 5;
 const MAX_TRAFFIC_RECORDS: usize = 2_000;
 const MAX_PROBE_RECORDS: usize = 256;
+const MAX_TRACKED_DEPLOYMENTS: usize = 1_024;
 const DEFAULT_TRAFFIC_LIMIT: u32 = 100;
 const PORT_RESERVATION_TTL: Duration = Duration::from_secs(60);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,10 +114,37 @@ pub fn check_route_admission(
     hostname: &str,
     paths: &[String],
 ) -> RuntreeResult<()> {
-    for r in routes
-        .iter()
-        .filter(|r| r.hostname.eq_ignore_ascii_case(hostname))
-    {
+    check_route_admission_with_public(routes, panes, deployment, service, hostname, None, paths)
+}
+
+pub fn check_route_admission_with_public(
+    routes: &[RouteInfo],
+    panes: &[PaneInfo],
+    deployment: &DeploymentKey,
+    service: &str,
+    hostname: &str,
+    public_hostname: Option<&str>,
+    paths: &[String],
+) -> RuntreeResult<()> {
+    for r in routes {
+        let host_conflict = r.hostname.eq_ignore_ascii_case(hostname)
+            || r.public_hostname
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(hostname));
+        let public_conflict = public_hostname.is_some_and(|cand| {
+            r.hostname.eq_ignore_ascii_case(cand)
+                || r.public_hostname
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(cand))
+        });
+        if !host_conflict && !public_conflict {
+            continue;
+        }
+        let conflicting_host = if host_conflict {
+            hostname
+        } else {
+            public_hostname.unwrap_or(hostname)
+        };
         let same_owner = r.pane_id.as_ref().is_some_and(|id| {
             panes
                 .iter()
@@ -129,10 +157,12 @@ pub fn check_route_admission(
         if !same_owner || (r.service_id != service && overlapping) {
             return Err(RuntreeError::new(
                 "ROUTE_IN_USE",
-                format!("Route on {hostname} is already owned by another deployment or service"),
+                format!(
+                    "Route on {conflicting_host} is already owned by another deployment or service"
+                ),
                 ExitCode::Conflict,
             )
-            .with_detail("hostname", serde_json::json!(hostname))
+            .with_detail("hostname", serde_json::json!(conflicting_host))
             .with_hint(
                 "Inspect `runtree daemon routes` and choose a distinct route name or path.",
             ));
@@ -185,6 +215,7 @@ pub struct TrafficStore {
     probe_ring: Mutex<VecDeque<TrafficRecord>>,
     pane_secrets: RwLock<HashMap<String, SensitiveValues>>,
     union_secrets: RwLock<SensitiveValues>,
+    latest_activity: RwLock<BTreeMap<String, Instant>>,
     clock: Arc<EventClock>,
     observation: Option<Arc<ObservationStore>>,
     traffic_tx: broadcast::Sender<TrafficRecord>,
@@ -198,6 +229,7 @@ impl TrafficStore {
             probe_ring: Mutex::new(VecDeque::with_capacity(32)),
             pane_secrets: RwLock::new(HashMap::new()),
             union_secrets: RwLock::new(SensitiveValues::default()),
+            latest_activity: RwLock::new(BTreeMap::new()),
             clock,
             observation,
             traffic_tx,
@@ -246,6 +278,17 @@ impl TrafficStore {
         if let Ok(mut u) = self.union_secrets.write() {
             *u = SensitiveValues::default();
         }
+        if let Ok(mut a) = self.latest_activity.write() {
+            a.clear();
+        }
+    }
+
+    /// Returns the most recent non-probe matched proxy traffic timestamp per deployment ID.
+    pub fn latest_activity_by_deployment(&self) -> BTreeMap<String, Instant> {
+        self.latest_activity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Snapshots the matched pane's secrets (plus the current proxy union) before an
@@ -381,6 +424,21 @@ impl TrafficStore {
             upstream_error,
         };
         let is_probe = matches!(source, TrafficSource::Ready | TrafficSource::Health);
+        if !is_probe
+            && let Some(ref dep_id) = rec.deployment_id
+            && let Ok(mut activity) = self.latest_activity.write()
+        {
+            if !activity.contains_key(dep_id)
+                && activity.len() >= MAX_TRACKED_DEPLOYMENTS
+                && let Some(oldest_key) = activity
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                activity.remove(&oldest_key);
+            }
+            activity.insert(dep_id.clone(), Instant::now());
+        }
         if is_probe {
             if let Ok(mut ring) = self.probe_ring.lock() {
                 while ring.len() >= MAX_PROBE_RECORDS {
@@ -736,10 +794,50 @@ impl DefaultRouteOverride {
     }
 }
 
+#[derive(Debug, Default)]
+struct RouteTable {
+    /// Canonical route storage keyed by lowercase local `route.hostname`.
+    by_host: HashMap<String, Vec<RouteInfo>>,
+    /// Secondary lookup index keyed by lowercase `route.public_hostname`.
+    by_public_host: HashMap<String, Vec<RouteInfo>>,
+}
+
+impl RouteTable {
+    fn is_empty(&self) -> bool {
+        self.by_host.is_empty()
+    }
+
+    fn rebuild_public_index(&mut self) {
+        self.by_public_host.clear();
+        for bucket in self.by_host.values() {
+            for route in bucket {
+                if let Some(ref pub_host) = route.public_hostname {
+                    let key = pub_host.to_ascii_lowercase();
+                    let pub_bucket = self.by_public_host.entry(key).or_default();
+                    pub_bucket.retain(|existing| existing.path_prefix != route.path_prefix);
+                    pub_bucket.push(route.clone());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProxyContext {
+    routes: Arc<RwLock<RouteTable>>,
+    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
+    traffic: Arc<TrafficStore>,
+    tld: Arc<String>,
+    bind_host: Arc<String>,
+    is_https: bool,
+    bind_is_loopback: bool,
+    conn_limit: Arc<Semaphore>,
+}
+
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
 /// running inside `runtree-daemon`.
 pub struct ProxyManager {
-    routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    routes: Arc<RwLock<RouteTable>>,
     direct_ports: Arc<RwLock<HashMap<String, Vec<u16>>>>,
     default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
     reservations: Mutex<HashMap<u16, Reservation>>,
@@ -753,7 +851,7 @@ type MutexState = Arc<tokio::sync::Mutex<Option<ActiveListener>>>;
 impl ProxyManager {
     pub fn new() -> Self {
         Self {
-            routes: Arc::new(RwLock::new(HashMap::new())),
+            routes: Arc::new(RwLock::new(RouteTable::default())),
             direct_ports: Arc::new(RwLock::new(HashMap::new())),
             default_route_override: Arc::new(RwLock::new(None)),
             reservations: Mutex::default(),
@@ -823,9 +921,17 @@ impl ProxyManager {
         self.traffic.subscribe()
     }
 
+    pub fn latest_activity_by_deployment(&self) -> BTreeMap<String, Instant> {
+        self.traffic.latest_activity_by_deployment()
+    }
+
     pub fn list_routes(&self) -> Vec<RouteInfo> {
         let guard = self.routes.read().expect("routes lock");
-        let mut list: Vec<RouteInfo> = guard.values().flat_map(|v| v.iter().cloned()).collect();
+        let mut list: Vec<RouteInfo> = guard
+            .by_host
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
         list.sort_by(|a, b| {
             a.hostname
                 .cmp(&b.hostname)
@@ -838,6 +944,7 @@ impl ProxyManager {
         let mut ports: HashSet<u16> = {
             let guard = self.routes.read().expect("routes lock");
             guard
+                .by_host
                 .values()
                 .flat_map(|v| v.iter().map(|r| r.target_port))
                 .collect()
@@ -914,9 +1021,10 @@ impl ProxyManager {
         let key = route.hostname.to_ascii_lowercase();
         {
             let mut guard = self.routes.write().expect("routes lock");
-            let bucket = guard.entry(key).or_default();
+            let bucket = guard.by_host.entry(key).or_default();
             bucket.retain(|existing| existing.path_prefix != route.path_prefix);
             bucket.push(route);
+            guard.rebuild_public_index();
         }
         self.reconcile_port_leases();
     }
@@ -961,6 +1069,7 @@ impl ProxyManager {
         };
         let routes_guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
         let has_matching_route = routes_guard
+            .by_host
             .values()
             .flat_map(|b| b.iter())
             .any(|r| ov.matches(r));
@@ -972,10 +1081,11 @@ impl ProxyManager {
     pub fn remove_route_by_pane(&self, pane_id: &str) {
         {
             let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
-            for bucket in guard.values_mut() {
+            for bucket in guard.by_host.values_mut() {
                 bucket.retain(|r| r.pane_id.as_deref() != Some(pane_id));
             }
-            guard.retain(|_, bucket| !bucket.is_empty());
+            guard.by_host.retain(|_, bucket| !bucket.is_empty());
+            guard.rebuild_public_index();
         }
         {
             let mut dp = self.direct_ports.write().unwrap_or_else(|e| e.into_inner());
@@ -996,7 +1106,7 @@ impl ProxyManager {
         let mut removed_panes = Vec::new();
         {
             let mut guard = self.routes.write().expect("routes lock");
-            for bucket in guard.values_mut() {
+            for bucket in guard.by_host.values_mut() {
                 bucket.retain(|r| {
                     let drop_route = r.repo_root == repo_root
                         && r.worktree_slug == worktree_slug
@@ -1008,7 +1118,8 @@ impl ProxyManager {
                     !drop_route
                 });
             }
-            guard.retain(|_, bucket| !bucket.is_empty());
+            guard.by_host.retain(|_, bucket| !bucket.is_empty());
+            guard.rebuild_public_index();
         }
         for pid in removed_panes {
             self.traffic.remove_pane_secrets(&pid);
@@ -1099,6 +1210,7 @@ impl ProxyManager {
         let default_route_override = Arc::clone(&self.default_route_override);
         let traffic = Arc::clone(&self.traffic);
         let tld_arc = Arc::new(tld.clone());
+        let bind_host_arc = Arc::new(bind_host.clone());
         let is_https = req.https;
         let bound_port = tcp_listener
             .local_addr()
@@ -1111,16 +1223,20 @@ impl ProxyManager {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
 
-        let mut accept_tasks = vec![spawn_proxy_accept_loop(
-            tcp_listener,
-            Arc::clone(&routes),
-            Arc::clone(&default_route_override),
-            Arc::clone(&traffic),
-            Arc::clone(&tld_arc),
-            tls_acceptor.clone(),
+        let primary_ctx = ProxyContext {
+            routes: Arc::clone(&routes),
+            default_route_override: Arc::clone(&default_route_override),
+            traffic: Arc::clone(&traffic),
+            tld: Arc::clone(&tld_arc),
+            bind_host: Arc::clone(&bind_host_arc),
             is_https,
             bind_is_loopback,
-            Arc::clone(&conn_limit),
+            conn_limit: Arc::clone(&conn_limit),
+        };
+        let mut accept_tasks = vec![spawn_proxy_accept_loop(
+            tcp_listener,
+            primary_ctx.clone(),
+            tls_acceptor.clone(),
             shutdown_rx.clone(),
         )];
 
@@ -1130,16 +1246,12 @@ impl ProxyManager {
         if bind_host == "127.0.0.1" {
             let v6_addr = format!("[::1]:{bound_port}");
             if let Ok(v6_listener) = TcpListener::bind(&v6_addr).await {
+                let mut v6_ctx = primary_ctx;
+                v6_ctx.bind_is_loopback = true;
                 accept_tasks.push(spawn_proxy_accept_loop(
                     v6_listener,
-                    Arc::clone(&routes),
-                    Arc::clone(&default_route_override),
-                    Arc::clone(&traffic),
-                    Arc::clone(&tld_arc),
+                    v6_ctx,
                     tls_acceptor.clone(),
-                    is_https,
-                    true,
-                    Arc::clone(&conn_limit),
                     shutdown_rx,
                 ));
             }
@@ -1184,17 +1296,10 @@ impl ProxyManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_proxy_accept_loop(
     tcp_listener: TcpListener,
-    routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
-    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
-    traffic: Arc<TrafficStore>,
-    tld_arc: Arc<String>,
+    ctx: ProxyContext,
     tls_acceptor: Option<TlsAcceptor>,
-    is_https: bool,
-    bind_is_loopback: bool,
-    conn_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1214,17 +1319,13 @@ fn spawn_proxy_accept_loop(
                             continue;
                         }
                     };
-                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    let Ok(permit) = Arc::clone(&ctx.conn_limit).try_acquire_owned() else {
                         drop(stream);
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let routes_ref = Arc::clone(&routes);
-                    let default_route_ref = Arc::clone(&default_route_override);
-                    let traffic_ref = Arc::clone(&traffic);
-                    let tld_ref = Arc::clone(&tld_arc);
+                    let mut conn_ctx = ctx.clone();
                     let acceptor = tls_acceptor.clone();
-                    let conn_limit_ref = Arc::clone(&conn_limit);
                     let mut conn_shutdown_rx = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let conn_permit = Arc::new(Mutex::new(Some(permit)));
@@ -1243,21 +1344,15 @@ fn spawn_proxy_accept_loop(
                             else {
                                 return;
                             };
+                            conn_ctx.is_https = true;
                             let io = TokioIo::new(tls_stream);
                             let req_shutdown = conn_shutdown_rx.clone();
                             let svc_permit = Arc::clone(&conn_permit);
-                            let svc_limit = Arc::clone(&conn_limit_ref);
                             let svc = service_fn(move |req| {
                                 handle_proxy_request(
                                     req,
-                                    Arc::clone(&routes_ref),
-                                    Arc::clone(&default_route_ref),
-                                    Arc::clone(&traffic_ref),
-                                    Arc::clone(&tld_ref),
+                                    conn_ctx.clone(),
                                     remote_addr,
-                                    true,
-                                    bind_is_loopback,
-                                    Arc::clone(&svc_limit),
                                     Arc::clone(&svc_permit),
                                     req_shutdown.clone(),
                                 )
@@ -1275,18 +1370,11 @@ fn spawn_proxy_accept_loop(
                             let io = TokioIo::new(stream);
                             let req_shutdown = conn_shutdown_rx.clone();
                             let svc_permit = Arc::clone(&conn_permit);
-                            let svc_limit = Arc::clone(&conn_limit_ref);
                             let svc = service_fn(move |req| {
                                 handle_proxy_request(
                                     req,
-                                    Arc::clone(&routes_ref),
-                                    Arc::clone(&default_route_ref),
-                                    Arc::clone(&traffic_ref),
-                                    Arc::clone(&tld_ref),
+                                    conn_ctx.clone(),
                                     remote_addr,
-                                    is_https,
-                                    bind_is_loopback,
-                                    Arc::clone(&svc_limit),
                                     Arc::clone(&svc_permit),
                                     req_shutdown.clone(),
                                 )
@@ -1314,20 +1402,48 @@ impl Default for ProxyManager {
     }
 }
 
+fn normalize_host_authority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        trimmed
+    } else {
+        trimmed.split(':').next()?
+    };
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
 fn extract_request_host(req: &Request<Incoming>) -> Option<String> {
     let raw = req
         .headers()
         .get(HOST)
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))?;
-    // Strip optional `:port` (handling IPv6 bracketed hosts too)
-    let stripped = if let Some(rest) = raw.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(raw)
+    normalize_host_authority(raw)
+}
+
+fn extract_forwarded_host(req: &Request<Incoming>) -> Option<(String, String)> {
+    let raw = req.headers().get("x-forwarded-host")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    let normalized = normalize_host_authority(first)?;
+    let safe_raw = if !first.contains('@') && first.parse::<http::uri::Authority>().is_ok() {
+        first.to_string()
     } else {
-        raw.split(':').next().unwrap_or(raw)
+        normalized.clone()
     };
-    let clean = stripped.trim().to_ascii_lowercase();
-    if clean.is_empty() { None } else { Some(clean) }
+    Some((normalized, safe_raw))
+}
+
+fn is_local_proxy_host(host: &str, bind_host: &str) -> bool {
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    normalize_host_authority(bind_host).is_some_and(|bound| bound == host)
 }
 
 fn is_upgrade_request(req: &Request<Incoming>) -> bool {
@@ -1478,11 +1594,44 @@ fn match_bucket<'a>(
         .or_else(|| catch_all.cloned())
 }
 
+struct MatchedRoute {
+    route: Box<RouteInfo>,
+    via_fallback: bool,
+    matched_via_public: bool,
+    forwarded_host_override: Option<String>,
+}
+
 enum RouteLookup {
-    Matched(Box<RouteInfo>, bool),
+    Matched(MatchedRoute),
     AmbiguousFallback,
     RejectedDnsRebinding,
+    RejectedForwardedHost(String),
     NotFound,
+}
+
+fn route_external_url_host(route: &RouteInfo, tld: &str) -> Option<String> {
+    let parsed = url::Url::parse(&route.url).ok()?;
+    let h = parsed.host_str()?.to_ascii_lowercase();
+    let tld_suffix = format!(".{tld}");
+    if h == "localhost"
+        || h == tld
+        || h.ends_with(&tld_suffix)
+        || h.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(h)
+}
+
+fn has_active_public_routes(table: &RouteTable, tld: &str) -> bool {
+    if !table.by_public_host.is_empty() {
+        return true;
+    }
+    table
+        .by_host
+        .values()
+        .flat_map(|b| b.iter())
+        .any(|r| route_external_url_host(r, tld).is_some())
 }
 
 fn is_allowed_loopback_fallback_host(
@@ -1501,79 +1650,187 @@ fn is_allowed_loopback_fallback_host(
     })
 }
 
-/// Resolves `(route, via_external_fallback)`.
-/// Exact `*.localhost` / `*.<tld>` host matches take priority.
-/// Requests arriving via an external hostname, bare localhost or an IP can
-/// use an unambiguous fallback route.
-/// When bound to loopback (`127.0.0.1` / `::1`), unrecognized external `Host` headers are rejected
-/// with `403 Forbidden` to prevent browser DNS-rebinding attacks against local dev servers.
-fn match_route(
-    routes: &HashMap<String, Vec<RouteInfo>>,
-    default_route_override: Option<&DefaultRouteOverride>,
-    host: &str,
+fn match_default_override(
+    by_host: &HashMap<String, Vec<RouteInfo>>,
+    ov: &DefaultRouteOverride,
     req_path: &str,
-    tld: &str,
+) -> Option<Option<RouteInfo>> {
+    let override_routes: Vec<&RouteInfo> = by_host
+        .values()
+        .flat_map(|b| b.iter())
+        .filter(|r| ov.matches(r))
+        .collect();
+    if override_routes.is_empty() {
+        return None;
+    }
+    // Deterministically pick one primary route per path prefix (preferring default-fallback
+    // and shorter/lexicographically smaller hostnames) so linked-worktree runs mixing a
+    // run-scoped `/` service with a shared `/api` service keep all path mounts reachable.
+    let mut by_prefix: BTreeMap<Option<&str>, &RouteInfo> = BTreeMap::new();
+    for route in override_routes {
+        let prefix_key = route.path_prefix.as_deref();
+        let replace = match by_prefix.get(&prefix_key) {
+            None => true,
+            Some(prev) => {
+                (
+                    !route.is_default_fallback,
+                    route.hostname.len(),
+                    route.hostname.as_str(),
+                ) < (
+                    !prev.is_default_fallback,
+                    prev.hostname.len(),
+                    prev.hostname.as_str(),
+                )
+            }
+        };
+        if replace {
+            by_prefix.insert(prefix_key, route);
+        }
+    }
+    Some(match_bucket(by_prefix.into_values(), req_path))
+}
+
+struct RouteMatchInput<'a> {
+    host: &'a str,
+    forwarded_host: Option<(&'a str, &'a str)>,
+    req_path: &'a str,
+    tld: &'a str,
+    bind_host: &'a str,
     bind_is_loopback: bool,
+}
+
+/// Resolves the target route for an incoming proxy request.
+/// 1. Exact local `*.<tld>` host matches take priority.
+/// 2. Exact registered `public_hostname` matches (`*.<publicDomain>` or `{host}` template) match next.
+/// 3. When `Host` is a local proxy address and active public routes exist, an allowlisted
+///    `X-Forwarded-Host` is matched strictly against active `public_hostname`s (or active external
+///    `publicUrl` fallback hosts); unmatched `X-Forwarded-Host` values are rejected.
+/// 4. Requests arriving via an external hostname, bare localhost or an IP can use an unambiguous
+///    fallback route. Unrecognized external `Host` headers on loopback listeners are rejected with
+///    `403 Forbidden` to prevent browser DNS-rebinding attacks.
+fn match_route(
+    table: &RouteTable,
+    default_route_override: Option<&DefaultRouteOverride>,
+    input: &RouteMatchInput<'_>,
 ) -> RouteLookup {
-    if let Some(bucket) = routes.get(host) {
-        return match match_bucket(bucket.iter(), req_path) {
-            Some(r) => RouteLookup::Matched(Box::new(r), false),
+    if let Some(bucket) = table.by_host.get(input.host) {
+        return match match_bucket(bucket.iter(), input.req_path) {
+            Some(r) => RouteLookup::Matched(MatchedRoute {
+                route: Box::new(r),
+                via_fallback: false,
+                matched_via_public: false,
+                forwarded_host_override: None,
+            }),
             None => RouteLookup::NotFound,
         };
     }
 
+    if let Some(bucket) = table.by_public_host.get(input.host) {
+        return match match_bucket(bucket.iter(), input.req_path) {
+            Some(r) => RouteLookup::Matched(MatchedRoute {
+                route: Box::new(r),
+                via_fallback: false,
+                matched_via_public: true,
+                forwarded_host_override: None,
+            }),
+            None => RouteLookup::NotFound,
+        };
+    }
+
+    if let Some((xfh, raw_xfh)) = input.forwarded_host
+        && is_local_proxy_host(input.host, input.bind_host)
+        && has_active_public_routes(table, input.tld)
+    {
+        if let Some(bucket) = table.by_public_host.get(xfh) {
+            return match match_bucket(bucket.iter(), input.req_path) {
+                Some(r) => RouteLookup::Matched(MatchedRoute {
+                    route: Box::new(r),
+                    via_fallback: false,
+                    matched_via_public: true,
+                    forwarded_host_override: Some(raw_xfh.to_string()),
+                }),
+                None => RouteLookup::NotFound,
+            };
+        }
+
+        let matching_external_fallback: Vec<&RouteInfo> = table
+            .by_host
+            .values()
+            .flat_map(|b| b.iter())
+            .filter(|r| {
+                r.is_default_fallback
+                    && route_external_url_host(r, input.tld).as_deref() == Some(xfh)
+            })
+            .collect();
+        if let Some(first) = matching_external_fallback.first() {
+            if let Some(ov) = default_route_override
+                && let Some(ov_match) = match_default_override(&table.by_host, ov, input.req_path)
+            {
+                return match ov_match {
+                    Some(r) => RouteLookup::Matched(MatchedRoute {
+                        route: Box::new(r),
+                        via_fallback: true,
+                        matched_via_public: true,
+                        forwarded_host_override: Some(raw_xfh.to_string()),
+                    }),
+                    None => RouteLookup::NotFound,
+                };
+            }
+            if matching_external_fallback.iter().any(|r| {
+                r.repo_root != first.repo_root
+                    || r.env_name != first.env_name
+                    || !r.hostname.eq_ignore_ascii_case(&first.hostname)
+            }) {
+                return RouteLookup::AmbiguousFallback;
+            }
+            return match match_bucket(matching_external_fallback.into_iter(), input.req_path) {
+                Some(r) => RouteLookup::Matched(MatchedRoute {
+                    route: Box::new(r),
+                    via_fallback: true,
+                    matched_via_public: true,
+                    forwarded_host_override: Some(raw_xfh.to_string()),
+                }),
+                None => RouteLookup::NotFound,
+            };
+        }
+
+        return if input.bind_is_loopback {
+            RouteLookup::RejectedForwardedHost(xfh.to_string())
+        } else {
+            RouteLookup::NotFound
+        };
+    }
+
     // Never silently fall back for unknown `*.<tld>` worktree hostnames (e.g. `stopped.localhost`)
-    let tld_suffix = format!(".{tld}");
-    if host.ends_with(&tld_suffix) {
+    let tld_suffix = format!(".{}", input.tld);
+    if input.host.ends_with(&tld_suffix) {
         return RouteLookup::NotFound;
     }
 
-    if bind_is_loopback && !is_allowed_loopback_fallback_host(routes, host, tld) {
+    if input.bind_is_loopback
+        && !is_allowed_loopback_fallback_host(&table.by_host, input.host, input.tld)
+    {
         return RouteLookup::RejectedDnsRebinding;
     }
 
     // Explicit dynamic default-route override (`runtree daemon default-route --id <run-id>`).
-    if let Some(ov) = default_route_override {
-        let override_routes: Vec<&RouteInfo> = routes
-            .values()
-            .flat_map(|b| b.iter())
-            .filter(|r| ov.matches(r))
-            .collect();
-        if !override_routes.is_empty() {
-            // Deterministically pick one primary route per path prefix (preferring default-fallback
-            // and shorter/lexicographically smaller hostnames) so linked-worktree runs mixing a
-            // run-scoped `/` service with a shared `/api` service keep all path mounts reachable.
-            let mut by_prefix: std::collections::BTreeMap<Option<&str>, &RouteInfo> =
-                std::collections::BTreeMap::new();
-            for route in override_routes {
-                let prefix_key = route.path_prefix.as_deref();
-                let replace = match by_prefix.get(&prefix_key) {
-                    None => true,
-                    Some(prev) => {
-                        (
-                            !route.is_default_fallback,
-                            route.hostname.len(),
-                            route.hostname.as_str(),
-                        ) < (
-                            !prev.is_default_fallback,
-                            prev.hostname.len(),
-                            prev.hostname.as_str(),
-                        )
-                    }
-                };
-                if replace {
-                    by_prefix.insert(prefix_key, route);
-                }
-            }
-            return match match_bucket(by_prefix.into_values(), req_path) {
-                Some(r) => RouteLookup::Matched(Box::new(r), true),
-                None => RouteLookup::NotFound,
-            };
-        }
+    if let Some(ov) = default_route_override
+        && let Some(ov_match) = match_default_override(&table.by_host, ov, input.req_path)
+    {
+        return match ov_match {
+            Some(r) => RouteLookup::Matched(MatchedRoute {
+                route: Box::new(r),
+                via_fallback: true,
+                matched_via_public: false,
+                forwarded_host_override: None,
+            }),
+            None => RouteLookup::NotFound,
+        };
     }
 
     // External/cloud/tunnel/IP fallback -> prefer routes marked `is_default_fallback`
-    let fallback_routes: Vec<&RouteInfo> = routes
+    let fallback_routes: Vec<&RouteInfo> = table
+        .by_host
         .values()
         .flat_map(|b| b.iter())
         .filter(|r| r.is_default_fallback)
@@ -1588,18 +1845,28 @@ fn match_route(
         }) {
             return RouteLookup::AmbiguousFallback;
         }
-        return match match_bucket(fallback_routes.into_iter(), req_path) {
-            Some(r) => RouteLookup::Matched(Box::new(r), true),
+        return match match_bucket(fallback_routes.into_iter(), input.req_path) {
+            Some(r) => RouteLookup::Matched(MatchedRoute {
+                route: Box::new(r),
+                via_fallback: true,
+                matched_via_public: false,
+                forwarded_host_override: None,
+            }),
             None => RouteLookup::NotFound,
         };
     }
 
     // If only a single hostname bucket is active, serve it as fallback too
-    if routes.len() == 1
-        && let Some(only_bucket) = routes.values().next()
+    if table.by_host.len() == 1
+        && let Some(only_bucket) = table.by_host.values().next()
     {
-        return match match_bucket(only_bucket.iter(), req_path) {
-            Some(r) => RouteLookup::Matched(Box::new(r), true),
+        return match match_bucket(only_bucket.iter(), input.req_path) {
+            Some(r) => RouteLookup::Matched(MatchedRoute {
+                route: Box::new(r),
+                via_fallback: true,
+                matched_via_public: false,
+                forwarded_host_override: None,
+            }),
             None => RouteLookup::NotFound,
         };
     }
@@ -1765,20 +2032,23 @@ pub(crate) fn decorate_proxy_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_proxy_request(
     mut req: Request<Incoming>,
-    routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
-    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
-    traffic: Arc<TrafficStore>,
-    tld: Arc<String>,
+    ctx: ProxyContext,
     remote_addr: SocketAddr,
-    is_https: bool,
-    bind_is_loopback: bool,
-    conn_limit: Arc<Semaphore>,
     conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let ProxyContext {
+        routes,
+        default_route_override,
+        traffic,
+        tld,
+        bind_host,
+        is_https,
+        bind_is_loopback,
+        conn_limit,
+    } = ctx;
     let req_started = Instant::now();
     let method_str = req.method().as_str().to_string();
     let raw_pq = req
@@ -1878,23 +2148,32 @@ async fn handle_proxy_request(
     };
 
     let req_path = req.uri().path().to_string();
+    let forwarded_host = extract_forwarded_host(&req);
     let lookup = {
         let ov_guard = default_route_override
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let guard = routes.read().unwrap_or_else(|e| e.into_inner());
-        match_route(
-            &guard,
-            ov_guard.as_ref(),
-            &host,
-            &req_path,
-            &tld,
+        let input = RouteMatchInput {
+            host: &host,
+            forwarded_host: forwarded_host
+                .as_ref()
+                .map(|(norm, raw)| (norm.as_str(), raw.as_str())),
+            req_path: &req_path,
+            tld: &tld,
+            bind_host: &bind_host,
             bind_is_loopback,
-        )
+        };
+        match_route(&guard, ov_guard.as_ref(), &input)
     };
 
-    let (route, via_fallback) = match lookup {
-        RouteLookup::Matched(r, fb) => (*r, fb),
+    let MatchedRoute {
+        route,
+        via_fallback,
+        matched_via_public,
+        forwarded_host_override,
+    } = match lookup {
+        RouteLookup::Matched(matched) => matched,
         RouteLookup::AmbiguousFallback => {
             return finish_error(
                 StatusCode::MISDIRECTED_REQUEST,
@@ -1919,10 +2198,24 @@ async fn handle_proxy_request(
                 None,
             );
         }
+        RouteLookup::RejectedForwardedHost(xfh) => {
+            let body = format!(
+                "403 Forbidden — Untrusted X-Forwarded-Host `{xfh}` does not match any active runtree public route.\n"
+            );
+            return finish_error(
+                StatusCode::FORBIDDEN,
+                body,
+                xfh,
+                None,
+                Some("untrusted X-Forwarded-Host header".into()),
+                None,
+            );
+        }
         RouteLookup::NotFound => {
             let active_list: Vec<String> = {
                 let guard = routes.read().unwrap_or_else(|e| e.into_inner());
                 let mut items: Vec<String> = guard
+                    .by_host
                     .values()
                     .flat_map(|bucket| bucket.iter())
                     .map(|r| {
@@ -1952,6 +2245,16 @@ async fn handle_proxy_request(
                 None,
             );
         }
+    };
+    let route = *route;
+    let effective_host = forwarded_host_override
+        .as_deref()
+        .and_then(normalize_host_authority)
+        .unwrap_or_else(|| host.clone());
+    let effective_cookie_domain = if matched_via_public {
+        route.public_cookie_domain.as_deref()
+    } else {
+        route.cookie_domain.as_deref()
     };
 
     // Snapshot matched pane + proxy secrets before awaiting upstream so a pane crash/stop
@@ -1988,7 +2291,7 @@ async fn handle_proxy_request(
                     return finish_error(
                         StatusCode::BAD_GATEWAY,
                         body,
-                        host,
+                        effective_host,
                         Some(&route),
                         Some(format!("upstream connect refused: {e}")),
                         Some(&route_secrets),
@@ -2002,7 +2305,7 @@ async fn handle_proxy_request(
                 return finish_error(
                     StatusCode::BAD_GATEWAY,
                     body,
-                    host,
+                    effective_host,
                     Some(&route),
                     Some(format!("upstream connect error: {e}")),
                     Some(&route_secrets),
@@ -2017,7 +2320,7 @@ async fn handle_proxy_request(
             return finish_error(
                 StatusCode::GATEWAY_TIMEOUT,
                 body,
-                host,
+                effective_host,
                 Some(&route),
                 Some("upstream connect timeout".into()),
                 Some(&route_secrets),
@@ -2031,9 +2334,12 @@ async fn handle_proxy_request(
         .and_then(|h| h.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| host.clone());
-    // Honor the protocol supplied by an outer reverse proxy; when external fallback traffic
-    // arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://` public URL,
-    // preserve `https` without mislabeling direct local HTTP requests.
+    let forwarded_host_header = forwarded_host_override
+        .clone()
+        .unwrap_or_else(|| orig_host.clone());
+    // Honor the protocol supplied by an outer reverse proxy; when public or external fallback
+    // traffic arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://` public
+    // URL, preserve `https` without mislabeling direct local HTTP requests.
     let forwarded_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -2041,7 +2347,9 @@ async fn handle_proxy_request(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if is_https || (via_fallback && route.url.starts_with("https://")) {
+            if is_https
+                || ((via_fallback || matched_via_public) && route.url.starts_with("https://"))
+            {
                 "https".to_string()
             } else {
                 "http".to_string()
@@ -2067,7 +2375,7 @@ async fn handle_proxy_request(
             return finish_error(
                 StatusCode::BAD_GATEWAY,
                 format!("502 Bad Gateway — upstream handshake failed: {e}\n"),
-                host,
+                effective_host,
                 Some(&route),
                 Some(format!("upstream handshake failed: {e}")),
                 Some(&route_secrets),
@@ -2084,7 +2392,7 @@ async fn handle_proxy_request(
         return finish_error(
             StatusCode::BAD_REQUEST,
             "Invalid request URI".into(),
-            host,
+            effective_host,
             Some(&route),
             Some("invalid request URI".into()),
             Some(&route_secrets),
@@ -2116,8 +2424,8 @@ async fn handle_proxy_request(
         out_builder = out_builder.header(k, v);
     }
 
-    // External hosts terminate here; address the upstream by its local authority.
-    let upstream_host = if via_fallback {
+    // External and wildcard public hosts terminate here; address the upstream by its local authority.
+    let upstream_host = if via_fallback || matched_via_public {
         format!("localhost:{}", route.target_port)
     } else {
         orig_host.clone()
@@ -2125,7 +2433,7 @@ async fn handle_proxy_request(
 
     out_builder = out_builder
         .header(HOST, &upstream_host)
-        .header("x-forwarded-host", &orig_host)
+        .header("x-forwarded-host", &forwarded_host_header)
         .header("x-forwarded-proto", &forwarded_proto)
         .header("x-forwarded-for", &forwarded_for)
         .header("x-request-id", &request_id)
@@ -2145,7 +2453,7 @@ async fn handle_proxy_request(
                 return finish_error(
                     StatusCode::BAD_GATEWAY,
                     format!("502 Bad Gateway — failed building upgrade request: {e}\n"),
-                    host,
+                    effective_host,
                     Some(&route),
                     Some(format!("failed building upgrade request: {e}")),
                     Some(&route_secrets),
@@ -2158,7 +2466,7 @@ async fn handle_proxy_request(
                 return finish_error(
                     StatusCode::BAD_GATEWAY,
                     format!("502 Bad Gateway — upgrade failed: {e}\n"),
-                    host,
+                    effective_host,
                     Some(&route),
                     Some(format!("upgrade failed: {e}")),
                     Some(&route_secrets),
@@ -2178,7 +2486,7 @@ async fn handle_proxy_request(
             let mut client_res = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
             for (k, v) in upstream_res.headers() {
                 if k == http::header::SET_COOKIE
-                    && let (Some(domain), Ok(raw)) = (route.cookie_domain.as_deref(), v.to_str())
+                    && let (Some(domain), Ok(raw)) = (effective_cookie_domain, v.to_str())
                 {
                     let rewritten = rewrite_set_cookie_domain(raw, domain);
                     if let Ok(hv) = HeaderValue::from_str(&rewritten) {
@@ -2194,7 +2502,7 @@ async fn handle_proxy_request(
                     return finish_error(
                         StatusCode::BAD_GATEWAY,
                         format!("502 Bad Gateway — failed building upgrade response: {e}\n"),
-                        host,
+                        effective_host,
                         Some(&route),
                         Some(format!("failed building upgrade response: {e}")),
                         Some(&route_secrets),
@@ -2212,7 +2520,7 @@ async fn handle_proxy_request(
                 return finish_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "503 Service Unavailable — proxy connection limit reached\n".to_string(),
-                    host,
+                    effective_host,
                     Some(&route),
                     Some("proxy connection limit reached".to_string()),
                     Some(&route_secrets),
@@ -2223,7 +2531,7 @@ async fn handle_proxy_request(
                 trace_id.clone(),
                 source,
                 method_str,
-                host,
+                effective_host,
                 &raw_pq,
                 StatusCode::SWITCHING_PROTOCOLS.as_u16(),
                 ttfb_ms,
@@ -2265,7 +2573,7 @@ async fn handle_proxy_request(
             trace_id.clone(),
             source,
             method_str,
-            host,
+            effective_host,
             &raw_pq,
             upstream_res.status().as_u16(),
             ttfb_ms,
@@ -2277,7 +2585,7 @@ async fn handle_proxy_request(
         parts.headers.remove("transfer-encoding");
         parts.headers.remove("connection");
         parts.headers.remove("keep-alive");
-        rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
+        rewrite_response_set_cookies(&mut parts.headers, effective_cookie_domain);
         decorate_proxy_response(
             &mut parts.headers,
             &effective_request_id,
@@ -2299,7 +2607,7 @@ async fn handle_proxy_request(
             return finish_error(
                 StatusCode::BAD_GATEWAY,
                 format!("502 Bad Gateway — failed building upstream request: {e}\n"),
-                host,
+                effective_host,
                 Some(&route),
                 Some(format!("failed building upstream request: {e}")),
                 Some(&route_secrets),
@@ -2320,7 +2628,7 @@ async fn handle_proxy_request(
                 trace_id.clone(),
                 source,
                 method_str,
-                host,
+                effective_host,
                 &raw_pq,
                 upstream_res.status().as_u16(),
                 ttfb_ms,
@@ -2332,7 +2640,7 @@ async fn handle_proxy_request(
             parts.headers.remove("transfer-encoding");
             parts.headers.remove("connection");
             parts.headers.remove("keep-alive");
-            rewrite_response_set_cookies(&mut parts.headers, route.cookie_domain.as_deref());
+            rewrite_response_set_cookies(&mut parts.headers, effective_cookie_domain);
             decorate_proxy_response(
                 &mut parts.headers,
                 &effective_request_id,
@@ -2347,7 +2655,7 @@ async fn handle_proxy_request(
                 "502 Bad Gateway — upstream `{}` failed: {e}\n",
                 route.service_id
             ),
-            host,
+            effective_host,
             Some(&route),
             Some(format!("upstream error: {e}")),
             Some(&route_secrets),
@@ -2789,5 +3097,321 @@ mod tests {
 
         proxy.shutdown().await;
         let _ = upstream_task.await;
+    }
+
+    async fn spawn_echo_upstream() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = raw.as_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: text/plain\r\n\
+                         Set-Cookie: sid=abc; Path=/; HttpOnly\r\n\
+                         Set-Cookie: __Host-csrf=xyz; Path=/; Secure\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    async fn send_raw_http(port: u16, raw_request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    #[tokio::test]
+    async fn wildcard_public_hostname_xfh_cookies_proto_and_cleanup() {
+        let (upstream_a, task_a) = spawn_echo_upstream().await;
+        let (upstream_b, task_b) = spawn_echo_upstream().await;
+
+        let proxy = ProxyManager::new();
+        let (_, _, proxy_port) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "local.myproj.localhost".into(),
+            public_hostname: Some("local-myproj.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://local-myproj.preview.example.test".into(),
+            target_port: upstream_a,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("pane-web".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: Some("myproj.localhost".into()),
+            public_cookie_domain: Some("preview.example.test".into()),
+            deployment_id: Some("run-web".into()),
+        });
+        proxy.register_route(RouteInfo {
+            hostname: "local.api.myproj.localhost".into(),
+            public_hostname: Some("local-api-myproj.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://local-api-myproj.preview.example.test".into(),
+            target_port: upstream_b,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "api".into(),
+            pane_id: Some("pane-api".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: false,
+            cookie_domain: Some("myproj.localhost".into()),
+            public_cookie_domain: Some("preview.example.test".into()),
+            deployment_id: Some("run-api".into()),
+        });
+
+        // `list_routes` must NOT duplicate entries when `public_hostname` is indexed.
+        assert_eq!(proxy.list_routes().len(), 2);
+
+        // 1. Direct `Host: <label>.preview.example.test` routes to the public target, rewrites
+        // cookies to `Domain=preview.example.test` (skipping `__Host-`), and sets `https` proto.
+        let direct_resp = send_raw_http(
+            proxy_port,
+            "GET /hello HTTP/1.1\r\nHost: local-api-myproj.preview.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(direct_resp.starts_with("HTTP/1.1 200 OK"), "{direct_resp}");
+        assert!(
+            direct_resp
+                .contains("set-cookie: sid=abc; Path=/; HttpOnly; Domain=preview.example.test\r\n"),
+            "expected public cookie domain rewrite: {direct_resp}"
+        );
+        assert!(
+            direct_resp.contains("set-cookie: __Host-csrf=xyz; Path=/; Secure\r\n"),
+            "expected __Host- cookie preserved untouched: {direct_resp}"
+        );
+        assert!(
+            direct_resp.contains(&format!("host: localhost:{upstream_b}")),
+            "expected upstream Host to target local port: {direct_resp}"
+        );
+        assert!(
+            direct_resp.contains("x-forwarded-host: local-api-myproj.preview.example.test"),
+            "{direct_resp}"
+        );
+        assert!(
+            direct_resp.contains("x-forwarded-proto: https"),
+            "{direct_resp}"
+        );
+
+        // 2. `Host: 127.0.0.1` + allowlisted `X-Forwarded-Host` routes to that service and
+        // preserves incoming `X-Forwarded-Proto: https` + rewrites public cookie domain.
+        let xfh_resp = send_raw_http(
+            proxy_port,
+            "GET /from-gw HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: local-myproj.preview.example.test, edge.internal\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(xfh_resp.starts_with("HTTP/1.1 200 OK"), "{xfh_resp}");
+        assert!(
+            xfh_resp.contains(&format!("host: localhost:{upstream_a}")),
+            "{xfh_resp}"
+        );
+        assert!(
+            xfh_resp.contains("x-forwarded-host: local-myproj.preview.example.test"),
+            "{xfh_resp}"
+        );
+        assert!(xfh_resp.contains("x-forwarded-proto: https"), "{xfh_resp}");
+        assert!(
+            xfh_resp
+                .contains("set-cookie: sid=abc; Path=/; HttpOnly; Domain=preview.example.test\r\n"),
+            "{xfh_resp}"
+        );
+
+        // 3. Local `Host: local.myproj.localhost` still uses local `cookie_domain`.
+        let local_resp = send_raw_http(
+            proxy_port,
+            "GET /local HTTP/1.1\r\nHost: local.myproj.localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(local_resp.starts_with("HTTP/1.1 200 OK"), "{local_resp}");
+        assert!(
+            local_resp
+                .contains("set-cookie: sid=abc; Path=/; HttpOnly; Domain=myproj.localhost\r\n"),
+            "{local_resp}"
+        );
+        assert!(
+            local_resp.contains("x-forwarded-proto: http"),
+            "{local_resp}"
+        );
+
+        // 4. Spoofed `Host: 127.0.0.1` + `X-Forwarded-Host: evil.test` is rejected with 403.
+        let spoofed_resp = send_raw_http(
+            proxy_port,
+            "GET /steal HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: evil.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            spoofed_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for spoofed X-Forwarded-Host: {spoofed_resp}"
+        );
+
+        // 5. `latest_activity_by_deployment` records matched real traffic for both runs.
+        let activity = proxy.latest_activity_by_deployment();
+        assert!(activity.contains_key("run-web"));
+        assert!(activity.contains_key("run-api"));
+
+        // 6. Removing panes cleans up `public_hostname` entries with no stale keys left behind.
+        proxy.remove_route_by_pane("pane-api");
+        let after_remove = send_raw_http(
+            proxy_port,
+            "GET /gone HTTP/1.1\r\nHost: local-api-myproj.preview.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            after_remove.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected removed public_hostname to no longer match: {after_remove}"
+        );
+        proxy.remove_route_by_service("/repo", "main", "local", "web");
+        assert!(proxy.list_routes().is_empty());
+        assert!(proxy.routes.read().unwrap().by_public_host.is_empty());
+
+        proxy.shutdown().await;
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn local_mode_ignores_x_forwarded_host_and_probes_do_not_update_activity() {
+        let (upstream_port, upstream_task) = spawn_echo_upstream().await;
+
+        let proxy = ProxyManager::new();
+        let (_, _, proxy_port) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy.register_route(RouteInfo {
+            hostname: "local.myproj.localhost".into(),
+            public_hostname: None,
+            path_prefix: None,
+            url: format!("http://local.myproj.localhost:{proxy_port}"),
+            target_port: upstream_port,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("pane-local".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: None,
+            public_cookie_domain: None,
+            deployment_id: Some("run-local".into()),
+        });
+
+        // Health probe must NOT count as real user traffic activity.
+        let probe_resp = send_raw_http(
+            proxy_port,
+            "GET /health HTTP/1.1\r\nHost: local.myproj.localhost\r\nX-Runtree-Probe: health\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(probe_resp.starts_with("HTTP/1.1 200 OK"), "{probe_resp}");
+        assert!(
+            !proxy
+                .latest_activity_by_deployment()
+                .contains_key("run-local"),
+            "health probes should not update latest_activity_by_deployment"
+        );
+
+        // Normal local mode (no active public routes) completely ignores `X-Forwarded-Host`.
+        let local_xfh_resp = send_raw_http(
+            proxy_port,
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: evil.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            local_xfh_resp.starts_with("HTTP/1.1 200 OK"),
+            "normal local mode should ignore X-Forwarded-Host and fall back to default route: {local_xfh_resp}"
+        );
+        assert!(
+            !local_xfh_resp.contains("x-forwarded-host: evil.test"),
+            "ignored X-Forwarded-Host must not be forwarded downstream: {local_xfh_resp}"
+        );
+        assert!(
+            proxy
+                .latest_activity_by_deployment()
+                .contains_key("run-local")
+        );
+
+        proxy.shutdown().await;
+        upstream_task.abort();
+    }
+
+    #[test]
+    fn route_admission_detects_public_hostname_conflicts() {
+        let existing = vec![RouteInfo {
+            hostname: "local.a.localhost".into(),
+            public_hostname: Some("shared-label.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://shared-label.preview.example.test".into(),
+            target_port: 4000,
+            repo_root: "/repo-a".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("pane-a".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: None,
+            public_cookie_domain: None,
+            deployment_id: Some("run-a".into()),
+        }];
+        let other_dep = DeploymentKey::new(
+            "/repo-b",
+            "local",
+            "/repo-b",
+            runtree_protocol::ServiceScope::Run,
+        );
+        let err = check_route_admission_with_public(
+            &existing,
+            &[],
+            &other_dep,
+            "web",
+            "local.b.localhost",
+            Some("shared-label.preview.example.test"),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ROUTE_IN_USE");
     }
 }

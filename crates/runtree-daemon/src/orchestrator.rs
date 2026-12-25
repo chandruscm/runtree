@@ -2801,7 +2801,10 @@ fn build_start_service_request(
         cert_path: resolved.routing_cert.clone(),
         key_path: resolved.routing_key.clone(),
         cookie_domain: r.cookie_domain.clone(),
-        public_cookie_domain: None,
+        public_cookie_domain: r
+            .cookie_domain
+            .as_ref()
+            .and_then(|_| resolved.routing_public_domain.clone()),
     });
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);

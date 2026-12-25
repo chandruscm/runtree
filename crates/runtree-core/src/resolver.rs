@@ -10,9 +10,10 @@ use std::path::Path;
 pub use env_files::{EnvFilePreview, find_env_file_template};
 pub(crate) use routing::port_preview;
 pub use routing::{
-    apply_route_environment, compute_route_spec, compute_route_spec_with_tls,
-    contains_unallocated_port, expand_public_url, extract_live_allocated_ports,
-    loopback_rewrites_for_routes, planned_route_overrides,
+    PublicRouteOptions, apply_route_environment, compute_route_spec, compute_route_spec_with_tls,
+    contains_unallocated_port, expand_public_url, expand_public_url_with_host,
+    extract_live_allocated_ports, flatten_wildcard_label, loopback_rewrites_for_routes,
+    planned_route_overrides,
 };
 pub use tasks::{
     resolve_exec_target, resolve_preparation, resolve_task, resolve_task_with_overrides,
@@ -227,7 +228,11 @@ pub fn resolve_inputs(
                 rc,
                 pre_alloc,
                 is_default_fallback,
-                runtime_env.public_url.as_deref(),
+                PublicRouteOptions {
+                    public_url: runtime_env.public_url.as_deref(),
+                    public_domain: runtime_env.public_domain.as_deref(),
+                    public_scheme: &runtime_env.public_scheme,
+                },
                 Some(effective_https),
             )
         });
@@ -1927,7 +1932,7 @@ pub fn resolve_inputs(
         routing_bind: runtime_env.effective_bind,
         routing_tld: config.routing.tld.clone(),
         routing_public_url: runtime_env.public_url,
-        routing_public_domain: None,
+        routing_public_domain: runtime_env.public_domain,
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
         routing_ca_bundle,
