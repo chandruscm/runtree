@@ -466,6 +466,13 @@ fn configured_watchdog_interval(idle_timeout: Duration) -> Duration {
         return Duration::from_millis(ms.clamp(100, 30_000));
     }
     if !idle_timeout.is_zero() && idle_timeout <= Duration::from_secs(5) {
+        return Duration::from_millis(500);
+    }
+    if runtree_core::config::load_machine_config()
+        .ok()
+        .and_then(|m| m.idle_timeout_secs)
+        .is_some_and(|secs| secs <= 10)
+    {
         Duration::from_millis(500)
     } else {
         Duration::from_secs(5)
@@ -1012,14 +1019,24 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                         let now_ms = now_utc_ms();
                         let idle_limit_ms =
                             i64::try_from(idle_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+                        let proxy_activity = ctx.proxy.latest_activity_by_deployment();
                         for run in active_non_starting {
-                            let last_act = {
+                            let mut last_act = {
                                 let mut map = ctx
                                     .run_last_activity
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 *map.entry(run.key.clone()).or_insert(now_mono)
                             };
+                            if let Some(&proxy_ts) = proxy_activity.get(&run.id)
+                                && proxy_ts > last_act
+                            {
+                                last_act = proxy_ts;
+                                ctx.run_last_activity
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(run.key.clone(), proxy_ts);
+                            }
                             if now_mono.saturating_duration_since(last_act) < idle_limit {
                                 continue;
                             }

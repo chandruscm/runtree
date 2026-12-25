@@ -15,15 +15,21 @@ pub fn with_test_home<F, R>(dir: &Path, f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.to_path_buf()));
-    struct Reset;
+    let prev = TEST_HOME_OVERRIDE.with(|slot| slot.borrow_mut().replace(dir.to_path_buf()));
+    struct Reset(Option<PathBuf>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+            TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let _reset = Reset;
-    f()
+    let _reset = Reset(prev);
+    if crate::config::machine::has_test_machine_config_override() {
+        f()
+    } else {
+        let no_sys = dir.join("__isolated_etc_runtree_config.yaml");
+        let no_user = dir.join("__isolated_home_runtree_config.yaml");
+        crate::config::machine::with_test_machine_config(&no_sys, Some(&no_user), false, f)
+    }
 }
 
 /// Normalizes a state directory or socket parent path by resolving `.` / `..` segments

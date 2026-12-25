@@ -1141,12 +1141,13 @@ impl PtyManager {
         let _admission =
             if let Some(spec) = req.route.as_ref().filter(|r| r.mode == RouteMode::Proxy) {
                 let guard = self.proxy_start.lock().await;
-                crate::proxy::check_route_admission(
+                crate::proxy::check_route_admission_with_public(
                     &self.proxy.list_routes(),
                     &self.list_panes(),
                     &deployment,
                     &req.service_id,
                     &spec.hostname,
+                    spec.public_hostname.as_deref(),
                     &spec.paths,
                 )?;
                 Some(guard)

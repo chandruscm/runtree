@@ -22,6 +22,11 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn has_test_machine_config_override() -> bool {
+    TEST_MACHINE_CONFIG_OVERRIDE.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(test)]
 pub fn with_test_machine_config<F, R>(
     system_path: &Path,
     user_path: Option<&Path>,
@@ -31,20 +36,20 @@ pub fn with_test_machine_config<F, R>(
 where
     F: FnOnce() -> R,
 {
-    TEST_MACHINE_CONFIG_OVERRIDE.with(|slot| {
-        *slot.borrow_mut() = Some(TestMachineOverride {
+    let prev = TEST_MACHINE_CONFIG_OVERRIDE.with(|slot| {
+        slot.borrow_mut().replace(TestMachineOverride {
             system_path: system_path.to_path_buf(),
             user_path: user_path.map(Path::to_path_buf),
             check_system_root_uid,
-        });
+        })
     });
-    struct Reset;
+    struct Reset(Option<TestMachineOverride>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            TEST_MACHINE_CONFIG_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+            TEST_MACHINE_CONFIG_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let _reset = Reset;
+    let _reset = Reset(prev);
     f()
 }
 
