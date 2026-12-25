@@ -835,7 +835,7 @@
     },
     "OpenPreferencesConfig": {
       "additionalProperties": false,
-      "description": "Optional personal link-opening preferences (see `runtree inspect config --paths`).",
+      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).",
       "properties": {
         "apps": {
           "additionalProperties": {
@@ -860,7 +860,7 @@
           }
         },
         "trustedSchemes": {
-          "description": "Additional URI schemes trusted for native links. Only honored in the active personal `runtree.local.yaml` outside the checkout. Use scheme names without `:`. Repository settings cannot authorize schemes.",
+          "description": "Additional URI schemes trusted for native links. Use scheme names without `:`.",
           "items": {
             "type": "string"
           },
@@ -1401,8 +1401,19 @@
             "templates": "no"
           }
         },
+        "publicDomain": {
+          "description": "Wildcard public preview domain suffix (e.g. `\"preview.example.test\"`). Mints single-label `<flattened>.<publicDomain>` HTTPS preview origins for every proxy-routed service. `RUNTREE_PUBLIC_DOMAIN` takes precedence.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "publicUrl": {
-          "description": "External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
+          "description": "External public origin (supports optional `{port}` and `{host}` placeholders for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
@@ -2677,17 +2688,6 @@
             "templates": "no"
           }
         },
-        "baseDir": {
-          "description": "Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
         "clone": {
           "description": "Seed relocatable directories using native copy-on-write cloning when supported.",
           "items": {
@@ -2955,18 +2955,6 @@
         "phase": "config",
         "templates": "no"
       }
-    },
-    "runtime": {
-      "additionalProperties": false,
-      "properties": {
-        "allowExternalReuse": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "allowExternalReuse"
-      ],
-      "type": "object"
     },
     "services": {
       "additionalProperties": {

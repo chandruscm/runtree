@@ -14,7 +14,8 @@ Describe your services and how to run them in this project's `runtree.yaml` or y
 
 - **Composable services, environments and shared contexts:** Model each independently selectable capability as a `service` and each complete provider (`command`, declared `url`, or configuration-only `exports`) as an `environment`. Combine explicit `service=environment` selections (or opt-in `presets`), enforce selection-only rules with `requires` versus startup/readiness ordering with `dependsOn`, coordinate shared public settings and `confirm: true` protection with `contexts` and `bind`, and consume optional peers via `{{ services.<id>?.<prop> ?? <fallback> }}`.
 - **Worktree setup and lifecycle tasks:** Bring missing files over from the main checkout with `worktree.copy`, `worktree.clone` or `worktree.symlink`. Automate recurring work with `tasks` (`prepare`, `beforeStart`, `afterReady`, `beforeStop`, `afterStop`, `watch`, `interval`), run stateless setup via `runtree prepare`, and wait for watch rebuilds to settle via `runtree wait`. runtree checks current files, processes and configured conditions on every run, so it can recognize work done outside runtree.
-- **Collision-free routing and isolated ownership:** Run multiple compositions concurrently in one checkout or across linked worktrees. Choose either direct routing (`routing.mode: direct`) or the built-in HTTP/WS/TLS reverse proxy (`routing.mode: proxy`, with optional `routing.shareCookies: true`). Resources are isolated per run by default, shareable at `worktree` or `repository` scope when compatible, and external reuse (`reuseExternal`) is opt-in — runtree never stops external processes, even with `--force`.
+- **Collision-free routing, wildcard previews and isolated ownership:** Run multiple compositions concurrently in one checkout or across linked worktrees. Choose either direct routing (`routing.mode: direct`) or the built-in HTTP/WS/TLS reverse proxy (`routing.mode: proxy`, with optional `routing.shareCookies: true`, single-level wildcard preview domains via `RUNTREE_PUBLIC_DOMAIN` / `routing.publicDomain`, and automatic loopback probe pinning). Resources are isolated per run by default, shareable at `worktree` or `repository` scope when compatible, and external reuse (`reuseExternal`) is opt-in — runtree never stops external processes, even with `--force`.
+- **Atomic ephemeral CI and machine policy:** Run `runtree ci` (or `runtree start --ephemeral --exec`) to start existing presets or explicit selections in a private temporary daemon, run `verify` checks and an optional command, emit redacted JUnit/Markdown/diagnostics artifacts, and tear everything down cleanly. Enforce machine-wide confirmation policies, run/idle limits, external-reuse restrictions and default worktree locations in `~/.runtree/config.yaml` (or `/etc/runtree/config.yaml`).
 - **Layered, redacted configuration and structured patches:** Resolve `envFiles`, `envCommand` (cached in daemon RAM, never written to disk; refresh via `--refresh-env`), `env`, `envJson` and `envJsonPatch` in order, plus public `exports` and `exportsPatch` with computed keys. Secrets are redacted across previews, diffs, traces, logs and errors.
 - **Observe, don't infer:** Managed processes run inside persistent OS pseudoterminals (PTYs) via a background daemon and interactive split-pane TUI — falling back automatically to piped stdio when PTYs are unavailable — with live process-tree RSS/CPU telemetry and optional memory limits. Availability, liveness and behavior come strictly from process lifecycle events, exit codes and explicitly configured `ready`, `health` and `verify` (HTTP, JSON, TCP, command) checks — never log heuristics or arbitrary startup delays.
 - **Built-in design audit, diffing and offline docs:** Audit whole configurations (`runtree inspect --text`), expand YAML anchors (`runtree inspect config`), compare resolved inputs side-by-side (`runtree inspect diff`), preview resolution (`runtree explain`, `runtree start --dry-run`), and query embedded documentation and JSON Schema (`runtree docs`).
@@ -176,7 +177,8 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree explain [SVC=ENV...]` | Review dependencies, shared settings, startup order and checks offline (`--text`, `--compact`, `--no-tls`) |
 | `runtree inspect [design\|config\|diff]` | Audit whole-config design (`design`), view anchor-expanded YAML (`config`), or diff resolved inputs (`diff`) |
 | `runtree prepare [SVC=ENV...\|--all]` | Run worktree file setup and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`, `--compact`) |
-| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--no-tls`, `--save-preset`) |
+| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--no-tls`, `--ephemeral --exec`, `--save-preset`) |
+| `runtree ci [SVC=ENV...] [-- CMD]` | Atomic hermetic ephemeral CI run: start, verify, optional command, redacted JUnit/Markdown/diagnostics, bounded teardown |
 | `runtree stop [SERVICES...]` | Release a run, stop specific services, or stop all owned runs (`--all`, `--force`, `--compact`) |
 | `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--no-tls`, `--refresh-env`) |
 | `runtree wait [--timeout DUR]` | Block until in-flight watch tasks finish and managed services settle (`--compact`) |
@@ -195,14 +197,43 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree doctor [--services]` | Check configuration, runtime capabilities (PTY, socket fallback, CA bundle), prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
 | `runtree daemon status \| stop \| runs \| routes \| default-route \| tls` | Inspect or stop the daemon, list cross-repo active runs, view/retarget proxy routes, or manage the local HTTPS Root CA and merged CA bundle |
 | `runtree prompt [setup\|onboard\|operate\|debug]` | Generate or copy (`-c`) a prompt to configure a project, run it locally, manage services or investigate a run (`--id ID`) |
-| `runtree docs` | Embedded reference (`--section NAME\|list`) and JSON Schema (`--schema [DEF\|list]`, `--fields-only`, `--props`, `--field NAME`, `--compact`) |
+| `runtree docs` | Embedded reference (`--section NAME\|list`) and JSON Schema (`--schema [personal\|machine\|DEF\|list]`, `--fields-only`, `--props`, `--field NAME`, `--compact`) |
 | `runtree completion <SHELL>` | Generate shell completions (`bash`, `zsh`, `fish`) |
 
 Global flags: `-w, --worktree <wt>`, `-p, --preset <name>`, `--id <id>`, `--select <svc=env>` (repeatable), `--json`, `--text`, `-q, --quiet`, `--config <path>`, `--state-dir <dir>`.
 
-## Project and personal settings
+## Configuration hierarchy (machine, personal and repository)
 
-Run `runtree init` and choose **Repository** for a `runtree.yaml` intended for Git, or **Personal** for `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`. Both support the full configuration format. The selected worktree uses its own repo file when present, then the main checkout’s. A clone and its linked worktrees use one personal file.
+runtree separates machine-wide policy/defaults, per-clone personal preferences and portable repository topology across three files. Use `runtree inspect config --paths` to inspect all paths, active sources and effective machine boundaries.
+
+| Layer | Location | Owns | Schema |
+| --- | --- | --- | --- |
+| **Machine** | `/etc/runtree/config.yaml` (optional) and `~/.runtree/config.yaml` | Machine-only boundaries (`policy.confirmMode`, `limits.{maxActiveRuns, idleTimeout}`, `runtime.allowExternalReuse`, `worktree.baseDir`) plus default `open`, `proxy`, and proxy listener defaults `routing.{tld, port, cert, key, bind}` | `runtree docs --schema machine` |
+| **Personal** | `~/.runtree/projects/<name>-<hash>/runtree.local.yaml` | Per-clone overrides for `open`, `proxy`, and `configMode` (`fallback` \| `merge` \| `override`) over project topology (shared across a clone and its linked worktrees) | `runtree docs --schema personal` |
+| **Repository** | `./runtree.yaml` (or `.yml`) | Portable project topology (`services`, `tasks`, `contexts`, `worktree`, `routing.publicDomain`, `routing.publicUrl`, optional `presets`) | `runtree docs --schema` |
+
+### Machine-wide policy and defaults
+
+For machine-only boundaries, `/etc/runtree/config.yaml` takes precedence over `$HOME/.runtree/config.yaml`, and neither can be bypassed by `--yes`, `--config`, or `--state-dir` (`RUNTREE_HOME`). Machine-only keys are rejected in repository `runtree.yaml` and personal `runtree.local.yaml`:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/chandruscm/runtree/main/schema/runtree.machine.schema.json
+policy:
+  confirmMode: tty-only   # allow-yes (default) | tty-only | deny-all
+limits:
+  maxActiveRuns: 8
+  idleTimeout: 2h
+runtime:
+  allowExternalReuse: false
+worktree:
+  baseDir: ~/worktrees    # auto-namespaced <baseDir>/<repo>-<hash8>/<slug>, or use {repo}
+```
+
+For user defaults (`open`, `proxy`, and `routing.{tld, port, cert, key, bind}`), `$HOME/.runtree/config.yaml` overrides `/etc/runtree/config.yaml`, and personal `runtree.local.yaml` can override `open` and `proxy` per clone. Repository `runtree.yaml` rejects `open`, `proxy`, `configMode`, `runtime`, `policy`, `limits` and `worktree.baseDir`.
+
+### Project and personal settings
+
+Run `runtree init` and choose **Repository** for a `runtree.yaml` intended for Git, or **Personal** for `~/.runtree/projects/<name>-<hash>/runtree.local.yaml`. The selected worktree uses its own repo file when present, then the main checkout’s. A clone and its linked worktrees share one personal file.
 
 If the file already exists, **Use a coding agent** copies a prompt to help you run the project locally or edit the selected file on request. **Set up this worktree** uses the active settings to prepare missing files and check for setup issues without starting services. **Replace** asks before overwriting your file.
 
@@ -210,7 +241,7 @@ If the file already exists, **Use a coding agent** copies a prompt to help you r
 
 runtree updates an existing `runtree/SKILL.md` first. Otherwise it looks for a project skills directory, then project instructions or an agent directory. The wizard asks when several locations match. With no existing convention, it uses `.agents/skills/runtree/SKILL.md` and `AGENTS.md`. See `runtree docs --section commands` for supported locations and `--agent-dir`.
 
-Use `runtree inspect config --paths` to find the files and see which are active. An explicit `--config FILE` selects that file alone and excludes saved personal presets. The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
+An explicit `--config FILE` selects that project file alone and excludes saved personal presets (machine-wide boundaries still apply). The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
 
 | Mode | With repo YAML | Without repo YAML |
 | --- | --- | --- |
@@ -218,12 +249,10 @@ Use `runtree inspect config --paths` to find the files and see which are active.
 | `merge` | Merge personal changes into the repo config | Use personal if complete |
 | `override` | Use personal | Use personal |
 
-Merge combines nested maps by key and replaces lists and scalars. For example, to change local settings while retaining the repo's services:
+Merge combines nested maps by key and replaces lists and scalars. For example, to override local proxy and link settings while retaining the repo's services:
 
 ```yaml
 configMode: merge
-runtime:
-  allowExternalReuse: false
 proxy:
   enabled: false
   url: http://127.0.0.1:9090
@@ -235,11 +264,41 @@ open:
     custom-db: none   # print URI instead of launching an external client
 ```
 
-Only an active personal file outside the checkout can authorize native link schemes. Inactive files contribute no permissions or restrictions. Application commands and setup tasks still run relative to the selected checkout and may create files there.
+Only out-of-tree machine or active personal files can authorize native link schemes (`open.trustedSchemes`). Inactive files contribute no permissions or restrictions. Application commands and setup tasks still run relative to the selected checkout and may create files there.
 
 **For agents:** `runtree prompt setup --json` returns instructions, source paths and initialization commands without writing files. `runtree init --json` creates repo YAML. `runtree init --personal --json` creates a fallback starter or a merge stub if repo YAML exists. Add `--mode override` for a fresh independent config or `--from-repo` for a one-time copy. Preview with `--dry-run`.
 
-**Migration:** Machine-wide `~/.runtree/config.yaml`, checkout-local `runtree.local.yaml` and old hash-only project directories are ignored. No files are moved or deleted. Use `runtree inspect config --paths` to see warnings for legacy config files and find the new destination. Move applicable settings, including any external reuse restrictions, to the personal file for each clone. Use `configMode: merge` for existing overlays. Copy saved `presets/` into the new project directory. Moving a clone changes its path hash; move the personal directory to the new calculated location.
+## Wildcard preview domains
+
+Expose every proxied service behind a single-level wildcard certificate (`*.<publicDomain>`) by setting `routing.publicDomain` or `RUNTREE_PUBLIC_DOMAIN` (with optional `RUNTREE_PUBLIC_SCHEME=https|http`, defaulting to `https`):
+
+```bash
+RUNTREE_PUBLIC_DOMAIN=preview.example.test runtree start client=local api=local
+```
+
+- **Single-label RFC-1035/6125 hostnames:** Multi-label proxy routes flatten into a single DNS label (`<= 63` chars, hash-suffixed when longer), matching `*.<publicDomain>`.
+- **Template URLs (`publicUrl`):** `routing.publicUrl` / `RUNTREE_PUBLIC_URL` also supports `{port}` (in `proxy` and `direct` modes) and optional multi-dot `{host}` (in `proxy` mode).
+- **Allowlisted gateway forwarding:** Behind an upstream gateway, the proxy matches `X-Forwarded-Host` strictly against active public route hostnames (rejecting untrusted values with `403`); in local-only mode, `X-Forwarded-Host` is ignored and stripped.
+- **Shared cookies & loopback probes:** `routing.shareCookies: true` rewrites eligible cookies to `Domain=<publicDomain>` on public-domain routes. HTTP probes across `ready`, `health` and `verify` automatically pin public origins to loopback `127.0.0.1` with the target `Host` header so checks succeed inside containers and sandboxes.
+
+## Atomic ephemeral CI (`runtree ci`)
+
+Run existing `presets`, `defaultPreset` or explicit `service=environment` selections in a hermetic CI lifecycle without maintaining a separate CI config:
+
+```bash
+# Start services, run verify checks, execute a test command, and tear down cleanly
+runtree ci client=local api=local \
+  --timeout 5m --shutdown-timeout 6s \
+  --junit reports/junit.xml \
+  --summary-markdown reports/summary.md \
+  --diagnostics-dir reports/diag --diagnostics-on failure \
+  -- ./run-tests
+
+# Verify-only mode (omit `-- <cmd>` to assert startup + verify checks pass)
+runtree ci -p local --non-interactive
+```
+
+Equivalent via `start`: `runtree start --ephemeral --exec [SVC=ENV...] -- <cmd>`. Each ephemeral run allocates a short private temporary `--state-dir` and private daemon (using Linux `PR_SET_CHILD_SUBREAPER` where available), runs optional `-s/--service <SVC>` commands in that service's resolved directory and environment, writes redacted JUnit XML / Markdown / diagnostics artifacts before teardown, and guarantees bounded cleanup on success, failure or interruption.
 
 ## License
 

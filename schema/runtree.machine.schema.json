@@ -1,0 +1,248 @@
+{
+  "$defs": {
+    "ConfirmMode": {
+      "description": "Machine-wide confirmation policy for `confirm: true` selections and tasks.",
+      "oneOf": [
+        {
+          "const": "allow-yes",
+          "description": "Allow interactive TTY approval or explicit `--yes` (default).",
+          "type": "string"
+        },
+        {
+          "const": "tty-only",
+          "description": "Require an interactive human TTY for protected selections/tasks; reject `--yes` in non-TTY sessions.",
+          "type": "string"
+        },
+        {
+          "const": "deny-all",
+          "description": "Block all `confirm: true` selections/tasks even in a TTY (locked-down sandbox/CI policy).",
+          "type": "string"
+        }
+      ]
+    },
+    "MachineLimitsConfig": {
+      "additionalProperties": false,
+      "description": "Machine-wide resource and concurrency limits (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).",
+      "properties": {
+        "idleTimeout": {
+          "description": "Automatically stop active runs after this duration of inactivity (e.g. `\"2h\"`, `\"30m\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "maxActiveRuns": {
+          "description": "Maximum concurrent active runs across all repos on this machine.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MachineRoutingDefaults": {
+      "additionalProperties": false,
+      "description": "Machine-wide proxy listener defaults (overridable by `runtree.yaml` and `runtree.local.yaml`).",
+      "properties": {
+        "bind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cert": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tld": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MachineRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Machine-wide runtime boundaries (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).",
+      "properties": {
+        "allowExternalReuse": {
+          "description": "Allow services with `reuseExternal` to attach to matching externally owned processes (default `true`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MachineWorktreeConfig": {
+      "additionalProperties": false,
+      "description": "Machine-wide worktree directory layout (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).",
+      "properties": {
+        "baseDir": {
+          "description": "Parent directory for `runtree wt new` worktrees. Defaults to sibling `../<repo>-worktrees`.\nSupports `~/` expansion and optional `{repo}` placeholder (otherwise auto-namespaces `<baseDir>/<repo>-<hash8>/<slug>`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OpenPreferencesConfig": {
+      "additionalProperties": false,
+      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).",
+      "properties": {
+        "apps": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Remap a native application name referenced by a repo's `links.<id>.app`.",
+          "type": "object"
+        },
+        "schemes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Override the native application launched for a URI scheme. Set `\"none\"` to print/copy the URL instead of launching an external app.",
+          "type": "object"
+        },
+        "trustedSchemes": {
+          "description": "Additional URI schemes trusted for native links. Use scheme names without `:`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PolicyConfig": {
+      "additionalProperties": false,
+      "description": "Machine-wide security policy settings (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).",
+      "properties": {
+        "confirmMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfirmMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProxyConfig": {
+      "additionalProperties": false,
+      "description": "Optional outbound HTTP/HTTPS proxy configuration.",
+      "properties": {
+        "caCert": {
+          "description": "Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "description": "Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).",
+          "type": "boolean"
+        },
+        "noProxy": {
+          "default": "127.0.0.1,localhost",
+          "description": "Value for `NO_PROXY` when proxy injection is active.",
+          "type": "string"
+        },
+        "url": {
+          "default": "http://127.0.0.1:9090",
+          "description": "Local intercepting proxy URL.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Machine-wide `runtree` configuration (`~/.runtree/config.yaml` and optional `/etc/runtree/config.yaml`).",
+  "properties": {
+    "limits": {
+      "$ref": "#/$defs/MachineLimitsConfig",
+      "default": {}
+    },
+    "open": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OpenPreferencesConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "policy": {
+      "$ref": "#/$defs/PolicyConfig",
+      "default": {}
+    },
+    "proxy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProxyConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "routing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MachineRoutingDefaults"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "runtime": {
+      "$ref": "#/$defs/MachineRuntimeConfig",
+      "default": {}
+    },
+    "worktree": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MachineWorktreeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "title": "Machine runtree configuration",
+  "type": "object"
+}

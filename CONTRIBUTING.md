@@ -69,14 +69,15 @@ The repository also includes `.editorconfig` and `.gitattributes` to keep line e
 
 ### Keeping the JSON Schemas in Sync
 
-Whenever you edit configuration types or schema definitions in `crates/runtree-protocol/src/config.rs` (or `crates/runtree-protocol/src/config/`), regenerate both committed schemas and commit the diffs with your change:
+Whenever you edit configuration types or schema definitions in `crates/runtree-protocol/src/config.rs` (or `crates/runtree-protocol/src/config/`), regenerate all three committed schemas and commit the diffs with your change:
 
 ```sh
 cargo run --locked --bin runtree -- docs --schema > schema/runtree.schema.json
 cargo run --locked --bin runtree -- docs --schema personal > schema/runtree.local.schema.json
+cargo run --locked --bin runtree -- docs --schema machine > schema/runtree.machine.schema.json
 ```
 
-CI verifies that both `schema/runtree.schema.json` and `schema/runtree.local.schema.json` stay in sync with `runtree docs --schema`.
+CI verifies that `schema/runtree.schema.json`, `schema/runtree.local.schema.json`, and `schema/runtree.machine.schema.json` all stay in sync with `runtree docs --schema`.
 
 ## Pull Request Guidelines
 

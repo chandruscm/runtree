@@ -277,7 +277,7 @@ Replace PAIRS with every required `service=environment` pair. Use explicit choic
 
 In a terminal, use `runtree start -i <service>=<environment>` to complete a selection. Use ↑/↓ and Enter to choose services and environments. Tab cycles through compatible choices. Save a personal copy with `--save-preset NAME` on start.
 
-Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree wait --id ID --compact --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Use `runtree prepare {start_target}` to run worktree file setup and `prepare:` tasks without starting services or the daemon. Respect other owners and external processes. Keep secrets private.
+Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree wait --id ID --compact --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Use `runtree prepare {start_target}` to run worktree file setup and `prepare:` tasks without starting services or the daemon. For atomic hermetic CI or one-shot verification without touching local daemon state, use `runtree ci {start_target} [-- <cmd>]` (or `runtree start --ephemeral --exec`) with optional `--junit`, `--summary-markdown` and `--diagnostics-dir`. Respect other owners and external processes. Keep secrets private.
 
 For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {
@@ -329,8 +329,16 @@ For help running the project locally use `runtree prompt onboard`. To investigat
         sections.push("Read the live address with `runtree url <service> --id ID`.".into());
     }
     if has_proxy && config.routing.share_cookies {
+        let public_note = config
+            .routing
+            .public_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|domain| format!(" (or `Domain={domain}` on public preview routes)"))
+            .unwrap_or_default();
         sections.push(format!(
-            "`routing.shareCookies: true` scopes eligible cookies to `Domain={}.{}`.",
+            "`routing.shareCookies: true` scopes eligible cookies to `Domain={}.{}`{public_note}.",
             crate::worktrees::slugify(&config.project),
             config.routing.tld
         ));

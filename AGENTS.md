@@ -61,8 +61,8 @@ Share orchestration logic between the CLI and TUI. Keep blocking work off the TU
 - One config file should normally suffice. Pass values through process environments without rewriting application sources or `.env` files.
   Support inline commands, checks and multiline scripts; reuse existing scripts without requiring runtree-specific files.
   Keep runtime state and personal presets outside the checkout. Ship one native binary with no external runtime dependencies.
-- Use `ConfigPaths` for repository and personal discovery. A personal config belongs to a local clone, including its linked worktrees.
-  Keep personal settings out of repository guides. Preserve `--config` as an exclusive selection.
+- Use `ConfigPaths` for repository and personal discovery, plus machine-wide config (`~/.runtree/config.yaml` and optional `/etc/runtree/config.yaml`) for machine-only boundaries (`policy`, `limits`, `runtime`, `worktree.baseDir`) and user defaults (`open`, `proxy`, machine `routing` listener defaults). A personal config belongs to a local clone, including its linked worktrees.
+  Keep personal and machine settings out of repository YAML and repository guides. Preserve `--config` as an exclusive project-file selection (never bypassing machine boundaries).
 - **Stateless between runs.** Observe the current filesystem, live processes and explicitly configured checks.
   Never persist input fingerprints, task completion records or historical timestamps to decide whether preparation is needed.
   Active orchestration and cleanup may require bookkeeping. Clearing caches after stopping all runs must not affect startup correctness.
@@ -98,17 +98,20 @@ cargo test --locked --offline --workspace
 cargo build --locked --offline --release --bin runtree
 ./target/release/runtree docs --schema | cmp - schema/runtree.schema.json
 ./target/release/runtree docs --schema personal | cmp - schema/runtree.local.schema.json
+./target/release/runtree docs --schema machine | cmp - schema/runtree.machine.schema.json
 ```
 
 After editing `crates/runtree-protocol/src/config.rs` (or `crates/runtree-protocol/src/config/`), rebuild the release binary,
-then regenerate the schema with `./target/release/runtree docs --schema > schema/runtree.schema.json`.
-Also regenerate `./target/release/runtree docs --schema personal > schema/runtree.local.schema.json`.
-Review and commit both generated diffs with the configuration change.
+then regenerate all three schemas:
+- `./target/release/runtree docs --schema > schema/runtree.schema.json`
+- `./target/release/runtree docs --schema personal > schema/runtree.local.schema.json`
+- `./target/release/runtree docs --schema machine > schema/runtree.machine.schema.json`
+Review and commit all three generated diffs with the configuration change.
 
 ## Implementation conventions
 
 - Under `services.<id>.environments.<name>`, `command` starts a managed process, `url` declares an existing endpoint and `exports` alone supplies values.
-  Only managed processes own PTYs. Keep `reuseExternal` distinct from declared URLs and honor both CLI and personal reuse restrictions.
+  Only managed processes own PTYs. Keep `reuseExternal` distinct from declared URLs and honor both CLI and machine reuse restrictions.
 - Allow mutual endpoint references. Resolve exports before launch and detect export cycles separately from `dependsOn` readiness cycles.
   Expose only declared values to consumers, never a provider's entire environment.
 - Resolve `envFiles`, `envCommand`, `env`, `envJson` and `envJsonPatch` in that order.

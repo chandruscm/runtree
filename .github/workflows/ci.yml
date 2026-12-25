@@ -96,6 +96,8 @@ jobs:
           diff -u schema/runtree.schema.json /tmp/runtree.schema.json
           cargo run --locked --bin runtree -- docs --schema personal > /tmp/runtree.local.schema.json
           diff -u schema/runtree.local.schema.json /tmp/runtree.local.schema.json
+          cargo run --locked --bin runtree -- docs --schema machine > /tmp/runtree.machine.schema.json
+          diff -u schema/runtree.machine.schema.json /tmp/runtree.machine.schema.json
 
   msrv:
     name: MSRV Check (Rust 1.88)

@@ -839,46 +839,6 @@
       ],
       "type": "object"
     },
-    "OpenPreferencesConfig": {
-      "additionalProperties": false,
-      "description": "Optional personal link-opening preferences (see `runtree inspect config --paths`).",
-      "properties": {
-        "apps": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Remap a native application name referenced by a repo's `links.<id>.app`.",
-          "type": "object",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
-        "schemes": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Override the native application launched for a URI scheme. Set `\"none\"` to print/copy the URL instead of launching an external app.",
-          "type": "object",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
-        "trustedSchemes": {
-          "description": "Additional URI schemes trusted for native links. Only honored in the active personal `runtree.local.yaml` outside the checkout. Use scheme names without `:`. Repository settings cannot authorize schemes.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        }
-      },
-      "type": "object"
-    },
     "PortSpec": {
       "anyOf": [
         {
@@ -1006,51 +966,6 @@
         "timeout": {
           "default": "10s",
           "description": "Maximum runtime for `command` checks (default `\"10s\"`).",
-          "type": "string",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        }
-      },
-      "type": "object"
-    },
-    "ProxyConfig": {
-      "additionalProperties": false,
-      "description": "Optional outbound HTTP/HTTPS proxy configuration.",
-      "properties": {
-        "caCert": {
-          "description": "Proxy CA PEM path, exposed as RUNTREE_PROXY_CA_CERT when enabled. Supports `~/` expansion.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
-        "enabled": {
-          "default": false,
-          "description": "Inject `HTTP_PROXY` / `HTTPS_PROXY` into all services by default (can also be toggled per-run with `--proxy`).",
-          "type": "boolean",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
-        "noProxy": {
-          "default": "127.0.0.1,localhost",
-          "description": "Value for `NO_PROXY` when proxy injection is active.",
-          "type": "string",
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
-        "url": {
-          "default": "http://127.0.0.1:9090",
-          "description": "Local intercepting proxy URL.",
           "type": "string",
           "x-runtree": {
             "phase": "config",
@@ -1407,8 +1322,19 @@
             "templates": "no"
           }
         },
+        "publicDomain": {
+          "description": "Wildcard public preview domain suffix (e.g. `\"preview.example.test\"`). Mints single-label `<flattened>.<publicDomain>` HTTPS preview origins for every proxy-routed service. `RUNTREE_PUBLIC_DOMAIN` takes precedence.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "publicUrl": {
-          "description": "External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
+          "description": "External public origin (supports optional `{port}` and `{host}` placeholders for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
@@ -2695,17 +2621,6 @@
             "templates": "no"
           }
         },
-        "baseDir": {
-          "description": "Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-runtree": {
-            "phase": "config",
-            "templates": "no"
-          }
-        },
         "clone": {
           "description": "Seed relocatable directories using native copy-on-write cloning when supported.",
           "items": {
@@ -2820,21 +2735,6 @@
         "templates": "no"
       }
     },
-    "open": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/OpenPreferencesConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Optional personal link-opening app/scheme overrides (see `runtree inspect config --paths`).",
-      "x-runtree": {
-        "phase": "config",
-        "templates": "no"
-      }
-    },
     "prerequisites": {
       "additionalProperties": {
         "$ref": "#/$defs/PrerequisiteCheckConfig"
@@ -2864,21 +2764,6 @@
     "project": {
       "description": "Short project slug used in routed hostnames and deployment identifiers.",
       "type": "string",
-      "x-runtree": {
-        "phase": "config",
-        "templates": "no"
-      }
-    },
-    "proxy": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/ProxyConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Optional HTTP/HTTPS intercepting proxy configuration (see `runtree inspect config --paths`).",
       "x-runtree": {
         "phase": "config",
         "templates": "no"
