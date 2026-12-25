@@ -61,6 +61,13 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 006 · Round 3 full 16-project catalog on `8e6f94a`](006-round-3-full-catalog.md) —
+  full 16-project fresh sweep (13/16 passed Gates 1–3, 9/16 formal 4/4 pass;
+  `-38.0%` CLI errors, `-13.4%` setup time, `11.44/12` mean rubric), empirical
+  validation of Review 005 fixes (`x-*` anchors, `sharedIdentityHazard`,
+  pre-`prepare` fail-fast), P0 `wt rm --force` `SIGKILL` container-orphan bug
+  (5/5 controlled A/B reproductions), `5s` default `stopTimeout`, `OPTIONS`
+  verify method, and cross-reference to Debug Review 001.
 - [Review 005 · Round 2 full 16-project catalog on `4aad905`](005-round-2-full-catalog.md) —
   full 16-project fresh sweep (11/16 pass), matched `0f5206c` → `4aad905` deltas,
   `scope: repository` + `worktree.*` identity hazard, pre-`prepare` port checks,
