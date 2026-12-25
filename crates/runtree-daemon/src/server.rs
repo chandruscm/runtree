@@ -1431,6 +1431,8 @@ async fn process_client_line(
                 pid: std::process::id(),
                 version: ctx.version.clone(),
                 socket_path: ctx.socket_path.to_string_lossy().to_string(),
+                socket_fallback: false,
+                default_route_run_id: None,
                 started_at: ctx.started_at.clone(),
                 pane_count: ctx.pty.pane_count(),
                 route_count: ctx.proxy.list_routes().len(),
@@ -1771,6 +1773,16 @@ async fn process_client_line(
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),
         RpcMethod::ListPanes => Ok(RpcResultData::Panes(ctx.pty.list_panes())),
         RpcMethod::ListRoutes => Ok(RpcResultData::Routes(ctx.proxy.list_routes())),
+        RpcMethod::SetDefaultRoute { .. } => Err(RuntreeError::new(
+            "UNSUPPORTED",
+            "SetDefaultRoute is not yet enabled",
+            ExitCode::GeneralError,
+        )),
+        RpcMethod::WaitSettled(_) => Err(RuntreeError::new(
+            "UNSUPPORTED",
+            "WaitSettled is not yet enabled",
+            ExitCode::GeneralError,
+        )),
         RpcMethod::AllocatePorts { count } => {
             if count == 0 || count > MAX_ALLOCATE_PORTS_COUNT {
                 Err(RuntreeError::new(

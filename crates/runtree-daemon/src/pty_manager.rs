@@ -1380,6 +1380,7 @@ impl PtyManager {
             scope,
             name: name.to_string(),
             kind,
+            transport: runtree_protocol::PaneTransport::Pty,
             cwd: cwd.to_string(),
             command: display_cmd.to_string(),
             pid: child_pid,
@@ -1395,6 +1396,7 @@ impl PtyManager {
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            telemetry: None,
         };
 
         let stop_requested = Arc::new(AtomicBool::new(false));
@@ -2421,6 +2423,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2552,6 +2558,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("broker".into(), ext_port)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2588,6 +2598,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("grpc".into(), free)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2617,6 +2631,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("grpc".into(), free)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2670,6 +2688,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2725,6 +2747,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })

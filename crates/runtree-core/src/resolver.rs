@@ -1134,6 +1134,7 @@ pub fn resolve_inputs(
                     failures: 3,
                     action: HealthAction::Warn,
                     startup_grace_ms: r.timeout_ms,
+                    loopback_rewrites: Vec::new(),
                 })
             }
             Some(ServiceHealthConfig::Detailed(h)) => {
@@ -1162,6 +1163,7 @@ pub fn resolve_inputs(
                         failures: h.failures,
                         action: h.action,
                         startup_grace_ms,
+                        loopback_rewrites: Vec::new(),
                     })
                 } else {
                     if !h.interpolate && h.command.as_deref().unwrap_or("").contains("$${") {
@@ -1252,6 +1254,7 @@ pub fn resolve_inputs(
                         failures: h.failures,
                         action: h.action,
                         startup_grace_ms,
+                        loopback_rewrites: Vec::new(),
                     })
                 }
             }
@@ -1411,6 +1414,23 @@ pub fn resolve_inputs(
             depends_on,
             before_start,
             after_ready,
+            before_stop: base_svc.before_stop.clone(),
+            after_stop: base_svc.after_stop.clone(),
+            stdio: base_svc.stdio,
+            limits: base_svc
+                .limits
+                .as_ref()
+                .and_then(|l| {
+                    l.max_memory.as_deref().map(|raw| {
+                        runtree_protocol::parse_byte_size(raw).map(|max_memory_bytes| {
+                            runtree_protocol::ResolvedServiceLimits {
+                                max_memory_bytes,
+                                action: l.action,
+                            }
+                        })
+                    })
+                })
+                .transpose()?,
             route: route_spec,
             named_ports: service_named_ports.remove(svc_id).unwrap_or_default(),
             allocated_ports: service_alloc_ports.remove(svc_id).unwrap_or_default(),
@@ -1826,5 +1846,8 @@ pub fn resolve_inputs(
         routing_public_url: runtime_env.public_url,
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
+        routing_ca_bundle: None,
+        run_dir: None,
+        worktree_data_dir: None,
     })
 }

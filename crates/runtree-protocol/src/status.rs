@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{
-    HealthAction, RestartPolicy, RouteMode, ServiceScope, SplitLayout, StopSignal,
+    HealthAction, LimitAction, RestartPolicy, RouteMode, ServiceScope, SplitLayout, StdioMode,
+    StopSignal,
 };
 
 fn default_true() -> bool {
@@ -15,6 +16,14 @@ fn is_zero_u32(v: &u32) -> bool {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+fn is_default_pane_transport(t: &PaneTransport) -> bool {
+    *t == PaneTransport::Pty
+}
+
+fn is_default_stdio(m: &StdioMode) -> bool {
+    *m == StdioMode::Auto
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +160,49 @@ pub enum PaneKind {
     Custom,
 }
 
+/// Effective I/O transport backing a managed pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneTransport {
+    #[default]
+    Pty,
+    Pipe,
+}
+
+/// Live process-tree resource usage sampled by the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessTelemetry {
+    pub rss_bytes: u64,
+    pub cpu_percent: f32,
+    pub process_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_limit_exceeded: bool,
+}
+
+/// Resolved per-service resource watchdog limits passed to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedServiceLimits {
+    pub max_memory_bytes: u64,
+    #[serde(default)]
+    pub action: LimitAction,
+}
+
+/// Loopback rewrite rule allowing HTTP probes (`ready`, `health`, `verify`) targeting an external
+/// public preview origin to dial the local loopback listener directly without external DNS/egress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackRewrite {
+    pub public_origin: String,
+    pub local_scheme: String,
+    pub local_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_header: Option<String>,
+    #[serde(default)]
+    pub is_local_proxy: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneInfo {
@@ -164,6 +216,8 @@ pub struct PaneInfo {
     pub scope: ServiceScope,
     pub name: String,
     pub kind: PaneKind,
+    #[serde(default, skip_serializing_if = "is_default_pane_transport")]
+    pub transport: PaneTransport,
     pub cwd: String,
     pub command: String,
     pub pid: Option<u32>,
@@ -187,6 +241,8 @@ pub struct PaneInfo {
     pub last_health_error: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restart_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ProcessTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +406,9 @@ pub struct ResolvedHealthCheck {
     /// initial boot probe failures do not mark the service degraded before its first healthy check.
     #[serde(default)]
     pub startup_grace_ms: u64,
+    /// Optional loopback rewrite rules for HTTP probes targeting public preview URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loopback_rewrites: Vec<LoopbackRewrite>,
 }
 
 impl ResolvedHealthCheck {
@@ -502,6 +561,14 @@ pub struct ResolvedService {
     pub before_start: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_ready: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_stop: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_stop: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_stdio")]
+    pub stdio: StdioMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ResolvedServiceLimits>,
     pub route: Option<ResolvedRouteSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub named_ports: BTreeMap<String, Option<u16>>,
@@ -685,6 +752,12 @@ pub struct ResolvedDeployment {
     pub routing_cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_ca_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +821,14 @@ pub struct ServiceRuntimeStatus {
     pub restart_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_readiness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<PaneTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ProcessTelemetry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_tasks: Vec<String>,
 }
 
 impl ServiceRuntimeStatus {
@@ -821,6 +902,10 @@ pub struct DaemonInfo {
     pub pid: u32,
     pub version: String,
     pub socket_path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub socket_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route_run_id: Option<String>,
     pub started_at: String,
     pub pane_count: usize,
     pub route_count: usize,

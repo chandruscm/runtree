@@ -23,6 +23,8 @@ fn subscription(config: &RuntreeConfig, mut task: ResolvedTask) -> RuntreeResult
         sensitive,
         consumers: Vec::new(),
         paths: watch.as_ref().map(|w| w.paths.to_vec()).unwrap_or_default(),
+        ignore: watch.as_ref().map(|w| w.ignore.clone()).unwrap_or_default(),
+        use_gitignore: watch.as_ref().is_none_or(|w| w.use_gitignore),
         debounce_ms: watch
             .as_ref()
             .and_then(|w| w.debounce.as_deref())
@@ -549,6 +551,8 @@ mod tests {
             sensitive: Default::default(),
             consumers: vec!["app".into()],
             paths: vec![],
+            ignore: vec![],
+            use_gitignore: true,
             debounce_ms: 250,
             notify_only: false,
             interval_ms: None,

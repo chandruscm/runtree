@@ -1246,6 +1246,7 @@ impl<'a> LaunchBatch<'a> {
                         deployment: plan.service_key(svc),
                         service_id: svc.id.clone(),
                         force: false,
+                        skip_hooks: false,
                     })
                     .await;
             }
@@ -2249,6 +2250,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                         deployment: resolved.service_key(svc),
                         service_id: svc.id.clone(),
                         force: false,
+                        skip_hooks: true,
                     })
                     .await?;
                 let mut action = batch
@@ -2607,6 +2609,10 @@ fn build_start_service_request(
         restart: svc.restart,
         max_restarts: svc.max_restarts,
         health: svc.health.clone(),
+        stdio: svc.stdio,
+        limits: svc.limits.clone(),
+        before_stop: Vec::new(),
+        after_stop: Vec::new(),
         cols: 100,
         rows: 30,
     }

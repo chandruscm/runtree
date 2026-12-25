@@ -973,6 +973,7 @@ defaultPreset: local
         scope: ServiceScope::Run,
         name: "runner".into(),
         kind: PaneKind::Runner,
+        transport: runtree_protocol::PaneTransport::Pty,
         cwd: "/tmp/healthdemo".into(),
         command: "npm start".into(),
         pid: Some(std::process::id()),
@@ -988,6 +989,7 @@ defaultPreset: local
         last_healthy_at: Some("2026-12-14T20:00:00Z".into()),
         last_health_error: Some("HTTP 503".into()),
         restart_count: 0,
+        telemetry: None,
     };
     let mut panes_by_svc = BTreeMap::new();
     panes_by_svc.insert((pane.deployment_key(), "api".into()), vec![pane.clone()]);

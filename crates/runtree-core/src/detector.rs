@@ -382,6 +382,9 @@ pub fn build_workspace_snapshot(
                     // The run still owns an exited runner until stop removes it.
                     for svc in &mut dep.services {
                         svc.startup_readiness = run.startup_readiness.get(&svc.id).cloned();
+                        svc.stale_tasks =
+                            run.stale_services.get(&svc.id).cloned().unwrap_or_default();
+                        svc.stale = !svc.stale_tasks.is_empty();
                         if run.starting {
                             if run.origins.get(&svc.id) == Some(&ServiceOrigin::Runtree) {
                                 svc.origin = ServiceOrigin::Runtree;
@@ -561,6 +564,8 @@ impl RuntimeSnapshot {
                     _ => ServiceState::Stopped,
                 }
             };
+            let stale_tasks = run.stale_services.get(&id).cloned().unwrap_or_default();
+            let stale = !stale_tasks.is_empty();
             services.push(ServiceRuntimeStatus {
                 id: id.clone(),
                 environment: run.selections[&id].clone(),
@@ -594,6 +599,10 @@ impl RuntimeSnapshot {
                 consecutive_failures: runner.map_or(0, |p| p.consecutive_failures),
                 restart_count: runner.map_or(0, |p| p.restart_count),
                 startup_readiness: run.startup_readiness.get(&id).cloned(),
+                transport: runner.map(|p| p.transport),
+                telemetry: runner.and_then(|p| p.telemetry),
+                stale,
+                stale_tasks,
                 panes,
             });
         }
@@ -777,6 +786,8 @@ fn evaluate_service_status(
         let rp_last_healthy_at = rp.last_healthy_at.clone();
         let rp_last_health_error = rp.last_health_error.clone();
         let rp_restart_count = rp.restart_count;
+        let rp_transport = rp.transport;
+        let rp_telemetry = rp.telemetry;
 
         return ServiceRuntimeStatus {
             environment: svc.environment.clone(),
@@ -807,6 +818,10 @@ fn evaluate_service_status(
             last_health_error: rp_last_health_error,
             restart_count: rp_restart_count,
             startup_readiness: None,
+            transport: Some(rp_transport),
+            telemetry: rp_telemetry,
+            stale: false,
+            stale_tasks: Vec::new(),
         };
     }
 
@@ -844,6 +859,10 @@ fn evaluate_service_status(
             last_health_error: None,
             restart_count: 0,
             startup_readiness: None,
+            transport: None,
+            telemetry: None,
+            stale: false,
+            stale_tasks: Vec::new(),
         };
     }
 
@@ -857,6 +876,7 @@ fn evaluate_service_status(
     };
     let endpoint = svc.endpoint.as_ref().and_then(|u| url::Url::parse(u).ok());
     let stopped_restarts = runner_pane.map(|p| p.restart_count).unwrap_or(0);
+    let stopped_transport = runner_pane.map(|p| p.transport);
     ServiceRuntimeStatus {
         environment: svc.environment.clone(),
         ownership: origin.ownership(svc.scope).into(),
@@ -892,6 +912,10 @@ fn evaluate_service_status(
         last_health_error: None,
         restart_count: stopped_restarts,
         startup_readiness: None,
+        transport: stopped_transport,
+        telemetry: None,
+        stale: false,
+        stale_tasks: Vec::new(),
     }
 }
 

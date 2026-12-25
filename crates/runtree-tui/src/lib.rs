@@ -62,6 +62,7 @@ mod tests {
             scope: ServiceScope::Run,
             name: "runner".into(),
             kind: PaneKind::Runner,
+            transport: runtree_protocol::PaneTransport::Pty,
             cwd: "/tmp/demo".into(),
             command: "uvicorn main:app".into(),
             pid: Some(1234),
@@ -77,6 +78,7 @@ mod tests {
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            telemetry: None,
         };
         let p_shell = PaneInfo {
             pane_id: "p2".into(),
@@ -149,6 +151,10 @@ mod tests {
                         last_health_error: None,
                         restart_count: 0,
                         startup_readiness: None,
+                        transport: Some(runtree_protocol::PaneTransport::Pty),
+                        telemetry: None,
+                        stale: false,
+                        stale_tasks: vec![],
                     }],
                     links: vec![],
                 }],
