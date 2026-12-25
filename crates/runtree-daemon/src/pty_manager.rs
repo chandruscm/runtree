@@ -51,6 +51,9 @@ struct ManagedPane {
     stop_requested: Arc<AtomicBool>,
     health_restart_requested: Arc<AtomicBool>,
     health_task: Option<tokio::task::JoinHandle<()>>,
+    before_stop: Vec<runtree_protocol::TeardownHookSpec>,
+    after_stop: Vec<runtree_protocol::TeardownHookSpec>,
+    limits: Option<runtree_protocol::ResolvedServiceLimits>,
 }
 
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
@@ -96,6 +99,8 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
             .as_deref()
             .map(normalize_path_for_fingerprint)
     };
+    let before_stop_ids: Vec<&str> = req.before_stop.iter().map(|h| h.task.id.as_str()).collect();
+    let after_stop_ids: Vec<&str> = req.after_stop.iter().map(|h| h.task.id.as_str()).collect();
     // Keep only hashes on the live pane. Expose categories, never values.
     BTreeMap::from([
         ("cwd", digest(&req.cwd)),
@@ -109,6 +114,9 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
         ("stop", digest((req.stop_signal, req.stop_timeout_ms))),
         ("restart", digest((req.restart, req.max_restarts))),
         ("health", digest(&req.health)),
+        ("limits", digest(&req.limits)),
+        ("beforeStop", digest(&before_stop_ids)),
+        ("afterStop", digest(&after_stop_ids)),
     ])
 }
 
@@ -898,6 +906,11 @@ impl PtyManager {
             if let Some(pane) = self.panes.lock().unwrap().get(&pane_info.pane_id) {
                 let mut pane = pane.lock().unwrap();
                 pane.launch = Some(launch_fingerprint(&req));
+                if is_runner {
+                    pane.before_stop = req.before_stop.clone();
+                    pane.after_stop = req.after_stop.clone();
+                    pane.limits = req.limits.clone();
+                }
             }
             if is_runner || runner_pane_id.is_empty() {
                 runner_pane_id = pane_info.pane_id.clone();
@@ -1430,6 +1443,9 @@ impl PtyManager {
             stop_requested: Arc::clone(&stop_requested),
             health_restart_requested: Arc::clone(&health_restart_requested),
             health_task: None,
+            before_stop: Vec::new(),
+            after_stop: Vec::new(),
+            limits: None,
         }));
 
         {
@@ -1695,6 +1711,9 @@ impl PtyManager {
 
     pub async fn stop_service(&self, req: &StopServiceRequest) -> RuntreeResult<()> {
         let mut is_shared_key = req.deployment.worktree_path.is_none();
+        let mut before_stop = Vec::new();
+        let mut after_stop = Vec::new();
+        let mut runner_dep_id = String::new();
         let target_ids: Vec<String> = {
             let map = self.panes.lock().expect("panes map lock");
             map.values()
@@ -1706,6 +1725,11 @@ impl PtyManager {
                         if g.info.scope != runtree_protocol::ServiceScope::Run {
                             is_shared_key = true;
                         }
+                        if g.info.kind == PaneKind::Runner {
+                            before_stop = g.before_stop.clone();
+                            after_stop = g.after_stop.clone();
+                            runner_dep_id = g.info.deployment_id.clone();
+                        }
                         Some(g.info.pane_id.clone())
                     } else {
                         None
@@ -1713,6 +1737,19 @@ impl PtyManager {
                 })
                 .collect()
         };
+
+        let run_hooks = !req.force && !req.skip_hooks;
+        if run_hooks && !before_stop.is_empty() {
+            execute_teardown_hooks(
+                &self.observation,
+                &req.deployment,
+                &runner_dep_id,
+                &req.service_id,
+                "before-stop",
+                before_stop,
+            )
+            .await;
+        }
 
         // Stop all panes for this service (`runner` + companion `shell` splits) concurrently
         let mut join_set = tokio::task::JoinSet::new();
@@ -1739,6 +1776,19 @@ impl PtyManager {
                 return Err(e);
             }
         }
+
+        if run_hooks && !after_stop.is_empty() {
+            execute_teardown_hooks(
+                &self.observation,
+                &req.deployment,
+                &runner_dep_id,
+                &req.service_id,
+                "after-stop",
+                after_stop,
+            )
+            .await;
+        }
+
         // Clean up shared-service (`worktree`/`repository`) observation timelines once no panes remain for that key.
         if is_shared_key {
             let has_remaining = self
@@ -2105,6 +2155,41 @@ impl PtyManager {
 
         let guard = pane_arc.lock().expect("pane lock");
         Ok(guard.snapshot())
+    }
+}
+
+async fn execute_teardown_hooks(
+    observation: &Arc<ObservationStore>,
+    deployment: &runtree_protocol::DeploymentKey,
+    _deployment_id: &str,
+    service_id: &str,
+    phase: &str,
+    hooks: Vec<runtree_protocol::TeardownHookSpec>,
+) {
+    for mut spec in hooks {
+        // Rehydrate provenance-only sensitive values stripped by `#[serde(skip)]` over RPC.
+        spec.task.sensitive = spec.sensitive.clone();
+        let task_id = spec.task.id.clone();
+        observation.record_lifecycle(
+            deployment,
+            Some(service_id.to_string()),
+            None,
+            format!("{phase}-started"),
+            None,
+            Some(format!("task={task_id}")),
+        );
+        if let Err(err) = crate::orchestrator::execute_task(&spec.task).await {
+            let redacted = spec.sensitive.redact_error(err);
+            let detail = format!("task={task_id}: {}", redacted.message);
+            observation.record_lifecycle(
+                deployment,
+                Some(service_id.to_string()),
+                None,
+                format!("{phase}-failed"),
+                None,
+                Some(spec.sensitive.redact(&detail)),
+            );
+        }
     }
 }
 

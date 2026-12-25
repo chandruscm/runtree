@@ -2135,7 +2135,10 @@ defaultPreset: local
     for entry in fs::read_dir(&state_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         assert!(
-            matches!(name.as_str(), "daemon.sock" | "daemon.lock" | "daemon.json"),
+            matches!(
+                name.as_str(),
+                "daemon.sock" | "daemon.lock" | "daemon.json" | "runs" | "worktree-data"
+            ),
             "unexpected file written to state_dir (secrets must stay RAM-only): {name}"
         );
     }

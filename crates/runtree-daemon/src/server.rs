@@ -449,6 +449,13 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
                 release_worktree_slot(&repo_root, &wt_slug);
             }
             remove_worktree_state(&wt_path);
+            let wt_for_prune = wt_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(data_dir) = runtree_core::paths::worktree_data_dir(&wt_for_prune) {
+                    runtree_core::paths::remove_scratch_dir_if_exists(&data_dir);
+                }
+            })
+            .await;
         }
     }
 
@@ -708,6 +715,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                             .await
                             .unwrap_or_default();
                         if !missing_keys.is_empty() {
+                            let mut removed_run_ids = Vec::new();
                             rec_ctx
                                 .runs
                                 .lock()
@@ -721,9 +729,21 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                                             .unwrap_or_else(|e| e.into_inner())
                                             .forget(&run.id);
                                         rec_ctx.observation.forget_timeline(key);
+                                        removed_run_ids.push(run.id.clone());
                                     }
                                     !missing
                                 });
+                            if !removed_run_ids.is_empty() {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    for rid in removed_run_ids {
+                                        if let Ok(dir) = runtree_core::paths::run_scratch_dir(&rid)
+                                        {
+                                            runtree_core::paths::remove_scratch_dir_if_exists(&dir);
+                                        }
+                                    }
+                                })
+                                .await;
+                            }
                         }
                         if cleaned > 0 {
                             rec_ctx.touch_activity();
@@ -1517,13 +1537,28 @@ async fn process_client_line(
             }
         }
         RpcMethod::ForgetPendingStart { key, token } => {
-            let mut pending = ctx.pending_starts.lock().unwrap();
-            if pending.get(&key).is_some_and(|entry| entry.token == token) {
-                pending.remove(&key);
-                drop(pending);
-                if !ctx.runs.lock().unwrap().contains_key(&key) {
-                    ctx.observation.forget_timeline(&key);
+            let removed_id = {
+                let mut pending = ctx.pending_starts.lock().unwrap();
+                if pending.get(&key).is_some_and(|entry| entry.token == token) {
+                    let removed = pending.remove(&key);
+                    drop(pending);
+                    if !ctx.runs.lock().unwrap().contains_key(&key) {
+                        ctx.observation.forget_timeline(&key);
+                        removed.map(|e| e.run.id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(run_id) = removed_id {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(dir) = runtree_core::paths::run_scratch_dir(&run_id) {
+                        runtree_core::paths::remove_scratch_dir_if_exists(&dir);
+                    }
+                })
+                .await;
             }
             Ok(RpcResultData::Ok)
         }
@@ -1768,6 +1803,14 @@ async fn process_client_line(
             ctx.observation.forget_timeline(&key);
             ctx.observation
                 .clear_rollback_archive(&key, removed_id.as_deref());
+            if let Some(run_id) = removed_id {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(dir) = runtree_core::paths::run_scratch_dir(&run_id) {
+                        runtree_core::paths::remove_scratch_dir_if_exists(&dir);
+                    }
+                })
+                .await;
+            }
             Ok(RpcResultData::Ok)
         }
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),

@@ -367,7 +367,7 @@ fn environment_sharing_observations(
                 causes.push("worktree.* templates");
             }
             if variance.run_id {
-                causes.push("run.id");
+                causes.push("run.* templates");
             }
             if variance.context_or_peer {
                 causes.push("context or peer selection");
@@ -375,7 +375,7 @@ fn environment_sharing_observations(
             let guidance = if variance.worktree && !variance.run_id {
                 " Switch to `scope: worktree` or remove worktree-varying templates from repository-shared launch inputs."
             } else if variance.run_id {
-                " Switch to `scope: run` or remove `run.id` from shared launch inputs."
+                " Switch to `scope: run` or remove `run.id` / `run.dir` from shared launch inputs."
             } else {
                 ""
             };
@@ -799,6 +799,8 @@ pub fn inspect_design(config: &RuntreeConfig) -> DesignInspection {
                 .iter()
                 .chain(&env_cfg.before_start)
                 .chain(&env_cfg.after_ready)
+                .chain(&env_cfg.before_stop)
+                .chain(&env_cfg.after_stop)
             {
                 attached_tasks.insert(task_id.clone());
             }

@@ -103,6 +103,9 @@ pub fn render_worktree_hook_with_main(
     let db_s = db_slug(&wt.slug);
     let branch = wt.branch.as_deref().unwrap_or(&wt.slug);
     let slot_s = slot.to_string();
+    let data_dir = crate::paths::worktree_data_dir(&wt.path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
 
     let rendered = HOOK_TEMPLATE_RE
         .replace_all(cmd, |caps: &regex::Captures| match caps[1].trim() {
@@ -113,6 +116,7 @@ pub fn render_worktree_hook_with_main(
             "worktree.slot" => slot_s.clone(),
             "worktree.path" => wt.path.clone(),
             "worktree.mainPath" => main_repo_root.unwrap_or(&wt.path).to_string(),
+            "worktree.dataDir" => data_dir.clone().unwrap_or_else(|| caps[0].to_string()),
             _ => caps[0].to_string(),
         })
         .into_owned();
@@ -124,6 +128,9 @@ pub fn render_worktree_hook_with_main(
     env.insert("RUNTREE_WORKTREE_BRANCH".into(), branch.to_string());
     env.insert("RUNTREE_WORKTREE_SLOT".into(), slot_s);
     env.insert("RUNTREE_WORKTREE_PATH".into(), wt.path.clone());
+    if let Some(ref dd) = data_dir {
+        env.insert("RUNTREE_WORKTREE_DATA_DIR".into(), dd.clone());
+    }
     if let Some(main_root) = main_repo_root {
         env.insert("RUNTREE_MAIN_WORKTREE_PATH".into(), main_root.to_string());
     }
@@ -2254,5 +2261,8 @@ pub fn remove_worktree(
     run_git(repo_root, &args)?;
     release_worktree_slot(&ctx.repo_root, &target.slug);
     remove_worktree_state(&target.path);
+    if let Ok(data_dir) = crate::paths::worktree_data_dir(&target.path) {
+        crate::paths::remove_scratch_dir_if_exists(&data_dir);
+    }
     Ok(pre_remove_ran)
 }

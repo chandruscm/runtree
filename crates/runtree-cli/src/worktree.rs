@@ -28,11 +28,13 @@ use crate::target;
 
 pub(crate) fn task_phases(
     env: &runtree_protocol::EnvironmentConfig,
-) -> [(&'static str, &[String]); 3] {
+) -> [(&'static str, &[String]); 5] {
     [
         ("prepare", &env.prepare),
         ("beforeStart", &env.before_start),
         ("afterReady", &env.after_ready),
+        ("beforeStop", &env.before_stop),
+        ("afterStop", &env.after_stop),
     ]
 }
 
@@ -670,6 +672,9 @@ pub(crate) async fn handle_wt_cmd(
                 release_worktree_slot(&ctx.repo_root, &orphan.slug);
                 if !orphan.path.is_empty() {
                     remove_worktree_state(&orphan.path);
+                    if let Ok(data_dir) = runtree_core::paths::worktree_data_dir(&orphan.path) {
+                        runtree_core::paths::remove_scratch_dir_if_exists(&data_dir);
+                    }
                 }
 
                 cleaned_reports.push(json!({

@@ -603,6 +603,19 @@ pub async fn prepare_with_progress(
             }
         }
     }
+    if !ids.is_empty()
+        && let Ok(wt_data_dir) = runtree_core::paths::worktree_data_dir(&wt.path)
+    {
+        tokio::task::spawn_blocking(move || runtree_core::paths::ensure_scratch_dir(&wt_data_dir))
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+    }
     for id in ids {
         let task = resolve(id)?;
         if let Some(client) = &mut client {
@@ -1045,6 +1058,7 @@ async fn check_ownership(
 /// A preview uses the same read-only comparison without allocating ports or starting a daemon.
 pub async fn check_managed_reuse(
     client: &mut DaemonClient,
+    config: &RuntreeConfig,
     plan: &ResolvedDeployment,
     existing: &DeploymentStatus,
     passthrough: &[String],
@@ -1056,7 +1070,7 @@ pub async fn check_managed_reuse(
             .iter()
             .any(|e| e.id == svc.id && e.origin == ServiceOrigin::Runtree)
         {
-            let request = build_start_service_request(plan, svc, passthrough);
+            let request = build_start_service_request(config, plan, svc, passthrough)?;
             client
                 .call(RpcMethod::CheckLaunch(Box::new(request)))
                 .await?;
@@ -1257,6 +1271,7 @@ impl<'a> LaunchBatch<'a> {
     async fn launch(
         &mut self,
         client: &mut DaemonClient,
+        config: &RuntreeConfig,
         resolved: &ResolvedDeployment,
         svc: &'a ResolvedService,
         passthrough: &[String],
@@ -1264,7 +1279,7 @@ impl<'a> LaunchBatch<'a> {
         replacing_owned: bool,
         pending: Option<(&mut RunRecord, u64)>,
     ) -> RuntreeResult<ServiceActionResult> {
-        let request = build_start_service_request(resolved, svc, passthrough);
+        let request = build_start_service_request(config, resolved, svc, passthrough)?;
         if !replacing_owned {
             self.launched.push(svc);
         }
@@ -1497,7 +1512,14 @@ async fn start_prepared(
     prepare_allocated_ports(&mut client, &panes, initial, &mut inputs).await?;
 
     let resolved = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
-    check_managed_reuse(&mut client, &resolved, &existing_dep, &opts.env_passthrough).await?;
+    check_managed_reuse(
+        &mut client,
+        config,
+        &resolved,
+        &existing_dep,
+        &opts.env_passthrough,
+    )
+    .await?;
 
     let target_services = &resolved.services;
     let prev_run = client.ping().await.ok().and_then(|p| {
@@ -1534,6 +1556,28 @@ async fn start_prepared(
     let mut batch = LaunchBatch::default();
     let launch_res: RuntreeResult<DeploymentKey> = {
         let launch_fut = async {
+            // Materialize run and worktree scratch directories before beforeStart hooks or service launch.
+            {
+                let run_dir = resolved.run_dir.clone();
+                let wt_data_dir = resolved.worktree_data_dir.clone();
+                tokio::task::spawn_blocking(move || -> RuntreeResult<()> {
+                    if let Some(ref rd) = run_dir {
+                        runtree_core::paths::ensure_scratch_dir(std::path::Path::new(rd))?;
+                    }
+                    if let Some(ref wd) = wt_data_dir {
+                        runtree_core::paths::ensure_scratch_dir(std::path::Path::new(wd))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    RuntreeError::new(
+                        "IO_ERROR",
+                        format!("Scratch directory setup failed: {e}"),
+                        ExitCode::GeneralError,
+                    )
+                })??;
+            }
             // Ensure built-in reverse proxy is running ONLY when at least one targeted service uses `mode: proxy`
             if resolved.routing_enabled
                 && target_services.iter().any(|s| {
@@ -1751,6 +1795,7 @@ async fn start_prepared(
                     batch
                         .launch(
                             &mut client,
+                            config,
                             &resolved,
                             svc,
                             &opts.env_passthrough,
@@ -2194,7 +2239,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             {
                 client
                     .call(RpcMethod::CheckLaunch(Box::new(
-                        build_start_service_request(&resolved, svc, &[]),
+                        build_start_service_request(config, &resolved, svc, &[])?,
                     )))
                     .await?;
             }
@@ -2256,6 +2301,7 @@ pub async fn restart_service_or_deployment_with_refresh(
                 let mut action = batch
                     .launch(
                         &mut client,
+                        config,
                         &resolved,
                         svc,
                         &[],
@@ -2514,11 +2560,32 @@ pub fn collect_caller_env(
     (caller_path, caller_env)
 }
 
+fn resolve_teardown_hooks(
+    config: &RuntreeConfig,
+    resolved: &ResolvedDeployment,
+    task_ids: &[String],
+) -> RuntreeResult<Vec<runtree_protocol::TeardownHookSpec>> {
+    let mut hooks = Vec::with_capacity(task_ids.len());
+    let caller_path = std::env::var("PATH").ok();
+    for task_id in task_ids {
+        let mut task = resolve_task(config, resolved, task_id)?;
+        if let Some(ref path) = caller_path {
+            task.env
+                .entry("PATH".into())
+                .or_insert_with(|| path.clone());
+        }
+        let sensitive = task.sensitive.clone();
+        hooks.push(runtree_protocol::TeardownHookSpec { task, sensitive });
+    }
+    Ok(hooks)
+}
+
 fn build_start_service_request(
+    config: &RuntreeConfig,
     resolved: &ResolvedDeployment,
     svc: &ResolvedService,
     cli_passthrough: &[String],
-) -> StartServiceRequest {
+) -> RuntreeResult<StartServiceRequest> {
     let eff_dep_id = match svc.scope {
         ServiceScope::Repository => {
             runtree_core::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
@@ -2574,6 +2641,8 @@ fn build_start_service_request(
     });
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);
+    let before_stop = resolve_teardown_hooks(config, resolved, &svc.before_stop)?;
+    let after_stop = resolve_teardown_hooks(config, resolved, &svc.after_stop)?;
 
     let sensitive = resolved.sensitive.relevant_to(&format!(
         "{}\n{}\n{}\n{}\n{}",
@@ -2587,7 +2656,7 @@ fn build_start_service_request(
             .join("\n"),
         serde_json::to_string(&svc.health).expect("serializable health check")
     ));
-    StartServiceRequest {
+    Ok(StartServiceRequest {
         sensitive,
         deployment_id: eff_dep_id,
         repo_root: resolved.repo_root.clone(),
@@ -2611,11 +2680,11 @@ fn build_start_service_request(
         health: svc.health.clone(),
         stdio: svc.stdio,
         limits: svc.limits.clone(),
-        before_stop: Vec::new(),
-        after_stop: Vec::new(),
+        before_stop,
+        after_stop,
         cols: 100,
         rows: 30,
-    }
+    })
 }
 
 async fn check_service_fixed_ports_available(

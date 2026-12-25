@@ -294,12 +294,23 @@ pub fn resolve_inputs(
         runtree_env.insert(k.clone(), v.clone());
         map.insert(k, v);
     };
+    let run_dir_str = crate::paths::run_scratch_dir(&run_id)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let worktree_data_dir_str = crate::paths::worktree_data_dir(&worktree.path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let run_dir_ref = run_dir_str.as_deref().unwrap_or("");
+    let worktree_data_dir_ref = worktree_data_dir_str.as_deref().unwrap_or("");
     insert_runtree_var(
         &mut env_base,
         "RUNTREE_PROJECT".into(),
         config.project.clone(),
     );
     insert_runtree_var(&mut env_base, "RUNTREE_RUN_ID".into(), run_id.clone());
+    if let Some(ref rd) = run_dir_str {
+        insert_runtree_var(&mut env_base, "RUNTREE_RUN_DIR".into(), rd.clone());
+    }
     insert_runtree_var(
         &mut env_base,
         "RUNTREE_WORKTREE_SLUG".into(),
@@ -320,6 +331,13 @@ pub fn resolve_inputs(
         "RUNTREE_WORKTREE_PATH".into(),
         worktree.path.clone(),
     );
+    if let Some(ref dd) = worktree_data_dir_str {
+        insert_runtree_var(
+            &mut env_base,
+            "RUNTREE_WORKTREE_DATA_DIR".into(),
+            dd.clone(),
+        );
+    }
     for (svc_id, ep) in &service_endpoints {
         let upper = to_env_ident(svc_id);
         if let Some(ref origin) = ep.origin {
@@ -516,9 +534,11 @@ pub fn resolve_inputs(
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
+            run_dir: run_dir_ref,
             scope: &svc_scope,
             service_id: Some(svc_id),
             worktree,
+            worktree_data_dir: worktree_data_dir_ref,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
             env_name,
@@ -709,9 +729,19 @@ pub fn resolve_inputs(
             let mut svc_tainted = BTreeSet::new();
             let mut svc_explicit_keys = base_explicit_keys.clone();
             if base_svc.scope != ServiceScope::Run {
-                // A repository provider must not inherit the first consumer's worktree
+                // A shared provider must not inherit the first consumer's run-scoped
                 // or unrelated endpoint variables. Bind dependencies explicitly via env.
-                svc_env.retain(|key, _| !runtree_env.contains_key(key) || key == "RUNTREE_PROJECT");
+                let scope = base_svc.scope;
+                svc_env.retain(|key, _| {
+                    !runtree_env.contains_key(key)
+                        || matches!(
+                            key.as_str(),
+                            "RUNTREE_PROJECT"
+                                | "RUNTREE_ROUTING_CA_CERT"
+                                | "RUNTREE_ROUTING_CA_BUNDLE"
+                        )
+                        || (scope == ServiceScope::Worktree && key == "RUNTREE_WORKTREE_DATA_DIR")
+                });
             }
             let mut svc_missing_files = Vec::new();
             let mut svc_missing_templates = BTreeMap::new();
@@ -1490,9 +1520,11 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
+                    run_dir: run_dir_ref,
                     service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.ready", resolved_services[svc_idx].id),
                     worktree,
+                    worktree_data_dir: worktree_data_dir_ref,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
                     env_name,
@@ -1560,9 +1592,11 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
+                    run_dir: run_dir_ref,
                     service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.health", resolved_services[svc_idx].id),
                     worktree,
+                    worktree_data_dir: worktree_data_dir_ref,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
                     env_name,
@@ -1691,9 +1725,11 @@ pub fn resolve_inputs(
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
+            run_dir: run_dir_ref,
             scope: &config_path,
             service_id: chk.env_from.as_deref(),
             worktree,
+            worktree_data_dir: worktree_data_dir_ref,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
             env_name,
@@ -1847,7 +1883,7 @@ pub fn resolve_inputs(
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
         routing_ca_bundle: None,
-        run_dir: None,
-        worktree_data_dir: None,
+        run_dir: run_dir_str,
+        worktree_data_dir: worktree_data_dir_str,
     })
 }

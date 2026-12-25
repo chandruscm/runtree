@@ -245,6 +245,67 @@ pub fn ca_key_path() -> RuntreeResult<PathBuf> {
     Ok(tls_dir_path()?.join("ca-key.pem"))
 }
 
+pub fn runs_scratch_root() -> RuntreeResult<PathBuf> {
+    Ok(runtree_home_dir()?.join("runs"))
+}
+
+/// Returns the ephemeral per-run scratch directory `<state-dir>/runs/<run-id>`.
+/// Validates that `run_id` is a safe single path segment. Does not create directories.
+pub fn run_scratch_dir(run_id: &str) -> RuntreeResult<PathBuf> {
+    if run_id.is_empty()
+        || run_id == "."
+        || run_id == ".."
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id.contains("..")
+    {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!("Invalid run ID for scratch directory: `{run_id}`"),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    Ok(runs_scratch_root()?.join(run_id))
+}
+
+pub fn worktree_data_root() -> RuntreeResult<PathBuf> {
+    Ok(runtree_home_dir()?.join("worktree-data"))
+}
+
+/// Returns the persistent per-worktree data directory `<state-dir>/worktree-data/<hash>`.
+/// Hashes `worktree_path` directly without canonicalizing so removed worktrees resolve identically.
+/// Does not create directories.
+pub fn worktree_data_dir(worktree_path: &str) -> RuntreeResult<PathBuf> {
+    let hash = crate::worktree_state::fnv1a64_hex(worktree_path);
+    Ok(worktree_data_root()?.join(hash))
+}
+
+/// Ensures an ephemeral/worktree scratch directory exists with `0o700` owner-only permissions.
+pub fn ensure_scratch_dir(path: &Path) -> RuntreeResult<()> {
+    let home = runtree_home_dir()?;
+    ensure_secure_dir(&home)?;
+    if let Some(parent) = path.parent()
+        && parent != home
+    {
+        ensure_secure_dir(parent)?;
+    }
+    ensure_secure_dir(path)
+}
+
+/// Safely removes a scratch directory if it exists, refusing symlinks or foreign-owned directories.
+pub fn remove_scratch_dir_if_exists(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if meta.uid() != nix::unistd::geteuid().as_raw() {
+        return;
+    }
+    let _ = fs::remove_dir_all(path);
+}
+
 /// A stable readable prefix plus the canonical main checkout's identity. Never
 /// consult a remote or the YAML (either may change while this clone stays put).
 pub fn project_config_dir_for_repo(repo_root: &Path) -> RuntreeResult<PathBuf> {

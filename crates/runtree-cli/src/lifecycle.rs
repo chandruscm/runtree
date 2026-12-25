@@ -349,7 +349,14 @@ pub(crate) async fn handle_start_cmd(
                     resolved
                 };
                 if let Some(client) = &mut preview_client {
-                    check_managed_reuse(client, &resolved, &existing_dep, &env_passthrough).await?;
+                    check_managed_reuse(
+                        client,
+                        &loaded.config,
+                        &resolved,
+                        &existing_dep,
+                        &env_passthrough,
+                    )
+                    .await?;
                 }
                 let reusable = |id: &str| {
                     existing_dep.services.iter().find(|st| {

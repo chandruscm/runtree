@@ -206,12 +206,18 @@ pub struct ServicePlan {
     /// Declaration sites for checking public names before any service inputs run.
     #[serde(skip)]
     export_reads: BTreeMap<(String, String), String>,
-    /// Declaration sites reading worktree-varying templates (`worktree.slug`, `dbSlug`, `slot`, `branch`, `path`).
+    /// Declaration sites reading worktree-varying templates (`worktree.slug`, `dbSlug`, `slot`, `branch`, `path`, `dataDir`).
     #[serde(skip)]
     worktree_read_sites: BTreeSet<String>,
-    /// Declaration sites reading `run.id`.
+    /// Declaration sites reading `worktree.dataDir` specifically (disallowed in repository scope).
+    #[serde(skip)]
+    worktree_data_dir_read_sites: BTreeSet<String>,
+    /// Declaration sites reading `run.id` / `run.dir`.
     #[serde(skip)]
     run_id_read_sites: BTreeSet<String>,
+    /// Declaration sites reading `run.dir` specifically (disallowed in worktree/repository scope).
+    #[serde(skip)]
+    run_dir_read_sites: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_reads: BTreeMap<String, BTreeSet<String>>,
     pub task_requires: BTreeSet<String>,
@@ -549,8 +555,14 @@ impl ServicePlan {
                     CoalesceTerm::Other(other) => {
                         if crate::template::is_worktree_varying_builtin(other) {
                             self.worktree_read_sites.insert(path.into());
+                            if other == "worktree.dataDir" {
+                                self.worktree_data_dir_read_sites.insert(path.into());
+                            }
                         } else if crate::template::is_run_varying_builtin(other) {
                             self.run_id_read_sites.insert(path.into());
+                            if other == "run.dir" {
+                                self.run_dir_read_sites.insert(path.into());
+                            }
                         }
                     }
                     _ => {}
@@ -1029,11 +1041,57 @@ pub(crate) fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
         })
 }
 
+fn check_scratch_scope_variance(
+    subject: &str,
+    scope: runtree_protocol::ServiceScope,
+    plan: &ServicePlan,
+) -> RuntreeResult<()> {
+    if scope != runtree_protocol::ServiceScope::Run
+        && let Some(field) = plan.run_dir_read_sites.first()
+    {
+        return Err(RuntreeError::new(
+            "SHARED_SCOPE_VARIANCE",
+            format!(
+                "{subject} uses `{field}` referencing `{{{{ run.dir }}}}`, which is only valid in `scope: run`"
+            ),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", field.clone().into())
+        .with_detail("template", "run.dir".into())
+        .with_hint(
+            "Use `{{ worktree.dataDir }}` for `scope: worktree`, switch to `scope: run`, or remove `{{ run.dir }}`.",
+        ));
+    }
+    if scope == runtree_protocol::ServiceScope::Repository
+        && let Some(field) = plan.worktree_data_dir_read_sites.first()
+    {
+        return Err(RuntreeError::new(
+            "SHARED_SCOPE_VARIANCE",
+            format!(
+                "{subject} uses `{field}` referencing `{{{{ worktree.dataDir }}}}`, which is not allowed in `scope: repository`"
+            ),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", field.clone().into())
+        .with_detail("template", "worktree.dataDir".into())
+        .with_hint(
+            "Switch to `scope: worktree` (or `scope: run`), or remove `{{ worktree.dataDir }}` from repository-scoped definitions.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> RuntreeResult<()> {
     let catalog = catalog(config);
     for (id, service) in &config.services {
         for (name, env) in &service.environments {
-            catalog.check_references(&catalog.service_plan(id, name, env), None)?;
+            let plan = catalog.service_plan(id, name, env);
+            catalog.check_references(&plan, None)?;
+            check_scratch_scope_variance(
+                &format!("services.{id}.environments.{name}"),
+                env.scope,
+                &plan,
+            )?;
         }
     }
     for (id, verify) in &config.verify {
@@ -1049,6 +1107,7 @@ pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> R
         let mut plan = ServicePlan::default();
         plan.task(id, task);
         catalog.check_references(&plan, None)?;
+        check_scratch_scope_variance(&format!("tasks.{id}"), task.scope, &plan)?;
     }
     Ok(())
 }
@@ -1552,7 +1611,13 @@ impl Catalog<'_> {
         }
         // Checks and hooks run after resolution, so cannot form a cycle in
         // computed exports.
-        for task_id in env.before_start.iter().chain(&env.after_ready) {
+        for task_id in env
+            .before_start
+            .iter()
+            .chain(&env.after_ready)
+            .chain(&env.before_stop)
+            .chain(&env.after_stop)
+        {
             let Some(task) = self.tasks.get(task_id) else {
                 continue;
             };
@@ -1646,6 +1711,8 @@ impl Catalog<'_> {
                 .iter()
                 .chain(&env.before_start)
                 .chain(&env.after_ready)
+                .chain(&env.before_stop)
+                .chain(&env.after_stop)
                 .any(|id| self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)))
             || env.bind.iter().any(|(id, record)| {
                 record.as_ref().is_some_and(|name| {
@@ -1667,6 +1734,8 @@ impl Catalog<'_> {
             .iter()
             .chain(&env.before_start)
             .chain(&env.after_ready)
+            .chain(&env.before_stop)
+            .chain(&env.after_stop)
         {
             if self.tasks.get(id).is_some_and(|t| t.confirm == Some(true)) {
                 let label = format!("task:{id}");
