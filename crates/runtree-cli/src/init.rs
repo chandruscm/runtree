@@ -1,10 +1,19 @@
 use super::*;
+use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use prompts::SelectOption;
-use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources, LoadedConfig};
+use runtree_core::clipboard::copy_to_clipboard_with_options;
+use runtree_core::config::{ConfigMode, ConfigReport, ConfigSources, LoadedConfig, load_config};
+use runtree_core::prompt::build_setup_prompt;
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
 use runtree_core::skill::{FileDiffSummary, GuidePaths, GuidePlan, guide_choices, plan_agent_docs};
+use runtree_core::worktrees::{HydrateOptions, find_missing_env_template_pairs, hydrate_worktree};
+use runtree_protocol::RuntreeConfig;
 use runtree_tui::menu::symbol;
+use serde_json::json;
+use std::path::Path;
+
+use crate::output::{outln, print_json_ok};
 
 fn mode_parser() -> impl TypedValueParser<Value = ConfigMode> {
     PossibleValuesParser::new(ConfigMode::ALL.map(ConfigMode::name)).try_map(ConfigMode::try_from)
