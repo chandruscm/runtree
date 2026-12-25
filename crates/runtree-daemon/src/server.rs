@@ -1909,33 +1909,26 @@ async fn process_client_line(
                     ));
                 };
                 let scope = run_traffic_scope(ctx, &run);
-                let mut deployment_ids: Vec<String> = scope.deployment_ids.into_iter().collect();
-                for (dep_id, _) in &scope.service_pairs {
-                    if !deployment_ids.contains(dep_id) {
-                        deployment_ids.push(dep_id.clone());
-                    }
-                }
-                let has_route = ctx.proxy.list_routes().iter().any(|r| {
-                    r.deployment_id
-                        .as_deref()
-                        .is_some_and(|did| deployment_ids.iter().any(|id| id == did))
-                });
+                let override_target = crate::proxy::DefaultRouteOverride {
+                    run_id: target_run_id,
+                    service_targets: scope.service_pairs.into_iter().collect(),
+                };
+                let has_route = ctx
+                    .proxy
+                    .list_routes()
+                    .iter()
+                    .any(|r| override_target.matches(r));
                 if !has_route {
                     break 'default_route Err(RuntreeError::new(
                         "NO_PROXY_ROUTE",
-                        format!("Run `{target_run_id}` has no active proxy routes"),
+                        format!("Run `{}` has no active proxy routes", override_target.run_id),
                         ExitCode::InvalidArgs,
                     )
                     .with_hint(
                         "Choose a run with at least one active proxy-routed service (check `runtree daemon runs`).",
                     ));
                 }
-                let active_id =
-                    ctx.proxy
-                        .set_default_route(Some(crate::proxy::DefaultRouteOverride {
-                            run_id: target_run_id,
-                            deployment_ids,
-                        }));
+                let active_id = ctx.proxy.set_default_route(Some(override_target));
                 let _ = ctx.events_tx.send(RpcPushEvent::RoutesChanged);
                 Ok(RpcResultData::DefaultRoute {
                     deployment_id: active_id,

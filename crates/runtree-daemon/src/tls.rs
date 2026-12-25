@@ -283,12 +283,28 @@ impl ResolvesServerCert for DynamicSniResolver {
     }
 }
 
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt as _;
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+    }
+    false
+}
+
 fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
     if let Ok(env_file) = std::env::var("SSL_CERT_FILE") {
         let trimmed = env_file.trim();
         if !trimmed.is_empty() {
             let p = Path::new(trimmed);
-            if p != exclude_path
+            if !is_same_file(p, exclude_path)
                 && p.is_file()
                 && let Ok(content) = fs::read_to_string(p)
                 && content.contains("-----BEGIN CERTIFICATE-----")
@@ -305,7 +321,7 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
         "/etc/ssl/cert.pem",
     ] {
         let p = Path::new(candidate);
-        if p != exclude_path
+        if !is_same_file(p, exclude_path)
             && p.is_file()
             && let Ok(content) = fs::read_to_string(p)
             && content.contains("-----BEGIN CERTIFICATE-----")
@@ -338,6 +354,7 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("pem")
+                && !is_same_file(&p, exclude_path)
                 && let Ok(content) = fs::read_to_string(&p)
                 && content.contains("-----BEGIN CERTIFICATE-----")
             {
@@ -353,6 +370,8 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
     }
     None
 }
+
+static NEXT_CA_BUNDLE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Ensures `<state-dir>/tls/ca-bundle.pem` exists by merging OS root CA certificates with
 /// `runtree`'s local CA certificate atomically without requiring root privileges.
@@ -402,8 +421,8 @@ pub(crate) fn ensure_merged_ca_bundle_in(
         merged.push('\n');
     }
 
-    let tmp_path = dir.join(format!("ca-bundle.pem.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
+    let seq = NEXT_CA_BUNDLE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("ca-bundle.pem.tmp.{}.{seq}", std::process::id()));
     {
         let mut f = OpenOptions::new()
             .create_new(true)
@@ -503,11 +522,11 @@ pub(crate) fn build_tls_server_config_in(
                 )
             })?;
 
-        if let Some(dir) = ca_dir {
-            let _ = ensure_merged_ca_bundle_in(dir, Some(Path::new(&cert_expanded)));
-        } else if let Ok(dir) = tls_dir_path() {
-            let _ = ensure_merged_ca_bundle_in(&dir, Some(Path::new(&cert_expanded)));
-        }
+        let target_dir = match ca_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => tls_dir_path()?,
+        };
+        ensure_merged_ca_bundle_in(&target_dir, Some(Path::new(&cert_expanded)))?;
 
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -523,13 +542,13 @@ pub(crate) fn build_tls_server_config_in(
         let ca = match ca_dir {
             Some(dir) => {
                 let ca = ensure_local_ca_in(dir)?;
-                let _ = ensure_merged_ca_bundle_in(dir, None);
+                ensure_merged_ca_bundle_in(dir, Some(&ca.cert_path))?;
                 ca
             }
             None => {
                 let dir = tls_dir_path()?;
                 let ca = ensure_local_ca_in(&dir)?;
-                let _ = ensure_merged_ca_bundle_in(&dir, None);
+                ensure_merged_ca_bundle_in(&dir, Some(&ca.cert_path))?;
                 ca
             }
         };

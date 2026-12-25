@@ -347,6 +347,7 @@ pub struct ReadyProbeContext<'a> {
 struct PreparedHttpProbe {
     url: String,
     host_header: Option<String>,
+    preferred_host: Option<String>,
     routing_tld: String,
     timeout: Duration,
     is_local_proxy: bool,
@@ -998,9 +999,11 @@ async fn execute_staged_http_probe(
             }
             let raw_next = next_url.to_string();
             let (rewritten_next, next_parsed, same_origin, next_host_header) =
-                if let Some((rw_url, rw_host, _)) =
-                    apply_loopback_rewrite(&raw_next, &probe.loopback_rewrites)
-                {
+                if let Some((rw_url, rw_host, _)) = apply_loopback_rewrite(
+                    &raw_next,
+                    &probe.loopback_rewrites,
+                    probe.preferred_host.as_deref(),
+                ) {
                     let np = url::Url::parse(&rw_url).unwrap_or(next_url);
                     let same = parsed.scheme() == np.scheme()
                         && parsed.host_str() == np.host_str()
@@ -1400,32 +1403,81 @@ where
     .await
 }
 
+fn host_header_matches_hostname(host_header: Option<&str>, preferred_host: &str) -> bool {
+    let Some(hdr) = host_header else {
+        return false;
+    };
+    let bare = if let Some(rest) = hdr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(hdr)
+    } else {
+        hdr.split(':').next().unwrap_or(hdr)
+    };
+    bare.eq_ignore_ascii_case(preferred_host)
+}
+
 fn apply_loopback_rewrite(
     raw_url: &str,
     rewrites: &[runtree_protocol::LoopbackRewrite],
+    preferred_host: Option<&str>,
 ) -> Option<(String, Option<String>, bool)> {
-    let mut best: Option<(&runtree_protocol::LoopbackRewrite, &str)> = None;
+    let parsed_raw = url::Url::parse(raw_url).ok()?;
+    let raw_scheme = parsed_raw.scheme();
+    let raw_host = parsed_raw.host_str()?;
+    let raw_port = parsed_raw.port_or_known_default();
+    let raw_path = parsed_raw.path();
+
+    let mut best: Option<(&runtree_protocol::LoopbackRewrite, usize, bool, String)> = None;
     for rw in rewrites {
-        let origin = rw.public_origin.trim_end_matches('/');
-        if origin.is_empty() {
+        let origin_str = rw.public_origin.trim_end_matches('/');
+        if origin_str.is_empty() {
             continue;
         }
-        if let Some(rest) = raw_url.strip_prefix(origin)
-            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
+        let Ok(parsed_origin) = url::Url::parse(origin_str) else {
+            continue;
+        };
+        if !parsed_origin.scheme().eq_ignore_ascii_case(raw_scheme)
+            || parsed_origin.port_or_known_default() != raw_port
+            || parsed_origin
+                .host_str()
+                .is_none_or(|h| !h.eq_ignore_ascii_case(raw_host))
         {
-            let replace = match best {
-                None => true,
-                Some((prev, _)) => origin.len() > prev.public_origin.trim_end_matches('/').len(),
-            };
-            if replace {
-                best = Some((rw, rest));
-            }
+            continue;
+        }
+        let origin_path = parsed_origin.path().trim_end_matches('/');
+        let rest_path = if origin_path.is_empty() {
+            raw_path
+        } else if let Some(rest) = raw_path.strip_prefix(origin_path)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            if rest.is_empty() { "/" } else { rest }
+        } else {
+            continue;
+        };
+
+        let mut path_and_query = rest_path.to_string();
+        if let Some(q) = parsed_raw.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+        let prefix_len = origin_path.len();
+        let host_pref = preferred_host
+            .is_some_and(|ph| host_header_matches_hostname(rw.host_header.as_deref(), ph));
+        let replace = match &best {
+            None => true,
+            Some((_, prev_len, prev_pref, _)) => (prefix_len, host_pref) > (*prev_len, *prev_pref),
+        };
+        if replace {
+            best = Some((rw, prefix_len, host_pref, path_and_query));
         }
     }
-    let (rw, rest) = best?;
-    let path_part = if rest.is_empty() { "/" } else { rest };
+    let (rw, _, _, path_and_query) = best?;
+    let path_part = if path_and_query.is_empty() {
+        "/"
+    } else {
+        path_and_query.as_str()
+    };
     let target_url = format!(
-        "{}://127.0.0.1:{}{path_part}",
+        "{}://localhost:{}{path_part}",
         rw.local_scheme, rw.local_port
     );
     Some((target_url, rw.host_header.clone(), rw.is_local_proxy))
@@ -1433,9 +1485,10 @@ fn apply_loopback_rewrite(
 
 /// Builds a container-safe HTTP readiness/health/verify probe specification:
 /// 1. When the URL targets any service's public preview origin (`loopback_rewrites`, covering
-///    both proxy and `{port}` direct modes), routes directly to `127.0.0.1:<local_port>` with
-///    the local `Host` header so probes never leave the sandbox or hit external auth gates.
-/// 2. When the URL targets `*.localhost` or `*.<routing_tld>`, pins DNS directly to `127.0.0.1`
+///    both proxy and `{port}` direct modes), routes directly to `localhost:<local_port>` (which
+///    pins DNS to `[127.0.0.1, ::1]` for IPv4+IPv6 loopback fallback) with the local `Host`
+///    header so probes never leave the sandbox or hit external auth gates.
+/// 2. When the URL targets `*.localhost` or `*.<routing_tld>`, pins DNS directly to loopback
 ///    so minimal Linux containers without `systemd-resolved` never fail `getaddrinfo`.
 fn build_container_safe_http_probe(
     raw_url: &str,
@@ -1445,9 +1498,29 @@ fn build_container_safe_http_probe(
     routing_tld: &str,
     timeout: Duration,
 ) -> PreparedHttpProbe {
+    build_container_safe_http_probe_with_host(
+        raw_url,
+        loopback_rewrites,
+        None,
+        proxy_port,
+        proxy_https,
+        routing_tld,
+        timeout,
+    )
+}
+
+fn build_container_safe_http_probe_with_host(
+    raw_url: &str,
+    loopback_rewrites: &[runtree_protocol::LoopbackRewrite],
+    preferred_host: Option<&str>,
+    proxy_port: Option<u16>,
+    proxy_https: bool,
+    routing_tld: &str,
+    timeout: Duration,
+) -> PreparedHttpProbe {
     let (target_url, host_header, rewritten_is_proxy) =
         if let Some((rw_url, rw_host, rw_is_proxy)) =
-            apply_loopback_rewrite(raw_url, loopback_rewrites)
+            apply_loopback_rewrite(raw_url, loopback_rewrites, preferred_host)
         {
             (rw_url, rw_host, rw_is_proxy)
         } else {
@@ -1478,6 +1551,7 @@ fn build_container_safe_http_probe(
     PreparedHttpProbe {
         url: target_url,
         host_header,
+        preferred_host: preferred_host.map(str::to_string),
         routing_tld: routing_tld.to_string(),
         timeout,
         is_local_proxy,
@@ -1492,9 +1566,10 @@ fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
         .interval_ms
         .max(5_000)
         .min(ctx.ready.timeout_ms.max(200));
-    Some(build_container_safe_http_probe(
+    Some(build_container_safe_http_probe_with_host(
         raw_url,
         ctx.loopback_rewrites,
+        ctx.route_hostname,
         ctx.proxy_port,
         ctx.proxy_https,
         ctx.routing_tld,
@@ -1946,7 +2021,7 @@ pub(crate) async fn run_health_probe_once(
     cwd: &str,
     env: &BTreeMap<String, String>,
     sensitive: &SensitiveValues,
-    _route_hostname: Option<&str>,
+    route_hostname: Option<&str>,
     proxy_port: Option<u16>,
     proxy_https: bool,
     routing_tld: &str,
@@ -1954,9 +2029,10 @@ pub(crate) async fn run_health_probe_once(
     let timeout = Duration::from_millis(health.timeout_ms.max(200));
     let ready_view = health.as_ready_probe();
     let prepared_http = health.http.as_deref().map(|raw_url| {
-        build_container_safe_http_probe(
+        build_container_safe_http_probe_with_host(
             raw_url,
             &health.loopback_rewrites,
+            route_hostname,
             proxy_port,
             proxy_https,
             routing_tld,

@@ -611,10 +611,28 @@ pub async fn prepare_with_progress(
             }
         }
     }
-    if !ids.is_empty()
-        && let Ok(wt_data_dir) = runtree_core::paths::worktree_data_dir(&wt.path)
-    {
-        tokio::task::spawn_blocking(move || runtree_core::paths::ensure_scratch_dir(&wt_data_dir))
+    if !ids.is_empty() {
+        let wt_data_dir = runtree_core::paths::worktree_data_dir(&wt.path).ok();
+        let need_run_dir = launching
+            && ids.iter().any(|id| {
+                config
+                    .tasks
+                    .get(*id)
+                    .is_some_and(|t| t.scope == ServiceScope::Run)
+            });
+        let run_dir = need_run_dir
+            .then(|| runtree_core::paths::run_scratch_dir(&run_id).ok())
+            .flatten();
+        if wt_data_dir.is_some() || run_dir.is_some() {
+            tokio::task::spawn_blocking(move || {
+                if let Some(ref dd) = wt_data_dir {
+                    runtree_core::paths::ensure_scratch_dir(dd)?;
+                }
+                if let Some(ref rd) = run_dir {
+                    runtree_core::paths::ensure_scratch_dir(rd)?;
+                }
+                Ok::<(), RuntreeError>(())
+            })
             .await
             .map_err(|e| {
                 RuntreeError::new(
@@ -623,6 +641,7 @@ pub async fn prepare_with_progress(
                     ExitCode::GeneralError,
                 )
             })??;
+        }
     }
     for id in ids {
         let task = resolve(id)?;
@@ -657,23 +676,39 @@ pub async fn prepare_task_ids_with_progress(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let selection = "__prepare_all__";
-    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, selection);
-    let keys: BTreeSet<_> = ids
-        .iter()
-        .map(|id| {
-            runtree_core::resolver::task_lock_key(
-                config.tasks[*id].scope,
-                id,
-                &ctx.repo_root,
-                wt,
-                &run_id,
+    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, "__prepare_all__");
+    let mut keys = BTreeSet::new();
+    for &id in ids {
+        let task_cfg = config.tasks.get(id).ok_or_else(|| {
+            RuntreeError::new(
+                "TASK_NOT_FOUND",
+                format!("Task \"{id}\" not found in config"),
+                ExitCode::NotFound,
             )
-        })
-        .collect();
+            .with_hint("Check `tasks:` in the active configuration.")
+        })?;
+        keys.insert(runtree_core::resolver::task_lock_key(
+            task_cfg.scope,
+            id,
+            &ctx.repo_root,
+            wt,
+            &run_id,
+        ));
+    }
     let mut locks = BTreeMap::new();
     for key in keys {
         locks.insert(key.clone(), lock_task(key).await?);
+    }
+    let mut client = DaemonClient::try_connect().await?;
+    // Check the whole batch before the first mutation.
+    if let Some(client) = &mut client {
+        for &id in ids {
+            if let Ok(task) =
+                runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)
+            {
+                crate::triggers::preflight(client, &run_id, config, &task, false).await?;
+            }
+        }
     }
     if let Ok(wt_data_dir) = runtree_core::paths::worktree_data_dir(&wt.path) {
         tokio::task::spawn_blocking(move || runtree_core::paths::ensure_scratch_dir(&wt_data_dir))
@@ -686,11 +721,9 @@ pub async fn prepare_task_ids_with_progress(
                 )
             })??;
     }
-    let mut client = DaemonClient::try_connect().await?;
     let mut results = Vec::with_capacity(ids.len());
     for &id in ids {
-        let task =
-            runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, selection, id)?;
+        let task = runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)?;
         if let Some(client) = &mut client {
             crate::triggers::preflight(client, &run_id, config, &task, false).await?;
         }
@@ -2381,6 +2414,27 @@ pub async fn restart_service_or_deployment_with_options(
                 .ensure_proxy(crate::proxy::listener_settings(&resolved))
                 .await?;
         }
+        {
+            let run_dir_to_create = resolved.run_dir.clone();
+            let wt_dir_to_create = resolved.worktree_data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Some(ref rd) = run_dir_to_create {
+                    runtree_core::paths::ensure_scratch_dir(Path::new(rd))?;
+                }
+                if let Some(ref dd) = wt_dir_to_create {
+                    runtree_core::paths::ensure_scratch_dir(Path::new(dd))?;
+                }
+                Ok::<(), RuntreeError>(())
+            })
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+        }
 
         let mut results = Vec::new();
         let mut batch = LaunchBatch::default();
@@ -2642,6 +2696,7 @@ pub fn collect_caller_env(
                 | "LOGNAME"
                 | "SHELL"
                 | "LANG"
+                | "NO_COLOR"
                 | "TMPDIR"
                 | "TMP"
                 | "TEMP"

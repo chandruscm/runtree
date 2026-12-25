@@ -727,7 +727,17 @@ pub fn matches_status_spec(status: u16, spec: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultRouteOverride {
     pub run_id: String,
-    pub deployment_ids: Vec<String>,
+    pub service_targets: Vec<(String, String)>,
+}
+
+impl DefaultRouteOverride {
+    pub fn matches(&self, route: &RouteInfo) -> bool {
+        route.deployment_id.as_deref().is_some_and(|did| {
+            self.service_targets
+                .iter()
+                .any(|(d, s)| d == did && s == &route.service_id)
+        })
+    }
 }
 
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
@@ -943,26 +953,19 @@ impl ProxyManager {
     }
 
     fn prune_stale_default_route(&self) {
-        let has_matching_route = {
-            let ov_guard = self
-                .default_route_override
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(ov) = ov_guard.as_ref() else {
-                return;
-            };
-            let routes_guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
-            routes_guard.values().flat_map(|b| b.iter()).any(|r| {
-                r.deployment_id
-                    .as_deref()
-                    .is_some_and(|did| ov.deployment_ids.iter().any(|id| id == did))
-            })
+        let mut ov_guard = self
+            .default_route_override
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ov) = ov_guard.as_ref() else {
+            return;
         };
+        let routes_guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        let has_matching_route = routes_guard
+            .values()
+            .flat_map(|b| b.iter())
+            .any(|r| ov.matches(r));
         if !has_matching_route {
-            let mut ov_guard = self
-                .default_route_override
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
             *ov_guard = None;
         }
     }
@@ -1532,31 +1535,38 @@ fn match_route(
 
     // Explicit dynamic default-route override (`runtree daemon default-route --id <run-id>`).
     if let Some(ov) = default_route_override {
-        let mut override_routes: Vec<&RouteInfo> = routes
+        let override_routes: Vec<&RouteInfo> = routes
             .values()
             .flat_map(|b| b.iter())
-            .filter(|r| {
-                r.deployment_id
-                    .as_deref()
-                    .is_some_and(|did| ov.deployment_ids.iter().any(|id| id == did))
-            })
+            .filter(|r| ov.matches(r))
             .collect();
         if !override_routes.is_empty() {
-            // If the run spans multiple hostnames (e.g. primary + subdomain), prefer its
-            // default-fallback bucket or shortest hostname bucket so path mounts stay consistent.
-            let target_host = override_routes
-                .iter()
-                .find(|r| r.is_default_fallback)
-                .or_else(|| {
-                    override_routes
-                        .iter()
-                        .min_by_key(|r| (r.path_prefix.is_some(), r.hostname.len(), &r.hostname))
-                })
-                .map(|r| r.hostname.to_ascii_lowercase());
-            if let Some(th) = target_host {
-                override_routes.retain(|r| r.hostname.eq_ignore_ascii_case(&th));
+            // Deterministically pick one primary route per path prefix (preferring default-fallback
+            // and shorter/lexicographically smaller hostnames) so linked-worktree runs mixing a
+            // run-scoped `/` service with a shared `/api` service keep all path mounts reachable.
+            let mut by_prefix: std::collections::BTreeMap<Option<&str>, &RouteInfo> =
+                std::collections::BTreeMap::new();
+            for route in override_routes {
+                let prefix_key = route.path_prefix.as_deref();
+                let replace = match by_prefix.get(&prefix_key) {
+                    None => true,
+                    Some(prev) => {
+                        (
+                            !route.is_default_fallback,
+                            route.hostname.len(),
+                            route.hostname.as_str(),
+                        ) < (
+                            !prev.is_default_fallback,
+                            prev.hostname.len(),
+                            prev.hostname.as_str(),
+                        )
+                    }
+                };
+                if replace {
+                    by_prefix.insert(prefix_key, route);
+                }
             }
-            return match match_bucket(override_routes.into_iter(), req_path) {
+            return match match_bucket(by_prefix.into_values(), req_path) {
                 Some(r) => RouteLookup::Matched(Box::new(r), true),
                 None => RouteLookup::NotFound,
             };
@@ -1873,7 +1883,7 @@ async fn handle_proxy_request(
         let ov_guard = default_route_override
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let guard = routes.read().expect("routes lock");
+        let guard = routes.read().unwrap_or_else(|e| e.into_inner());
         match_route(
             &guard,
             ov_guard.as_ref(),
@@ -1912,7 +1922,7 @@ async fn handle_proxy_request(
         }
         RouteLookup::NotFound => {
             let active_list: Vec<String> = {
-                let guard = routes.read().expect("routes lock");
+                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
                 let mut items: Vec<String> = guard
                     .values()
                     .flat_map(|bucket| bucket.iter())
@@ -2022,8 +2032,9 @@ async fn handle_proxy_request(
         .and_then(|h| h.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| host.clone());
-    // Honor the protocol supplied by an outer reverse proxy; when running behind an HTTPS
-    // external ingress with `RUNTREE_TLS=off`, preserve `https` from the route's public URL.
+    // Honor the protocol supplied by an outer reverse proxy; when external fallback traffic
+    // arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://` public URL,
+    // preserve `https` without mislabeling direct local HTTP requests.
     let forwarded_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -2031,7 +2042,7 @@ async fn handle_proxy_request(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if is_https || route.url.starts_with("https://") {
+            if is_https || (via_fallback && route.url.starts_with("https://")) {
                 "https".to_string()
             } else {
                 "http".to_string()

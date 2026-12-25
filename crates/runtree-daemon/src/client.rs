@@ -101,12 +101,29 @@ enum LockLiveness {
     Unknown,
 }
 
+enum InternalConnectProbe {
+    Connected(DaemonClient),
+    NotRunning,
+    PermissionDenied(String),
+    RefusedWhileLocked(String),
+    Unreachable(String),
+}
+
+impl InternalConnectProbe {
+    fn into_public(self) -> DaemonConnectProbe {
+        match self {
+            Self::Connected(c) => DaemonConnectProbe::Connected(c),
+            Self::NotRunning => DaemonConnectProbe::NotRunning,
+            Self::PermissionDenied(msg) => DaemonConnectProbe::PermissionDenied(msg),
+            Self::RefusedWhileLocked(msg) | Self::Unreachable(msg) => {
+                DaemonConnectProbe::Unreachable(msg)
+            }
+        }
+    }
+}
+
 fn probe_lock_liveness(lock_path: &Path) -> LockLiveness {
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-    {
+    let file = match fs::OpenOptions::new().read(true).open(lock_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockLiveness::Absent,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -121,6 +138,61 @@ fn probe_lock_liveness(lock_path: &Path) -> LockLiveness {
         }
         Err((_, nix::errno::Errno::EWOULDBLOCK)) => LockLiveness::HeldByLiveDaemon,
         Err(_) => LockLiveness::Unknown,
+    }
+}
+
+fn classify_connection_refused(
+    lock_path: &Path,
+    meta_path: &Path,
+    connect_err: &str,
+) -> InternalConnectProbe {
+    match probe_lock_liveness(lock_path) {
+        LockLiveness::Unlocked => {
+            // Kernel releases flock on process exit and never carries it across VM
+            // snapshot restore, so an unlocked lockfile guarantees no live daemon owns
+            // this state directory even if `daemon.json`'s PID was recycled.
+            return InternalConnectProbe::NotRunning;
+        }
+        LockLiveness::HeldByLiveDaemon => {
+            let pid_note = fs::read_to_string(meta_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<DaemonMetaFile>(&raw).ok())
+                .map(|meta| format!("daemon PID {}", meta.pid))
+                .unwrap_or_else(|| "live daemon holding daemon.lock".to_string());
+            return InternalConnectProbe::RefusedWhileLocked(format!(
+                "{pid_note} refused connection: {connect_err}"
+            ));
+        }
+        LockLiveness::PermissionDenied(msg) => {
+            return InternalConnectProbe::PermissionDenied(msg);
+        }
+        LockLiveness::Absent | LockLiveness::Unknown => {}
+    }
+    match fs::read_to_string(meta_path) {
+        Ok(raw) => match serde_json::from_str::<DaemonMetaFile>(&raw) {
+            Ok(meta) => {
+                if pid_is_alive(meta.pid) {
+                    InternalConnectProbe::Unreachable(format!(
+                        "daemon PID {} refused connection: {connect_err}",
+                        meta.pid
+                    ))
+                } else {
+                    InternalConnectProbe::NotRunning
+                }
+            }
+            Err(parse_err) => InternalConnectProbe::Unreachable(format!(
+                "connection refused and daemon metadata is unreadable ({parse_err}): {connect_err}"
+            )),
+        },
+        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+            InternalConnectProbe::NotRunning
+        }
+        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::PermissionDenied => {
+            InternalConnectProbe::PermissionDenied(meta_err.to_string())
+        }
+        Err(meta_err) => InternalConnectProbe::Unreachable(format!(
+            "connection refused and cannot read daemon metadata ({meta_err}): {connect_err}"
+        )),
     }
 }
 
@@ -150,8 +222,18 @@ impl DaemonClient {
         meta_path: &Path,
         lock_path: &Path,
     ) -> DaemonConnectProbe {
+        Self::try_connect_probe_inner(sock_path, meta_path, lock_path)
+            .await
+            .into_public()
+    }
+
+    async fn try_connect_probe_inner(
+        sock_path: &Path,
+        meta_path: &Path,
+        lock_path: &Path,
+    ) -> InternalConnectProbe {
         if let Err(e) = SocketAddr::from_pathname(sock_path) {
-            return DaemonConnectProbe::Unreachable(format!(
+            return InternalConnectProbe::Unreachable(format!(
                 "Unix socket path exceeds OS limit ({} bytes): {e}",
                 sock_path.as_os_str().len()
             ));
@@ -159,84 +241,39 @@ impl DaemonClient {
         match fs::metadata(sock_path) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return DaemonConnectProbe::NotRunning;
+                return InternalConnectProbe::NotRunning;
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return DaemonConnectProbe::PermissionDenied(e.to_string());
+                return InternalConnectProbe::PermissionDenied(e.to_string());
             }
             Err(e) => {
-                return DaemonConnectProbe::Unreachable(format!("cannot stat socket: {e}"));
+                return InternalConnectProbe::Unreachable(format!("cannot stat socket: {e}"));
             }
         }
         match UnixStream::connect(sock_path).await {
             Ok(stream) => {
                 let (r, w) = stream.into_split();
-                DaemonConnectProbe::Connected(Self {
+                InternalConnectProbe::Connected(Self {
                     protocol_checked: false,
                     reader: BufReader::new(r).lines(),
                     writer: w,
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                DaemonConnectProbe::PermissionDenied(e.to_string())
+                InternalConnectProbe::PermissionDenied(e.to_string())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConnectProbe::NotRunning,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => InternalConnectProbe::NotRunning,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let lock_path_owned = lock_path.to_path_buf();
-                let liveness =
-                    tokio::task::spawn_blocking(move || probe_lock_liveness(&lock_path_owned))
-                        .await
-                        .unwrap_or(LockLiveness::Unknown);
-                match liveness {
-                    LockLiveness::Unlocked => {
-                        // Kernel releases flock on process exit and never carries it across VM
-                        // snapshot restore, so an unlocked lockfile guarantees no live daemon owns
-                        // this state directory even if `daemon.json`'s PID was recycled.
-                        return DaemonConnectProbe::NotRunning;
-                    }
-                    LockLiveness::HeldByLiveDaemon => {
-                        let pid_note = fs::read_to_string(meta_path)
-                            .ok()
-                            .and_then(|raw| serde_json::from_str::<DaemonMetaFile>(&raw).ok())
-                            .map(|meta| format!("daemon PID {}", meta.pid))
-                            .unwrap_or_else(|| "live daemon holding daemon.lock".to_string());
-                        return DaemonConnectProbe::Unreachable(format!(
-                            "{pid_note} refused connection: {e}"
-                        ));
-                    }
-                    LockLiveness::PermissionDenied(msg) => {
-                        return DaemonConnectProbe::PermissionDenied(msg);
-                    }
-                    LockLiveness::Absent | LockLiveness::Unknown => {}
-                }
-                match fs::read_to_string(meta_path) {
-                    Ok(raw) => match serde_json::from_str::<DaemonMetaFile>(&raw) {
-                        Ok(meta) => {
-                            if pid_is_alive(meta.pid) {
-                                DaemonConnectProbe::Unreachable(format!(
-                                    "daemon PID {} refused connection: {e}",
-                                    meta.pid
-                                ))
-                            } else {
-                                DaemonConnectProbe::NotRunning
-                            }
-                        }
-                        Err(parse_err) => DaemonConnectProbe::Unreachable(format!(
-                            "connection refused and daemon metadata is unreadable ({parse_err}): {e}"
-                        )),
-                    },
-                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                        DaemonConnectProbe::NotRunning
-                    }
-                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::PermissionDenied => {
-                        DaemonConnectProbe::PermissionDenied(meta_err.to_string())
-                    }
-                    Err(meta_err) => DaemonConnectProbe::Unreachable(format!(
-                        "connection refused and cannot read daemon metadata ({meta_err}): {e}"
-                    )),
-                }
+                let meta_path_owned = meta_path.to_path_buf();
+                let err_str = e.to_string();
+                tokio::task::spawn_blocking(move || {
+                    classify_connection_refused(&lock_path_owned, &meta_path_owned, &err_str)
+                })
+                .await
+                .unwrap_or_else(|_| InternalConnectProbe::Unreachable(e.to_string()))
             }
-            Err(e) => DaemonConnectProbe::Unreachable(e.to_string()),
+            Err(e) => InternalConnectProbe::Unreachable(e.to_string()),
         }
     }
 
@@ -262,9 +299,11 @@ impl DaemonClient {
     pub async fn connect_or_spawn() -> RuntreeResult<Self> {
         let home = runtree_home_dir()?;
         let sock_path = daemon_socket_path()?;
-        match Self::try_connect_probe().await? {
-            DaemonConnectProbe::Connected(client) => return Ok(client),
-            DaemonConnectProbe::PermissionDenied(msg) => {
+        let meta_path = daemon_meta_path()?;
+        let lock_path = daemon_lock_path()?;
+        match Self::try_connect_probe_inner(&sock_path, &meta_path, &lock_path).await {
+            InternalConnectProbe::Connected(client) => return Ok(client),
+            InternalConnectProbe::PermissionDenied(msg) => {
                 return Err(RuntreeError::new(
                     "SANDBOX_PERMISSION_DENIED",
                     format!(
@@ -280,10 +319,11 @@ impl DaemonClient {
                     home.display()
                 )));
             }
-            DaemonConnectProbe::Unreachable(msg) => {
+            InternalConnectProbe::RefusedWhileLocked(msg)
+            | InternalConnectProbe::Unreachable(msg) => {
                 return Err(daemon_unreachable_error(&sock_path, &home, &msg, false));
             }
-            DaemonConnectProbe::NotRunning => {}
+            InternalConnectProbe::NotRunning => {}
         }
 
         // Ensure state dir exists and let the spawned daemon clean up any stale socket
@@ -294,13 +334,13 @@ impl DaemonClient {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            match Self::try_connect_probe().await? {
-                DaemonConnectProbe::Connected(mut client) => {
+            match Self::try_connect_probe_inner(&sock_path, &meta_path, &lock_path).await {
+                InternalConnectProbe::Connected(mut client) => {
                     if client.ping().await.is_ok() {
                         return Ok(client);
                     }
                 }
-                DaemonConnectProbe::PermissionDenied(msg) => {
+                InternalConnectProbe::PermissionDenied(msg) => {
                     terminate_spawned_daemon(spawned_pid);
                     return Err(RuntreeError::new(
                         "SANDBOX_PERMISSION_DENIED",
@@ -317,11 +357,13 @@ impl DaemonClient {
                         home.display()
                     )));
                 }
-                DaemonConnectProbe::Unreachable(msg) => {
+                InternalConnectProbe::Unreachable(msg) => {
                     terminate_spawned_daemon(spawned_pid);
                     return Err(daemon_unreachable_error(&sock_path, &home, &msg, false));
                 }
-                DaemonConnectProbe::NotRunning => {}
+                // Newly spawned daemon holds `daemon.lock` while unlinking a stale socket and
+                // binding the listener; wait for it to finish initializing instead of killing it.
+                InternalConnectProbe::RefusedWhileLocked(_) | InternalConnectProbe::NotRunning => {}
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1051,6 +1093,7 @@ fn spawn_detached_daemon(home: &Path) -> RuntreeResult<u32> {
         "SHELL",
         "TMPDIR",
         "LANG",
+        "SSL_CERT_FILE",
         "XDG_RUNTIME_DIR",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
