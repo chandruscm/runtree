@@ -743,6 +743,14 @@ services:
         limits:
           maxMemory: "1Mi"
           action: stop
+  restart_svc:
+    environments:
+      local:
+        command: "python3 -c 'buf = bytearray(8 * 1024 * 1024); import time; time.sleep(30)'"
+        maxRestarts: 2
+        limits:
+          maxMemory: "1Mi"
+          action: restart
 "#,
     )
     .unwrap();
@@ -830,5 +838,41 @@ services:
         &state,
         &repo,
         &["stop", "--id", &stop_id, "--compact", "--json"],
+    );
+
+    // Finally test `action: restart` restarts the over-limit service and increments restartCount.
+    let start_restart = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_DAEMON_TELEMETRY_MS", "150")
+        .args(["start", "restart_svc=local", "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(start_restart.status.code(), Some(0));
+    let restart_v: Value = serde_json::from_slice(&start_restart.stdout).unwrap();
+    let restart_id = restart_v["id"].as_str().unwrap().to_string();
+    let initial_pid = restart_v["services"]["restart_svc"]["pid"].as_u64();
+
+    let mut restarted_by_limit = false;
+    for _ in 0..50 {
+        let (_, st) = run_json(
+            &state,
+            &repo,
+            &["status", "--id", &restart_id, "--compact", "--json"],
+        );
+        let svc = &st["deployments"][0]["services"]["restart_svc"];
+        if svc["restartCount"].as_u64().unwrap_or(0) >= 1 && svc["pid"].as_u64() != initial_pid {
+            restarted_by_limit = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        restarted_by_limit,
+        "expected limits.action: restart to respawn over-limit service and increment restartCount"
+    );
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", &restart_id, "--compact", "--json"],
     );
 }

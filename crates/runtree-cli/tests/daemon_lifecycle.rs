@@ -906,9 +906,10 @@ services:
         command: |
           sh -c '
             sleep 60 &
-            echo $! > child.pid
+            child=$!
             echo "STDOUT_OK FORCE_COLOR=${FORCE_COLOR:-unset} SECRET=$PIPE_SECRET"
             echo "STDERR_OK SECRET=$PIPE_SECRET" >&2
+            echo "$child" > child.pid.tmp && mv child.pid.tmp child.pid
             wait
           '
   env_override:
@@ -919,6 +920,16 @@ services:
             echo "ENV_PIPE FORCE_COLOR=${FORCE_COLOR:-unset}"
             sleep 60
           '
+  pty_no_color:
+    environments:
+      local:
+        env:
+          NO_COLOR: "1"
+        command: |
+          sh -c '
+            echo "PTY_NOCOLOR FORCE_COLOR=${FORCE_COLOR:-unset}"
+            sleep 60
+          '
 "#,
     )
     .unwrap();
@@ -927,8 +938,8 @@ services:
     let start = cli_json(&repo, &state, &["start", "piped=local", "--compact"], 0);
     let run_id = start["id"].as_str().unwrap().to_string();
 
-    // Wait for child.pid and logs.
-    for _ in 0..40 {
+    // Wait for atomic child.pid write.
+    for _ in 0..60 {
         if repo.join("child.pid").is_file() {
             break;
         }
@@ -956,9 +967,18 @@ services:
         "pipe mode should not spawn a companion shell split: {panes:?}"
     );
 
-    // Logs capture both stdout and stderr, omit FORCE_COLOR, and redact PIPE_SECRET.
-    let logs = cli_json(&repo, &state, &["logs", "piped", "--id", &run_id], 0);
-    let joined = logs.to_string();
+    // Poll briefly until both stdout and stderr pipe reader threads flush into the ring buffer.
+    let mut joined = String::new();
+    for _ in 0..40 {
+        let logs = cli_json(&repo, &state, &["logs", "piped", "--id", &run_id], 0);
+        joined = logs.to_string();
+        if joined.contains("STDOUT_OK FORCE_COLOR=unset SECRET=***REDACTED***")
+            && joined.contains("STDERR_OK SECRET=***REDACTED***")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(
         joined.contains("STDOUT_OK FORCE_COLOR=unset SECRET=***REDACTED***"),
         "expected stdout without FORCE_COLOR and redacted secret: {joined}"
@@ -1015,6 +1035,39 @@ services:
         "pipe"
     );
     cli_json(&repo, &state, &["stop", "--id", &env_id, "--compact"], 0);
+
+    // NO_COLOR=1 in PTY mode must suppress automatic FORCE_COLOR=1 injection.
+    let nocolor_start = cli_json(
+        &repo,
+        &state,
+        &["start", "pty_no_color=local", "--compact"],
+        0,
+    );
+    let nocolor_id = nocolor_start["id"].as_str().unwrap().to_string();
+    let mut nocolor_joined = String::new();
+    for _ in 0..40 {
+        let logs = cli_json(
+            &repo,
+            &state,
+            &["logs", "pty_no_color", "--id", &nocolor_id],
+            0,
+        );
+        nocolor_joined = logs.to_string();
+        if nocolor_joined.contains("PTY_NOCOLOR FORCE_COLOR=unset") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        nocolor_joined.contains("PTY_NOCOLOR FORCE_COLOR=unset"),
+        "expected NO_COLOR=1 in PTY mode to suppress FORCE_COLOR=1: {nocolor_joined}"
+    );
+    cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &nocolor_id, "--compact"],
+        0,
+    );
 }
 
 #[test]
@@ -1050,6 +1103,24 @@ fn cross_repo_active_runs_via_daemon_runs_and_status_all_repos() {
     let id_a = start_a["id"].as_str().unwrap().to_string();
     let start_b = cli_json(&repo_b, &state, &["start", "b=local", "--compact"], 0);
     let id_b = start_b["id"].as_str().unwrap().to_string();
+
+    // Guardrail: `daemon stop --id <id>` and `status --all-repos --id <id>` must reject `--id`
+    // rather than silently stopping the entire daemon or ignoring filters.
+    let stop_id_err = cli_json(&outside, &state, &["daemon", "stop", "--id", &id_a], 2);
+    assert_eq!(stop_id_err["error"]["code"], "INVALID_ARGS");
+    assert!(
+        stop_id_err["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("runtree stop --id")
+    );
+    let status_all_id_err = cli_json(
+        &outside,
+        &state,
+        &["status", "--all-repos", "--id", &id_a],
+        2,
+    );
+    assert_eq!(status_all_id_err["error"]["code"], "INVALID_ARGS");
 
     // Both `runtree daemon runs --all-repos --json` and `runtree status --all-repos --json`
     // must work from outside any Git repository and list both repos' active runs!

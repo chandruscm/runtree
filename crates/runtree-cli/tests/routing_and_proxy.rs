@@ -2497,6 +2497,34 @@ services:
     )
     .unwrap();
 
+    let explain_no_tls = cli_json(
+        &repo,
+        &state_plain,
+        &["explain", "web=local", "--no-tls", "--compact"],
+        0,
+    );
+    assert_eq!(explain_no_tls["routingHttps"], false);
+    let explain_text = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_plain.to_str().unwrap(),
+            "explain",
+            "web=local",
+            "--no-tls",
+            "--text",
+        ])
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .output()
+        .unwrap();
+    assert!(explain_text.status.success());
+    let explain_stdout = String::from_utf8_lossy(&explain_text.stdout);
+    assert!(
+        !explain_stdout.contains("proxy https"),
+        "explain --no-tls --text should not advertise `proxy https`: {explain_stdout}"
+    );
+    assert!(explain_stdout.contains("Routing TLS: disabled (--no-tls)"));
+
     let dry_no_tls = cli_json_with_env(
         &repo,
         &state_plain,
@@ -2510,6 +2538,33 @@ services:
         "https://preview.example.test"
     );
 
+    // Live `start --no-tls` (without RUNTREE_TLS=off env var) serves plain HTTP on the proxy port.
+    let start_flag_plain = cli_json(
+        &repo,
+        &state_plain,
+        &["start", "web=local", "--no-tls", "--compact"],
+        0,
+    );
+    let flag_url = start_flag_plain["services"]["web"]["url"].as_str().unwrap();
+    assert!(
+        flag_url.starts_with("http://"),
+        "live `start --no-tls` must resolve http:// local proxy URL: {flag_url}"
+    );
+    let flag_host = flag_url.strip_prefix("http://").unwrap();
+    let flag_resp = raw_http_get(plain_port, flag_host, "/");
+    assert!(
+        flag_resp.contains("proto=http"),
+        "expected plain HTTP response under `start --no-tls`: {flag_resp}"
+    );
+    let flag_id = start_flag_plain["id"].as_str().unwrap().to_string();
+    cli_json(
+        &repo,
+        &state_plain,
+        &["stop", "--id", &flag_id, "--compact"],
+        0,
+    );
+
+    // Live `RUNTREE_TLS=off` + `RUNTREE_PUBLIC_URL=https://...` serves plain HTTP while forwarding X-Forwarded-Proto: https.
     let start_plain = cli_json_with_env(
         &repo,
         &state_plain,
@@ -2583,7 +2638,7 @@ services:
         .args([
             "-c",
             &format!(
-                "import ssl, socket\nctx = ssl.create_default_context(cafile={bundle_path:?})\nwith socket.create_connection(('127.0.0.1', {tls_port}), timeout=5) as raw:\n  with ctx.wrap_socket(raw, server_hostname={host_only:?}) as s:\n    s.sendall(b'GET / HTTP/1.1\\r\\nHost: {host_only}:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n')\n    data = s.recv(4096).decode()\n    assert 'proto=https' in data, data\n    print('TLS_BUNDLE_VERIFIED')\n"
+                "import ssl, socket\nctx = ssl.create_default_context(cafile={bundle_path:?})\nwith socket.create_connection(('127.0.0.1', {tls_port}), timeout=5) as raw:\n  with ctx.wrap_socket(raw, server_hostname={host_only:?}) as s:\n    s.sendall(b'GET / HTTP/1.1\\r\\nHost: {host_only}:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n')\n    chunks = []\n    while True:\n      c = s.recv(4096)\n      if not c: break\n      chunks.append(c)\n    data = b''.join(chunks).decode()\n    assert 'proto=https' in data, data\n    print('TLS_BUNDLE_VERIFIED')\n"
             ),
         ])
         .output()
