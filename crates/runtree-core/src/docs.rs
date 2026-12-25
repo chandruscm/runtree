@@ -240,7 +240,7 @@ allocation and daemon access. Inspect `launchWaves`, `startupOrder` and `service
   required templates and `envFrom`, `optionalReads` lists optional peer references, `exportInputs`
   orders values, `taskRequires` describes hook requirements and `compatibleWith` lists restrictions.
 - `requirements` identifies which fields require each provider. For computed keys see `templates`.
-- `prepare`, `beforeStart` and `afterReady` list planned tasks and triggers.
+- `prepare`, `beforeStart`, `afterReady`, `beforeStop` and `afterStop` list planned tasks and triggers.
   `reuseExternalDeclared` describes permission in configuration; actual reuse depends on live conditions.
 
 `INCOMPLETE_SELECTION` groups `error.details.missing` by provider. Inspect `requiredBy`, `reasons`,
@@ -531,8 +531,9 @@ HTTP and HTTPS links work by default. Allow additional native schemes in persona
 Only the recognized personal path outside the checkout can grant permission.
 File and script schemes remain blocked. Choose clients via
 `open.schemes` or `open.apps`; use `"none"` to print a URI. `proxy.caCert`, `routing.cert` and
-`routing.key` expand leading `~/`. Forward `{{ env.RUNTREE_PROXY_CA_CERT }}` or
-`{{ env.RUNTREE_ROUTING_CA_CERT }}` explicitly when the process needs a configured CA."#;
+`routing.key` expand leading `~/`. Forward `{{ env.RUNTREE_PROXY_CA_CERT }}`,
+`{{ env.RUNTREE_ROUTING_CA_CERT }}` or `{{ env.RUNTREE_ROUTING_CA_BUNDLE }}` explicitly when the
+process needs a configured CA or merged system+local CA bundle."#;
 
 const READY_SECTION: &str = r#"## Availability and monitoring (`ready`)
 
@@ -648,7 +649,7 @@ services:
   Checkout-local dependency installs and builds belong in `scope: worktree` `prepare` tasks rather
   than `prerequisites` (which `doctor` evaluates without blocking `start`).
   `runtree prepare reader=local` (or `runtree prepare --all`, or `runtree wt setup reader=local`)
-  runs hydration and `prepare` tasks statelessly without starting services or spawning the daemon.
+  runs worktree file setup and `prepare` tasks statelessly without starting services or spawning the daemon.
   Previews leave checks unevaluated.
 - `beforeStart` runs after dependencies are ready, immediately before launch. `afterReady` runs
   after readiness and before dependents start. Reused processes skip both launch hooks.
@@ -705,8 +706,8 @@ requested work after execution. Inspect `error.details.phase`, `field` and redac
 Attach tasks to the relevant lifecycle hooks. `watch` observes files and recursive directories
 relative to the task directory. Keep generated output outside watched paths.
 `watch: {paths: [sources], ignore: ["generated/**"], useGitignore: true, debounce: 250ms, notifyOnly: true}`
-skips common build/dependency directories and `.gitignore` rules by default (`useGitignore: true`;
-on Linux, ignored trees are pruned before registering non-recursive `inotify` watches). With
+skips `.git` and `.runtree` directories along with `.gitignore` rules by default (`useGitignore: true`;
+on Linux, ignored directories are pruned before registering non-recursive `inotify` watches). With
 `notifyOnly: true`, changes mark owning services `stale: true` with `staleTasks` in `status` and
 the TUI without suppressing initial preparation; restarting the affected service clears staleness.
 `interval: 5m` evaluates periodically. Both triggers can coexist. Bursts coalesce, missed ticks are
@@ -1154,7 +1155,8 @@ If none exists, it creates `CLAUDE.md`.
 
 Pass `--text` on any command for concise human-readable text even in non-TTY pipes (mutually
 exclusive with `--json`). Pass `--compact` for concise single-line JSON consistently across
-`explain`, `inspect`, `wt setup`, `start`, `status`, `verify`, `restart`, `stop` and `doctor`
+`explain`, `inspect`, `prepare`, `wt setup`, `start`, `status`, `wait`, `verify`, `restart`,
+`stop`, `daemon runs` and `doctor`
 (`doctor --compact` validates every preset identically to full `doctor`).
 
 - `runtree inspect --text` (alias for `inspect design`) summarizes contexts, providers, protection
@@ -1237,7 +1239,7 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 
 | Command | Purpose |
 |---|---|
-| `runtree prepare [SVC=ENV...\|--all]` | Run worktree hydration and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`). |
+| `runtree prepare [SVC=ENV...\|--all]` | Run worktree file setup and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`). |
 | `runtree wait --id ID --timeout 30s` | Block until in-flight watch tasks finish and managed services settle (`WAIT_TIMEOUT`, exit 6). |
 | `runtree status --all-repos --compact --json` | List active runs across every repository registered with the daemon (or use `runtree daemon runs`). |
 | `runtree daemon default-route --id ID` | Retarget fallback reverse-proxy traffic to an active run (`--clear` resets it). |
@@ -1317,8 +1319,8 @@ For task failures see `tasks`."#;
 const EXIT_CODES_SECTION: &str = r#"## Semantic exit codes (`exit-codes`)
 
 0 success (including successful previews); 1 general error; 2 invalid arguments, configuration or
-missing required inputs; 3 not found; 4 confirmation required; 5 conflict; 6 readiness timeout
-or verification failure; 7 early service exit or task failure.
+missing required inputs; 3 not found; 4 confirmation required; 5 conflict; 6 readiness or `wait`
+timeout, or verification failure; 7 early service exit or task failure.
 `exec` with passthrough stdio preserves the child exit code."#;
 
 const DOC_SECTIONS: &[(&str, &str)] = &[

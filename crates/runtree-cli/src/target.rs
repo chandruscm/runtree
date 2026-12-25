@@ -70,16 +70,44 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
     }
     let preset = args.preset.first();
     let id = args.id.first();
+    if let Some(Commands::Daemon { action }) = &cli.command {
+        if preset.is_some() || !args.select.is_empty() {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`runtree daemon` does not accept --preset or --select",
+                ExitCode::InvalidArgs,
+            ));
+        }
+        if id.is_some() && !matches!(action, crate::cli_args::DaemonCommands::DefaultRoute { .. }) {
+            let mut err = RuntreeError::new(
+                "INVALID_ARGS",
+                "Only `runtree daemon default-route` accepts --id",
+                ExitCode::InvalidArgs,
+            );
+            if matches!(action, crate::cli_args::DaemonCommands::Stop) {
+                err = err.with_hint("To stop a single run, use `runtree stop --id <id>`.");
+            }
+            return Err(err);
+        }
+        return Ok(None);
+    }
     if matches!(
         cli.command,
-        Some(
-            Commands::Daemon { .. }
-                | Commands::Status {
-                    all_repos: true,
-                    ..
-                }
-        )
+        Some(Commands::Status {
+            all_repos: true,
+            ..
+        })
     ) {
+        if id.is_some() || preset.is_some() || !args.select.is_empty() || cli.worktree.is_some() {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`runtree status --all-repos` cannot be combined with --id, --preset, --select, or --worktree",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Run `runtree status --all-repos` to list active runs across all repositories, or omit `--all-repos` to filter a single repository.",
+            ));
+        }
         return Ok(None);
     }
     if let Some(preset) = preset {
@@ -90,6 +118,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 ExitCode::InvalidArgs,
             ));
         }
+        let is_prepare_all = matches!(&cli.command, Some(Commands::Prepare { all: true, .. }));
         if !args.select.is_empty()
             || matches!(
                 &cli.command,
@@ -99,15 +128,21 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                         | Commands::Prepare { services, .. }
                 ) if !services.is_empty()
             )
-            || matches!(&cli.command, Some(Commands::Prepare { all: true, .. }))
+            || is_prepare_all
         {
+            let hint = if is_prepare_all {
+                "Pass either `--all` or `-p <preset>`, not both.".to_string()
+            } else {
+                format!(
+                    "List every service=environment explicitly or edit a copy with `runtree start -i -p {preset}`."
+                )
+            };
             return Err(RuntreeError::new(
                 "SELECTION_CONFLICT",
                 "A preset cannot be combined with individual selections or --all",
                 ExitCode::InvalidArgs,
-            ).with_hint(format!(
-                "List every service=environment explicitly or edit a copy with `runtree start -i -p {preset}`."
-            )));
+            )
+            .with_hint(hint));
         }
     }
     let explicit = id.is_some();
@@ -267,6 +302,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 Some(
                     Commands::Stop { .. }
                         | Commands::Status { .. }
+                        | Commands::Wait { .. }
                         | Commands::Logs { .. }
                         | Commands::Traffic { .. }
                         | Commands::Attach { .. }

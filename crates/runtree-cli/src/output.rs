@@ -601,6 +601,7 @@ fn describe_endpoint(
     plan: &runtree_core::composition::Composition,
     service: &str,
     env: &EnvironmentConfig,
+    effective_https: bool,
 ) -> String {
     if let Some(url) = plan.resolved_endpoint(service).or(env.url.as_deref()) {
         return url.to_string();
@@ -614,7 +615,11 @@ fn describe_endpoint(
                         RouteMode::Proxy => "proxy",
                         RouteMode::Direct => "direct",
                     };
-                    let scheme = if config.routing.https { " https" } else { "" };
+                    let https = match config.routing.mode {
+                        RouteMode::Proxy => effective_https,
+                        RouteMode::Direct => config.routing.https,
+                    };
+                    let scheme = if https { " https" } else { "" };
                     return format!("{mode}{scheme} :auto");
                 }
             }
@@ -625,10 +630,13 @@ fn describe_endpoint(
                         RouteMode::Proxy => "proxy",
                         RouteMode::Direct => "direct",
                     };
-                    let https = match obj.protocol {
-                        Some(RouteProtocol::Https) => true,
-                        Some(RouteProtocol::Http) => false,
-                        None => config.routing.https,
+                    let https = match effective_mode {
+                        RouteMode::Proxy => effective_https,
+                        RouteMode::Direct => match obj.protocol {
+                            Some(RouteProtocol::Https) => true,
+                            Some(RouteProtocol::Http) => false,
+                            None => config.routing.https,
+                        },
                     };
                     let scheme = if https { " https" } else { "" };
                     let port = obj
@@ -666,6 +674,7 @@ pub fn print_explanation(
     config: &RuntreeConfig,
     plan: &runtree_core::composition::Composition,
     verbose: bool,
+    effective_https: bool,
 ) {
     fn names(ids: &BTreeSet<String>) -> String {
         if ids.is_empty() {
@@ -706,7 +715,7 @@ pub fn print_explanation(
                 "shared" | "managed" => format!("{} · {:?}", s.ownership, s.scope).to_lowercase(),
                 other => other.into(),
             },
-            describe_endpoint(config, plan, service, env),
+            describe_endpoint(config, plan, service, env, effective_https),
             names(&s.waits_for),
             names(&s.reads_from),
         ]);

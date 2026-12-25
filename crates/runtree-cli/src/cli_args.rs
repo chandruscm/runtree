@@ -30,7 +30,7 @@ Getting Started:
 
 Core Workflow:
   explain [SVC=ENV...]   Inspect a preset or explicit selection and its dependencies offline
-  prepare [SVC=ENV...]   Run worktree hydration and `prepare:` tasks without starting services
+  prepare [SVC=ENV...]   Run worktree file setup and `prepare:` tasks without starting services
   start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
   stop [SERVICES...]     Stop services, a run or all runs (--all)       [alias: down]
   restart [SERVICES...]  Restart services or a run (--compact)          [alias: rs]
@@ -219,7 +219,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         compact: bool,
     },
-    /// Run worktree file hydration and `prepare:` tasks without starting services or the daemon
+    /// Run worktree file setup and `prepare:` tasks without starting services or the daemon
     Prepare {
         /// Explicit service=environment pairs (exclusive with -p and --all)
         #[arg(value_name = "SERVICE=ENV")]
@@ -227,7 +227,7 @@ pub(crate) enum Commands {
         /// Prepare every service environment declared in the active config
         #[arg(long, conflicts_with = "services")]
         all: bool,
-        /// Preview planned hydration and preparation tasks without running them
+        /// Preview planned file setup and preparation tasks without running them
         #[arg(long)]
         dry_run: bool,
         /// Seed missing `.env` files from sibling `.env.example` / `.env.sample` templates
@@ -339,7 +339,7 @@ pub(crate) enum Commands {
 
     /// Block until in-flight watch tasks finish and managed services are settled
     Wait {
-        /// Maximum duration to wait before failing with exit code 6 (`ReadyTimeout`)
+        /// Maximum duration to wait before failing with exit code 6 (`WAIT_TIMEOUT`)
         #[arg(long, default_value = "30s", value_name = "DUR")]
         timeout: String,
         /// Emit concise single-line JSON
@@ -363,7 +363,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         all_repos: bool,
         /// Include up to N recent redacted lines per managed runner (8 KiB maximum)
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "all_repos")]
         logs: Option<u32>,
     },
 

@@ -519,10 +519,11 @@ fn render_sidebar(
             let stale_tag = if svc.stale { " ~stale" } else { "" };
             let mem_tag = svc
                 .telemetry
-                .filter(|_| svc.state == ServiceState::Running)
+                .filter(|_| matches!(svc.state, ServiceState::Running | ServiceState::Unhealthy))
                 .map(|t| {
+                    let warn = if t.memory_limit_exceeded { "!" } else { "" };
                     format!(
-                        " {}",
+                        " {}{warn}",
                         runtree_core::process_probe::format_bytes_compact(t.rss_bytes)
                     )
                 })

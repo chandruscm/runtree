@@ -72,10 +72,15 @@ pub(crate) async fn handle_prepare_cmd(
 
     let (plan_opt, prep_ids): (Option<runtree_core::composition::Composition>, Vec<String>) = if all
     {
+        let catalog = runtree_core::composition::catalog(&loaded.config);
         let mut seen = BTreeSet::new();
         let mut ids = Vec::new();
-        for svc in loaded.config.services.values() {
-            for env_cfg in svc.environments.values() {
+        let mut protected_envs = Vec::new();
+        for (svc_id, svc) in &loaded.config.services {
+            for (env_name, env_cfg) in &svc.environments {
+                if !env_cfg.prepare.is_empty() && catalog.protected(env_cfg) {
+                    protected_envs.push(format!("{svc_id}={env_name}"));
+                }
                 for task_id in &env_cfg.prepare {
                     if seen.insert(task_id.clone()) {
                         ids.push(task_id.clone());
@@ -95,14 +100,19 @@ pub(crate) async fn handle_prepare_cmd(
                 })
                 .cloned()
                 .collect();
-            if !protected_tasks.is_empty() {
-                return Err(RuntreeError::new(
+            if !protected_envs.is_empty() || !protected_tasks.is_empty() {
+                let mut err = RuntreeError::new(
                     "CONFIRMATION_REQUIRED",
-                    "One or more preparation tasks require confirmation.",
+                    "One or more environments or preparation tasks require confirmation.",
                     ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protectedTasks", json!(protected_tasks))
-                .with_hint(format!(
+                );
+                if !protected_envs.is_empty() {
+                    err = err.with_detail("protected", json!(protected_envs));
+                }
+                if !protected_tasks.is_empty() {
+                    err = err.with_detail("protectedTasks", json!(protected_tasks));
+                }
+                return Err(err.with_hint(format!(
                     "Review with `{prefix} prepare --all --dry-run`, or if authorized run `{prefix} prepare --all --yes`."
                 )));
             }
@@ -132,27 +142,23 @@ pub(crate) async fn handle_prepare_cmd(
         (Some(plan), ids)
     };
 
-    let hydration = if loaded.config.worktree.auto_hydrate || from_example {
-        Some(hydrate_worktree(
-            ctx,
-            &loaded.config,
-            Some(&loaded.config_path),
-            wt,
-            &HydrateOptions {
-                force: false,
-                only: None,
-                dry_run,
-                progress: output::stderr_progress_sink(
-                    !dry_run && !should_emit_json(g_json) && !g_quiet,
-                ),
-                allow_main: from_example,
-                from_example,
-            },
-        )?)
-        .filter(|r| r.status != "skipped-main")
-    } else {
-        None
-    };
+    let setup_result = Some(hydrate_worktree(
+        ctx,
+        &loaded.config,
+        Some(&loaded.config_path),
+        wt,
+        &HydrateOptions {
+            force: false,
+            only: None,
+            dry_run,
+            progress: output::stderr_progress_sink(
+                !dry_run && !should_emit_json(g_json) && !g_quiet,
+            ),
+            allow_main: from_example,
+            from_example,
+        },
+    )?)
+    .filter(|r| r.status != "skipped-main");
 
     let id_refs: Vec<&str> = prep_ids.iter().map(String::as_str).collect();
     let tasks_ran = if dry_run {
@@ -185,6 +191,14 @@ pub(crate) async fn handle_prepare_cmd(
         Some(results)
     };
 
+    let next_actions = match &plan_opt {
+        Some(plan) => {
+            let choices = plan.key().replace(',', " ");
+            vec![format!("{prefix} start {choices}")]
+        }
+        None => vec![format!("{prefix} start -i")],
+    };
+
     if should_emit_json(g_json) {
         let tasks_json = match (&tasks_ran, compact) {
             (None, _) => json!(task_preview(&loaded.config, &id_refs)),
@@ -204,15 +218,17 @@ pub(crate) async fn handle_prepare_cmd(
             "dryRun": dry_run,
             "worktree": wt.slug,
             "all": all,
-            "hydration": hydration.as_ref().map(|h| {
-                if compact {
-                    output::compact_setup(h)
-                } else {
-                    json!(h)
-                }
-            }),
             "tasksRan": tasks_json,
         });
+        if let Some(ref setup) = setup_result {
+            payload["setup"] = if compact {
+                output::compact_setup(setup)
+            } else {
+                json!(setup)
+            };
+        } else if !compact {
+            payload["setup"] = serde_json::Value::Null;
+        }
         if let Some(ref plan) = plan_opt {
             payload["selections"] = json!(plan.selections);
             if let Some(ref preset) = plan.preset {
@@ -222,7 +238,7 @@ pub(crate) async fn handle_prepare_cmd(
         if compact {
             payload["compact"] = json!(true);
         }
-        print_json_ok(payload, &[]);
+        print_json_ok(payload, &next_actions);
     } else if !g_quiet {
         let label = if dry_run {
             "Dry run prepare"
@@ -234,8 +250,14 @@ pub(crate) async fn handle_prepare_cmd(
         } else if let Some(ref plan) = plan_opt {
             outln!("{label} {} ({})", wt.slug, plan.key());
         }
-        if let Some(ref setup) = hydration {
+        if let Some(ref setup) = setup_result {
             if dry_run {
+                if !setup.would_init_from_example.is_empty() {
+                    outln!(
+                        "  would create from examples: {}",
+                        setup.would_init_from_example.join(", ")
+                    );
+                }
                 if !setup.would_copy.is_empty() {
                     outln!("  would copy: {}", setup.would_copy.join(", "));
                 }
@@ -246,13 +268,21 @@ pub(crate) async fn handle_prepare_cmd(
                     outln!("  would symlink: {}", setup.would_symlink.join(", "));
                 }
             } else if setup.status == "hydrated" {
+                let example_note = if setup.initialized_from_example.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} from example", setup.initialized_from_example.len())
+                };
                 outln!(
-                    "  ✓ worktree hydration ({} copied, {} cloned, {} symlinked · {}ms)",
+                    "  ✓ worktree file setup ({} copied, {} cloned, {} symlinked{example_note} · {}ms)",
                     setup.copied.len(),
                     setup.cloned.len(),
                     setup.symlinked.len(),
                     setup.duration_ms
                 );
+            }
+            for warning in &setup.warnings {
+                outln!("  ⚠ warning: {warning}");
             }
         }
         match &tasks_ran {
@@ -283,7 +313,10 @@ pub(crate) async fn handle_wait_cmd(run: RunContext<'_>, cmd: Commands) -> Runtr
     let RunContext {
         ctx,
         wt,
+        wt_path,
+        repo_root,
         g_env,
+        g_id,
         g_json,
         g_quiet,
         g_cfg,
@@ -293,7 +326,6 @@ pub(crate) async fn handle_wait_cmd(run: RunContext<'_>, cmd: Commands) -> Runtr
         unreachable!()
     };
     let timeout_ms = parse_duration_ms(&timeout)?;
-    let active_run = target::pane_run(ctx, wt, g_cfg, g_env).await?;
     let mut client = DaemonClient::try_connect().await?.ok_or_else(|| {
         RuntreeError::new(
             "DAEMON_NOT_RUNNING",
@@ -302,6 +334,49 @@ pub(crate) async fn handle_wait_cmd(run: RunContext<'_>, cmd: Commands) -> Runtr
         )
         .with_hint("Start a run first with `runtree start` before waiting for settle.")
     })?;
+    client.ensure_compatible().await?;
+    let expected_key = match g_env {
+        Some(sel) if sel.contains('=') => Some(sel.to_owned()),
+        Some(preset) => {
+            let loaded = load_config(wt_path, repo_root, g_cfg)?;
+            Some(
+                runtree_core::composition::catalog(&loaded.config)
+                    .resolve(preset)?
+                    .key(),
+            )
+        }
+        None => None,
+    };
+    let mut matching: Vec<_> = client
+        .ping()
+        .await?
+        .runs
+        .into_iter()
+        .filter(|r| {
+            r.key.repo_root == ctx.repo_root
+                && r.key.worktree_path.as_ref() == Some(&wt.path)
+                && g_id.is_none_or(|id| r.id == id)
+                && expected_key.as_ref().is_none_or(|k| r.key.env_name == *k)
+        })
+        .collect();
+    let active_run = match matching.len() {
+        0 => {
+            return Err(
+                RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)
+                    .with_hint("List active IDs with `runtree status --active --compact --json`."),
+            );
+        }
+        1 => matching.remove(0),
+        _ => {
+            return Err(RuntreeError::new(
+                "AMBIGUOUS_RUN",
+                "Multiple runs match this worktree",
+                ExitCode::Conflict,
+            )
+            .with_detail("runs", json!(matching))
+            .with_hint("Pass --id <id> from `runtree status --active --compact --json`."));
+        }
+    };
     let resp = client
         .wait_settled(WaitSettledRequest {
             key: active_run.key,

@@ -683,6 +683,7 @@
         },
         "stdio": {
           "$ref": "#/$defs/StdioMode",
+          "default": "auto",
           "description": "Process I/O transport for this service (`auto` default: PTY with pipe fallback; `pty`: require PTY; `pipe`: piped stdout/stderr without PTY).",
           "x-runtree": {
             "phase": "config",
@@ -1401,7 +1402,7 @@
           }
         },
         "publicUrl": {
-          "description": "External public origin. `RUNTREE_PUBLIC_URL` takes precedence.",
+          "description": "External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
@@ -1701,10 +1702,7 @@
         },
         "maxMemory": {
           "description": "Maximum resident memory (RSS) summed across the runner process tree (e.g. `\"512Mi\"`, `\"2Gi\"`).",
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": "string",
           "x-runtree": {
             "phase": "config",
             "templates": "no"
@@ -2442,7 +2440,7 @@
           }
         },
         "ignore": {
-          "description": "Relative glob or path patterns excluded from watching (in addition to default VCS/dependency/build directories).",
+          "description": "Relative glob or path patterns excluded from watching (in addition to `.git`, `.runtree`, and `.gitignore` when `useGitignore` is enabled).",
           "items": {
             "type": "string"
           },
@@ -2470,6 +2468,7 @@
           }
         },
         "useGitignore": {
+          "default": true,
           "description": "Honor `.gitignore` files when watching directories (default `true`).",
           "type": "boolean",
           "x-runtree": {
@@ -2712,7 +2711,7 @@
           }
         },
         "postRemove": {
-          "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).",
+          "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.dataDir }}`).",
           "items": {
             "type": "string"
           },
@@ -2772,6 +2771,11 @@
                   "envCommand": {
                     "required": [
                       "command"
+                    ]
+                  },
+                  "limits": {
+                    "required": [
+                      "maxMemory"
                     ]
                   },
                   "links": {

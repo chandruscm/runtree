@@ -41,7 +41,6 @@ impl Drop for RawModeGuard {
 
 /// Attaches directly to a daemon PTY pane in raw terminal passthrough mode (`Ctrl+\` detaches).
 pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
-    let mut sub = DaemonClient::connect_or_spawn().await?;
     let mut rpc = DaemonClient::connect_or_spawn().await?;
 
     let snap = rpc.snapshot_pane(pane_id).await?;
@@ -59,6 +58,7 @@ pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
             snap.pane.service_id
         )));
     }
+    let mut sub = DaemonClient::connect_or_spawn().await?;
     let (cols, rows) = size().unwrap_or((100, 30));
     let _ = rpc.resize_pane(pane_id, cols, rows).await;
     sub.subscribe(vec![pane_id.to_string()]).await?;

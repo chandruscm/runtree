@@ -175,55 +175,7 @@ pub(crate) async fn handle_status_all_repos_cmd(
             "runtree · active runs across repositories ({})",
             summaries.len()
         );
-        let mut current_repo: Option<&str> = None;
-        for run in &summaries {
-            if current_repo != Some(run.repo_root.as_str()) {
-                outln!("\n{}", run.repo_root);
-                current_repo = Some(run.repo_root.as_str());
-            }
-            let sel = run
-                .selections
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let default_badge = if run.is_default_route {
-                " [default-route]"
-            } else {
-                ""
-            };
-            let stale_badge = if run.stale_services.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " [stale: {}]",
-                    run.stale_services
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            let url_str = if run.urls.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  {}",
-                    run.urls.values().cloned().collect::<Vec<_>>().join(", ")
-                )
-            };
-            outln!(
-                "  {}  {}  ({}/{})  {}{}{}{}",
-                run.id,
-                run.worktree_slug,
-                run.running_count,
-                run.total_count,
-                sel,
-                default_badge,
-                stale_badge,
-                url_str
-            );
-        }
+        crate::daemon_cmd::print_cross_repo_runs_text(&summaries, true);
         if show_routes {
             outln!("\nActive Reverse-Proxy Routes:");
             if routes.is_empty() {

@@ -94,46 +94,56 @@ fn summarize_run(
         .worktree_path
         .clone()
         .unwrap_or_else(|| run.key.repo_root.clone());
-    let wt_slug = Path::new(&wt_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| wt_path.clone());
+    let wt_slug = if !run.worktree_slug.is_empty() {
+        run.worktree_slug.clone()
+    } else {
+        Path::new(&wt_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| wt_path.clone())
+    };
     let mut running_count = 0usize;
     let total_count = run.selections.len();
     let mut urls = BTreeMap::new();
     for svc_id in run.selections.keys() {
         let svc_key = run.service_key(svc_id);
+        let runner_pane = panes.iter().find(|p| {
+            p.kind == PaneKind::Runner && p.service_id == *svc_id && p.deployment_key() == svc_key
+        });
         let is_running = match run.origins.get(svc_id) {
-            Some(ServiceOrigin::Runtree) => panes.iter().any(|p| {
-                p.kind == PaneKind::Runner
-                    && p.running
-                    && p.service_id == *svc_id
-                    && p.deployment_key() == svc_key
-            }),
-            Some(
-                ServiceOrigin::External | ServiceOrigin::Remote | ServiceOrigin::Configuration,
-            ) => true,
-            Some(ServiceOrigin::None) | None => false,
+            Some(ServiceOrigin::Runtree) => runner_pane.is_some_and(|p| p.running),
+            Some(ServiceOrigin::External) => true,
+            Some(ServiceOrigin::Remote | ServiceOrigin::Configuration | ServiceOrigin::None)
+            | None => false,
         };
         if is_running {
             running_count += 1;
         }
-        let svc_dep_id = runtree_core::composition::run_id(
-            &svc_key.repo_root,
-            svc_key
-                .worktree_path
-                .as_deref()
-                .unwrap_or(&svc_key.repo_root),
-            &svc_key.env_name,
-        );
-        if let Some(route) = routes.iter().find(|r| {
-            r.service_id == *svc_id
-                && r.repo_root == run.key.repo_root
-                && (r.deployment_id.as_deref() == Some(run.id.as_str())
-                    || r.deployment_id.as_deref() == Some(svc_dep_id.as_str())
-                    || (r.env_name == svc_key.env_name && r.worktree_slug == wt_slug))
-        }) {
+        let route = runner_pane
+            .and_then(|p| {
+                routes
+                    .iter()
+                    .find(|r| r.pane_id.as_deref() == Some(p.pane_id.as_str()))
+            })
+            .or_else(|| {
+                let svc_dep_id = runtree_core::composition::run_id(
+                    &svc_key.repo_root,
+                    svc_key
+                        .worktree_path
+                        .as_deref()
+                        .unwrap_or(&svc_key.repo_root),
+                    &svc_key.env_name,
+                );
+                routes.iter().find(|r| {
+                    r.service_id == *svc_id
+                        && r.repo_root == run.key.repo_root
+                        && (r.deployment_id.as_deref() == Some(run.id.as_str())
+                            || r.deployment_id.as_deref() == Some(svc_dep_id.as_str())
+                            || (r.env_name == svc_key.env_name && r.worktree_slug == wt_slug))
+                })
+            });
+        if let Some(route) = route {
             urls.insert(svc_id.clone(), route.url.clone());
         }
     }
@@ -150,6 +160,65 @@ fn summarize_run(
         urls,
         stale_services: run.stale_services.clone(),
         is_default_route: default_id == Some(run.id.as_str()),
+    }
+}
+
+pub(crate) fn print_cross_repo_runs_text(
+    summaries: &[CrossRepoRunSummary],
+    blank_before_repo: bool,
+) {
+    let mut current_repo: Option<&str> = None;
+    for run in summaries {
+        if current_repo != Some(run.repo_root.as_str()) {
+            if blank_before_repo {
+                outln!("\n{}", run.repo_root);
+            } else {
+                outln!("{}", run.repo_root);
+            }
+            current_repo = Some(run.repo_root.as_str());
+        }
+        let sel = run
+            .selections
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let default_badge = if run.is_default_route {
+            " [default-route]"
+        } else {
+            ""
+        };
+        let stale_badge = if run.stale_services.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [stale: {}]",
+                run.stale_services
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let url_str = if run.urls.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  {}",
+                run.urls.values().cloned().collect::<Vec<_>>().join(", ")
+            )
+        };
+        outln!(
+            "  {}  {}  ({}/{})  {}{}{}{}",
+            run.id,
+            run.worktree_slug,
+            run.running_count,
+            run.total_count,
+            sel,
+            default_badge,
+            stale_badge,
+            url_str
+        );
     }
 }
 
@@ -258,55 +327,7 @@ pub(crate) async fn handle_daemon_cmd(
                     outln!("No active runs registered in runtree daemon.");
                 }
             } else {
-                let mut current_repo: Option<&str> = None;
-                for run in &summaries {
-                    if current_repo != Some(run.repo_root.as_str()) {
-                        outln!("{}", run.repo_root);
-                        current_repo = Some(run.repo_root.as_str());
-                    }
-                    let sel = run
-                        .selections
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let default_badge = if run.is_default_route {
-                        " [default-route]"
-                    } else {
-                        ""
-                    };
-                    let stale_badge = if run.stale_services.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " [stale: {}]",
-                            run.stale_services
-                                .keys()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    let url_str = if run.urls.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "  {}",
-                            run.urls.values().cloned().collect::<Vec<_>>().join(", ")
-                        )
-                    };
-                    outln!(
-                        "  {}  {}  ({}/{})  {}{}{}{}",
-                        run.id,
-                        run.worktree_slug,
-                        run.running_count,
-                        run.total_count,
-                        sel,
-                        default_badge,
-                        stale_badge,
-                        url_str
-                    );
-                }
+                print_cross_repo_runs_text(&summaries, false);
             }
             Ok(ExitCode::Ok)
         }
@@ -364,7 +385,7 @@ pub(crate) async fn handle_daemon_cmd(
                     ExitCode::NotFound,
                 )
                 .with_hint(
-                    "Start a run first with `runtree start` before setting a default route.",
+                    "Start a run first with `runtree start` before modifying the default route.",
                 ));
             };
             let updated = if clear {

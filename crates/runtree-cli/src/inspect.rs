@@ -42,6 +42,15 @@ pub(crate) async fn handle_explain_cmd(
             let request = target::composition_request(&catalog, g_env, services, select)?;
             let plan = catalog.compose(&request)?;
             let id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &plan.key());
+            let runtime_tls_override =
+                runtree_core::runtime::detect_runtime_environment(&loaded.config.routing)
+                    .tls_override;
+            let effective_https = if no_tls {
+                false
+            } else {
+                runtime_tls_override.unwrap_or(loaded.config.routing.https)
+            };
+            let tls_disabled_override = no_tls || (loaded.config.routing.https && !effective_https);
             if should_emit_json(g_json) {
                 if compact {
                     let mut services_map = serde_json::Map::new();
@@ -112,7 +121,7 @@ pub(crate) async fn handle_explain_cmd(
                         "launchWaves": plan.launch_waves(),
                         "confirmRequired": !plan.protected.is_empty(),
                     });
-                    if no_tls {
+                    if tls_disabled_override {
                         payload["routingHttps"] = json!(false);
                     }
                     if let Some(preset) = &plan.preset {
@@ -165,7 +174,7 @@ pub(crate) async fn handle_explain_cmd(
                         "confirmRequired": !plan.protected.is_empty(), "protected": plan.protected,
                         "userConfigWarnings": loaded.user_config_warnings,
                     });
-                    if no_tls {
+                    if tls_disabled_override {
                         payload["routingHttps"] = json!(false);
                     }
                     if !plan.contexts.is_empty() {
@@ -185,9 +194,21 @@ pub(crate) async fn handle_explain_cmd(
                     print_json_ok(payload, &[]);
                 }
             } else if !g_quiet {
-                output::print_explanation(&wt.slug, &id, &loaded.config, &plan, verbose);
-                if no_tls {
-                    outln!("Routing TLS: disabled (--no-tls)");
+                output::print_explanation(
+                    &wt.slug,
+                    &id,
+                    &loaded.config,
+                    &plan,
+                    verbose,
+                    effective_https,
+                );
+                if tls_disabled_override {
+                    let reason = if no_tls {
+                        "--no-tls"
+                    } else {
+                        "RUNTREE_TLS=off"
+                    };
+                    outln!("Routing TLS: disabled ({reason})");
                 }
                 for id in &plan.startup_order {
                     let env = plan.environment(&loaded.config.services, id);
