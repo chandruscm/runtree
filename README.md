@@ -184,9 +184,10 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree wait [--timeout DUR]` | Block until in-flight watch tasks finish and managed services settle (`--compact`) |
 | `runtree status` | Inspect active or retained runs, ports, routes, telemetry, readiness, staleness and `lastVerify` (`--active`, `--all-repos`, `--compact`, `--routes`, `--logs N`) |
 | `runtree verify [--check ID]` | Run configured post-start `verify:` checks or retry one exact check (`--compact`) |
-| `runtree logs [SERVICE] [-f]` | Read or follow redacted service logs (`-n/--tail`, `--plain`, `--grep <pattern>`, `--pane`) |
+| `runtree logs [SERVICES...] [-f]` | Observe, filter, summarize, and checkpoint redacted service logs (`--summary`, `--after`, `--since-mark`, `--request-id`, `--grep`, `--exclude`, `--plain`) |
+| `runtree traffic [SERVICE]` | Inspect or stream reverse-proxy HTTP traffic, errors, and request IDs (`--errors`, `--status`, `--request-id`, `-f`) |
 | `runtree run [TASK]` | Run a one-shot task defined under `tasks:` (`--dry-run`, `--set KEY=VAL`, `--yes`) |
-| `runtree exec [-s SVC] -- <CMD...>` | Run an ad-hoc command in a service or worktree environment (`--cwd`, `--shell`, `--set`, `--configured`, `--dry-run`, `--timeout`) |
+| `runtree exec [-s SVC] -- <CMD...>` | Run an ad-hoc command in a service or worktree environment (`--capture-logs`, `--settle`, `--only-stderr`, `--cwd`, `--shell`, `--set`, `--configured`, `--dry-run`, `--timeout`) |
 | `runtree attach [SERVICE]` | Focus a service pane in the TUI or attach via direct raw PTY (`--raw`, `--pane`) |
 | `runtree shell [SERVICE]` | Open an interactive `$SHELL` in a service directory with resolved environment variables (`--configured`) |
 | `runtree url [TARGET]` | Print a live resolved service or link URL (bare stdout for scripts, or `--json`) |

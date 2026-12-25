@@ -40,7 +40,7 @@ Core Workflow:
   logs [SERVICES...]     Observe, filter, summarize, and checkpoint logs (--summary, --after, --grep, -f)
   traffic [SERVICE]      Inspect or stream reverse-proxy HTTP traffic (--errors, --status, --request-id, -f)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
-  exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
+  exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env (--capture-logs) [alias: x]
   ci [SVC=ENV...] -- CMD Ephemeral hermetic CI run (start, verify, optional exec, teardown, JUnit/MD)
 
 Interactive & Inspection:

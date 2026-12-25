@@ -447,6 +447,7 @@ fn setup_and_debug_prompts_give_actionable_instructions() {
         "host socket mounts",
         "placeholder HTTP 200",
         "runtree inspect --text",
+        "fixedPortWorktreeHazard",
         "runtree wt setup --dry-run --text",
         "runtree inspect diff A --vs B --text",
         "runtree start PAIRS --dry-run --text",
