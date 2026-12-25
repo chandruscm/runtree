@@ -298,16 +298,7 @@ impl RuntreeConfig {
                     )));
                 }
                 if let Some(ref limits) = svc.limits {
-                    let Some(ref raw_mem) = limits.max_memory else {
-                        return Err(RuntreeError::new(
-                            "CONFIG_INVALID",
-                            format!("{path}.limits requires `maxMemory`"),
-                            ExitCode::InvalidArgs,
-                        )
-                        .with_detail("field", format!("{path}.limits").into())
-                        .with_hint("Set `limits: { maxMemory: \"512Mi\" }` (optionally with `action: warn | restart | stop`)."));
-                    };
-                    parse_byte_size(raw_mem).map_err(|mut err| {
+                    parse_byte_size(&limits.max_memory).map_err(|mut err| {
                         err.message = format!("{path}.limits.maxMemory: {}", err.message);
                         err.with_detail("field", format!("{path}.limits.maxMemory").into())
                     })?;

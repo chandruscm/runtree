@@ -24,8 +24,8 @@ use primitives::{
     default_logs_command_timeout, default_max_restarts, default_no_proxy, default_prereq_timeout,
     default_proxy_url, default_ready_interval, default_ready_status, default_ready_timeout,
     default_stop_timeout, default_task_timeout, default_tld, default_true, default_verify_timeout,
-    default_worktree_setup_timeout, is_default_route_mode, is_default_stdio,
-    is_default_worktree_setup_timeout, is_true, run_codes, skip_codes,
+    default_worktree_setup_timeout, is_default_route_mode, is_default_worktree_setup_timeout,
+    is_true, run_codes, skip_codes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -96,8 +96,7 @@ pub enum LimitAction {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceLimitsConfig {
     /// Maximum resident memory (RSS) summed across the runner process tree (e.g. `"512Mi"`, `"2Gi"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_memory: Option<String>,
+    pub max_memory: String,
     /// Action taken when `maxMemory` is exceeded (`warn` default | `restart` | `stop`).
     #[serde(default)]
     pub action: LimitAction,
@@ -818,7 +817,7 @@ pub struct EnvironmentConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_stop: Vec<String>,
     /// Process I/O transport for this service (`auto` default: PTY with pipe fallback; `pty`: require PTY; `pipe`: piped stdout/stderr without PTY).
-    #[serde(default, skip_serializing_if = "is_default_stdio")]
+    #[serde(default)]
     pub stdio: StdioMode,
     /// Optional resource watchdog limits evaluated against this service's process tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -933,11 +932,11 @@ pub struct TaskWatchOptions {
     /// Signal that work is required without running the command on a change.
     #[serde(default)]
     pub notify_only: bool,
-    /// Relative glob or path patterns excluded from watching (in addition to default VCS/dependency/build directories).
+    /// Relative glob or path patterns excluded from watching (in addition to `.git`, `.runtree`, and `.gitignore` when `useGitignore` is enabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
     /// Honor `.gitignore` files when watching directories (default `true`).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    #[serde(default = "default_true")]
     pub use_gitignore: bool,
 }
 
@@ -1132,7 +1131,7 @@ pub struct RoutingGlobalConfig {
     /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// External public origin. `RUNTREE_PUBLIC_URL` takes precedence.
+    /// External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
     /// Worktree slug eligible for external fallback routing (default: main worktree).
@@ -1211,7 +1210,7 @@ pub struct WorktreeHooksConfig {
     /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
-    /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).
+    /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.dataDir }}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_remove: Vec<String>,
 }

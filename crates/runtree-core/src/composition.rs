@@ -1041,13 +1041,37 @@ pub(crate) fn may_export(env: &EnvironmentConfig, property: &str) -> bool {
         })
 }
 
+fn site_excluded_for_service_scope(
+    site: &str,
+    subject: &str,
+    prepare_only_tasks: &BTreeSet<&str>,
+) -> bool {
+    if site
+        .strip_prefix(subject)
+        .is_some_and(|rest| rest.starts_with(".verify."))
+    {
+        return true;
+    }
+    if let Some(rest) = site.strip_prefix("tasks.") {
+        let task_id = rest.split('.').next().unwrap_or("");
+        if prepare_only_tasks.contains(task_id) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_scratch_scope_variance(
     subject: &str,
     scope: runtree_protocol::ServiceScope,
     plan: &ServicePlan,
+    prepare_only_tasks: &BTreeSet<&str>,
 ) -> RuntreeResult<()> {
     if scope != runtree_protocol::ServiceScope::Run
-        && let Some(field) = plan.run_dir_read_sites.first()
+        && let Some(field) = plan
+            .run_dir_read_sites
+            .iter()
+            .find(|site| !site_excluded_for_service_scope(site, subject, prepare_only_tasks))
     {
         return Err(RuntreeError::new(
             "SHARED_SCOPE_VARIANCE",
@@ -1063,7 +1087,10 @@ fn check_scratch_scope_variance(
         ));
     }
     if scope == runtree_protocol::ServiceScope::Repository
-        && let Some(field) = plan.worktree_data_dir_read_sites.first()
+        && let Some(field) = plan
+            .worktree_data_dir_read_sites
+            .iter()
+            .find(|site| !site_excluded_for_service_scope(site, subject, prepare_only_tasks))
     {
         return Err(RuntreeError::new(
             "SHARED_SCOPE_VARIANCE",
@@ -1083,14 +1110,30 @@ fn check_scratch_scope_variance(
 
 pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> RuntreeResult<()> {
     let catalog = catalog(config);
+    let empty_prepare = BTreeSet::new();
     for (id, service) in &config.services {
         for (name, env) in &service.environments {
             let plan = catalog.service_plan(id, name, env);
             catalog.check_references(&plan, None)?;
+            let lifecycle_hooks: BTreeSet<&str> = env
+                .before_start
+                .iter()
+                .chain(&env.after_ready)
+                .chain(&env.before_stop)
+                .chain(&env.after_stop)
+                .map(String::as_str)
+                .collect();
+            let prepare_only: BTreeSet<&str> = env
+                .prepare
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !lifecycle_hooks.contains(t))
+                .collect();
             check_scratch_scope_variance(
                 &format!("services.{id}.environments.{name}"),
                 env.scope,
                 &plan,
+                &prepare_only,
             )?;
         }
     }
@@ -1107,7 +1150,7 @@ pub(crate) fn validate_references(config: &runtree_protocol::RuntreeConfig) -> R
         let mut plan = ServicePlan::default();
         plan.task(id, task);
         catalog.check_references(&plan, None)?;
-        check_scratch_scope_variance(&format!("tasks.{id}"), task.scope, &plan)?;
+        check_scratch_scope_variance(&format!("tasks.{id}"), task.scope, &plan, &empty_prepare)?;
     }
     Ok(())
 }
@@ -2798,6 +2841,57 @@ services:
         assert!(
             bare_hint.contains("Specify each choice as service=environment"),
             "unexpected bare hint: {bare_hint}"
+        );
+    }
+
+    #[test]
+    fn scratch_scope_variance_allows_prepare_and_verify_while_guarding_shared_lifecycle() {
+        let valid_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: scratch-scope
+tasks:
+  prep_wt:
+    scope: worktree
+    command: "echo {{ worktree.dataDir }}"
+services:
+  db:
+    environments:
+      shared:
+        scope: repository
+        command: ./db
+        prepare: [prep_wt]
+        verify:
+          smoke:
+            command: "test -d {{ run.dir }}"
+"#,
+        )
+        .unwrap();
+        valid_cfg.validate().unwrap();
+        validate_references(&valid_cfg).expect("prepare and verify sites must be allowed");
+
+        let bad_hook_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: scratch-scope
+tasks:
+  stop_wt:
+    scope: worktree
+    command: "echo {{ worktree.dataDir }}"
+services:
+  db:
+    environments:
+      shared:
+        scope: repository
+        command: ./db
+        beforeStop: [stop_wt]
+"#,
+        )
+        .unwrap();
+        bad_hook_cfg.validate().unwrap();
+        assert_eq!(
+            validate_references(&bad_hook_cfg).unwrap_err().code,
+            "SHARED_SCOPE_VARIANCE"
         );
     }
 }

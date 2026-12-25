@@ -1149,7 +1149,18 @@ mod tests {
             }),
             serde_json::json!({
                 "version": 1, "project": "p",
-                "services": { "a": { "environments": { "local": { "command": "./a", "limits": {} } } } }
+                "routing": { "publicUrl": "https://preview.example.test?token=1" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://preview.example.test#frag" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://preview.example.test:1{port}" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
             }),
             serde_json::json!({
                 "version": 1, "project": "p",
@@ -1177,5 +1188,11 @@ mod tests {
             let cfg: RuntreeConfig = serde_json::from_value(bad).unwrap();
             assert!(cfg.validate().is_err(), "expected validation failure");
         }
+        // Missing required `maxMemory` fails at deserialization (matching JSON Schema).
+        let empty_limits = serde_json::json!({
+            "version": 1, "project": "p",
+            "services": { "a": { "environments": { "local": { "command": "./a", "limits": {} } } } }
+        });
+        assert!(serde_json::from_value::<RuntreeConfig>(empty_limits).is_err());
     }
 }

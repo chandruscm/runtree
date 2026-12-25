@@ -315,10 +315,35 @@ pub fn build_workspace_snapshot(
                         panes,
                         routes,
                     );
+                    let tls_override = if cfg.routing.https
+                        && cfg.routing.enabled
+                        && daemon_info.is_some_and(|d| d.proxy_listening && !d.proxy_https)
+                        && (cfg.routing.mode == RouteMode::Proxy
+                            || cfg
+                                .services
+                                .values()
+                                .flat_map(|s| s.environments.values())
+                                .any(|e| {
+                                    matches!(
+                                        e.route,
+                                        Some(runtree_protocol::ServiceRouteConfig::Enabled(true))
+                                            | Some(runtree_protocol::ServiceRouteConfig::Detailed(
+                                                runtree_protocol::ServiceRouteObject {
+                                                    mode: None | Some(RouteMode::Proxy),
+                                                    ..
+                                                }
+                                            ))
+                                    )
+                                })) {
+                        Some(false)
+                    } else {
+                        None
+                    };
                     let mut inputs = ResolveOptions {
                         allocated_ports,
                         allocated_named_ports,
                         allow_missing_required_env: true,
+                        tls_override,
                         ..Default::default()
                     };
                     let resolved = resolve_deployment(cfg, wt, &env_name, &ctx.repo_root, &inputs)?;
@@ -546,6 +571,7 @@ impl RuntimeSnapshot {
             let runner = panes
                 .iter()
                 .find(|p| p.kind == PaneKind::Runner && p.running);
+            let any_runner = runner.or_else(|| panes.iter().find(|p| p.kind == PaneKind::Runner));
             let route = runner.and_then(|p| self.routes_by_svc.get(&p.pane_id));
             let state = if run.starting {
                 if runner.is_some() && run.startup_readiness.contains_key(&id) {
@@ -599,7 +625,7 @@ impl RuntimeSnapshot {
                 consecutive_failures: runner.map_or(0, |p| p.consecutive_failures),
                 restart_count: runner.map_or(0, |p| p.restart_count),
                 startup_readiness: run.startup_readiness.get(&id).cloned(),
-                transport: runner.map(|p| p.transport),
+                transport: any_runner.map(|p| p.transport),
                 telemetry: runner.and_then(|p| p.telemetry),
                 stale,
                 stale_tasks,

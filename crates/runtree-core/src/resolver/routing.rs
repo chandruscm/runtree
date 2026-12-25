@@ -199,6 +199,14 @@ pub fn expand_public_url(template: &str, port_str: &str) -> String {
         .to_string()
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Builds container-safe loopback probe rewrites for all routed services carrying a public URL
 /// (both built-in `proxy` mode and `direct` mode with `{port}` public URLs), sorted longest-prefix first.
 pub fn loopback_rewrites_for_routes<'a>(
@@ -223,7 +231,7 @@ pub fn loopback_rewrites_for_routes<'a>(
                     public_origin,
                     local_scheme,
                     local_port: route.proxy_port,
-                    host_header: Some(format!("{}:{}", route.hostname, route.proxy_port)),
+                    host_header: Some(format_host_port(&route.hostname, route.proxy_port)),
                     is_local_proxy: true,
                 });
             }
@@ -236,7 +244,7 @@ pub fn loopback_rewrites_for_routes<'a>(
                     public_origin,
                     local_scheme,
                     local_port: port,
-                    host_header: Some(format!("{}:{port}", route.hostname)),
+                    host_header: Some(format_host_port(&route.hostname, port)),
                     is_local_proxy: false,
                 });
             }

@@ -91,8 +91,8 @@ pub fn db_slug(input: &str) -> String {
 }
 
 /// Renders template variables (`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`,
-/// `{{ worktree.branch }}`, `{{ worktree.slot }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`)
-/// inside a worktree lifecycle hook command and returns matching `RUNTREE_*` env vars.
+/// `{{ worktree.branch }}`, `{{ worktree.slot }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`,
+/// `{{ worktree.dataDir }}`) inside a worktree lifecycle hook command and returns matching `RUNTREE_*` env vars.
 pub fn render_worktree_hook_with_main(
     cmd: &str,
     project: &str,

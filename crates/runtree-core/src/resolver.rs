@@ -314,8 +314,8 @@ pub fn resolve_inputs(
     let worktree_data_dir_str = crate::paths::worktree_data_dir(&worktree.path)
         .ok()
         .map(|p| p.to_string_lossy().to_string());
-    let run_dir_ref = run_dir_str.as_deref().unwrap_or("");
-    let worktree_data_dir_ref = worktree_data_dir_str.as_deref().unwrap_or("");
+    let run_dir_ref = run_dir_str.as_deref();
+    let worktree_data_dir_ref = worktree_data_dir_str.as_deref();
     insert_runtree_var(
         &mut env_base,
         "RUNTREE_PROJECT".into(),
@@ -758,14 +758,20 @@ pub fn resolve_inputs(
                 // A shared provider must not inherit the first consumer's run-scoped
                 // or unrelated endpoint variables. Bind dependencies explicitly via env.
                 let scope = base_svc.scope;
+                let svc_uses_proxy_https = config.routing.enabled
+                    && effective_https
+                    && service_routes
+                        .get(svc_id)
+                        .and_then(|r| r.as_ref())
+                        .is_some_and(|spec| spec.mode == RouteMode::Proxy);
                 svc_env.retain(|key, _| {
                     !runtree_env.contains_key(key)
-                        || matches!(
-                            key.as_str(),
-                            "RUNTREE_PROJECT"
-                                | "RUNTREE_ROUTING_CA_CERT"
-                                | "RUNTREE_ROUTING_CA_BUNDLE"
-                        )
+                        || key == "RUNTREE_PROJECT"
+                        || (svc_uses_proxy_https
+                            && matches!(
+                                key.as_str(),
+                                "RUNTREE_ROUTING_CA_CERT" | "RUNTREE_ROUTING_CA_BUNDLE"
+                            ))
                         || (scope == ServiceScope::Worktree && key == "RUNTREE_WORKTREE_DATA_DIR")
                 });
             }
@@ -1493,14 +1499,12 @@ pub fn resolve_inputs(
             limits: base_svc
                 .limits
                 .as_ref()
-                .and_then(|l| {
-                    l.max_memory.as_deref().map(|raw| {
-                        runtree_protocol::parse_byte_size(raw).map(|max_memory_bytes| {
-                            runtree_protocol::ResolvedServiceLimits {
-                                max_memory_bytes,
-                                action: l.action,
-                            }
-                        })
+                .map(|l| {
+                    runtree_protocol::parse_byte_size(&l.max_memory).map(|max_memory_bytes| {
+                        runtree_protocol::ResolvedServiceLimits {
+                            max_memory_bytes,
+                            action: l.action,
+                        }
                     })
                 })
                 .transpose()?,

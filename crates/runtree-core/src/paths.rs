@@ -235,6 +235,7 @@ fn short_fallback_socket_path_with(
     home: &Path,
     xdg_runtime_dir: Option<&Path>,
     euid: u32,
+    is_wsl: bool,
 ) -> PathBuf {
     use sha2::{Digest, Sha256};
 
@@ -250,6 +251,7 @@ fn short_fallback_socket_path_with(
 
     if let Some(xdg) = xdg_runtime_dir
         && xdg.is_absolute()
+        && !is_wsl_drvfs_path_with(xdg, is_wsl)
         && let Ok(meta) = fs::symlink_metadata(xdg)
         && !meta.file_type().is_symlink()
         && meta.is_dir()
@@ -291,7 +293,8 @@ pub fn daemon_socket_path_info() -> RuntreeResult<(PathBuf, bool)> {
     }
     let home = runtree_home_dir()?;
     let candidate = home.join("daemon.sock");
-    if !is_wsl_drvfs_path(&candidate)
+    let is_wsl = is_wsl_env();
+    if !is_wsl_drvfs_path_with(&candidate, is_wsl)
         && std::os::unix::net::SocketAddr::from_pathname(&candidate).is_ok()
     {
         return Ok((candidate, false));
@@ -301,7 +304,7 @@ pub fn daemon_socket_path_info() -> RuntreeResult<(PathBuf, bool)> {
         .map(PathBuf::from);
     let euid = nix::unistd::geteuid().as_raw();
     Ok((
-        short_fallback_socket_path_with(&home, xdg.as_deref(), euid),
+        short_fallback_socket_path_with(&home, xdg.as_deref(), euid, is_wsl),
         true,
     ))
 }
@@ -323,7 +326,9 @@ pub fn daemon_lock_path() -> RuntreeResult<PathBuf> {
                 }
                 _ => p,
             };
-            return Ok(resolved.with_extension("lock"));
+            let mut lock_os = resolved.into_os_string();
+            lock_os.push(".lock");
+            return Ok(PathBuf::from(lock_os));
         }
     }
     Ok(runtree_home_dir()?.join("daemon.lock"))
@@ -372,14 +377,12 @@ pub fn runs_scratch_root() -> RuntreeResult<PathBuf> {
 }
 
 /// Returns the ephemeral per-run scratch directory `<state-dir>/runs/<run-id>`.
-/// Validates that `run_id` is a safe single path segment. Does not create directories.
+/// Validates that `run_id` is a safe single ASCII identifier segment. Does not create directories.
 pub fn run_scratch_dir(run_id: &str) -> RuntreeResult<PathBuf> {
     if run_id.is_empty()
-        || run_id == "."
-        || run_id == ".."
-        || run_id.contains('/')
-        || run_id.contains('\\')
-        || run_id.contains("..")
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(RuntreeError::new(
             "INSECURE_PATH",
@@ -414,15 +417,34 @@ pub fn ensure_scratch_dir(path: &Path) -> RuntreeResult<()> {
     ensure_secure_dir(path)
 }
 
-/// Safely removes a scratch directory if it exists, refusing symlinks or foreign-owned directories.
-pub fn remove_scratch_dir_if_exists(path: &Path) {
+/// Returns `true` when `path` is an existing non-symlink directory owned by the current effective UID.
+pub fn is_owned_non_symlink_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw()
+}
+
+/// Safely removes a scratch directory if it exists, refusing symlinks (including parent/state root
+/// symlinks), foreign-owned directories, or paths outside `<state-dir>/runs` and `<state-dir>/worktree-data`.
+pub fn remove_scratch_dir_if_exists(path: &Path) {
+    let (Ok(home), Ok(runs_root), Ok(wt_root)) = (
+        runtree_home_dir(),
+        runs_scratch_root(),
+        worktree_data_root(),
+    ) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if parent != runs_root && parent != wt_root {
         return;
     }
-    if meta.uid() != nix::unistd::geteuid().as_raw() {
+    if !is_owned_non_symlink_dir(&home)
+        || !is_owned_non_symlink_dir(parent)
+        || !is_owned_non_symlink_dir(path)
+    {
         return;
     }
     let _ = fs::remove_dir_all(path);
@@ -611,12 +633,24 @@ mod tests {
 
     #[test]
     fn short_fallback_socket_is_deterministic_and_distinct_per_state_dir() {
-        let a =
-            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/a"), None, 1000);
-        let a2 =
-            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/a"), None, 1000);
-        let b =
-            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/b"), None, 1000);
+        let a = short_fallback_socket_path_with(
+            Path::new("/tmp/very/deep/state/dir/a"),
+            None,
+            1000,
+            false,
+        );
+        let a2 = short_fallback_socket_path_with(
+            Path::new("/tmp/very/deep/state/dir/a"),
+            None,
+            1000,
+            false,
+        );
+        let b = short_fallback_socket_path_with(
+            Path::new("/tmp/very/deep/state/dir/b"),
+            None,
+            1000,
+            false,
+        );
         assert_eq!(a, a2);
         assert_ne!(a, b);
         assert!(a.starts_with("/tmp/rt-1000"));
@@ -626,5 +660,13 @@ mod tests {
                 .is_some_and(|n| n.starts_with("d-") && n.ends_with(".sock"))
         );
         assert!(std::os::unix::net::SocketAddr::from_pathname(&a).is_ok());
+
+        let wsl_xdg = short_fallback_socket_path_with(
+            Path::new("/mnt/c/Users/dev/.runtree"),
+            Some(Path::new("/mnt/c/tmp")),
+            1000,
+            true,
+        );
+        assert!(wsl_xdg.starts_with("/tmp/rt-1000"));
     }
 }

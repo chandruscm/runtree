@@ -1,7 +1,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::{RouteMode, StdioMode};
+use super::RouteMode;
 use crate::exit_code::{ExitCode, RuntreeError, RuntreeResult};
 
 pub const DEFAULT_HTTP_PROXY_PORT: u16 = 1356;
@@ -72,18 +72,28 @@ pub fn valid_endpoint(raw: &str) -> bool {
 }
 
 /// Validates a `routing.publicUrl` / `RUNTREE_PUBLIC_URL` template.
-/// Allows plain HTTP(S) origins without credentials or parameterized `{port}` templates
-/// (e.g. `"https://{port}-sbx.example.test"`).
+/// Allows plain HTTP(S) origins without credentials, query, or fragment, or parameterized `{port}`
+/// templates (e.g. `"https://{port}-sbx.example.test"`).
 pub fn valid_public_url_template(raw: &str) -> bool {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return false;
     }
-    let substituted = trimmed.replace("{port}", "1356");
-    if substituted.contains('{') || substituted.contains('}') {
-        return false;
-    }
-    valid_endpoint(&substituted)
+    let check_sub = |sample_port: &str| {
+        let substituted = trimmed.replace("{port}", sample_port);
+        if substituted.contains('{') || substituted.contains('}') {
+            return false;
+        }
+        url::Url::parse(&substituted).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+    };
+    check_sub("1356") && check_sub("65535")
 }
 
 pub fn has_interpolation(raw: &str) -> bool {
@@ -333,10 +343,6 @@ pub(super) fn default_logs_command_timeout() -> String {
 
 pub(super) fn is_default_route_mode(m: &RouteMode) -> bool {
     *m == RouteMode::Proxy
-}
-
-pub(super) fn is_default_stdio(m: &StdioMode) -> bool {
-    *m == StdioMode::Auto
 }
 
 pub(super) fn default_http_method() -> String {

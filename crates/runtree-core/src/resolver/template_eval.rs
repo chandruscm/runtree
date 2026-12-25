@@ -160,12 +160,12 @@ pub(super) struct TemplateCtx<'a> {
     pub(super) contexts: crate::composition::ContextInputs<'a>,
     pub(super) sensitive: &'a std::cell::RefCell<runtree_protocol::SensitiveValues>,
     pub(super) run_id: &'a str,
-    pub(super) run_dir: &'a str,
+    pub(super) run_dir: Option<&'a str>,
     pub(super) project: &'a str,
     pub(super) service_id: Option<&'a str>,
     pub(super) scope: &'a str,
     pub(super) worktree: &'a WorktreeInfo,
-    pub(super) worktree_data_dir: &'a str,
+    pub(super) worktree_data_dir: Option<&'a str>,
     pub(super) worktree_db_slug: &'a str,
     pub(super) worktree_slot: &'a str,
     pub(super) env_name: &'a str,
@@ -449,9 +449,33 @@ fn eval_other_term(
             .clone()
             .unwrap_or_else(|| ctx.worktree.slug.clone()),
         "worktree.path" => ctx.worktree.path.clone(),
-        "worktree.dataDir" => ctx.worktree_data_dir.to_owned(),
+        "worktree.dataDir" => ctx
+            .worktree_data_dir
+            .ok_or_else(|| {
+                ctx.error(
+                    RuntreeError::new(
+                        "SCRATCH_DIR_UNAVAILABLE",
+                        "Unable to resolve `{{ worktree.dataDir }}`: runtree state directory could not be determined",
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_hint("Set `RUNTREE_HOME` or `HOME` to a writable directory."),
+                )
+            })?
+            .to_owned(),
         "run.id" => ctx.run_id.to_owned(),
-        "run.dir" => ctx.run_dir.to_owned(),
+        "run.dir" => ctx
+            .run_dir
+            .ok_or_else(|| {
+                ctx.error(
+                    RuntreeError::new(
+                        "SCRATCH_DIR_UNAVAILABLE",
+                        "Unable to resolve `{{ run.dir }}`: runtree state directory could not be determined",
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_hint("Set `RUNTREE_HOME` or `HOME` to a writable directory."),
+                )
+            })?
+            .to_owned(),
         "environment" => ctx
             .service_id
             .and_then(|id| ctx.service_endpoints.get(id))
