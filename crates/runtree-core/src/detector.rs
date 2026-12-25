@@ -1,4 +1,4 @@
-use chrono::Utc;
+use crate::timestamp::now_utc_rfc3339;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -543,7 +543,7 @@ pub fn build_workspace_snapshot(
         worktrees: worktree_groups,
         active_deployment_count,
         shared_owners: runtime.shared_owners,
-        checked_at: Utc::now().to_rfc3339(),
+        checked_at: now_utc_rfc3339(),
     };
     Ok(WorkspaceSnapshot { status, configs })
 }

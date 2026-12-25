@@ -1,5 +1,7 @@
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use regex::Regex;
+use runtree_core::timestamp::{
+    epoch_ms_to_rfc3339, now_utc_ms, now_utc_ms_and_rfc3339, now_utc_rfc3339, parse_rfc3339_ms,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -30,23 +32,12 @@ struct TruncationResult {
 
 /// Returns the current UTC timestamp as `(epoch_ms, rfc3339)`.
 pub fn current_utc_timestamp() -> (i64, String) {
-    let now = Utc::now();
-    (now.timestamp_millis(), now.to_rfc3339())
+    now_utc_ms_and_rfc3339()
 }
 
 /// Computes consistent lookback cutoff timestamps (`now - since_ms`) as `(rfc3339_z, epoch_s, epoch_ms)`.
 pub fn lookback_utc_timestamps(since_ms: u64) -> (String, i64, i64) {
-    let now = Utc::now();
-    let delta_ms = i64::try_from(since_ms).unwrap_or(i64::MAX);
-    let cutoff = now
-        .checked_sub_signed(chrono::Duration::milliseconds(delta_ms))
-        .unwrap_or(DateTime::UNIX_EPOCH)
-        .max(DateTime::UNIX_EPOCH);
-    (
-        cutoff.to_rfc3339_opts(SecondsFormat::Secs, true),
-        cutoff.timestamp(),
-        cutoff.timestamp_millis(),
-    )
+    runtree_core::timestamp::lookback_utc_timestamps(since_ms)
 }
 
 /// If `raw` is a W3C `traceparent` (`version-traceId-parentId-flags`, e.g. from `Server-Timing: trace;desc`),
@@ -162,9 +153,7 @@ impl ObservationStore {
                             }
                         }
                         for m in &tl.marks {
-                            let ts_ms = DateTime::parse_from_rfc3339(&m.ts)
-                                .map(|dt| dt.timestamp_millis())
-                                .unwrap_or_else(|_| Utc::now().timestamp_millis());
+                            let ts_ms = parse_rfc3339_ms(&m.ts).unwrap_or_else(|_| now_utc_ms());
                             all.push(StoredEvent::Mark(StoredMarkEvent {
                                 seq: m.cursor,
                                 ts_ms,
@@ -372,7 +361,7 @@ impl ObservationStore {
 
         if let Some(since_ms) = req.since_ms {
             let delta = i64::try_from(since_ms).unwrap_or(i64::MAX);
-            let cutoff = Utc::now().timestamp_millis().saturating_sub(delta);
+            let cutoff = now_utc_ms().saturating_sub(delta);
             events.retain(|e| e.ts_ms() >= cutoff);
         }
 
@@ -390,8 +379,7 @@ impl ObservationStore {
                         effective_proxy_records
                             .iter()
                             .find(|r| r.seq == around_seq)
-                            .and_then(|r| DateTime::parse_from_rfc3339(&r.ts).ok())
-                            .map(|dt| dt.timestamp_millis())
+                            .and_then(|r| parse_rfc3339_ms(&r.ts).ok())
                     })
                     .or_else(|| {
                         events
@@ -451,7 +439,7 @@ impl ObservationStore {
             let windows: Vec<(Option<&str>, i64, i64)> = matching_traffic
                 .iter()
                 .filter_map(|r| {
-                    let end_ms = DateTime::parse_from_rfc3339(&r.ts).ok()?.timestamp_millis();
+                    let end_ms = parse_rfc3339_ms(&r.ts).ok()?;
                     let ttfb = i64::try_from(r.ttfb_ms).unwrap_or(i64::MAX);
                     let start_ms = end_ms.saturating_sub(ttfb);
                     Some((
@@ -604,7 +592,7 @@ fn finalize_log_query(
                 run_id,
                 service: (!no_hoist_service && req.services.len() == 1)
                     .then(|| req.services[0].clone()),
-                base_ts: Utc::now().to_rfc3339(),
+                base_ts: now_utc_rfc3339(),
                 seq_range: match (events.first(), events.last()) {
                     (Some(f), Some(l)) => Some([f.seq(), l.seq()]),
                     _ => None,
@@ -650,7 +638,7 @@ fn finalize_log_query(
         return Ok(LogQueryResponse {
             run_id,
             service: (req.services.len() == 1).then(|| req.services[0].clone()),
-            base_ts: Utc::now().to_rfc3339(),
+            base_ts: now_utc_rfc3339(),
             seq_range: match (events.first(), events.last()) {
                 (Some(f), Some(l)) => Some([f.seq(), l.seq()]),
                 _ => None,
@@ -688,12 +676,8 @@ fn finalize_log_query(
     let base_ts_ms = events
         .first()
         .map(StoredEvent::ts_ms)
-        .unwrap_or_else(|| Utc::now().timestamp_millis());
-    let base_ts = Utc
-        .timestamp_millis_opt(base_ts_ms)
-        .single()
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339();
+        .unwrap_or_else(now_utc_ms);
+    let base_ts = epoch_ms_to_rfc3339(base_ts_ms);
 
     let effective_line_cap = match req.max_line_bytes {
         Some(0) => None,
@@ -1118,18 +1102,16 @@ fn parse_timestamp_ms(raw: &str) -> RuntreeResult<i64> {
     if let Ok(ms) = trimmed.parse::<i64>() {
         return Ok(ms);
     }
-    DateTime::parse_from_rfc3339(trimmed)
-        .map(|dt| dt.timestamp_millis())
-        .map_err(|e| {
-            RuntreeError::new(
-                "INVALID_TIMESTAMP",
-                format!("Invalid timestamp \"{trimmed}\": {e}"),
-                ExitCode::InvalidArgs,
-            )
-            .with_hint(
-                "Pass an RFC3339 timestamp (e.g. `2026-12-24T12:00:00Z`) or Unix epoch milliseconds.",
-            )
-        })
+    parse_rfc3339_ms(trimmed).map_err(|e| {
+        RuntreeError::new(
+            "INVALID_TIMESTAMP",
+            format!("Invalid timestamp \"{trimmed}\": {e}"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Pass an RFC3339 timestamp (e.g. `2026-12-24T12:00:00Z`) or Unix epoch milliseconds.",
+        )
+    })
 }
 
 pub fn event_searchable_text(ev: &StoredEvent) -> std::borrow::Cow<'_, str> {

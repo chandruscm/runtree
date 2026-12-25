@@ -1973,7 +1973,7 @@ async fn start_prepared(
                     record.verify_observed_at = prev.verify_observed_at.clone();
                     record.verify_stale_reason = prev.verify_stale_reason.clone();
                 } else {
-                    record.verify_observed_at = Some(chrono::Utc::now().to_rfc3339());
+                    record.verify_observed_at = Some(runtree_core::timestamp::now_utc_rfc3339());
                 }
             }
             if opts.preset.is_some() {
@@ -2054,7 +2054,7 @@ async fn start_prepared(
     let verify_results = if opts.run_verify && !resolved.verify.is_empty() {
         let verify_start_cursor = client.current_cursor().await.ok();
         let checks = run_verify_checks(&resolved).await;
-        let observed_at = chrono::Utc::now().to_rfc3339();
+        let observed_at = runtree_core::timestamp::now_utc_rfc3339();
         let check_obs: BTreeMap<String, runtree_protocol::VerifyCheckObservation> = checks
             .iter()
             .map(|c| {
@@ -2649,7 +2649,7 @@ pub async fn record_verify_results(
     let Ok(Some(mut client)) = DaemonClient::try_connect().await else {
         return;
     };
-    let observed_at = chrono::Utc::now().to_rfc3339();
+    let observed_at = runtree_core::timestamp::now_utc_rfc3339();
     let check_obs: BTreeMap<String, runtree_protocol::VerifyCheckObservation> = checks
         .iter()
         .map(|c| {

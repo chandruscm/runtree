@@ -1557,7 +1557,7 @@ impl PtyManager {
                         match probe_res {
                             Ok(()) => {
                                 seen_healthy = true;
-                                let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+                                let now_rfc3339 = runtree_core::timestamp::now_utc_rfc3339();
                                 let emit = {
                                     let Ok(mut g) = mon_pane_arc.lock() else {
                                         break;

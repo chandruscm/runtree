@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use http::header::{CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
 use http::{Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -367,7 +366,7 @@ impl TrafficStore {
             upstream_error.map(|e| self.scrub_text(pane_id.as_deref(), &e, extra_secrets));
         let rec = TrafficRecord {
             seq: self.clock.next(),
-            ts: Utc::now().to_rfc3339(),
+            ts: runtree_core::timestamp::now_utc_rfc3339(),
             request_id,
             trace_id,
             source,
@@ -512,7 +511,7 @@ impl TrafficStore {
         let snapshot_cursor = self.clock.current();
         let cutoff_ms = req.since_ms.map(|ms| {
             let delta = i64::try_from(ms).unwrap_or(i64::MAX);
-            Utc::now().timestamp_millis().saturating_sub(delta)
+            runtree_core::timestamp::now_utc_ms().saturating_sub(delta)
         });
         let is_archived = archived_records.is_some();
         let source_records: Vec<TrafficRecord> = match archived_records {
@@ -533,10 +532,7 @@ impl TrafficStore {
                     return false;
                 }
                 if let Some(cutoff) = cutoff_ms
-                    && DateTime::parse_from_rfc3339(&r.ts)
-                        .map(|dt| dt.timestamp_millis())
-                        .unwrap_or(0)
-                        < cutoff
+                    && runtree_core::timestamp::parse_rfc3339_ms(&r.ts).unwrap_or(0) < cutoff
                 {
                     return false;
                 }

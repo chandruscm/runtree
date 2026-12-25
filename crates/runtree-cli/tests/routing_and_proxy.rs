@@ -127,6 +127,49 @@ defaultPreset: full
 }
 
 #[test]
+fn stop_all_releases_shared_op_lock_between_runs_sharing_repo_service() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let state = repo.join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: stopallshared
+services:
+  shared:
+    environments:
+      dev:
+        scope: repository
+        command: sleep 40
+  web:
+    environments:
+      dev:
+        command: sleep 40
+        requires: [shared]
+  worker:
+    environments:
+      dev:
+        command: sleep 40
+        requires: [shared]
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| cli_json(repo, &state, args, 0);
+    for _ in 0..2 {
+        run(&["start", "shared=dev", "--compact"]);
+        run(&["start", "shared=dev", "web=dev", "--compact"]);
+        run(&["start", "shared=dev", "worker=dev", "--compact"]);
+        run(&["start", "shared=dev", "web=dev", "worker=dev", "--compact"]);
+        let stopped = run(&["stop", "--all", "--compact"]);
+        assert_eq!(stopped["stopped"].as_array().unwrap().len(), 4);
+        let active = run(&["status", "--active", "--compact"]);
+        assert!(active["deployments"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn live_route_overrides_match_runner_env_exec_and_shell() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();

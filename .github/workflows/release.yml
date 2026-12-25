@@ -35,7 +35,7 @@ jobs:
             os: ubuntu-24.04-arm
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -72,7 +72,7 @@ jobs:
         run: ./scripts/build-release.sh "$RELEASE_VERSION" "$RELEASE_TARGET"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: runtree-${{ matrix.target }}
           path: |
@@ -86,9 +86,9 @@ jobs:
     outputs:
       version: ${{ steps.formula.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist-all
           merge-multiple: true
@@ -192,10 +192,10 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.gate.outputs.enabled == 'true'
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: steps.gate.outputs.enabled == 'true'
         with:
           path: dist-all
@@ -203,7 +203,7 @@ jobs:
 
       - name: Set up Node.js
         if: steps.gate.outputs.enabled == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           # Intentionally omit registry-url: setup-node writes a blank NODE_AUTH_TOKEN

@@ -2,7 +2,7 @@ mod framing;
 mod query;
 mod ring;
 
-use chrono::{DateTime, Utc};
+use runtree_core::timestamp::{now_utc_ms, now_utc_ms_and_rfc3339, parse_rfc3339_ms};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,9 +127,7 @@ impl StoredEvent {
         match self {
             Self::Log(e) => e.ts_ms,
             Self::Lifecycle(e) => e.ts_ms,
-            Self::Proxy(r) => DateTime::parse_from_rfc3339(&r.ts)
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or_else(|_| Utc::now().timestamp_millis()),
+            Self::Proxy(r) => parse_rfc3339_ms(&r.ts).unwrap_or_else(|_| now_utc_ms()),
             Self::Mark(e) => e.ts_ms,
         }
     }
@@ -279,7 +277,7 @@ impl ObservationStore {
         detail: Option<String>,
     ) -> u64 {
         let seq = self.clock.next();
-        let ts_ms = Utc::now().timestamp_millis();
+        let ts_ms = now_utc_ms();
         let stored = StoredLifecycleEvent {
             seq,
             ts_ms,
@@ -311,12 +309,11 @@ impl ObservationStore {
         auto: bool,
     ) -> LogMark {
         let seq = self.clock.next();
-        let now = Utc::now();
-        let ts_ms = now.timestamp_millis();
+        let (ts_ms, ts) = now_utc_ms_and_rfc3339();
         let mark = LogMark {
             name: name.clone(),
             cursor: seq,
-            ts: now.to_rfc3339(),
+            ts,
             auto,
             note: note.clone(),
         };
@@ -460,9 +457,7 @@ impl ObservationStore {
                     events.push(StoredEvent::Lifecycle(lc));
                 }
                 for m in &tl.marks {
-                    let ts_ms = DateTime::parse_from_rfc3339(&m.ts)
-                        .map(|dt| dt.timestamp_millis())
-                        .unwrap_or_else(|_| Utc::now().timestamp_millis());
+                    let ts_ms = parse_rfc3339_ms(&m.ts).unwrap_or_else(|_| now_utc_ms());
                     events.push(StoredEvent::Mark(StoredMarkEvent {
                         seq: m.cursor,
                         ts_ms,
@@ -1109,7 +1104,7 @@ mod tests {
                 service_id: Some("api".into()),
                 event: StoredEvent::Log(StoredLogEntry {
                     seq: producer.next_seq(),
-                    ts_ms: Utc::now().timestamp_millis(),
+                    ts_ms: now_utc_ms(),
                     instant: Instant::now(),
                     service: "api".into(),
                     pane: "runner".into(),

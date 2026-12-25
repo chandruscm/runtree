@@ -1,4 +1,4 @@
-use chrono::Utc;
+use runtree_core::timestamp::now_utc_ms;
 use serde_json::{Map, Value};
 use std::time::Instant;
 
@@ -310,7 +310,7 @@ impl LineFramingProcessor {
         let approx_bytes = payload.approx_bytes();
         StoredLogEntry {
             seq: clock.next(),
-            ts_ms: Utc::now().timestamp_millis(),
+            ts_ms: now_utc_ms(),
             instant: Instant::now(),
             service: self.service.clone(),
             pane: self.pane.clone(),

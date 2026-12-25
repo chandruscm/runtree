@@ -1,5 +1,5 @@
-use chrono::Utc;
 use nix::fcntl::{Flock, FlockArg};
+use runtree_core::timestamp::{now_utc_ms, now_utc_rfc3339, parse_rfc3339_ms};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -627,7 +627,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     let bound_sock_id: Option<(u64, u64)> =
         fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
 
-    let started_at = Utc::now().to_rfc3339();
+    let started_at = now_utc_rfc3339();
     let meta = DaemonMetaFile {
         pid: std::process::id(),
         version: version.clone(),
@@ -2526,9 +2526,7 @@ async fn process_client_line(
                     .unwrap_or(snapshot_cursor)
                     .min(snapshot_cursor)
             };
-            let base_ts_ms = chrono::DateTime::parse_from_rfc3339(&init.base_ts)
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or_else(|_| Utc::now().timestamp_millis());
+            let base_ts_ms = parse_rfc3339_ms(&init.base_ts).unwrap_or_else(|_| now_utc_ms());
             *subscribed = false;
             *event_rx = None;
             *log_streams = None;
@@ -2805,7 +2803,7 @@ async fn process_client_line(
             .await
             {
                 Ok(vars) => {
-                    let fetched_at = Utc::now().to_rfc3339();
+                    let fetched_at = now_utc_rfc3339();
                     ctx.env_cache
                         .insert(cache_key, vars.clone(), fetched_at.clone(), ttl_ms);
                     Ok(RpcResultData::EnvCommandResult {

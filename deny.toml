@@ -25,13 +25,12 @@ allow = [
 exceptions = [
   # Transitive dependency of `dirs`; file-level weak copyleft compatible with MIT OR Apache-2.0.
   { allow = ["MPL-2.0"], crate = "option-ext" },
-  # Transitive dependency of `ratatui`/`termwiz`.
-  { allow = ["WTFPL"], crate = "terminfo" },
 ]
 
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

@@ -463,133 +463,6 @@ impl Menu {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wraps_paths_and_keeps_navigation_visible() {
-        let mut menu = Menu::new("Choose a configuration");
-        let path = format!(
-            "~/{}-12345678/runtree.local.yaml",
-            "目录e\u{301}".repeat(12)
-        );
-        menu.option("Personal", true);
-        menu.detail(&path);
-        for width in [40, 60, 80, 120, 160] {
-            let rows = menu.layout(width, 24, 0);
-            assert!(
-                rows.iter()
-                    .all(|r| r.prefix.width() + r.text.width() <= width)
-            );
-            let wrapped = rows
-                .iter()
-                .filter(|r| r.prefix == "     ")
-                .map(|r| r.text.as_str())
-                .collect::<String>();
-            assert_eq!(wrapped, path);
-        }
-        for i in 0..100 {
-            menu.option(&format!("service-{i}"), i == 98);
-        }
-        let rows = menu.layout(40, 7, 0);
-        assert_eq!(rows.len(), 7);
-        assert_eq!(rows[0].text, "Choose a configuration");
-        assert!(rows.iter().any(|r| r.text == "service-98"));
-        assert!(rows.last().unwrap().text.ends_with("Esc quit"));
-    }
-
-    #[test]
-    fn confirmation_defaults_to_no_and_uses_vertical_navigation() {
-        let mut state = Confirmation::default();
-        let mut press = |code| state.handle(KeyEvent::new(code, KeyModifiers::NONE));
-        assert_eq!(press(KeyCode::Right), None);
-        assert_eq!(press(KeyCode::Enter), Some(false));
-        assert_eq!(press(KeyCode::Up), None);
-        assert_eq!(press(KeyCode::Enter), Some(true));
-        assert_eq!(press(KeyCode::Char('n')), Some(false));
-        assert_eq!(press(KeyCode::Char('Y')), Some(true));
-    }
-
-    #[test]
-    fn compact_confirmation_keeps_the_question_and_shortcuts_together() {
-        let context = (0..60).map(|i| format!("service-{i}")).collect::<Vec<_>>();
-        let mut menu = Confirmation::default().menu("Start these services?", &context, true);
-        menu.summary("Preset: custom");
-        for (width, height) in [(39, 12), (59, 20), (79, 24), (119, 40)] {
-            let rows = menu.layout(width, height, 0);
-            assert_eq!(rows.len(), height);
-            assert_eq!(rows[0].text, "Start these services?");
-            assert!(rows.iter().any(|r| r.text == "No"));
-            for key in ["PgUp/PgDn", "Esc back", "Ctrl+C quit"] {
-                assert!(rows.iter().any(|r| r.text.contains(key)));
-            }
-            let top = menu.layout(width, height, -100);
-            assert!(top.iter().any(|r| r.text == "service-0"));
-        }
-    }
-
-    #[test]
-    fn ascii_markers_retain_color_and_scroll_clamps_without_drift() {
-        for (unicode, ascii) in [
-            ("◆  ", "?  "),
-            ("   ● ", "   > "),
-            ("   › ", "   > "),
-            ("✓  ", "[ok] "),
-            ("✖  ", "[x] "),
-            ("   ⚠ ", " [!] "),
-        ] {
-            let u = Row {
-                prefix: unicode,
-                text: String::new(),
-                tone: Tone::Normal,
-            };
-            let a = Row {
-                prefix: ascii,
-                text: String::new(),
-                tone: Tone::Normal,
-            };
-            assert_eq!(a.marker(), u.marker(), "{unicode:?} vs {ascii:?}");
-            assert_ne!(a.marker(), Color::Reset, "{ascii:?}");
-        }
-
-        let mut menu = Menu::new("Long list");
-        for i in 0..40 {
-            menu.option(&format!("item-{i}"), i == 0);
-        }
-        // Pressing PageUp repeatedly at the top clamps back to 0 so the next PageDown moves immediately.
-        assert_eq!(menu.clamp_scroll(60, 12, -3), 0);
-        assert_eq!(menu.clamp_scroll(60, 12, -100), 0);
-        let max_scroll = menu.clamp_scroll(60, 12, 1000);
-        assert!(max_scroll > 0);
-        assert_eq!(menu.clamp_scroll(60, 12, max_scroll + 30), max_scroll);
-        assert!(menu.clamp_scroll(60, 12, max_scroll - 3) < max_scroll);
-    }
-
-    #[test]
-    fn navigation_distinguishes_back_quit_and_text() {
-        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(exit(esc, true), Some(Exit::Back));
-        assert_eq!(exit(esc, false), Some(Exit::Quit));
-        for nested in [true, false] {
-            assert_eq!(
-                exit(
-                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                    nested
-                ),
-                Some(Exit::Quit)
-            );
-            assert_eq!(
-                exit(
-                    KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-                    nested
-                ),
-                None
-            );
-        }
-    }
-}
-
 /// Keep the cursor at the first row between frames so resize and collapse
 /// never need to guess how many terminal rows the previous menu occupied.
 pub struct Inline<W: Write> {
@@ -833,5 +706,132 @@ impl Confirmation {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_paths_and_keeps_navigation_visible() {
+        let mut menu = Menu::new("Choose a configuration");
+        let path = format!(
+            "~/{}-12345678/runtree.local.yaml",
+            "目录e\u{301}".repeat(12)
+        );
+        menu.option("Personal", true);
+        menu.detail(&path);
+        for width in [40, 60, 80, 120, 160] {
+            let rows = menu.layout(width, 24, 0);
+            assert!(
+                rows.iter()
+                    .all(|r| r.prefix.width() + r.text.width() <= width)
+            );
+            let wrapped = rows
+                .iter()
+                .filter(|r| r.prefix == "     ")
+                .map(|r| r.text.as_str())
+                .collect::<String>();
+            assert_eq!(wrapped, path);
+        }
+        for i in 0..100 {
+            menu.option(&format!("service-{i}"), i == 98);
+        }
+        let rows = menu.layout(40, 7, 0);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0].text, "Choose a configuration");
+        assert!(rows.iter().any(|r| r.text == "service-98"));
+        assert!(rows.last().unwrap().text.ends_with("Esc quit"));
+    }
+
+    #[test]
+    fn confirmation_defaults_to_no_and_uses_vertical_navigation() {
+        let mut state = Confirmation::default();
+        let mut press = |code| state.handle(KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(press(KeyCode::Right), None);
+        assert_eq!(press(KeyCode::Enter), Some(false));
+        assert_eq!(press(KeyCode::Up), None);
+        assert_eq!(press(KeyCode::Enter), Some(true));
+        assert_eq!(press(KeyCode::Char('n')), Some(false));
+        assert_eq!(press(KeyCode::Char('Y')), Some(true));
+    }
+
+    #[test]
+    fn compact_confirmation_keeps_the_question_and_shortcuts_together() {
+        let context = (0..60).map(|i| format!("service-{i}")).collect::<Vec<_>>();
+        let mut menu = Confirmation::default().menu("Start these services?", &context, true);
+        menu.summary("Preset: custom");
+        for (width, height) in [(39, 12), (59, 20), (79, 24), (119, 40)] {
+            let rows = menu.layout(width, height, 0);
+            assert_eq!(rows.len(), height);
+            assert_eq!(rows[0].text, "Start these services?");
+            assert!(rows.iter().any(|r| r.text == "No"));
+            for key in ["PgUp/PgDn", "Esc back", "Ctrl+C quit"] {
+                assert!(rows.iter().any(|r| r.text.contains(key)));
+            }
+            let top = menu.layout(width, height, -100);
+            assert!(top.iter().any(|r| r.text == "service-0"));
+        }
+    }
+
+    #[test]
+    fn ascii_markers_retain_color_and_scroll_clamps_without_drift() {
+        for (unicode, ascii) in [
+            ("◆  ", "?  "),
+            ("   ● ", "   > "),
+            ("   › ", "   > "),
+            ("✓  ", "[ok] "),
+            ("✖  ", "[x] "),
+            ("   ⚠ ", " [!] "),
+        ] {
+            let u = Row {
+                prefix: unicode,
+                text: String::new(),
+                tone: Tone::Normal,
+            };
+            let a = Row {
+                prefix: ascii,
+                text: String::new(),
+                tone: Tone::Normal,
+            };
+            assert_eq!(a.marker(), u.marker(), "{unicode:?} vs {ascii:?}");
+            assert_ne!(a.marker(), Color::Reset, "{ascii:?}");
+        }
+
+        let mut menu = Menu::new("Long list");
+        for i in 0..40 {
+            menu.option(&format!("item-{i}"), i == 0);
+        }
+        // Pressing PageUp repeatedly at the top clamps back to 0 so the next PageDown moves immediately.
+        assert_eq!(menu.clamp_scroll(60, 12, -3), 0);
+        assert_eq!(menu.clamp_scroll(60, 12, -100), 0);
+        let max_scroll = menu.clamp_scroll(60, 12, 1000);
+        assert!(max_scroll > 0);
+        assert_eq!(menu.clamp_scroll(60, 12, max_scroll + 30), max_scroll);
+        assert!(menu.clamp_scroll(60, 12, max_scroll - 3) < max_scroll);
+    }
+
+    #[test]
+    fn navigation_distinguishes_back_quit_and_text() {
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(exit(esc, true), Some(Exit::Back));
+        assert_eq!(exit(esc, false), Some(Exit::Quit));
+        for nested in [true, false] {
+            assert_eq!(
+                exit(
+                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                    nested
+                ),
+                Some(Exit::Quit)
+            );
+            assert_eq!(
+                exit(
+                    KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                    nested
+                ),
+                None
+            );
+        }
     }
 }

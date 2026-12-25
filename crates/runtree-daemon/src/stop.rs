@@ -228,6 +228,12 @@ async fn cancel_pending_start(
     })
 }
 
+async fn release_stop_locks(client: &mut DaemonClient, repo_root: &str, dep_lock: &str) {
+    let shared_lock = DeploymentKey::shared_operation_lock(repo_root);
+    let _ = client.release_op_lock(&shared_lock).await;
+    let _ = client.release_op_lock(dep_lock).await;
+}
+
 pub async fn stop_selection(
     ctx: &RepoContext,
     wt: &WorktreeInfo,
@@ -238,68 +244,107 @@ pub async fn stop_selection(
     let key = DeploymentKey::new(&ctx.repo_root, selection, &wt.path, ServiceScope::Run);
     if let Some(mut client) = DaemonClient::try_connect().await? {
         client.ensure_compatible().await?;
-        if let Some(run) = client
-            .ping()
-            .await?
-            .runs
-            .into_iter()
-            .find(|r| r.key == key && r.starting)
+        let dep_lock = key.lock_key();
+        let result = stop_selection_connected(
+            &mut client,
+            ctx,
+            wt,
+            selection,
+            config,
+            opts,
+            &key,
+            &dep_lock,
+        )
+        .await;
+        release_stop_locks(&mut client, &ctx.repo_root, &dep_lock).await;
+        return result;
+    }
+    Ok(StopDeploymentResult {
+        deployment_id: runtree_core::composition::run_id(&ctx.repo_root, &wt.path, selection),
+        worktree_slug: wt.slug.clone(),
+        env_name: selection.into(),
+        cleaned_panes: 0,
+        services: vec![],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stop_selection_connected(
+    client: &mut DaemonClient,
+    ctx: &RepoContext,
+    wt: &WorktreeInfo,
+    selection: &str,
+    config: Option<&RuntreeConfig>,
+    opts: &StopOptions,
+    key: &DeploymentKey,
+    dep_lock: &str,
+) -> RuntreeResult<StopDeploymentResult> {
+    if let Some(run) = client
+        .ping()
+        .await?
+        .runs
+        .into_iter()
+        .find(|r| r.key == *key && r.starting)
+    {
+        return cancel_pending_start(client, run, opts).await;
+    }
+    match client.acquire_op_lock(dep_lock, "stop", 0).await {
+        Ok(()) => {}
+        Err(err)
+            if err.code == "DEPLOYMENT_BUSY"
+                && err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("holdingOp"))
+                    .and_then(|v| v.as_str())
+                    == Some("start") =>
         {
-            return cancel_pending_start(&mut client, run, opts).await;
-        }
-        match client.acquire_op_lock(&key.lock_key(), "stop", 0).await {
-            Ok(()) => {}
-            Err(err)
-                if err.code == "DEPLOYMENT_BUSY"
-                    && err
-                        .details
-                        .as_ref()
-                        .and_then(|d| d.get("holdingOp"))
-                        .and_then(|v| v.as_str())
-                        == Some("start") =>
+            if let Some(run) = client
+                .ping()
+                .await?
+                .runs
+                .into_iter()
+                .find(|r| r.key == *key && r.starting)
             {
-                if let Some(run) = client
-                    .ping()
-                    .await?
-                    .runs
-                    .into_iter()
-                    .find(|r| r.key == key && r.starting)
-                {
-                    return cancel_pending_start(&mut client, run, opts).await;
-                }
-                return Err(err);
+                return cancel_pending_start(client, run, opts).await;
             }
-            Err(err) => return Err(err),
+            return Err(err);
         }
-        if let Some(run) = client.ping().await?.runs.into_iter().find(|r| r.key == key) {
-            return stop_locked(&mut client, run, opts).await;
-        }
-        // A listener can be observed before any run is started. Never infer
-        // shared ownership from a matching service in an unrelated run.
-        if let Some(config) = config {
-            let dep = resolve_deployment(
-                config,
-                wt,
-                selection,
-                &ctx.repo_root,
-                &ResolveOptions {
-                    allow_missing_required_env: true,
-                    ..Default::default()
-                },
-            )?;
-            let panes = client.list_panes().await?;
-            let status =
-                RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &[]).evaluate(&dep);
-            let mut run = dep.run_record();
-            for svc in status.services {
-                if svc.origin == ServiceOrigin::External
-                    || (svc.scope == ServiceScope::Run && !svc.panes.is_empty())
-                {
-                    run.origins.insert(svc.id, svc.origin);
-                }
+        Err(err) => return Err(err),
+    }
+    if let Some(run) = client
+        .ping()
+        .await?
+        .runs
+        .into_iter()
+        .find(|r| r.key == *key)
+    {
+        return stop_locked(client, run, opts).await;
+    }
+    // A listener can be observed before any run is started. Never infer
+    // shared ownership from a matching service in an unrelated run.
+    if let Some(config) = config {
+        let dep = resolve_deployment(
+            config,
+            wt,
+            selection,
+            &ctx.repo_root,
+            &ResolveOptions {
+                allow_missing_required_env: true,
+                ..Default::default()
+            },
+        )?;
+        let panes = client.list_panes().await?;
+        let status = RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &[]).evaluate(&dep);
+        let mut run = dep.run_record();
+        for svc in status.services {
+            if svc.origin == ServiceOrigin::External
+                || (svc.scope == ServiceScope::Run && !svc.panes.is_empty())
+            {
+                run.origins.insert(svc.id, svc.origin);
             }
-            return stop_locked(&mut client, run, opts).await;
         }
+        return stop_locked(client, run, opts).await;
     }
     Ok(StopDeploymentResult {
         deployment_id: runtree_core::composition::run_id(&ctx.repo_root, &wt.path, selection),
@@ -486,24 +531,44 @@ pub async fn stop_all_deployments(
             break;
         };
         conn.ensure_compatible().await?;
-        if run.starting {
-            results.push(cancel_pending_start(&mut conn, run, &selected).await?);
-            continue;
-        }
-        conn.acquire_op_lock(&run.key.lock_key(), "stop", 0).await?;
-        if let Some(current) = conn
-            .ping()
-            .await?
-            .runs
-            .into_iter()
-            .find(|r| r.key == run.key)
-        {
-            if current.starting {
-                results.push(cancel_pending_start(&mut conn, current, &selected).await?);
-            } else {
-                results.push(stop_locked(&mut conn, current, &selected).await?);
-            }
+        let repo_root = run.key.repo_root.clone();
+        let dep_lock = run.key.lock_key();
+        let step_result = stop_single_run_in_batch(&mut conn, run, &selected, &dep_lock).await;
+        // Explicitly release locks before the next iteration opens a fresh connection;
+        // relying on socket EOF cleanup races with `acquire_op_lock(..., wait_ms: 0)`.
+        release_stop_locks(&mut conn, &repo_root, &dep_lock).await;
+        if let Some(stopped) = step_result? {
+            results.push(stopped);
         }
     }
     Ok(results)
+}
+
+async fn stop_single_run_in_batch(
+    conn: &mut DaemonClient,
+    run: RunRecord,
+    selected: &StopOptions,
+    dep_lock: &str,
+) -> RuntreeResult<Option<StopDeploymentResult>> {
+    if run.starting {
+        return cancel_pending_start(conn, run, selected).await.map(Some);
+    }
+    conn.acquire_op_lock(dep_lock, "stop", 0).await?;
+    if let Some(current) = conn
+        .ping()
+        .await?
+        .runs
+        .into_iter()
+        .find(|r| r.key == run.key)
+    {
+        if current.starting {
+            cancel_pending_start(conn, current, selected)
+                .await
+                .map(Some)
+        } else {
+            stop_locked(conn, current, selected).await.map(Some)
+        }
+    } else {
+        Ok(None)
+    }
 }

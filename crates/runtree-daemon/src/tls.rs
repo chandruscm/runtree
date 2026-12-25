@@ -3,12 +3,13 @@ use rcgen::{
     KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::ServerConfig;
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,23 +81,18 @@ pub(crate) fn ensure_local_ca_in(dir: &std::path::Path) -> RuntreeResult<LocalCa
                 ExitCode::GeneralError,
             )
         })?;
-        let mut reader = BufReader::new(cert_pem.as_bytes());
-        let cert_der = rustls_pemfile::certs(&mut reader)
-            .next()
-            .transpose()
-            .map_err(|e| {
-                RuntreeError::new(
-                    "TLS_CA_ERROR",
-                    format!("Failed parsing CA PEM: {e}"),
-                    ExitCode::GeneralError,
-                )
-            })?
-            .ok_or_else(|| {
-                RuntreeError::new(
+        let cert_der =
+            CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|e| match e {
+                PemError::NoItemsFound => RuntreeError::new(
                     "TLS_CA_ERROR",
                     "No certificate found in ca.pem",
                     ExitCode::GeneralError,
-                )
+                ),
+                other => RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    format!("Failed parsing CA PEM: {other}"),
+                    ExitCode::GeneralError,
+                ),
             })?;
         return Ok(LocalCa {
             cert,
@@ -496,31 +492,27 @@ pub(crate) fn build_tls_server_config_in(
                 ExitCode::GeneralError,
             )
         })?;
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(&cert_bytes[..]))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    RuntreeError::new(
-                        "TLS_CERT_ERROR",
-                        format!("Invalid cert PEM: {e}"),
-                        ExitCode::GeneralError,
-                    )
-                })?;
-        let key = rustls_pemfile::private_key(&mut BufReader::new(&key_bytes[..]))
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
                 RuntreeError::new(
                     "TLS_CERT_ERROR",
-                    format!("Invalid key PEM: {e}"),
-                    ExitCode::GeneralError,
-                )
-            })?
-            .ok_or_else(|| {
-                RuntreeError::new(
-                    "TLS_CERT_ERROR",
-                    "No private key found in key PEM",
+                    format!("Invalid cert PEM: {e}"),
                     ExitCode::GeneralError,
                 )
             })?;
+        let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| match e {
+            PemError::NoItemsFound => RuntreeError::new(
+                "TLS_CERT_ERROR",
+                "No private key found in key PEM",
+                ExitCode::GeneralError,
+            ),
+            other => RuntreeError::new(
+                "TLS_CERT_ERROR",
+                format!("Invalid key PEM: {other}"),
+                ExitCode::GeneralError,
+            ),
+        })?;
 
         let target_dir = match ca_dir {
             Some(dir) => dir.to_path_buf(),
