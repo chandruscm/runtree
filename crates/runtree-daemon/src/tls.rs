@@ -37,6 +37,7 @@ fn local_ca_params() -> CertificateParams {
         .distinguished_name
         .push(DnType::OrganizationName, "runtree");
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.use_authority_key_identifier_extension = true;
     params
 }
 
@@ -253,7 +254,9 @@ impl DynamicSniResolver {
         let mut params =
             CertificateParams::new(vec![host.to_string()]).map_err(|e| e.to_string())?;
         params.distinguished_name.push(DnType::CommonName, host);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             params.subject_alt_names = vec![SanType::IpAddress(ip)];
         }

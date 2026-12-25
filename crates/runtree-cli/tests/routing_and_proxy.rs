@@ -2681,7 +2681,7 @@ services:
         .args([
             "-c",
             &format!(
-                "import ssl, socket\nctx = ssl.create_default_context(cafile={bundle_path:?})\nwith socket.create_connection(('127.0.0.1', {tls_port}), timeout=5) as raw:\n  with ctx.wrap_socket(raw, server_hostname={host_only:?}) as s:\n    s.sendall(b'GET / HTTP/1.1\\r\\nHost: {host_only}:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n')\n    chunks = []\n    while True:\n      c = s.recv(4096)\n      if not c: break\n      chunks.append(c)\n    data = b''.join(chunks).decode()\n    assert 'proto=https' in data, data\n    print('TLS_BUNDLE_VERIFIED')\n"
+                "import ssl, socket\nctx = ssl.create_default_context(cafile={bundle_path:?})\nctx.verify_flags |= getattr(ssl, 'VERIFY_X509_STRICT', 0)\nwith socket.create_connection(('127.0.0.1', {tls_port}), timeout=5) as raw:\n  with ctx.wrap_socket(raw, server_hostname={host_only:?}) as s:\n    s.sendall(b'GET / HTTP/1.1\\r\\nHost: {host_only}:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n')\n    chunks = []\n    while True:\n      c = s.recv(4096)\n      if not c: break\n      chunks.append(c)\n    data = b''.join(chunks).decode()\n    assert 'proto=https' in data, data\n    print('TLS_BUNDLE_VERIFIED')\n"
             ),
         ])
         .output()
