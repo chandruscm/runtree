@@ -186,6 +186,14 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "limits" | "servicelimits" | "servicelimitsconfig" => "ServiceLimitsConfig",
         "limitaction" => "LimitAction",
         "stdio" | "stdiomode" => "StdioMode",
+        "machineconfig" => "machine",
+        "personalconfig" => "personal",
+        "policy" | "policyconfig" => "PolicyConfig",
+        "machinelimits" | "machinelimitsconfig" => "MachineLimitsConfig",
+        "confirmmode" => "ConfirmMode",
+        "machinerouting" | "machineroutingdefaults" => "MachineRoutingDefaults",
+        "machineruntime" | "machineruntimeconfig" => "MachineRuntimeConfig",
+        "machineworktree" | "machineworktreeconfig" => "MachineWorktreeConfig",
         _ => raw.trim(),
     }
 }
@@ -613,22 +621,49 @@ fn render_schema_output(
     fields_only: bool,
     as_json: bool,
 ) -> RuntreeResult<String> {
-    let personal = def.is_some_and(|s| s.eq_ignore_ascii_case("personal"));
-    let machine = def.is_some_and(|s| s.eq_ignore_ascii_case("machine"));
-    let val = if personal {
-        runtree_protocol::build_personal_json_schema()
-    } else if machine {
-        runtree_protocol::build_machine_json_schema()
-    } else {
-        build_runtree_json_schema()
-    };
+    let aliased_def = def.map(resolve_schema_alias);
+    let personal = aliased_def.is_some_and(|s| s.eq_ignore_ascii_case("personal"));
+    let machine = aliased_def.is_some_and(|s| s.eq_ignore_ascii_case("machine"));
+    let repo_schema = build_runtree_json_schema();
+    let personal_schema = runtree_protocol::build_personal_json_schema();
+    let machine_schema = runtree_protocol::build_machine_json_schema();
+
     let empty_map = serde_json::Map::new();
-    let defs_map = val
+    let repo_defs = repo_schema
         .get("$defs")
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
-    let mut names: Vec<&str> = defs_map.keys().map(String::as_str).collect();
-    names.sort_unstable();
+    let personal_defs = personal_schema
+        .get("$defs")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty_map);
+    let machine_defs = machine_schema
+        .get("$defs")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty_map);
+
+    let mut all_names_set = std::collections::BTreeSet::new();
+    for defs in [repo_defs, personal_defs, machine_defs] {
+        for k in defs.keys() {
+            all_names_set.insert(k.as_str());
+        }
+    }
+    let names: Vec<&str> = all_names_set.into_iter().collect();
+
+    let primary_val = if personal {
+        &personal_schema
+    } else if machine {
+        &machine_schema
+    } else {
+        &repo_schema
+    };
+    let primary_defs = if personal {
+        personal_defs
+    } else if machine {
+        machine_defs
+    } else {
+        repo_defs
+    };
 
     let effective_def = match def {
         _ if (personal || machine) && !fields_only && !props_only && field.is_none() => None,
@@ -638,7 +673,7 @@ fn render_schema_output(
     };
 
     let output_val = match effective_def {
-        None => val,
+        None => primary_val.clone(),
         Some(raw_name) => {
             let lookup_name = resolve_schema_alias(raw_name);
 
@@ -651,13 +686,16 @@ fn render_schema_output(
                     "hint": "Run `runtree docs --schema <Name> --fields-only` for types and defaults, `--props --compact` for descriptions, or `--field <prop> --compact` for a single property."
                 })
             } else {
-                let (resolved_name, target_schema): (String, serde_json::Value) = if lookup_name
-                    .eq_ignore_ascii_case("root")
+                let (resolved_name, target_schema, active_defs): (
+                    String,
+                    serde_json::Value,
+                    &serde_json::Map<String, serde_json::Value>,
+                ) = if lookup_name.eq_ignore_ascii_case("root")
                     || lookup_name.eq_ignore_ascii_case("RuntreeConfig")
                     || personal
                     || machine
                 {
-                    let mut root_obj = val.as_object().cloned().unwrap_or_default();
+                    let mut root_obj = primary_val.as_object().cloned().unwrap_or_default();
                     root_obj.remove("$defs");
                     (
                         if personal {
@@ -669,22 +707,28 @@ fn render_schema_output(
                         }
                         .to_string(),
                         serde_json::Value::Object(root_obj),
+                        primary_defs,
                     )
-                } else if let Some((matched_key, matched_val)) = defs_map
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(lookup_name))
+                } else if let Some((matched_key, matched_val, matched_defs)) =
+                    [repo_defs, personal_defs, machine_defs]
+                        .into_iter()
+                        .find_map(|defs| {
+                            defs.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(lookup_name))
+                                .map(|(k, v)| (k.clone(), v.clone(), defs))
+                        })
                 {
-                    (matched_key.clone(), matched_val.clone())
+                    (matched_key, matched_val, matched_defs)
                 } else {
                     let suggestions = suggest_schema_defs(raw_name, &names);
                     let hint = if suggestions.is_empty() {
                         format!(
-                            "Available definitions (or `RuntreeConfig`, `list`): {}",
+                            "Available definitions (or `RuntreeConfig`, `personal`, `machine`, `list`): {}",
                             names.join(", ")
                         )
                     } else {
                         format!(
-                            "Did you mean: {}? Available definitions (or `RuntreeConfig`, `list`): {}",
+                            "Did you mean: {}? Available definitions (or `RuntreeConfig`, `personal`, `machine`, `list`): {}",
                             suggestions.join(", "),
                             names.join(", ")
                         )
@@ -701,14 +745,14 @@ fn render_schema_output(
                     return Ok(render_schema_fields(
                         &resolved_name,
                         &target_schema,
-                        defs_map,
+                        active_defs,
                         as_json,
                         compact,
                     ));
                 }
                 if let Some(field_name) = field {
                     let (found, available) =
-                        find_property_on_schema(&target_schema, defs_map, field_name);
+                        find_property_on_schema(&target_schema, active_defs, field_name);
                     let Some((matched_field, prop_val, is_req)) = found else {
                         let suggestions = runtree_core::config::suggest_fields(
                             field_name,
@@ -745,7 +789,7 @@ fn render_schema_output(
                     } else {
                         obj.insert("schema".into(), prop_val.clone());
                         let mut referenced = serde_json::Map::new();
-                        collect_transitive_refs(prop_val, defs_map, &mut referenced);
+                        collect_transitive_refs(prop_val, active_defs, &mut referenced);
                         // Compact inspection describes interpolation on the requested
                         // field only. Keep the referenced types and descriptions.
                         if compact {
@@ -768,7 +812,7 @@ fn render_schema_output(
                     }
                     serde_json::Value::Object(obj)
                 } else if props_only {
-                    build_shallow_props_summary(&resolved_name, &target_schema, defs_map)
+                    build_shallow_props_summary(&resolved_name, &target_schema, active_defs)
                 } else if resolved_name == "RuntreeConfig" {
                     json!({
                         "definition": "RuntreeConfig",
@@ -777,7 +821,7 @@ fn render_schema_output(
                     })
                 } else {
                     let mut referenced = serde_json::Map::new();
-                    collect_transitive_refs(&target_schema, defs_map, &mut referenced);
+                    collect_transitive_refs(&target_schema, active_defs, &mut referenced);
                     referenced.remove(&resolved_name);
                     let mut obj = serde_json::Map::new();
                     obj.insert("definition".into(), json!(resolved_name));
@@ -836,5 +880,38 @@ mod tests {
         let list = render_schema_output(Some("list"), true, false, None, false, true).unwrap();
         let list_val: serde_json::Value = serde_json::from_str(&list).unwrap();
         assert_eq!(list_val["machine"], "runtree docs --schema machine");
+    }
+
+    #[test]
+    fn resolves_personal_and_machine_definitions_and_aliases() {
+        for (query, expected_def) in [
+            ("OpenPreferencesConfig", "OpenPreferencesConfig"),
+            ("open", "OpenPreferencesConfig"),
+            ("ProxyConfig", "ProxyConfig"),
+            ("proxy", "ProxyConfig"),
+            ("PolicyConfig", "PolicyConfig"),
+            ("MachineLimitsConfig", "MachineLimitsConfig"),
+            ("ConfirmMode", "ConfirmMode"),
+            ("MachineRoutingDefaults", "MachineRoutingDefaults"),
+            ("MachineWorktreeConfig", "MachineWorktreeConfig"),
+        ] {
+            let out = render_schema_output(Some(query), true, false, None, false, true)
+                .unwrap_or_else(|e| panic!("failed resolving {query}: {e}"));
+            let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(val["definition"], expected_def, "query={query}");
+            assert!(val["schema"].is_object(), "query={query}");
+        }
+
+        // `PolicyConfig` must transitively pull `ConfirmMode` from machine `$defs`.
+        let policy =
+            render_schema_output(Some("PolicyConfig"), true, false, None, false, true).unwrap();
+        let policy_val: serde_json::Value = serde_json::from_str(&policy).unwrap();
+        assert!(policy_val["$defs"]["ConfirmMode"].is_object());
+
+        // `MachineConfig` aliases cleanly to the `machine` schema root.
+        let alias =
+            render_schema_output(Some("MachineConfig"), false, false, None, false, false).unwrap();
+        let alias_val: serde_json::Value = serde_json::from_str(&alias).unwrap();
+        assert_eq!(alias_val["title"], "Machine runtree configuration");
     }
 }

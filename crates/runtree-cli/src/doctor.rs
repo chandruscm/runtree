@@ -652,7 +652,7 @@ pub(crate) async fn handle_doctor_cmd(
                     .unwrap_or(false);
             let admission_error = target.filter(|_| uses_proxy_mode).and_then(|dep| {
                 use runtree_daemon::proxy::{
-                    check_listener, check_route_admission, listener_settings,
+                    check_listener, check_route_admission_with_public, listener_settings,
                 };
                 if let Some(active) = daemon_info.as_ref().and_then(|d| d.proxy_settings.as_ref())
                     && let Err(err) =
@@ -663,12 +663,13 @@ pub(crate) async fn handle_doctor_cmd(
                 dep.services.iter().find_map(|svc| {
                     let route = svc.route.as_ref().filter(|r| r.mode == RouteMode::Proxy)?;
                     let key = dep.service_key(svc);
-                    check_route_admission(
+                    check_route_admission_with_public(
                         &routes,
                         panes.as_deref().unwrap_or_default(),
                         &key,
                         &svc.id,
                         &route.hostname,
+                        route.public_hostname.as_deref(),
                         &route.paths,
                     )
                     .err()

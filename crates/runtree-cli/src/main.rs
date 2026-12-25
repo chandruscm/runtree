@@ -100,6 +100,17 @@ fn main() -> StdExitCode {
                 }
         )
     );
+    if is_ephemeral_cmd && cli.state_dir.is_some() {
+        let err = RuntreeError::new(
+            "INVALID_ARGS",
+            "Ephemeral runs manage an isolated temporary state directory; omit `--state-dir`.",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Remove `--state-dir` when running `runtree ci` or `runtree start --ephemeral`.",
+        );
+        return StdExitCode::from((print_error(&err, should_emit_json(json_flag)) & 0xff) as u8);
+    }
     let ephemeral_state_dir = if is_ephemeral_cmd {
         match ci::EphemeralStateDir::create() {
             Ok(dir) => {
@@ -272,6 +283,18 @@ fn extract_ephemeral_selectors(
     Ok((preset, explicit))
 }
 
+fn validate_common_ci_args(ci: &cli_args::CommonCiArgs) -> RuntreeResult<()> {
+    if ci.diagnostics_on.is_some() && ci.diagnostics_dir.is_none() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            "`--diagnostics-on` requires `--diagnostics-dir <PATH>`.",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Pass `--diagnostics-dir <PATH>` alongside `--diagnostics-on`."));
+    }
+    Ok(())
+}
+
 async fn run_cli(
     mut cli: Cli,
     ephemeral_state_dir: Option<ci::EphemeralStateDir>,
@@ -285,6 +308,7 @@ async fn run_cli(
         yes,
         proxy,
         env_passthrough,
+        non_interactive: _,
         ci,
         command,
     }) = cli.command
@@ -296,6 +320,7 @@ async fn run_cli(
                 ExitCode::GeneralError,
             )
         })?;
+        validate_common_ci_args(&ci)?;
         let (preset, explicit_selections) =
             extract_ephemeral_selectors(&cli.selectors, selections, "runtree ci")?;
         let timeout_ms = match ci.timeout.as_deref() {
@@ -330,7 +355,6 @@ async fn run_cli(
             diagnostics_on: ci.diagnostics_on.map(Into::into).unwrap_or_default(),
             passthrough_env: env_passthrough,
             proxy,
-            confirm_mode_override: None,
         };
         return ci::run_ephemeral_ci(opts, state_dir).await;
     }
@@ -346,16 +370,17 @@ async fn run_cli(
         compact,
         no_reuse,
         yes,
-        no_wait: _,
-        no_tasks: _,
+        no_wait,
+        no_tasks,
         no_setup,
         no_verify,
         no_tls,
         proxy,
         foreground,
         env_passthrough,
-        refresh_env: _,
+        refresh_env,
         exec,
+        non_interactive,
         ci,
         exec_cmd,
     }) = cli.command
@@ -367,16 +392,20 @@ async fn run_cli(
                 ExitCode::GeneralError,
             )
         })?;
+        validate_common_ci_args(&ci)?;
         if interactive
             || dry_run
             || configured
             || allow_missing_env
             || foreground
             || save_preset.is_some()
+            || no_wait
+            || no_tasks
+            || refresh_env
         {
             return Err(RuntreeError::new(
                 "INVALID_ARGS",
-                "`--ephemeral` cannot be combined with `--interactive`, `--dry-run`, `--configured`, `--allow-missing-env`, `--foreground`, or `--save-preset`.",
+                "`--ephemeral` cannot be combined with `--interactive`, `--dry-run`, `--configured`, `--allow-missing-env`, `--foreground`, `--save-preset`, `--no-wait`, `--no-tasks`, or `--refresh-env`.",
                 ExitCode::InvalidArgs,
             )
             .with_hint(
@@ -392,6 +421,14 @@ async fn run_cli(
             .with_hint(
                 "Pass a command after `--`, e.g. `runtree start -p local --ephemeral --exec -- ./test.sh`.",
             ));
+        }
+        if !exec && !exec_cmd.is_empty() {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "Trailing `-- <CMD...>` on `runtree start --ephemeral` requires `--exec`.",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint("Pass `--exec` before `-- <CMD...>` or use `runtree ci`."));
         }
         let (preset, explicit_selections) =
             extract_ephemeral_selectors(&cli.selectors, services, "runtree start --ephemeral")?;
@@ -417,7 +454,7 @@ async fn run_cli(
             no_tls,
             no_external_reuse: no_reuse,
             yes,
-            non_interactive: ci.non_interactive,
+            non_interactive,
             json_mode: cli.json,
             compact,
             quiet: cli.quiet,
@@ -427,7 +464,6 @@ async fn run_cli(
             diagnostics_on: ci.diagnostics_on.map(Into::into).unwrap_or_default(),
             passthrough_env: env_passthrough,
             proxy,
-            confirm_mode_override: None,
         };
         return ci::run_ephemeral_ci(opts, state_dir).await;
     }

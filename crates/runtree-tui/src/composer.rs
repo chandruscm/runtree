@@ -6,7 +6,9 @@ use runtree_core::{
     composition::{Composition, Request, catalog},
     config::save_personal_preset,
 };
-use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections};
+use runtree_protocol::{
+    ConfirmMode, ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, Selections,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, IsTerminal},
@@ -988,6 +990,18 @@ impl Composer {
     }
 }
 
+fn deny_all_message(subject: &str, source: Option<&str>) -> String {
+    match source {
+        Some(src) => format!(
+            "Blocked by machine policy (`policy.confirmMode: deny-all` in {src}): {subject} requires confirmation."
+        ),
+        None => format!(
+            "Blocked by machine policy (`policy.confirmMode: deny-all`): {subject} requires confirmation."
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn interactive(
     config: &RuntreeConfig,
     root: &Path,
@@ -995,6 +1009,8 @@ pub fn interactive(
     request: Option<Request>,
     command: StartCommand,
     yes: bool,
+    confirm_mode: ConfirmMode,
+    confirm_mode_source: Option<&str>,
 ) -> RuntreeResult<Option<Composition>> {
     // Missing or incompatible choices are editable. Unknown names have no corresponding row.
     if let Some(request) = &request
@@ -1032,27 +1048,36 @@ pub fn interactive(
                 }
                 Action::Edit => {}
                 Action::Start(plan) => {
-                    if !yes && !editor.command.dry_run && !plan.protected.is_empty() {
-                        let context = menu::confirmation_targets(&plan.protected);
-                        let mut state = menu::Confirmation::default();
-                        loop {
-                            let prompt = state.menu("Start these services?", &context, true);
-                            let key = terminal.read(&prompt, &mut state.scroll)?;
-                            match menu::exit(key, true) {
-                                Some(menu::Exit::Back) => continue 'edit,
-                                Some(menu::Exit::Quit) => {
-                                    terminal.finish("Selection", None)?;
-                                    return Ok(None);
+                    if !editor.command.dry_run && !plan.protected.is_empty() {
+                        if confirm_mode == ConfirmMode::DenyAll {
+                            editor.set_message(deny_all_message(
+                                &format!("starting `{}`", plan.key()),
+                                confirm_mode_source,
+                            ));
+                            continue 'edit;
+                        }
+                        if !yes || confirm_mode == ConfirmMode::TtyOnly {
+                            let context = menu::confirmation_targets(&plan.protected);
+                            let mut state = menu::Confirmation::default();
+                            loop {
+                                let prompt = state.menu("Start these services?", &context, true);
+                                let key = terminal.read(&prompt, &mut state.scroll)?;
+                                match menu::exit(key, true) {
+                                    Some(menu::Exit::Back) => continue 'edit,
+                                    Some(menu::Exit::Quit) => {
+                                        terminal.finish("Selection", None)?;
+                                        return Ok(None);
+                                    }
+                                    None => {}
                                 }
-                                None => {}
-                            }
-                            match state.handle(key) {
-                                Some(true) => break,
-                                Some(false) => {
-                                    terminal.finish("Start services", Some("No"))?;
-                                    return Ok(None);
+                                match state.handle(key) {
+                                    Some(true) => break,
+                                    Some(false) => {
+                                        terminal.finish("Start services", Some("No"))?;
+                                        return Ok(None);
+                                    }
+                                    None => {}
                                 }
-                                None => {}
                             }
                         }
                     }

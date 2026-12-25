@@ -244,6 +244,8 @@ pub(crate) async fn handle_prepare_cmd(
                 .map_err(|mut err| {
                     if !protected_envs.is_empty() {
                         err = err.with_detail("protected", json!(protected_envs));
+                    } else if let Some(ref mut map) = err.details {
+                        map.remove("protected");
                     }
                     if !protected_tasks.is_empty() {
                         err = err.with_detail("protectedTasks", json!(protected_tasks));
@@ -607,13 +609,14 @@ pub(crate) async fn handle_start_cmd(
             refresh_env,
             ephemeral: _,
             exec,
+            non_interactive,
             ci,
             exec_cmd,
         } => {
-            if exec || ci.any_set() || !exec_cmd.is_empty() {
+            if exec || non_interactive || ci.any_set() || !exec_cmd.is_empty() {
                 return Err(RuntreeError::new(
                     "INVALID_ARGS",
-                    "`--exec`, trailing `-- <CMD...>`, and CI reporting/timeout flags require `--ephemeral`.",
+                    "`--exec`, `--non-interactive`, trailing `-- <CMD...>`, and CI reporting/timeout flags require `--ephemeral`.",
                     ExitCode::InvalidArgs,
                 )
                 .with_hint("Pass `--ephemeral` with `--exec` or use `runtree ci`."));
@@ -684,6 +687,8 @@ pub(crate) async fn handle_start_cmd(
                         dry_run,
                     },
                     composer_yes,
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
                 )?
                 else {
                     if should_emit_json(g_json) {

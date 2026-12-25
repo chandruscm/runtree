@@ -28,6 +28,26 @@ pub(super) fn deny_all_message(subject: &str, source: Option<&str>) -> String {
     }
 }
 
+async fn verify_live_confirm_mode(subject: &str) -> RuntreeResult<()> {
+    let machine = tokio::task::spawn_blocking(runtree_core::config::load_machine_config)
+        .await
+        .map_err(|e| {
+            RuntreeError::new(
+                "MACHINE_CONFIG_ERROR",
+                format!("Failed reloading machine config: {e}"),
+                ExitCode::GeneralError,
+            )
+        })??;
+    if machine.confirm_mode == ConfirmMode::DenyAll {
+        return Err(RuntreeError::new(
+            "CONFIRMATION_DENIED",
+            deny_all_message(subject, machine.confirm_mode_source.as_deref()),
+            ExitCode::ConfirmationRequired,
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn diagnostic_text(error: &RuntreeError) -> String {
     let mut text = error.to_string();
     if let Some(hint) = &error.hint {
@@ -78,13 +98,19 @@ impl WorkspaceApp {
         });
         tokio::spawn(async move {
             let result: RuntreeResult<String> = async {
-                let plan = runtree_core::composition::catalog(&config).resolve(&selection)?;
+                let cat = runtree_core::composition::catalog(&config);
+                let plan = cat.resolve(&selection)?;
                 if plan.key() != selection {
                     return Err(RuntreeError::new(
                         "RUN_CONFIG_CHANGED",
                         "Dependencies changed. Review the selection before continuing.",
                         ExitCode::Conflict,
                     ));
+                }
+                if let RunAction::Task(ref id) = action
+                    && !cat.task_protected(&selection, id).is_empty()
+                {
+                    verify_live_confirm_mode(&format!("running task `{id}`")).await?;
                 }
                 let configured = !matches!(action, RunAction::Split(..));
                 let resolved = resolve_service_context(
@@ -465,6 +491,14 @@ impl WorkspaceApp {
         self.busy_label = Some(format!("Restarting {label}..."));
         let svc_list: Vec<String> = svc_id.into_iter().collect();
         tokio::spawn(async move {
+            if runtree_core::composition::catalog(&config)
+                .resolve(&env_name)
+                .is_ok_and(|plan| !plan.protected.is_empty())
+                && let Err(e) = verify_live_confirm_mode(&format!("restarting `{env_name}`")).await
+            {
+                let _ = tx.send(action_failure(e));
+                return;
+            }
             match restart_service_or_deployment(
                 &ctx_c,
                 &config,
@@ -503,6 +537,12 @@ impl WorkspaceApp {
         self.busy_label = Some(label.clone());
         self.status_message = label;
         tokio::spawn(async move {
+            if !plan.protected.is_empty()
+                && let Err(e) = verify_live_confirm_mode(&format!("starting `{env_c}`")).await
+            {
+                let _ = tx.send(action_failure(e));
+                return;
+            }
             if config.worktree.auto_hydrate {
                 let h_ctx = ctx_c.clone();
                 let h_cfg = config.clone();

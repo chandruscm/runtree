@@ -3,9 +3,9 @@
 //! Runs a complete hermetic lifecycle in a short temporary state directory with its
 //! own private daemon, bounded startup + verification + optional command execution,
 //! pre-teardown redacted diagnostics, signal-budgeted teardown, and CI reports
-//! (JUnit XML + GFM Markdown summary).
+//! (JUnit XML + Markdown summary).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder};
 use std::io::IsTerminal as _;
@@ -14,6 +14,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -29,7 +30,7 @@ use runtree_core::worktrees::{
     resolve_worktree,
 };
 use runtree_daemon::client::DaemonClient;
-use runtree_daemon::live::resolve_service_context;
+use runtree_daemon::live::resolve_service_context_with_options_and_reuse;
 use runtree_daemon::orchestrator::{
     StartDeploymentResult, StartOptions, StopOptions, preflight_start_fixed_ports,
     prepare_with_progress, record_verify_results, start_deployment,
@@ -41,10 +42,11 @@ use runtree_daemon::subreaper::{
 };
 use runtree_protocol::{
     ConfirmMode, DeploymentKey, ExitCode, LogQueryRequest, ProxyStatusCounts, ResolvedDeployment,
-    ResolvedExec, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope, TrafficQueryRequest,
-    TrafficRecord,
+    ResolvedExec, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope, StopServiceRequest,
+    TrafficQueryRequest, TrafficRecord,
 };
 
+use crate::cli_args::MAX_TIMEOUT_MS;
 use crate::lifecycle::{
     ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
 };
@@ -95,7 +97,6 @@ pub(crate) struct EphemeralCiOptions {
     pub diagnostics_on: DiagnosticsOn,
     pub passthrough_env: Vec<String>,
     pub proxy: bool,
-    pub confirm_mode_override: Option<ConfirmMode>,
 }
 
 impl Default for EphemeralCiOptions {
@@ -124,7 +125,6 @@ impl Default for EphemeralCiOptions {
             diagnostics_on: DiagnosticsOn::Failure,
             passthrough_env: Vec::new(),
             proxy: false,
-            confirm_mode_override: None,
         }
     }
 }
@@ -134,6 +134,8 @@ impl Default for EphemeralCiOptions {
 struct ServiceStartupOutcome {
     service: String,
     ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    aborted: bool,
     action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
@@ -348,9 +350,9 @@ fn select_short_temp_base_dir(xdg_runtime_dir: Option<&Path>) -> PathBuf {
         && xdg.is_absolute()
         && xdg.as_os_str().len() <= MAX_SHORT_XDG_DIR_LEN
         && !runtree_core::paths::is_wsl_drvfs_path(xdg)
+        && runtree_core::paths::is_owned_non_symlink_dir(xdg)
         && let Ok(meta) = fs::symlink_metadata(xdg)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
+        && (meta.mode() & 0o022) == 0
         && is_writable_dir(xdg, meta.mode())
     {
         return xdg.to_path_buf();
@@ -476,22 +478,28 @@ impl EphemeralDaemon {
     }
 
     async fn shutdown(mut self, deadline: tokio::time::Instant) {
-        let rpc_budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(Duration::from_millis(200));
-        if let Ok(Ok(Some(mut client))) =
-            tokio::time::timeout(Duration::from_millis(300), DaemonClient::try_connect()).await
-        {
-            let _ = tokio::time::timeout(rpc_budget, client.shutdown()).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining >= Duration::from_millis(50) {
+            let connect_budget = remaining.min(Duration::from_millis(200));
+            if let Ok(Ok(Some(mut client))) =
+                tokio::time::timeout(connect_budget, DaemonClient::try_connect()).await
+            {
+                let rpc_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !rpc_budget.is_zero() {
+                    let _ = tokio::time::timeout(rpc_budget, client.shutdown()).await;
+                }
+            }
         }
 
-        let wait_budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(Duration::from_millis(150));
-        let exited = matches!(
-            tokio::time::timeout(wait_budget, self.child.wait()).await,
-            Ok(Ok(_))
-        );
+        let wait_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let exited = if wait_budget.is_zero() {
+            matches!(self.child.try_wait(), Ok(Some(_)))
+        } else {
+            matches!(
+                tokio::time::timeout(wait_budget, self.child.wait()).await,
+                Ok(Ok(_))
+            )
+        };
         if !exited {
             if let Some(pid) = self.pid
                 && pid_is_alive(pid)
@@ -500,7 +508,7 @@ impl EphemeralDaemon {
                 signal_pid_kill(pid);
             }
             let _ = self.child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(150), self.child.wait()).await;
         }
     }
 }
@@ -545,6 +553,108 @@ impl SignalWatcher {
     }
 }
 
+fn bounded_deadline_from_ms(ms: u64, fallback_ms: u64) -> tokio::time::Instant {
+    let clamped = ms.min(MAX_TIMEOUT_MS);
+    tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(clamped))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(fallback_ms))
+}
+
+async fn refresh_sensitive_best_effort(
+    config: &runtree_protocol::RuntreeConfig,
+    repo_root: &str,
+    wt: &runtree_protocol::WorktreeInfo,
+    env_key: &str,
+    opts: &EphemeralCiOptions,
+    sensitive: &mut SensitiveValues,
+) {
+    let refresh_opts = ResolveOptions {
+        env_passthrough: opts.passthrough_env.clone(),
+        proxy_override: opts.proxy.then_some(true),
+        tls_override: opts.no_tls.then_some(false),
+        allow_missing_required_env: true,
+        ..Default::default()
+    };
+    if let Ok(Ok(dep)) = tokio::time::timeout(
+        Duration::from_millis(400),
+        resolve_service_context_with_options_and_reuse(
+            config,
+            repo_root,
+            wt,
+            env_key,
+            refresh_opts.clone(),
+            !opts.no_external_reuse,
+        ),
+    )
+    .await
+    {
+        *sensitive = sensitive.merge(&dep.sensitive);
+        return;
+    }
+    if let Ok(dep) = resolve_deployment(config, wt, env_key, repo_root, &refresh_opts) {
+        *sensitive = sensitive.merge(&dep.sensitive);
+    }
+}
+
+async fn force_stop_surviving_panes(deadline: tokio::time::Instant) {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining < Duration::from_millis(40) {
+        return;
+    }
+    let connect_budget = remaining.min(Duration::from_millis(200));
+    let Ok(Ok(Some(mut client))) =
+        tokio::time::timeout(connect_budget, DaemonClient::try_connect()).await
+    else {
+        return;
+    };
+    let list_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(250));
+    if list_budget.is_zero() {
+        return;
+    }
+    let Ok(Ok(panes)) = tokio::time::timeout(list_budget, client.list_panes()).await else {
+        return;
+    };
+    let mut seen = BTreeSet::new();
+    for pane in panes {
+        if !pane.running {
+            continue;
+        }
+        let deployment = DeploymentKey::new(
+            &pane.repo_root,
+            &pane.env_name,
+            &pane.worktree_path,
+            pane.scope,
+        );
+        let dedup_key = (
+            deployment.repo_root.clone(),
+            deployment.worktree_path.clone(),
+            deployment.env_name.clone(),
+            pane.service_id.clone(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let rem_ms = (rem.as_millis() as u64).max(1);
+        let _ = tokio::time::timeout(
+            rem,
+            client.stop_service(StopServiceRequest {
+                deployment,
+                service_id: pane.service_id,
+                force: true,
+                skip_hooks: true,
+                timeout_override_ms: Some(rem_ms),
+            }),
+        )
+        .await;
+    }
+}
+
 /// Runs the complete atomic ephemeral CI lifecycle:
 /// hermetic state dir (pre-installed before Tokio starts) -> config/confirm ->
 /// startup + verify -> optional exec -> pre-teardown redacted diagnostics ->
@@ -565,12 +675,12 @@ async fn run_ephemeral_ci_inner(
     let timeout_ms = if opts.timeout_ms == 0 {
         DEFAULT_CI_TIMEOUT_MS
     } else {
-        opts.timeout_ms
+        opts.timeout_ms.min(MAX_TIMEOUT_MS)
     };
     let shutdown_timeout_ms = if opts.shutdown_timeout_ms == 0 {
         DEFAULT_SHUTDOWN_TIMEOUT_MS
     } else {
-        opts.shutdown_timeout_ms
+        opts.shutdown_timeout_ms.min(MAX_TIMEOUT_MS)
     };
 
     if opts.preset.is_some() && !opts.explicit_selections.is_empty() {
@@ -612,14 +722,8 @@ async fn run_ephemeral_ci_inner(
         .with_hint(format!("Available services: {}", available.join(", "))));
     }
 
-    let confirm_mode = opts
-        .confirm_mode_override
-        .unwrap_or(loaded.machine.confirm_mode);
-    let confirm_source = if opts.confirm_mode_override.is_some() {
-        None
-    } else {
-        loaded.machine.confirm_mode_source.as_deref()
-    };
+    let confirm_mode = loaded.machine.confirm_mode;
+    let confirm_source = loaded.machine.confirm_mode_source.as_deref();
     let is_tty = !opts.non_interactive
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
@@ -650,7 +754,8 @@ async fn run_ephemeral_ci_inner(
         &env_key,
         &ctx.repo_root,
         &ResolveOptions {
-            proxy_override: if opts.proxy { Some(true) } else { None },
+            proxy_override: opts.proxy.then_some(true),
+            tls_override: opts.no_tls.then_some(false),
             allow_missing_required_env: true,
             env_passthrough: opts.passthrough_env.clone(),
             ..Default::default()
@@ -662,7 +767,7 @@ async fn run_ephemeral_ci_inner(
     let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &env_key);
     let run_key = DeploymentKey::new(&ctx.repo_root, &env_key, &wt.path, ServiceScope::Run);
     let mut signals = SignalWatcher::new();
-    let global_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let global_deadline = bounded_deadline_from_ms(timeout_ms, DEFAULT_CI_TIMEOUT_MS);
 
     // Spawn private ephemeral daemon with `RUNTREE_SUBREAPER=1` in its own process group.
     let daemon = EphemeralDaemon::spawn(state_dir.path()).await?;
@@ -686,28 +791,70 @@ async fn run_ephemeral_ci_inner(
     let progress = stderr_progress_sink(!effective_json && !opts.quiet);
 
     if !opts.no_setup && loaded.config.worktree.auto_hydrate {
-        let hydrate_res = hydrate_worktree(
-            &ctx,
-            &loaded.config,
-            Some(&loaded.config_path),
-            &wt,
-            &HydrateOptions {
-                force: false,
-                only: None,
-                dry_run: false,
-                progress: progress.clone(),
-                allow_main: false,
-                from_example: false,
-            },
-        );
-        if let Err(err) = hydrate_res {
-            startup_error = Some(sensitive.redact_error(err));
+        let h_ctx = ctx.clone();
+        let h_cfg = loaded.config.clone();
+        let h_path = loaded.config_path.clone();
+        let h_wt = wt.clone();
+        let h_progress = progress.clone();
+        let mut hydrate_handle = tokio::task::spawn_blocking(move || {
+            hydrate_worktree(
+                &h_ctx,
+                &h_cfg,
+                Some(h_path.as_path()),
+                &h_wt,
+                &HydrateOptions {
+                    force: false,
+                    only: None,
+                    dry_run: false,
+                    progress: h_progress,
+                    allow_main: false,
+                    from_example: false,
+                },
+            )
+        });
+        tokio::select! {
+            sig = signals.recv_signal() => {
+                interrupted_signal = Some(sig);
+            }
+            _ = tokio::time::sleep_until(global_deadline) => {
+                startup_timed_out = true;
+            }
+            res = &mut hydrate_handle => {
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        startup_error = Some(sensitive.redact_error(err));
+                    }
+                    Err(e) => {
+                        startup_error = Some(RuntreeError::new(
+                            "WORKTREE_SETUP_FAILED",
+                            format!("Worktree setup task failed: {e}"),
+                            ExitCode::GeneralError,
+                        ));
+                    }
+                }
+            }
         }
     } else if !wt.is_main {
-        register_worktree_metadata(&ctx, &loaded.config, Some(&loaded.config_path), &wt);
+        let r_ctx = ctx.clone();
+        let r_cfg = loaded.config.clone();
+        let r_path = loaded.config_path.clone();
+        let r_wt = wt.clone();
+        let mut reg_handle = tokio::task::spawn_blocking(move || {
+            register_worktree_metadata(&r_ctx, &r_cfg, Some(r_path.as_path()), &r_wt);
+        });
+        tokio::select! {
+            sig = signals.recv_signal() => {
+                interrupted_signal = Some(sig);
+            }
+            _ = tokio::time::sleep_until(global_deadline) => {
+                startup_timed_out = true;
+            }
+            _ = &mut reg_handle => {}
+        }
     }
 
-    if startup_error.is_none() {
+    if startup_error.is_none() && interrupted_signal.is_none() && !startup_timed_out {
         let start_opts = StartOptions {
             wait_ready: true,
             run_tasks: true,
@@ -715,7 +862,7 @@ async fn run_ephemeral_ci_inner(
             // and pre-teardown diagnostics regardless of verify outcome.
             run_verify: false,
             no_reuse: opts.no_external_reuse,
-            proxy_override: if opts.proxy { Some(true) } else { None },
+            proxy_override: opts.proxy.then_some(true),
             tls_override: opts.no_tls.then_some(false),
             preset: plan.preset.clone(),
             env_passthrough: opts.passthrough_env.clone(),
@@ -750,10 +897,61 @@ async fn run_ephemeral_ci_inner(
                         startup_result = Some(res);
                     }
                     Err(err) => {
-                        startup_error = Some(sensitive.redact_error(err));
+                        startup_error = Some(err);
                     }
                 }
             }
+        }
+    }
+
+    // Resolve live deployment context (captures live allocated ports + full `SensitiveValues`).
+    if startup_ok && interrupted_signal.is_none() {
+        let live_opts = ResolveOptions {
+            env_passthrough: opts.passthrough_env.clone(),
+            proxy_override: opts.proxy.then_some(true),
+            tls_override: opts.no_tls.then_some(false),
+            ..Default::default()
+        };
+        match resolve_service_context_with_options_and_reuse(
+            &loaded.config,
+            &ctx.repo_root,
+            &wt,
+            &env_key,
+            live_opts,
+            !opts.no_external_reuse,
+        )
+        .await
+        {
+            Ok(dep) => {
+                sensitive = sensitive.merge(&dep.sensitive);
+                resolved_dep = Some(dep);
+            }
+            Err(err) => {
+                startup_ok = false;
+                refresh_sensitive_best_effort(
+                    &loaded.config,
+                    &ctx.repo_root,
+                    &wt,
+                    &env_key,
+                    &opts,
+                    &mut sensitive,
+                )
+                .await;
+                startup_error = Some(sensitive.redact_error(err));
+            }
+        }
+    } else if !startup_ok {
+        refresh_sensitive_best_effort(
+            &loaded.config,
+            &ctx.repo_root,
+            &wt,
+            &env_key,
+            &opts,
+            &mut sensitive,
+        )
+        .await;
+        if let Some(err) = startup_error.take() {
+            startup_error = Some(sensitive.redact_error(err));
         }
     }
 
@@ -765,6 +963,7 @@ async fn run_ephemeral_ci_inner(
             service_outcomes.push(ServiceStartupOutcome {
                 service: svc.service_id.clone(),
                 ok: true,
+                aborted: false,
                 action: svc.action.clone(),
                 port: svc.allocated_port,
                 url: svc.url.as_ref().map(|u| sensitive.redact(u)),
@@ -796,7 +995,8 @@ async fn run_ephemeral_ci_inner(
                 .is_none_or(|culprit| culprit == svc_id.as_str());
             service_outcomes.push(ServiceStartupOutcome {
                 service: svc_id.clone(),
-                ok: !is_culprit,
+                ok: false,
+                aborted: !is_culprit,
                 action: if is_culprit { "failed" } else { "aborted" }.to_string(),
                 port: None,
                 url: None,
@@ -804,22 +1004,6 @@ async fn run_ephemeral_ci_inner(
                 duration_ms: if is_culprit { startup_duration_ms } else { 0 },
                 error: is_culprit.then(|| failure_msg.clone()),
             });
-        }
-    }
-
-    // Resolve live deployment context (captures live allocated ports + full `SensitiveValues`).
-    if startup_ok && interrupted_signal.is_none() {
-        match resolve_service_context(&loaded.config, &ctx.repo_root, &wt, &env_key, false, false)
-            .await
-        {
-            Ok(dep) => {
-                sensitive = dep.sensitive.clone();
-                resolved_dep = Some(dep);
-            }
-            Err(err) => {
-                startup_ok = false;
-                startup_error = Some(sensitive.redact_error(err));
-            }
         }
     }
 
@@ -871,11 +1055,11 @@ async fn run_ephemeral_ci_inner(
             &BTreeMap::new(),
         ) {
             Ok(resolved_exec) => {
-                sensitive = resolved_exec.sensitive.clone();
+                sensitive = sensitive.merge(&resolved_exec.sensitive);
                 let exec_res = Box::pin(run_ci_exec_command(
                     &resolved_exec,
+                    &sensitive,
                     effective_json,
-                    opts.non_interactive,
                     global_deadline,
                     shutdown_timeout_ms,
                     &mut signals,
@@ -922,111 +1106,129 @@ async fn run_ephemeral_ci_inner(
             .is_some_and(|e| e.ran && !e.timed_out && e.exit_code.is_none() && e.error.is_some()),
     });
 
+    // Anchor a single unified teardown deadline for Steps 5 and 6.
+    let teardown_deadline =
+        bounded_deadline_from_ms(shutdown_timeout_ms, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+
     // Step 5: Pre-teardown redacted diagnostics & failing traffic lookup (strictly bounded).
     let collect_diagnostics = opts.diagnostics_dir.is_some()
         && (exit_code != 0 || opts.diagnostics_on == DiagnosticsOn::Always);
-    let need_traffic_errors = collect_diagnostics || opts.summary_markdown_path.is_some();
+    let need_traffic_errors = collect_diagnostics
+        || opts.summary_markdown_path.is_some()
+        || (effective_json && exit_code != 0);
 
     let mut failing_requests = Vec::new();
     let mut written_diagnostics_dir: Option<String> = None;
 
     if need_traffic_errors {
-        let diag_budget = Duration::from_millis((shutdown_timeout_ms / 4).clamp(250, 1_500));
-        let managed_services: Vec<(String, Option<String>)> =
-            if let Some(ref started) = startup_result {
-                started
-                    .services
-                    .iter()
-                    .map(|s| (s.service_id.clone(), s.runner_pane_id.clone()))
-                    .collect()
-            } else {
-                plan.startup_order
-                    .iter()
-                    .map(|id| (id.clone(), None))
-                    .collect()
+        let remaining_ms = teardown_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        let diag_budget = Duration::from_millis((remaining_ms / 4).min(1_500));
+        if !diag_budget.is_zero() {
+            let managed_services: Vec<(String, Option<String>)> =
+                if let Some(ref started) = startup_result {
+                    started
+                        .services
+                        .iter()
+                        .map(|s| (s.service_id.clone(), s.runner_pane_id.clone()))
+                        .collect()
+                } else {
+                    plan.startup_order
+                        .iter()
+                        .map(|id| (id.clone(), None))
+                        .collect()
+                };
+
+            let mut provisional_report = CiReport {
+                run_id: run_id.clone(),
+                project: loaded.config.project.clone(),
+                worktree: wt.slug.clone(),
+                selection: env_key.clone(),
+                preset: plan.preset.clone(),
+                exit_code,
+                duration_ms: run_started.elapsed().as_millis() as u64,
+                interrupted_by_signal: interrupted_signal,
+                timed_out: startup_timed_out
+                    || verify_timed_out
+                    || exec_outcome.as_ref().is_some_and(|e| e.timed_out),
+                startup_ok,
+                startup_duration_ms,
+                startup_error: startup_error.as_ref().map(|e| sensitive.redact(&e.message)),
+                services: service_outcomes.clone(),
+                verify_ok,
+                verify_skipped,
+                verify_duration_ms,
+                verify_checks: verify_results.clone(),
+                exec: exec_outcome.clone(),
+                failing_requests: Vec::new(),
+                junit_path: opts
+                    .junit_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                summary_markdown_path: opts
+                    .summary_markdown_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                diagnostics_dir: opts
+                    .diagnostics_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
             };
 
-        let mut provisional_report = CiReport {
-            run_id: run_id.clone(),
-            project: loaded.config.project.clone(),
-            worktree: wt.slug.clone(),
-            selection: env_key.clone(),
-            preset: plan.preset.clone(),
-            exit_code,
-            duration_ms: run_started.elapsed().as_millis() as u64,
-            interrupted_by_signal: interrupted_signal,
-            timed_out: startup_timed_out
-                || verify_timed_out
-                || exec_outcome.as_ref().is_some_and(|e| e.timed_out),
-            startup_ok,
-            startup_duration_ms,
-            startup_error: startup_error.as_ref().map(|e| sensitive.redact(&e.message)),
-            services: service_outcomes.clone(),
-            verify_ok,
-            verify_skipped,
-            verify_duration_ms,
-            verify_checks: verify_results.clone(),
-            exec: exec_outcome.clone(),
-            failing_requests: Vec::new(),
-            junit_path: opts
-                .junit_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            summary_markdown_path: opts
-                .summary_markdown_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            diagnostics_dir: opts
-                .diagnostics_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-        };
+            let diag_result = tokio::time::timeout(
+                diag_budget,
+                collect_pre_teardown_diagnostics(
+                    &run_key,
+                    &run_id,
+                    &managed_services,
+                    collect_diagnostics
+                        .then_some(opts.diagnostics_dir.as_deref())
+                        .flatten(),
+                    &mut provisional_report,
+                    &sensitive,
+                ),
+            )
+            .await;
 
-        let diag_result = tokio::time::timeout(
-            diag_budget,
-            collect_pre_teardown_diagnostics(
-                &run_key,
-                &run_id,
-                &managed_services,
-                collect_diagnostics
-                    .then_some(opts.diagnostics_dir.as_deref())
-                    .flatten(),
-                &mut provisional_report,
-                &sensitive,
-            ),
-        )
-        .await;
-
-        if let Ok(collected) = diag_result {
-            failing_requests = collected.failing_requests;
-            written_diagnostics_dir = collected.written_dir;
+            if let Ok(collected) = diag_result {
+                failing_requests = collected.failing_requests;
+                written_diagnostics_dir = collected.written_dir;
+            }
         }
     }
 
     // Step 6: Signal-budgeted teardown — ALWAYS executes on pass, fail, timeout, or signal.
-    let teardown_deadline =
-        tokio::time::Instant::now() + Duration::from_millis(shutdown_timeout_ms);
-    let daemon_reserve_ms = (shutdown_timeout_ms / 5).clamp(250, 800);
-    let stop_budget_ms = shutdown_timeout_ms
-        .saturating_sub(daemon_reserve_ms)
-        .max(250);
-    let stop_opts = StopOptions {
-        force: false,
-        services: Vec::new(),
-        progress: stderr_progress_sink(!effective_json && !opts.quiet),
-    };
-    let _ = tokio::time::timeout(
-        Duration::from_millis(stop_budget_ms.saturating_add(250)),
-        stop_selection_bounded(
-            &ctx,
-            &wt,
-            &env_key,
-            Some(&loaded.config),
-            &stop_opts,
-            Some(stop_budget_ms),
-        ),
-    )
-    .await;
+    let remaining_after_diag_ms = teardown_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis() as u64;
+    let daemon_reserve_ms = (remaining_after_diag_ms / 4).clamp(150, 800);
+    let stop_budget_ms = remaining_after_diag_ms.saturating_sub(daemon_reserve_ms);
+    if stop_budget_ms > 0 {
+        let stop_opts = StopOptions {
+            force: false,
+            services: Vec::new(),
+            progress: stderr_progress_sink(!effective_json && !opts.quiet),
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(stop_budget_ms),
+            stop_selection_bounded(
+                &ctx,
+                &wt,
+                &env_key,
+                Some(&loaded.config),
+                &stop_opts,
+                Some(stop_budget_ms),
+            ),
+        )
+        .await;
+    }
+
+    // Force-stop any surviving managed panes (e.g. repository/worktree scope or timed-out beforeStop hooks).
+    let sweep_deadline = teardown_deadline
+        .checked_sub(Duration::from_millis(150))
+        .unwrap_or(teardown_deadline);
+    force_stop_surviving_panes(sweep_deadline).await;
 
     daemon.shutdown(teardown_deadline).await;
     drop(state_dir);
@@ -1061,12 +1263,12 @@ async fn run_ephemeral_ci_inner(
 
     if let Some(ref junit_path) = opts.junit_path {
         let xml = render_junit_xml(&report, &sensitive);
-        write_report_file(junit_path, &xml)?;
+        write_report_file(junit_path, &xml).await?;
         report.junit_path = Some(junit_path.to_string_lossy().to_string());
     }
     if let Some(ref md_path) = opts.summary_markdown_path {
         let md = render_summary_markdown(&report, &sensitive);
-        write_report_file(md_path, &md)?;
+        write_report_file(md_path, &md).await?;
         report.summary_markdown_path = Some(md_path.to_string_lossy().to_string());
     }
 
@@ -1183,14 +1385,42 @@ async fn write_forwarded(target: ForwardStream, text: &str) {
     }
 }
 
+struct ExecChildGuard {
+    child: tokio::process::Child,
+    pgid: Option<u32>,
+    reaped: bool,
+}
+
+impl ExecChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        let pgid = child.id();
+        Self {
+            child,
+            pgid,
+            reaped: false,
+        }
+    }
+}
+
+impl Drop for ExecChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if let Some(pgid) = self.pgid {
+                signal_process_group_kill(pgid);
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
 async fn drain_redacted_pipe<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     sensitive: SensitiveValues,
     forward: Option<ForwardStream>,
+    captured: Arc<Mutex<String>>,
     cap: usize,
-) -> String {
+) {
     let mut redactor = sensitive.ansi_stream_redactor();
-    let mut captured = String::new();
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
@@ -1200,7 +1430,8 @@ async fn drain_redacted_pipe<R: tokio::io::AsyncRead + Unpin>(
                 if let Some(target) = forward {
                     write_forwarded(target, &scrubbed).await;
                 }
-                push_capped_utf8(&mut captured, &scrubbed, cap);
+                let mut guard = captured.lock().unwrap_or_else(|e| e.into_inner());
+                push_capped_utf8(&mut guard, &scrubbed, cap);
             }
         }
     }
@@ -1208,20 +1439,20 @@ async fn drain_redacted_pipe<R: tokio::io::AsyncRead + Unpin>(
     if let Some(target) = forward {
         write_forwarded(target, &tail).await;
     }
-    push_capped_utf8(&mut captured, &tail, cap);
-    captured.trim_end_matches('\n').to_string()
+    let mut guard = captured.lock().unwrap_or_else(|e| e.into_inner());
+    push_capped_utf8(&mut guard, &tail, cap);
 }
 
 async fn run_ci_exec_command(
     exec: &ResolvedExec,
+    sensitive: &SensitiveValues,
     capture_stdio: bool,
-    non_interactive: bool,
     global_deadline: tokio::time::Instant,
     shutdown_timeout_ms: u64,
     signals: &mut SignalWatcher,
 ) -> ExecRunResult {
     let started = Instant::now();
-    let redacted_cmd = exec.sensitive.redact_argv(&exec.command);
+    let redacted_cmd = sensitive.redact_argv(&exec.command);
     let mut cmd = match build_ci_exec_command(exec) {
         Ok(c) => c,
         Err(err) => {
@@ -1235,7 +1466,7 @@ async fn run_ci_exec_command(
                     duration_ms: 0,
                     stdout: None,
                     stderr: None,
-                    error: Some(exec.sensitive.redact(&err.message)),
+                    error: Some(sensitive.redact(&err.message)),
                     timed_out: false,
                     signal: None,
                 },
@@ -1245,18 +1476,13 @@ async fn run_ci_exec_command(
         }
     };
 
-    let pipe_stdio = capture_stdio || non_interactive;
-    if pipe_stdio {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-    }
+    // Always isolate stdin and pipe redacted stdout/stderr under `process_group(0)` so
+    // background commands never hang on `SIGTTIN`/`SIGTTOU` and raw secrets never leak.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return ExecRunResult {
@@ -1269,10 +1495,7 @@ async fn run_ci_exec_command(
                     duration_ms: started.elapsed().as_millis() as u64,
                     stdout: None,
                     stderr: None,
-                    error: Some(
-                        exec.sensitive
-                            .redact(&format!("Failed spawning command: {e}")),
-                    ),
+                    error: Some(sensitive.redact(&format!("Failed spawning command: {e}"))),
                     timed_out: false,
                     signal: None,
                 },
@@ -1282,22 +1505,27 @@ async fn run_ci_exec_command(
         }
     };
 
-    let child_pgid = child.id();
-    let forward_stdout = (!capture_stdio && non_interactive).then_some(ForwardStream::Stdout);
-    let forward_stderr = (!capture_stdio && non_interactive).then_some(ForwardStream::Stderr);
-    let stdout_task = child.stdout.take().map(|s| {
+    let mut guard = ExecChildGuard::new(child);
+    let forward_stdout = (!capture_stdio).then_some(ForwardStream::Stdout);
+    let forward_stderr = (!capture_stdio).then_some(ForwardStream::Stderr);
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+
+    let mut stdout_task = guard.child.stdout.take().map(|s| {
         tokio::spawn(drain_redacted_pipe(
             s,
-            exec.sensitive.clone(),
+            sensitive.clone(),
             forward_stdout,
+            Arc::clone(&stdout_buf),
             MAX_EXEC_CAPTURE_BYTES,
         ))
     });
-    let stderr_task = child.stderr.take().map(|s| {
+    let mut stderr_task = guard.child.stderr.take().map(|s| {
         tokio::spawn(drain_redacted_pipe(
             s,
-            exec.sensitive.clone(),
+            sensitive.clone(),
             forward_stderr,
+            Arc::clone(&stderr_buf),
             MAX_EXEC_CAPTURE_BYTES,
         ))
     });
@@ -1311,14 +1539,20 @@ async fn run_ci_exec_command(
     tokio::select! {
         sig = signals.recv_signal() => {
             interrupted_sig = Some(sig);
-            terminate_exec_child(&mut child, child_pgid, shutdown_timeout_ms).await;
+            terminate_exec_child(&mut guard, shutdown_timeout_ms).await;
         }
         _ = tokio::time::sleep_until(global_deadline) => {
             timed_out = true;
-            terminate_exec_child(&mut child, child_pgid, shutdown_timeout_ms).await;
+            terminate_exec_child(&mut guard, shutdown_timeout_ms).await;
         }
-        res = child.wait() => {
+        res = guard.child.wait() => {
             ran_to_completion = true;
+            guard.reaped = true;
+            // Clean up any surviving background grandchildren still in this process group
+            // immediately upon leader exit so they cannot linger or hold pipes open.
+            if let Some(pgid) = guard.pgid {
+                signal_process_group_kill(pgid);
+            }
             match res {
                 Ok(status) => {
                     exit_code = Some(
@@ -1335,33 +1569,48 @@ async fn run_ci_exec_command(
         }
     }
 
-    let stdout_str = match stdout_task {
-        Some(h) => Some(
-            tokio::time::timeout(Duration::from_millis(250), h)
+    // Drain stdout and stderr concurrently under a single bounded deadline, aborting any
+    // stuck reader tasks before returning so they cannot race with Step 8 `--json` output.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    async fn finish_pipe_task(
+        task: Option<tokio::task::JoinHandle<()>>,
+        deadline: tokio::time::Instant,
+    ) {
+        if let Some(mut handle) = task
+            && tokio::time::timeout_at(deadline, &mut handle)
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
-        ),
-        None => None,
-    };
-    let stderr_str = match stderr_task {
-        Some(h) => Some(
-            tokio::time::timeout(Duration::from_millis(250), h)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
-        ),
-        None => None,
-    };
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+    tokio::join!(
+        finish_pipe_task(stdout_task.take(), drain_deadline),
+        finish_pipe_task(stderr_task.take(), drain_deadline),
+    );
+
+    let stdout_str = Some(
+        stdout_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_end_matches('\n')
+            .to_string(),
+    );
+    let stderr_str = Some(
+        stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_end_matches('\n')
+            .to_string(),
+    );
 
     let error = if let Some(sig) = interrupted_sig {
         Some(format!("command interrupted by signal {sig}"))
     } else if timed_out {
         Some("command timed out under global CI timeout".to_string())
     } else if let Some(err) = wait_err {
-        Some(exec.sensitive.redact(&err))
+        Some(sensitive.redact(&err))
     } else if exit_code.is_some_and(|c| c != 0) {
         Some(format!(
             "command exited with code {}",
@@ -1391,25 +1640,33 @@ async fn run_ci_exec_command(
     }
 }
 
-async fn terminate_exec_child(
-    child: &mut tokio::process::Child,
-    pgid: Option<u32>,
-    shutdown_timeout_ms: u64,
-) {
-    if let Some(p) = pgid {
+async fn terminate_exec_child(guard: &mut ExecChildGuard, shutdown_timeout_ms: u64) {
+    if let Some(p) = guard.pgid {
         signal_process_group_term(p);
     }
     let grace_ms = (shutdown_timeout_ms / 4).clamp(100, 1_500);
     let exited = matches!(
-        tokio::time::timeout(Duration::from_millis(grace_ms), child.wait()).await,
+        tokio::time::timeout(Duration::from_millis(grace_ms), guard.child.wait()).await,
         Ok(Ok(_))
     );
-    if !exited {
-        if let Some(p) = pgid {
+    if exited {
+        guard.reaped = true;
+        // Ensure any stubborn grandchildren in the process group that ignored SIGTERM are terminated.
+        if let Some(p) = guard.pgid {
             signal_process_group_kill(p);
         }
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    } else {
+        // Child is still unreaped, so the OS cannot recycle `pgid` before `SIGKILL`.
+        if let Some(p) = guard.pgid {
+            signal_process_group_kill(p);
+        }
+        let _ = guard.child.kill().await;
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(250), guard.child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            guard.reaped = true;
+        }
     }
 }
 
@@ -1477,7 +1734,7 @@ async fn collect_pre_teardown_diagnostics(
     };
 
     let logs_dir = dir.join("logs");
-    if fs::create_dir_all(&logs_dir).is_err() {
+    if tokio::fs::create_dir_all(&logs_dir).await.is_err() {
         return DiagnosticsCollection {
             failing_requests,
             written_dir: None,
@@ -1517,7 +1774,7 @@ async fn collect_pre_teardown_diagnostics(
         } else {
             format!("{}\n", lines.join("\n"))
         };
-        let _ = fs::write(log_path, content);
+        let _ = tokio::fs::write(log_path, content).await;
     }
 
     let mut traffic_val = json!({
@@ -1526,14 +1783,14 @@ async fn collect_pre_teardown_diagnostics(
     });
     sensitive.redact_json_value(&mut traffic_val);
     if let Ok(traffic_json) = serde_json::to_string_pretty(&traffic_val) {
-        let _ = fs::write(dir.join("traffic.json"), traffic_json);
+        let _ = tokio::fs::write(dir.join("traffic.json"), traffic_json).await;
     }
 
     report.failing_requests = failing_requests.clone();
     let mut summary_val = serde_json::to_value(&*report).unwrap_or_else(|_| json!({}));
     sensitive.redact_json_value(&mut summary_val);
     if let Ok(summary_json) = serde_json::to_string_pretty(&summary_val) {
-        let _ = fs::write(dir.join("summary.json"), summary_json);
+        let _ = tokio::fs::write(dir.join("summary.json"), summary_json).await;
     }
 
     DiagnosticsCollection {
@@ -1542,11 +1799,11 @@ async fn collect_pre_teardown_diagnostics(
     }
 }
 
-fn write_report_file(path: &Path, content: &str) -> RuntreeResult<()> {
+async fn write_report_file(path: &Path, content: &str) -> RuntreeResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
             RuntreeError::new(
                 "REPORT_WRITE_FAILED",
                 format!("Failed creating parent directory {}: {e}", parent.display()),
@@ -1554,7 +1811,7 @@ fn write_report_file(path: &Path, content: &str) -> RuntreeResult<()> {
             )
         })?;
     }
-    fs::write(path, content).map_err(|e| {
+    tokio::fs::write(path, content).await.map_err(|e| {
         RuntreeError::new(
             "REPORT_WRITE_FAILED",
             format!("Failed writing report {}: {e}", path.display()),
@@ -1563,7 +1820,7 @@ fn write_report_file(path: &Path, content: &str) -> RuntreeResult<()> {
     })
 }
 
-/// Escapes a string for XML 1.0 attributes and element bodies, scrubbing secrets first
+/// Escapes a string for XML 1.0 element bodies, scrubbing secrets first
 /// and stripping characters disallowed by the XML 1.0 specification.
 fn xml_escape_redacted(raw: &str, sensitive: &SensitiveValues) -> String {
     let scrubbed = sensitive.redact(raw);
@@ -1589,6 +1846,13 @@ fn xml_escape_redacted(raw: &str, sensitive: &SensitiveValues) -> String {
     out
 }
 
+/// Escapes a string for single-line XML 1.0 attributes (`message="..."`),
+/// flattening `\r`/`\n` into single spaces after scrubbing secrets.
+fn xml_escape_attr_redacted(raw: &str, sensitive: &SensitiveValues) -> String {
+    let flattened = raw.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    xml_escape_redacted(&flattened, sensitive)
+}
+
 fn format_seconds(ms: u64) -> String {
     format!("{:.3}", (ms as f64) / 1000.0)
 }
@@ -1597,7 +1861,11 @@ fn format_seconds(ms: u64) -> String {
 /// with all messages and bodies scrubbed through `sensitive`.
 fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
     let mut tests = report.services.len() + report.verify_checks.len();
-    let mut failures = report.services.iter().filter(|s| !s.ok).count()
+    let mut failures = report
+        .services
+        .iter()
+        .filter(|s| !s.ok && !s.aborted && s.action != "aborted")
+        .count()
         + report.verify_checks.iter().filter(|c| !c.ok).count();
 
     if let Some(ref exec) = report.exec
@@ -1609,44 +1877,68 @@ fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
         }
     }
 
-    let suite_name = xml_escape_redacted(&format!("runtree.{}", report.project), sensitive);
+    let synthetic_failure_msg = if report.exit_code != 0 && failures == 0 {
+        tests += 1;
+        failures += 1;
+        Some(if let Some(sig) = report.interrupted_by_signal {
+            format!("CI run interrupted by signal {sig}")
+        } else if report.timed_out {
+            "CI run timed out".to_string()
+        } else if let Some(ref err) = report.startup_error {
+            err.clone()
+        } else {
+            format!("CI run failed with exit code {}", report.exit_code)
+        })
+    } else {
+        None
+    };
+
+    let suite_name = xml_escape_attr_redacted(&format!("runtree.{}", report.project), sensitive);
     let total_time = format_seconds(report.duration_ms);
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(
         xml,
-        "<testsuites tests=\"{tests}\" failures=\"{failures}\" time=\"{total_time}\">"
+        "<testsuites tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" time=\"{total_time}\">"
     );
     let _ = writeln!(
         xml,
-        "  <testsuite name=\"{suite_name}\" tests=\"{tests}\" failures=\"{failures}\" time=\"{total_time}\">"
+        "  <testsuite name=\"{suite_name}\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" time=\"{total_time}\">"
     );
 
     for svc in &report.services {
-        let name = xml_escape_redacted(&svc.service, sensitive);
+        let name = xml_escape_attr_redacted(&svc.service, sensitive);
         let time = format_seconds(svc.duration_ms);
-        if svc.ok {
+        if svc.aborted || svc.action == "aborted" {
+            let _ = writeln!(
+                xml,
+                "    <testcase classname=\"runtree.startup\" name=\"{name}\" time=\"{time}\">"
+            );
+            xml.push_str("      <skipped message=\"Aborted after earlier startup failure\"/>\n");
+            xml.push_str("    </testcase>\n");
+        } else if svc.ok {
             let _ = writeln!(
                 xml,
                 "    <testcase classname=\"runtree.startup\" name=\"{name}\" time=\"{time}\"/>"
             );
         } else {
             let msg = svc.error.as_deref().unwrap_or("service startup failed");
-            let escaped = xml_escape_redacted(msg, sensitive);
+            let escaped_attr = xml_escape_attr_redacted(msg, sensitive);
+            let escaped_body = xml_escape_redacted(msg, sensitive);
             let _ = writeln!(
                 xml,
                 "    <testcase classname=\"runtree.startup\" name=\"{name}\" time=\"{time}\">"
             );
             let _ = writeln!(
                 xml,
-                "      <failure message=\"{escaped}\">{escaped}</failure>"
+                "      <failure message=\"{escaped_attr}\">{escaped_body}</failure>"
             );
             xml.push_str("    </testcase>\n");
         }
     }
 
     for chk in &report.verify_checks {
-        let name = xml_escape_redacted(&chk.id, sensitive);
+        let name = xml_escape_attr_redacted(&chk.id, sensitive);
         let time = format_seconds(chk.duration_ms);
         if chk.ok {
             let _ = writeln!(
@@ -1655,14 +1947,15 @@ fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
             );
         } else {
             let msg = chk.error.as_deref().unwrap_or("verify check failed");
-            let escaped = xml_escape_redacted(msg, sensitive);
+            let escaped_attr = xml_escape_attr_redacted(msg, sensitive);
+            let escaped_body = xml_escape_redacted(msg, sensitive);
             let _ = writeln!(
                 xml,
                 "    <testcase classname=\"runtree.verify\" name=\"{name}\" time=\"{time}\">"
             );
             let _ = writeln!(
                 xml,
-                "      <failure message=\"{escaped}\">{escaped}</failure>"
+                "      <failure message=\"{escaped_attr}\">{escaped_body}</failure>"
             );
             xml.push_str("    </testcase>\n");
         }
@@ -1676,7 +1969,7 @@ fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
             .first()
             .cloned()
             .unwrap_or_else(|| "exec".to_string());
-        let name = xml_escape_redacted(&raw_name, sensitive);
+        let name = xml_escape_attr_redacted(&raw_name, sensitive);
         let time = format_seconds(exec.duration_ms);
         if exec.ok {
             let _ = writeln!(
@@ -1685,7 +1978,7 @@ fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
             );
         } else {
             let msg = exec.error.as_deref().unwrap_or("command failed");
-            let escaped_msg = xml_escape_redacted(msg, sensitive);
+            let escaped_msg = xml_escape_attr_redacted(msg, sensitive);
             let mut body_parts = vec![msg.to_string()];
             if let Some(ref stderr) = exec.stderr
                 && !stderr.is_empty()
@@ -1710,6 +2003,20 @@ fn render_junit_xml(report: &CiReport, sensitive: &SensitiveValues) -> String {
         }
     }
 
+    if let Some(ref msg) = synthetic_failure_msg {
+        let escaped_attr = xml_escape_attr_redacted(msg, sensitive);
+        let escaped_body = xml_escape_redacted(msg, sensitive);
+        let _ = writeln!(
+            xml,
+            "    <testcase classname=\"runtree.lifecycle\" name=\"run\" time=\"{total_time}\">"
+        );
+        let _ = writeln!(
+            xml,
+            "      <failure message=\"{escaped_attr}\">{escaped_body}</failure>"
+        );
+        xml.push_str("    </testcase>\n");
+    }
+
     xml.push_str("  </testsuite>\n");
     xml.push_str("</testsuites>\n");
     xml
@@ -1719,11 +2026,34 @@ fn md_cell(raw: &str, sensitive: &SensitiveValues) -> String {
     sensitive
         .redact(raw)
         .replace('|', "\\|")
+        .replace('`', "\\`")
         .replace(['\r', '\n'], " ")
 }
 
-/// Renders a concise GitHub Flavored Markdown CI summary, with all fields scrubbed
-/// through `sensitive`.
+fn md_code(raw: &str, sensitive: &SensitiveValues) -> String {
+    let scrubbed = sensitive
+        .redact(raw)
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ");
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in scrubbed.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    if max_run == 0 {
+        format!("`{scrubbed}`")
+    } else {
+        let fence = "`".repeat(max_run + 1);
+        format!("{fence} {scrubbed} {fence}")
+    }
+}
+
+/// Renders a concise Markdown CI summary, with all fields scrubbed through `sensitive`.
 fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> String {
     let mut md = String::new();
     let status = if report.exit_code == 0 {
@@ -1733,17 +2063,17 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
     };
     let project = md_cell(&report.project, sensitive);
     let worktree = md_cell(&report.worktree, sensitive);
-    let selection = md_cell(&report.selection, sensitive);
+    let selection = md_code(&report.selection, sensitive);
 
     let _ = writeln!(md, "## runtree CI Summary — {project} ({worktree})\n");
     let preset_note = report
         .preset
         .as_deref()
-        .map(|p| format!(" · **Preset:** `{}`", md_cell(p, sensitive)))
+        .map(|p| format!(" · **Preset:** {}", md_code(p, sensitive)))
         .unwrap_or_default();
     let _ = writeln!(
         md,
-        "**Status:** {status} (exit `{}`) · **Selection:** `{selection}`{preset_note} · **Duration:** {}ms\n",
+        "**Status:** {status} (exit `{}`) · **Selection:** {selection}{preset_note} · **Duration:** {}ms\n",
         report.exit_code, report.duration_ms
     );
 
@@ -1756,7 +2086,9 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
         md.push_str("| Service | Status | Port | URL | Duration |\n");
         md.push_str("| --- | --- | --- | --- | --- |\n");
         for svc in &report.services {
-            let state = if svc.ok {
+            let state = if svc.aborted || svc.action == "aborted" {
+                "aborted".to_string()
+            } else if svc.ok {
                 format!("pass ({})", svc.action)
             } else {
                 format!("fail ({})", svc.action)
@@ -1772,8 +2104,8 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
                 .unwrap_or_else(|| "—".to_string());
             let _ = writeln!(
                 md,
-                "| `{}` | {} | {} | {} | {}ms |",
-                md_cell(&svc.service, sensitive),
+                "| {} | {} | {} | {} | {}ms |",
+                md_code(&svc.service, sensitive),
                 md_cell(&state, sensitive),
                 port,
                 url,
@@ -1800,8 +2132,8 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
                 .unwrap_or_else(|| "—".to_string());
             let _ = writeln!(
                 md,
-                "| `{}` | {st} | {http} | {}ms | {detail} |",
-                md_cell(&chk.id, sensitive),
+                "| {} | {st} | {http} | {}ms | {detail} |",
+                md_code(&chk.id, sensitive),
                 chk.duration_ms
             );
         }
@@ -1811,7 +2143,7 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
     if let Some(ref exec) = report.exec
         && exec.ran
     {
-        let cmd_str = md_cell(&exec.command.join(" "), sensitive);
+        let cmd_str = md_code(&exec.command.join(" "), sensitive);
         let code_str = exec
             .exit_code
             .map(|c| c.to_string())
@@ -1820,7 +2152,7 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
         md.push_str("### Command\n\n");
         let _ = writeln!(
             md,
-            "- **Command:** `{cmd_str}`\n- **Result:** {st} (exit `{code_str}`, {}ms)\n",
+            "- **Command:** {cmd_str}\n- **Result:** {st} (exit `{code_str}`, {}ms)\n",
             exec.duration_ms
         );
     }
@@ -1831,13 +2163,13 @@ fn render_summary_markdown(report: &CiReport, sensitive: &SensitiveValues) -> St
         md.push_str("| --- | --- | --- | --- | --- |\n");
         for req in &report.failing_requests {
             let svc = req.service.as_deref().unwrap_or("—");
+            let req_str = format!("{} {}", req.method, req.path);
             let _ = writeln!(
                 md,
-                "| `{}` | `{}` | `{} {}` | {} | {}ms |",
-                md_cell(&req.request_id, sensitive),
-                md_cell(svc, sensitive),
-                md_cell(&req.method, sensitive),
-                md_cell(&req.path, sensitive),
+                "| {} | {} | {} | {} | {}ms |",
+                md_code(&req.request_id, sensitive),
+                md_code(svc, sensitive),
+                md_code(&req_str, sensitive),
                 req.status,
                 req.ttfb_ms
             );
@@ -1861,6 +2193,11 @@ fn emit_text_summary(report: &CiReport, sensitive: &SensitiveValues) {
         sensitive.redact(&report.selection),
         report.duration_ms
     );
+    if let Some(sig) = report.interrupted_by_signal {
+        output::err_outln!("  interrupted by signal {sig}");
+    } else if report.timed_out {
+        output::err_outln!("  timed out under global CI timeout");
+    }
     if let Some(ref err) = report.startup_error {
         output::err_outln!("  startup error: {}", sensitive.redact(err));
     }
@@ -1870,6 +2207,13 @@ fn emit_text_summary(report: &CiReport, sensitive: &SensitiveValues) {
             chk.id,
             sensitive.redact(chk.error.as_deref().unwrap_or("failed"))
         );
+    }
+    if let Some(ref exec) = report.exec
+        && exec.ran
+        && !exec.ok
+        && let Some(ref err) = exec.error
+    {
+        output::err_outln!("  command failed: {}", sensitive.redact(err));
     }
 }
 
@@ -1902,6 +2246,7 @@ mod tests {
                 ServiceStartupOutcome {
                     service: "db".into(),
                     ok: true,
+                    aborted: false,
                     action: "started".into(),
                     port: Some(5432),
                     url: Some("postgres://u:db-pass-xyz@127.0.0.1:5432/app".into()),
@@ -1912,6 +2257,7 @@ mod tests {
                 ServiceStartupOutcome {
                     service: "api".into(),
                     ok: false,
+                    aborted: false,
                     action: "failed".into(),
                     port: Some(4000),
                     url: Some("http://api.demo.localhost:1356".into()),
@@ -1985,7 +2331,7 @@ mod tests {
         let xml = render_junit_xml(&report, &sensitive);
 
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
-        assert!(xml.contains("name=\"runtree.demo\" tests=\"5\" failures=\"3\""));
+        assert!(xml.contains("name=\"runtree.demo\" tests=\"5\" failures=\"3\" errors=\"0\""));
         assert!(xml.contains("classname=\"runtree.startup\" name=\"db\""));
         assert!(xml.contains("classname=\"runtree.startup\" name=\"api\""));
         assert!(xml.contains("classname=\"runtree.verify\" name=\"api.health\""));
@@ -2213,5 +2559,109 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "CONFIRMATION_REQUIRED");
+    }
+
+    #[test]
+    fn junit_and_markdown_handle_aborted_services_synthetic_failures_multiline_and_backticks() {
+        let sensitive = sample_sensitive();
+        let report = CiReport {
+            run_id: "rt-demo-main-1".into(),
+            project: "demo`proj".into(),
+            worktree: "main".into(),
+            selection: "api=local,db=local".into(),
+            preset: None,
+            exit_code: 6,
+            duration_ms: 500,
+            interrupted_by_signal: None,
+            timed_out: true,
+            startup_ok: true,
+            startup_duration_ms: 100,
+            startup_error: None,
+            services: vec![
+                ServiceStartupOutcome {
+                    service: "db".into(),
+                    ok: true,
+                    aborted: false,
+                    action: "started".into(),
+                    port: Some(5432),
+                    url: None,
+                    pid: Some(10),
+                    duration_ms: 50,
+                    error: None,
+                },
+                ServiceStartupOutcome {
+                    service: "api".into(),
+                    ok: false,
+                    aborted: true,
+                    action: "aborted".into(),
+                    port: None,
+                    url: None,
+                    pid: None,
+                    duration_ms: 0,
+                    error: None,
+                },
+            ],
+            verify_ok: false,
+            verify_skipped: false,
+            verify_duration_ms: 400,
+            verify_checks: vec![],
+            exec: None,
+            failing_requests: vec![],
+            junit_path: None,
+            summary_markdown_path: None,
+            diagnostics_dir: None,
+        };
+
+        // Non-zero exit with zero explicit failures must emit a synthetic failing testcase.
+        let xml = render_junit_xml(&report, &sensitive);
+        assert!(
+            xml.contains("tests=\"3\" failures=\"1\" errors=\"0\""),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<skipped message=\"Aborted after earlier startup failure\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("classname=\"runtree.lifecycle\" name=\"run\""),
+            "{xml}"
+        );
+
+        let md = render_summary_markdown(&report, &sensitive);
+        assert!(md.contains("| `api` | aborted |"), "{md}");
+        assert!(!md.contains("pass (aborted)"), "{md}");
+        assert!(md.contains("demo\\`proj"), "{md}");
+
+        // Multiline error messages must flatten newlines in XML message="..." attribute.
+        let mut multi = sample_report();
+        multi.services[1].error = Some("line one\nline two\r\nline three".into());
+        let xml_multi = render_junit_xml(&multi, &sensitive);
+        assert!(
+            xml_multi.contains("message=\"line one line two line three\""),
+            "{xml_multi}"
+        );
+        assert!(
+            xml_multi.contains(">line one\nline two\r\nline three</failure>"),
+            "{xml_multi}"
+        );
+
+        // Backticks inside Markdown code spans use multi-backtick fencing.
+        let fenced = md_code("run `cmd` --flag", &sensitive);
+        assert_eq!(fenced, "`` run `cmd` --flag ``");
+    }
+
+    #[test]
+    fn short_temp_base_dir_rejects_group_or_world_writable_xdg() {
+        let dir = EphemeralStateDir::create_in(Path::new("/tmp")).unwrap();
+        let path = dir.path().to_path_buf();
+        assert_eq!(select_short_temp_base_dir(Some(&path)), path);
+
+        // Group/world-writable directory must be rejected in favor of /tmp.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            select_short_temp_base_dir(Some(&path)),
+            PathBuf::from("/tmp")
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

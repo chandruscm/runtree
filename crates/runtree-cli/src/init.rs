@@ -112,12 +112,67 @@ fn format_idle_timeout(secs: u64) -> String {
     }
 }
 
-fn print_machine_paths(machine: &MachineConfigReport) {
+fn is_machine_config_diagnostic(
+    machine: &MachineConfigReport,
+    diagnostic: Option<&RuntreeError>,
+) -> bool {
+    let Some(err) = diagnostic else {
+        return false;
+    };
+    if !machine.active_paths.is_empty() {
+        return false;
+    }
+    if err.code == "INSECURE_PATH" {
+        return true;
+    }
+    if !matches!(
+        err.code.as_str(),
+        "CONFIG_PARSE_ERROR" | "CONFIG_INVALID" | "CONFIG_READ_ERROR"
+    ) {
+        return false;
+    }
+    let sys_str = machine.system_path.to_string_lossy();
+    let sys_parent = machine
+        .system_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned());
+    let user_str = machine
+        .user_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let user_parent = machine
+        .user_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    if let Some(path_str) = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("path"))
+        .and_then(|v| v.as_str())
+        && (path_str == sys_str
+            || sys_parent.as_deref() == Some(path_str)
+            || user_str.as_deref() == Some(path_str)
+            || user_parent.as_deref() == Some(path_str))
+    {
+        return true;
+    }
+    err.message.contains(sys_str.as_ref())
+        || user_str.as_deref().is_some_and(|u| err.message.contains(u))
+        || err.message.contains("machine config")
+}
+
+fn print_machine_paths(machine: &MachineConfigReport, diagnostic: Option<&RuntreeError>) {
     let status_for = |path: &Path| {
         if machine.active_paths.iter().any(|p| p == path) {
             "active"
-        } else if path.is_file() {
-            "inactive"
+        } else if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                "symlink"
+            } else {
+                "inactive"
+            }
         } else {
             "not created"
         }
@@ -133,6 +188,11 @@ fn print_machine_paths(machine: &MachineConfigReport) {
             user_path.display(),
             status_for(user_path)
         );
+    }
+
+    if is_machine_config_diagnostic(machine, diagnostic) {
+        outln!("Machine boundaries: (unavailable — see error below)");
+        return;
     }
 
     let confirm_mode_str = match machine.confirm_mode {
@@ -184,7 +244,7 @@ pub(super) fn inspect_paths(
         print_json_ok(payload, &[]);
     } else if !quiet {
         print_paths(&report.sources);
-        print_machine_paths(&report.machine);
+        print_machine_paths(&report.machine, report.diagnostic.as_ref());
         for warning in &report.user_config_warnings {
             outln!("Warning: {warning}");
         }

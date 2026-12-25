@@ -159,7 +159,7 @@ impl From<DiagnosticsOnArg> for crate::ci::DiagnosticsOn {
 }
 
 #[derive(Args, Debug, Clone, Default)]
-pub(crate) struct EphemeralCiArgs {
+pub(crate) struct CommonCiArgs {
     /// Global timeout covering startup, verify checks, and command execution (e.g. `5m`, `90s`, `1h`, `500ms`)
     #[arg(long, value_name = "DURATION")]
     pub(crate) timeout: Option<String>,
@@ -172,7 +172,7 @@ pub(crate) struct EphemeralCiArgs {
     /// Write a redacted JUnit XML report to this path
     #[arg(long, value_name = "PATH")]
     pub(crate) junit: Option<PathBuf>,
-    /// Write a redacted GitHub Flavored Markdown summary to this path
+    /// Write a redacted Markdown summary to this path
     #[arg(long = "summary-markdown", value_name = "PATH")]
     pub(crate) summary_markdown: Option<PathBuf>,
     /// Collect pre-teardown redacted logs, proxy traffic errors, and summary into this directory
@@ -181,12 +181,9 @@ pub(crate) struct EphemeralCiArgs {
     /// When to write `--diagnostics-dir` artifacts: failure (default) or always
     #[arg(long = "diagnostics-on", value_enum, value_name = "WHEN")]
     pub(crate) diagnostics_on: Option<DiagnosticsOnArg>,
-    /// Disable interactive confirmation prompts and stdin passthrough
-    #[arg(long = "non-interactive")]
-    pub(crate) non_interactive: bool,
 }
 
-impl EphemeralCiArgs {
+impl CommonCiArgs {
     pub(crate) fn any_set(&self) -> bool {
         self.timeout.is_some()
             || self.shutdown_timeout.is_some()
@@ -195,11 +192,12 @@ impl EphemeralCiArgs {
             || self.summary_markdown.is_some()
             || self.diagnostics_dir.is_some()
             || self.diagnostics_on.is_some()
-            || self.non_interactive
     }
 }
 
-/// Parses a positive duration string supporting `ms`, `s`, `m`, and `h` suffixes.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Parses a positive duration string supporting `ms`, `s`, `m`, and `h` suffixes (up to 7 days).
 pub(crate) fn parse_timeout_ms(raw: &str, flag_name: &str) -> RuntreeResult<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -250,13 +248,27 @@ pub(crate) fn parse_timeout_ms(raw: &str, flag_name: &str) -> RuntreeResult<u64>
             "Pass a positive duration such as `{flag_name} 5m` or `{flag_name} 30s`."
         )));
     }
-    n.checked_mul(multiplier).ok_or_else(|| {
+    let ms = n.checked_mul(multiplier).ok_or_else(|| {
         RuntreeError::new(
             "INVALID_ARGS",
-            format!("`{flag_name}` duration \"{raw}\" overflows maximum supported milliseconds"),
+            format!("`{flag_name}` duration \"{raw}\" exceeds maximum supported duration of 7d"),
             ExitCode::InvalidArgs,
         )
-    })
+        .with_hint(format!(
+            "Pass a duration of at most 7 days (e.g. `{flag_name} 30m` or `{flag_name} 24h`)."
+        ))
+    })?;
+    if ms > MAX_TIMEOUT_MS {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!("`{flag_name}` duration \"{raw}\" exceeds maximum supported duration of 7d"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Pass a duration of at most 7 days (e.g. `{flag_name} 30m` or `{flag_name} 24h`)."
+        )));
+    }
+    Ok(ms)
 }
 
 impl Cli {
@@ -437,14 +449,17 @@ pub(crate) enum Commands {
         /// With `--ephemeral`, execute a command after `--` once services are ready and verified
         #[arg(long)]
         exec: bool,
+        /// With `--ephemeral`, disable interactive confirmation prompts
+        #[arg(long = "non-interactive")]
+        non_interactive: bool,
         #[command(flatten)]
-        ci: EphemeralCiArgs,
+        ci: CommonCiArgs,
         /// Optional command and arguments to run after `--` in `--ephemeral` mode
         #[arg(last = true, value_name = "CMD")]
         exec_cmd: Vec<String>,
     },
 
-    /// Run services ephemerally in a hermetic CI lifecycle (start, verify, optional exec, teardown, JUnit/MD)
+    /// Run services ephemerally in a hermetic non-interactive CI lifecycle (start, verify, optional exec, teardown, JUnit/MD)
     Ci {
         /// Explicit service=environment pairs, including all providers (exclusive with -p)
         #[arg(value_name = "SERVICE=ENV")]
@@ -470,8 +485,11 @@ pub(crate) enum Commands {
         /// Forward additional environment variable(s) from the invoking shell into services (repeatable)
         #[arg(long = "env-passthrough", value_name = "VAR")]
         env_passthrough: Vec<String>,
+        /// Hidden compatibility alias (`runtree ci` is always non-interactive)
+        #[arg(long = "non-interactive", hide = true)]
+        non_interactive: bool,
         #[command(flatten)]
-        ci: EphemeralCiArgs,
+        ci: CommonCiArgs,
         /// Optional command and arguments to execute after `--` once services are ready and verified
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
@@ -1236,6 +1254,12 @@ mod tests {
         assert_eq!(parse_timeout_ms("6s", "--shutdown-timeout").unwrap(), 6_000);
         assert_eq!(parse_timeout_ms("5m", "--timeout").unwrap(), 300_000);
         assert_eq!(parse_timeout_ms("1h", "--timeout").unwrap(), 3_600_000);
+        assert_eq!(
+            parse_timeout_ms("168h", "--timeout").unwrap(),
+            MAX_TIMEOUT_MS
+        );
+        assert!(parse_timeout_ms("169h", "--timeout").is_err());
+        assert!(parse_timeout_ms("999999999999999h", "--timeout").is_err());
         assert!(parse_timeout_ms("0s", "--timeout").is_err());
         assert!(parse_timeout_ms("", "--timeout").is_err());
         assert!(parse_timeout_ms("10d", "--timeout").is_err());
