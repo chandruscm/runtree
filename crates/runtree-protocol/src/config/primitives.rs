@@ -71,6 +71,31 @@ pub fn valid_endpoint(raw: &str) -> bool {
     })
 }
 
+/// Validates a `routing.publicUrl` / `RUNTREE_PUBLIC_URL` template.
+/// Allows plain HTTP(S) origins without credentials, query, or fragment, or parameterized `{port}`
+/// templates (e.g. `"https://{port}-sbx.example.test"`).
+pub fn valid_public_url_template(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return false;
+    }
+    let check_sub = |sample_port: &str| {
+        let substituted = trimmed.replace("{port}", sample_port);
+        if substituted.contains('{') || substituted.contains('}') {
+            return false;
+        }
+        url::Url::parse(&substituted).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+    };
+    check_sub("1356") && check_sub("65535")
+}
+
 pub fn has_interpolation(raw: &str) -> bool {
     raw.contains("{{") || raw.contains("${")
 }
@@ -84,6 +109,78 @@ pub fn endpoint_context_error(path: &str) -> RuntreeError {
     .with_detail("field", path.into())
     .with_detail("phase", "endpoint".into())
     .with_hint("Use a literal HTTP(S) URL, a public string export or a bound context string. See `runtree docs --schema EnvironmentConfig --field url`.")
+}
+
+/// Parses a human byte size string (`"512Mi"`, `"2Gi"`, `"100MB"`, `"256K"`, etc.) into bytes.
+/// Rejects zero and overflow.
+pub fn parse_byte_size(raw: &str) -> RuntreeResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            "Memory limit cannot be empty",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\"."));
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_part = &trimmed[..split_idx];
+    let unit_part = trimmed[split_idx..].trim().to_ascii_lowercase();
+    if num_part.is_empty() {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Invalid memory limit \"{raw}\": expected a positive integer and unit"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\"."));
+    }
+    let amount: u64 = num_part.parse().map_err(|_| {
+        RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Memory limit \"{raw}\" exceeds supported integer range"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\".")
+    })?;
+    if amount == 0 {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Memory limit \"{raw}\" must be greater than 0"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\"."));
+    }
+    let mult: u64 = match unit_part.as_str() {
+        "" | "b" => 1,
+        "ki" | "kib" => 1024,
+        "mi" | "mib" => 1024 * 1024,
+        "gi" | "gib" => 1024 * 1024 * 1024,
+        "ti" | "tib" => 1024u64 * 1024 * 1024 * 1024,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        _ => {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "Invalid memory unit in \"{raw}\": expected Ki, Mi, Gi, K, M, G, KB, MB, or GB"
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\"."));
+        }
+    };
+    amount.checked_mul(mult).ok_or_else(|| {
+        RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("Memory limit \"{raw}\" exceeds supported byte range"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint("Use a memory limit such as \"512Mi\" or \"2Gi\".")
+    })
 }
 
 /// Parses a human age/retention duration string (`"30s"`, `"15m"`, `"24h"`, `"7d"`, `"2w"`) into seconds.

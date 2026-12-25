@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use runtree_core::detector::{StatusSnapshotFilter, build_workspace_snapshot};
+use runtree_core::process_probe::format_bytes_compact;
 
 use runtree_daemon::client::DaemonClient;
 use runtree_protocol::{
-    DeploymentStatus, ExitCode, PaneKind, RepoContext, RunRecord, RuntreeError, RuntreeResult,
-    ServiceOrigin, ServiceState,
+    DeploymentStatus, ExitCode, PaneKind, PaneTransport, RepoContext, RunRecord, RuntreeError,
+    RuntreeResult, ServiceOrigin, ServiceState,
 };
 
+use crate::daemon_cmd::summarize_daemon_runs;
 use crate::output::{self, outln, print_json_ok, should_emit_json};
 use crate::{is_tty_interactive, prompts};
 
@@ -27,6 +29,23 @@ pub(crate) fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_jso
         s_obj.insert("environment".into(), json!(svc.environment));
         s_obj.insert("ownership".into(), json!(svc.ownership));
         s_obj.insert("scope".into(), json!(svc.scope));
+        if svc.transport == Some(PaneTransport::Pipe) {
+            s_obj.insert("transport".into(), json!("pipe"));
+        }
+        if svc.stale {
+            s_obj.insert("stale".into(), json!(true));
+            if !svc.stale_tasks.is_empty() {
+                s_obj.insert("staleTasks".into(), json!(svc.stale_tasks));
+            }
+        }
+        if let Some(ref t) = svc.telemetry {
+            s_obj.insert("rssBytes".into(), json!(t.rss_bytes));
+            s_obj.insert("cpuPercent".into(), json!(t.cpu_percent));
+            s_obj.insert("processCount".into(), json!(t.process_count));
+            if t.memory_limit_exceeded {
+                s_obj.insert("memoryLimitExceeded".into(), json!(true));
+            }
+        }
         if let Some(health) = svc.health {
             s_obj.insert("health".into(), json!(health));
         }
@@ -106,6 +125,76 @@ pub(crate) fn add_runner_details(
             }
         }
     }
+}
+
+pub(crate) async fn handle_status_all_repos_cmd(
+    show_routes: bool,
+    compact: bool,
+    json_flag: bool,
+    quiet: bool,
+) -> RuntreeResult<ExitCode> {
+    let (info, panes, routes) = match DaemonClient::try_connect().await? {
+        Some(mut c) => {
+            let info = c.ping().await?;
+            let panes = c.list_panes().await?;
+            let routes = c.list_routes().await?;
+            (Some(info), panes, routes)
+        }
+        None => (None, vec![], vec![]),
+    };
+    let summaries = summarize_daemon_runs(info.as_ref(), &panes, &routes);
+    let default_route_run_id = info.as_ref().and_then(|d| d.default_route_run_id.clone());
+    if should_emit_json(json_flag) {
+        let runs_json: Vec<_> = summaries.iter().map(|s| s.to_json(compact)).collect();
+        let mut payload = json!({
+            "allRepos": true,
+            "daemonRunning": info.is_some(),
+            "runCount": runs_json.len(),
+            "runs": runs_json,
+        });
+        if let Some(ref default_id) = default_route_run_id {
+            payload["defaultRouteRunId"] = json!(default_id);
+        }
+        if compact {
+            payload["compact"] = json!(true);
+        }
+        if show_routes {
+            payload["routes"] = json!(routes);
+        }
+        print_json_ok(payload, &[]);
+    } else if info.is_none() {
+        if !quiet {
+            outln!("runtree daemon is not running.");
+        }
+    } else if summaries.is_empty() {
+        if !quiet {
+            outln!("No active runs across repositories.");
+        }
+    } else {
+        outln!(
+            "runtree · active runs across repositories ({})",
+            summaries.len()
+        );
+        crate::daemon_cmd::print_cross_repo_runs_text(&summaries, true);
+        if show_routes {
+            outln!("\nActive Reverse-Proxy Routes:");
+            if routes.is_empty() {
+                outln!("  (none)");
+            } else {
+                for r in &routes {
+                    outln!(
+                        "  {:<42} -> 127.0.0.1:{:<5}  ({}/{} · {})",
+                        r.url,
+                        r.target_port,
+                        r.worktree_slug,
+                        r.service_id,
+                        r.env_name
+                    );
+                }
+            }
+        }
+    }
+    Ok(ExitCode::Ok)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,15 +450,41 @@ pub(crate) async fn handle_status_cmd(
                             .unwrap_or_else(|| " [unhealthy]".into()),
                         _ => String::new(),
                     };
+                    let transport_note = if svc.transport == Some(PaneTransport::Pipe) {
+                        " [pipe]"
+                    } else {
+                        ""
+                    };
+                    let stale_note = if svc.stale {
+                        if svc.stale_tasks.is_empty() {
+                            " [stale]".to_string()
+                        } else {
+                            format!(" [stale: {}]", svc.stale_tasks.join(", "))
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let telemetry_note = svc.telemetry.as_ref().map_or_else(String::new, |t| {
+                        let limit_flag = if t.memory_limit_exceeded { "!" } else { "" };
+                        format!(
+                            " ({}{} · {:.1}%)",
+                            format_bytes_compact(t.rss_bytes),
+                            limit_flag,
+                            t.cpu_percent
+                        )
+                    });
                     let port_s = svc.port.map(|p| format!(":{p}")).unwrap_or_default();
                     outln!(
-                        "  {dot} {:<20} {:<10} {:<13} {:<6} {}{}",
+                        "  {dot} {:<20} {:<10} {:<13} {:<6} {}{}{}{}{}",
                         format!("{}={}", svc.id, svc.environment),
                         state_label,
                         svc.ownership,
                         port_s,
                         extra,
-                        health_note
+                        health_note,
+                        transport_note,
+                        stale_note,
+                        telemetry_note
                     );
                     if let Some(pane) = svc.runner() {
                         if !pane.running

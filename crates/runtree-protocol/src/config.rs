@@ -13,7 +13,8 @@ pub use primitives::{
     DEFAULT_HTTP_PROXY_PORT, DEFAULT_HTTPS_PROXY_PORT, endpoint_context_error, has_interpolation,
     is_trustable_uri_scheme, is_valid_direct_host, is_valid_env_key, is_valid_env_secret_pattern,
     is_valid_identifier, is_valid_route_name, is_valid_secret_pattern, is_valid_tld,
-    matches_secret_pattern, parse_age_duration_secs, parse_duration_ms, valid_endpoint,
+    matches_secret_pattern, parse_age_duration_secs, parse_byte_size, parse_duration_ms,
+    valid_endpoint, valid_public_url_template,
 };
 pub use schema::{ConfigMode, build_personal_json_schema, build_runtree_json_schema};
 
@@ -62,6 +63,43 @@ pub enum RestartPolicy {
     OnFailure,
     /// Always restart with exponential backoff unless stopped explicitly by `runtree stop`.
     Always,
+}
+
+/// Process I/O transport for a managed service runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StdioMode {
+    /// Use an OS PTY when available and automatically fall back to piped stdout/stderr when PTY allocation is blocked (default).
+    #[default]
+    Auto,
+    /// Require an OS PTY; fail with `PTY_OPEN_FAILED` if unavailable.
+    Pty,
+    /// Always launch with piped stdout/stderr (no PTY, no `FORCE_COLOR=1`).
+    Pipe,
+}
+
+/// Action taken when a managed service exceeds `limits.maxMemory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitAction {
+    /// Record a lifecycle event and mark telemetry over-limit without stopping the process (default).
+    #[default]
+    Warn,
+    /// Restart the managed service process group (respects `maxRestarts`).
+    Restart,
+    /// Stop the managed service process group cleanly (no auto-restart).
+    Stop,
+}
+
+/// Optional per-service resource watchdog limits (evaluated against the service's full process tree).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceLimitsConfig {
+    /// Maximum resident memory (RSS) summed across the runner process tree (e.g. `"512Mi"`, `"2Gi"`).
+    pub max_memory: String,
+    /// Action taken when `maxMemory` is exceeded (`warn` default | `restart` | `stop`).
+    #[serde(default)]
+    pub action: LimitAction,
 }
 
 /// Single named TCP port entry: either `"auto"` for dynamic loopback allocation or a fixed port number.
@@ -772,6 +810,18 @@ pub struct EnvironmentConfig {
     /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service starts and passes its `ready` probe (e.g. `seed`, warmup, or webhook setup), before dependent services start and before `verify:` runs.
     #[serde(default)]
     pub after_ready: Vec<String>,
+    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially right before signaling this service to stop (only when the service actually stops, e.g. last owner of a shared service). Skipped on `--force`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_stop: Vec<String>,
+    /// One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service exits (only when the service actually stops, e.g. last owner of a shared service). Skipped on `--force`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_stop: Vec<String>,
+    /// Process I/O transport for this service (`auto` default: PTY with pipe fallback; `pty`: require PTY; `pipe`: piped stdout/stderr without PTY).
+    #[serde(default)]
+    pub stdio: StdioMode,
+    /// Optional resource watchdog limits evaluated against this service's process tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ServiceLimitsConfig>,
     /// Enable built-in collision-free HTTP/WS/TLS routing for this service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<ServiceRouteConfig>,
@@ -882,6 +932,12 @@ pub struct TaskWatchOptions {
     /// Signal that work is required without running the command on a change.
     #[serde(default)]
     pub notify_only: bool,
+    /// Relative glob or path patterns excluded from watching (in addition to `.git`, `.runtree`, and `.gitignore` when `useGitignore` is enabled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    /// Honor `.gitignore` files when watching directories (default `true`).
+    #[serde(default = "default_true")]
+    pub use_gitignore: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -898,6 +954,8 @@ impl TaskWatch {
                 paths: paths.clone(),
                 debounce: None,
                 notify_only: false,
+                ignore: Vec::new(),
+                use_gitignore: true,
             },
             Self::Detailed(opts) => opts.clone(),
         }
@@ -1073,7 +1131,7 @@ pub struct RoutingGlobalConfig {
     /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// External public origin. `RUNTREE_PUBLIC_URL` takes precedence.
+    /// External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
     /// Worktree slug eligible for external fallback routing (default: main worktree).
@@ -1152,7 +1210,7 @@ pub struct WorktreeHooksConfig {
     /// Shell commands executed inside a worktree before `runtree wt rm` deletes it, e.g. to release worktree-specific resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_remove: Vec<String>,
-    /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).
+    /// Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.dataDir }}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_remove: Vec<String>,
 }
@@ -1176,7 +1234,7 @@ impl Default for WorktreeHooksConfig {
 ///
 /// Supported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:
 /// `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,
-/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,
+/// `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ worktree.dataDir }}`, `{{ run.id }}`, `{{ run.dir }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,
 /// `{{ contexts.<id>.name }}`, `{{ contexts.<id>.values.<key> }}`,
 /// `{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,
 /// `{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,

@@ -513,6 +513,115 @@ pub fn parse_tcp_port(target: &str) -> Option<u16> {
     target.rsplit(':').next()?.trim().parse::<u16>().ok()
 }
 
+/// Aggregated resident memory, CPU%, and process count for a service runner's process tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessTreeSample {
+    pub rss_bytes: u64,
+    pub cpu_percent: f32,
+    pub process_count: u32,
+}
+
+/// Persistent `sysinfo::System` wrapper that computes accurate two-sample CPU% and full
+/// descendant-tree RSS/PID counts without allocating a fresh OS process table on every tick.
+pub struct ProcessTreeSampler {
+    system: System,
+}
+
+impl Default for ProcessTreeSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessTreeSampler {
+    pub fn new() -> Self {
+        Self {
+            system: System::new(),
+        }
+    }
+
+    pub fn sample_roots(
+        &mut self,
+        root_pids: &[u32],
+    ) -> std::collections::BTreeMap<u32, ProcessTreeSample> {
+        let mut out = std::collections::BTreeMap::new();
+        if root_pids.is_empty() {
+            return out;
+        }
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_memory().with_cpu(),
+        );
+        let procs = self.system.processes();
+        let mut children_by_parent: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        for (pid, proc_info) in procs {
+            if let Some(ppid) = proc_info.parent() {
+                children_by_parent
+                    .entry(ppid.as_u32())
+                    .or_default()
+                    .push(pid.as_u32());
+            }
+        }
+        for &root in root_pids {
+            if !procs.contains_key(&Pid::from_u32(root)) {
+                continue;
+            }
+            let mut visited = BTreeSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            visited.insert(root);
+            queue.push_back(root);
+            let mut rss_bytes = 0u64;
+            let mut cpu_percent = 0.0f32;
+            let mut process_count = 0u32;
+            while let Some(cur) = queue.pop_front() {
+                if let Some(p) = procs.get(&Pid::from_u32(cur)) {
+                    rss_bytes = rss_bytes.saturating_add(p.memory());
+                    let cpu = p.cpu_usage();
+                    if cpu.is_finite() && cpu >= 0.0 {
+                        cpu_percent += cpu;
+                    }
+                    process_count = process_count.saturating_add(1);
+                }
+                if let Some(kids) = children_by_parent.get(&cur) {
+                    for &kid in kids {
+                        if visited.insert(kid) {
+                            queue.push_back(kid);
+                        }
+                    }
+                }
+            }
+            out.insert(
+                root,
+                ProcessTreeSample {
+                    rss_bytes,
+                    cpu_percent: (cpu_percent * 10.0).round() / 10.0,
+                    process_count,
+                },
+            );
+        }
+        out
+    }
+}
+
+/// Formats a byte count compactly for CLI/TUI/lifecycle displays (e.g. `512Ki`, `142Mi`, `1.5Gi`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1}Gi", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0}Mi", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0}Ki", b / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +729,20 @@ mod tests {
             assert_eq!(found.bind_addr.as_deref(), Some("::"));
             assert!(found.is_wildcard);
         }
+    }
+
+    #[test]
+    fn process_tree_sampler_reports_current_process_rss_and_count() {
+        let mut sampler = ProcessTreeSampler::new();
+        let pid = std::process::id();
+        let samples = sampler.sample_roots(&[pid]);
+        let mine = samples
+            .get(&pid)
+            .expect("current process should be sampled");
+        assert!(mine.rss_bytes > 0, "expected positive RSS: {mine:?}");
+        assert!(mine.process_count >= 1);
+        assert_eq!(format_bytes_compact(512 * 1024), "512Ki");
+        assert_eq!(format_bytes_compact(142 * 1024 * 1024), "142Mi");
+        assert_eq!(format_bytes_compact(2 * 1024 * 1024 * 1024), "2.0Gi");
     }
 }

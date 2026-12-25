@@ -131,6 +131,7 @@ async fn cancel_pending_start(
                     deployment: svc_key.clone(),
                     service_id: svc_id.clone(),
                     force: opts.force,
+                    skip_hooks: opts.force,
                 })
                 .await;
         }
@@ -401,6 +402,7 @@ pub(crate) async fn stop_locked(
                 deployment,
                 service_id: id,
                 force: opts.force,
+                skip_hooks: opts.force,
             };
             jobs.spawn(async move {
                 let mut connection = DaemonClient::try_connect().await?.ok_or_else(|| {

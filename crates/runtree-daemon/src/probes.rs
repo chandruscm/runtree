@@ -336,7 +336,7 @@ pub struct ReadyProbeContext<'a> {
     pub proxy_port: Option<u16>,
     pub proxy_https: bool,
     pub route_hostname: Option<&'a str>,
-    pub public_url: Option<&'a str>,
+    pub loopback_rewrites: &'a [runtree_protocol::LoopbackRewrite],
     pub routing_tld: &'a str,
     pub cwd: &'a str,
     pub env: &'a BTreeMap<String, String>,
@@ -347,9 +347,11 @@ pub struct ReadyProbeContext<'a> {
 struct PreparedHttpProbe {
     url: String,
     host_header: Option<String>,
+    preferred_host: Option<String>,
     routing_tld: String,
     timeout: Duration,
     is_local_proxy: bool,
+    loopback_rewrites: Vec<runtree_protocol::LoopbackRewrite>,
 }
 
 #[derive(Debug)]
@@ -995,11 +997,33 @@ async fn execute_staged_http_probe(
                 err.request_id = captured_request_id;
                 return Err(err);
             }
-            let same_origin = parsed.scheme() == next_url.scheme()
-                && parsed.host_str() == next_url.host_str()
-                && parsed.port_or_known_default() == next_url.port_or_known_default();
+            let raw_next = next_url.to_string();
+            let (rewritten_next, next_parsed, same_origin, next_host_header) =
+                if let Some((rw_url, rw_host, _)) = apply_loopback_rewrite(
+                    &raw_next,
+                    &probe.loopback_rewrites,
+                    probe.preferred_host.as_deref(),
+                ) {
+                    let np = url::Url::parse(&rw_url).unwrap_or(next_url);
+                    let same = parsed.scheme() == np.scheme()
+                        && parsed.host_str() == np.host_str()
+                        && parsed.port_or_known_default() == np.port_or_known_default()
+                        && current_host_header == rw_host;
+                    (rw_url, np, same, rw_host)
+                } else {
+                    let same = parsed.scheme() == next_url.scheme()
+                        && parsed.host_str() == next_url.host_str()
+                        && parsed.port_or_known_default() == next_url.port_or_known_default();
+                    let next_host = if same {
+                        current_host_header.clone()
+                    } else {
+                        None
+                    };
+                    (raw_next, next_url, same, next_host)
+                };
+            let _ = next_parsed;
             if !same_origin {
-                current_host_header = None;
+                current_host_header = next_host_header;
                 active_headers.retain(|k, _| {
                     !k.eq_ignore_ascii_case("authorization")
                         && !k.eq_ignore_ascii_case("proxy-authorization")
@@ -1009,7 +1033,7 @@ async fn execute_staged_http_probe(
                 });
             }
             hops += 1;
-            current_url = next_url.to_string();
+            current_url = rewritten_next;
             let rewrite_to_get = (status == 303
                 && !matches!(current_method.as_str(), "GET" | "HEAD"))
                 || (matches!(status, 301 | 302) && current_method == "POST");
@@ -1379,38 +1403,132 @@ where
     .await
 }
 
-/// Builds a container-safe HTTP readiness probe specification:
-/// 1. When `ready.http` points to a cloud preview URL (`public_url`), routes directly through
-///    the local proxy on `127.0.0.1:<proxy_port>` with the local `Host` header so probes never
-///    leave the sandbox or fail external auth gates.
-/// 2. When `ready.http` targets `*.localhost` or `*.<routing_tld>`, pins DNS directly to `127.0.0.1`
+fn host_header_matches_hostname(host_header: Option<&str>, preferred_host: &str) -> bool {
+    let Some(hdr) = host_header else {
+        return false;
+    };
+    let bare = if let Some(rest) = hdr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(hdr)
+    } else {
+        hdr.split(':').next().unwrap_or(hdr)
+    };
+    bare.eq_ignore_ascii_case(preferred_host)
+}
+
+fn apply_loopback_rewrite(
+    raw_url: &str,
+    rewrites: &[runtree_protocol::LoopbackRewrite],
+    preferred_host: Option<&str>,
+) -> Option<(String, Option<String>, bool)> {
+    let parsed_raw = url::Url::parse(raw_url).ok()?;
+    let raw_scheme = parsed_raw.scheme();
+    let raw_host = parsed_raw.host_str()?;
+    let raw_port = parsed_raw.port_or_known_default();
+    let raw_path = parsed_raw.path();
+
+    let mut best: Option<(&runtree_protocol::LoopbackRewrite, usize, bool, String)> = None;
+    for rw in rewrites {
+        let origin_str = rw.public_origin.trim_end_matches('/');
+        if origin_str.is_empty() {
+            continue;
+        }
+        let Ok(parsed_origin) = url::Url::parse(origin_str) else {
+            continue;
+        };
+        if !parsed_origin.scheme().eq_ignore_ascii_case(raw_scheme)
+            || parsed_origin.port_or_known_default() != raw_port
+            || parsed_origin
+                .host_str()
+                .is_none_or(|h| !h.eq_ignore_ascii_case(raw_host))
+        {
+            continue;
+        }
+        let origin_path = parsed_origin.path().trim_end_matches('/');
+        let rest_path = if origin_path.is_empty() {
+            raw_path
+        } else if let Some(rest) = raw_path.strip_prefix(origin_path)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            if rest.is_empty() { "/" } else { rest }
+        } else {
+            continue;
+        };
+
+        let mut path_and_query = rest_path.to_string();
+        if let Some(q) = parsed_raw.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+        let prefix_len = origin_path.len();
+        let host_pref = preferred_host
+            .is_some_and(|ph| host_header_matches_hostname(rw.host_header.as_deref(), ph));
+        let replace = match &best {
+            None => true,
+            Some((_, prev_len, prev_pref, _)) => (prefix_len, host_pref) > (*prev_len, *prev_pref),
+        };
+        if replace {
+            best = Some((rw, prefix_len, host_pref, path_and_query));
+        }
+    }
+    let (rw, _, _, path_and_query) = best?;
+    let path_part = if path_and_query.is_empty() {
+        "/"
+    } else {
+        path_and_query.as_str()
+    };
+    let target_url = format!(
+        "{}://localhost:{}{path_part}",
+        rw.local_scheme, rw.local_port
+    );
+    Some((target_url, rw.host_header.clone(), rw.is_local_proxy))
+}
+
+/// Builds a container-safe HTTP readiness/health/verify probe specification:
+/// 1. When the URL targets any service's public preview origin (`loopback_rewrites`, covering
+///    both proxy and `{port}` direct modes), routes directly to `localhost:<local_port>` (which
+///    pins DNS to `[127.0.0.1, ::1]` for IPv4+IPv6 loopback fallback) with the local `Host`
+///    header so probes never leave the sandbox or hit external auth gates.
+/// 2. When the URL targets `*.localhost` or `*.<routing_tld>`, pins DNS directly to loopback
 ///    so minimal Linux containers without `systemd-resolved` never fail `getaddrinfo`.
 fn build_container_safe_http_probe(
     raw_url: &str,
-    public_url: Option<&str>,
+    loopback_rewrites: &[runtree_protocol::LoopbackRewrite],
     proxy_port: Option<u16>,
     proxy_https: bool,
-    route_hostname: Option<&str>,
     routing_tld: &str,
     timeout: Duration,
 ) -> PreparedHttpProbe {
-    let mut target_url = raw_url.to_string();
-    let mut host_header: Option<String> = None;
+    build_container_safe_http_probe_with_host(
+        raw_url,
+        loopback_rewrites,
+        None,
+        proxy_port,
+        proxy_https,
+        routing_tld,
+        timeout,
+    )
+}
 
-    if let (Some(pub_url), Some(proxy_port)) = (public_url, proxy_port) {
-        let trimmed_pub = pub_url.trim_end_matches('/');
-        if let Some(rest) = raw_url.strip_prefix(trimmed_pub)
-            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
+fn build_container_safe_http_probe_with_host(
+    raw_url: &str,
+    loopback_rewrites: &[runtree_protocol::LoopbackRewrite],
+    preferred_host: Option<&str>,
+    proxy_port: Option<u16>,
+    proxy_https: bool,
+    routing_tld: &str,
+    timeout: Duration,
+) -> PreparedHttpProbe {
+    let (target_url, host_header, rewritten_is_proxy) =
+        if let Some((rw_url, rw_host, rw_is_proxy)) =
+            apply_loopback_rewrite(raw_url, loopback_rewrites, preferred_host)
         {
-            let scheme = if proxy_https { "https" } else { "http" };
-            let path_part = if rest.is_empty() { "/" } else { rest };
-            target_url = format!("{scheme}://127.0.0.1:{proxy_port}{path_part}");
-            host_header = route_hostname.map(|h| format!("{h}:{proxy_port}"));
-        }
-    }
+            (rw_url, rw_host, rw_is_proxy)
+        } else {
+            (raw_url.to_string(), None, false)
+        };
 
     let expected_scheme = if proxy_https { "https" } else { "http" };
-    let is_local_proxy = host_header.is_some()
+    let is_local_proxy = rewritten_is_proxy
         || proxy_port.is_some_and(|pp| {
             url::Url::parse(&target_url).ok().is_some_and(|u| {
                 let scheme_ok = u.scheme() == expected_scheme;
@@ -1433,9 +1551,11 @@ fn build_container_safe_http_probe(
     PreparedHttpProbe {
         url: target_url,
         host_header,
+        preferred_host: preferred_host.map(str::to_string),
         routing_tld: routing_tld.to_string(),
         timeout,
         is_local_proxy,
+        loopback_rewrites: loopback_rewrites.to_vec(),
     }
 }
 
@@ -1446,12 +1566,12 @@ fn build_http_probe(ctx: &ReadyProbeContext<'_>) -> Option<PreparedHttpProbe> {
         .interval_ms
         .max(5_000)
         .min(ctx.ready.timeout_ms.max(200));
-    Some(build_container_safe_http_probe(
+    Some(build_container_safe_http_probe_with_host(
         raw_url,
-        ctx.public_url,
+        ctx.loopback_rewrites,
+        ctx.route_hostname,
         ctx.proxy_port,
         ctx.proxy_https,
-        ctx.route_hostname,
         ctx.routing_tld,
         Duration::from_millis(per_probe_ms),
     ))
@@ -1909,12 +2029,12 @@ pub(crate) async fn run_health_probe_once(
     let timeout = Duration::from_millis(health.timeout_ms.max(200));
     let ready_view = health.as_ready_probe();
     let prepared_http = health.http.as_deref().map(|raw_url| {
-        build_container_safe_http_probe(
+        build_container_safe_http_probe_with_host(
             raw_url,
-            None,
+            &health.loopback_rewrites,
+            route_hostname,
             proxy_port,
             proxy_https,
-            route_hostname,
             routing_tld,
             timeout,
         )
@@ -2468,12 +2588,9 @@ pub async fn run_prerequisite_command(
 
 /// Runs all configured post-start `verify:` smoke checks for a resolved deployment.
 pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheckResult> {
-    let default_hostname = resolved
-        .services
-        .iter()
-        .filter_map(|s| s.route.as_ref())
-        .find(|r| r.is_default_fallback)
-        .map(|r| r.hostname.as_str());
+    let loopback_rewrites = runtree_core::resolver::loopback_rewrites_for_routes(
+        resolved.services.iter().filter_map(|s| s.route.as_ref()),
+    );
 
     let mut results = Vec::with_capacity(resolved.verify.len());
     for chk in &resolved.verify {
@@ -2484,7 +2601,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
         let mut failure = run_single_verify_check(
             chk,
             resolved,
-            default_hostname,
+            &loopback_rewrites,
             &mut http_status,
             &mut request_id,
             &mut timing,
@@ -2522,7 +2639,7 @@ pub async fn run_verify_checks(resolved: &ResolvedDeployment) -> Vec<VerifyCheck
 async fn run_single_verify_check(
     chk: &ResolvedVerifyCheck,
     resolved: &ResolvedDeployment,
-    default_hostname: Option<&str>,
+    loopback_rewrites: &[runtree_protocol::LoopbackRewrite],
     http_status: &mut Option<u16>,
     request_id_out: &mut Option<String>,
     timing_out: &mut Option<HttpProbeTiming>,
@@ -2532,10 +2649,9 @@ async fn run_single_verify_check(
     if let Some(ref raw_url) = chk.http {
         let probe = build_container_safe_http_probe(
             raw_url,
-            resolved.routing_public_url.as_deref(),
+            loopback_rewrites,
             resolved.routing_enabled.then_some(resolved.routing_port),
             resolved.routing_https,
-            default_hostname,
             &resolved.routing_tld,
             timeout,
         );
@@ -2707,10 +2823,9 @@ mod tests {
         });
         let tls_probe = build_container_safe_http_probe(
             &format!("https://127.0.0.1:{tls_port}/ping"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_millis(250),
         );
@@ -2743,10 +2858,9 @@ mod tests {
         });
         let ttfb_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{ttfb_port}/ping"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_millis(250),
         );
@@ -2782,10 +2896,9 @@ mod tests {
         });
         let body_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{body_port}/slow-body"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_millis(300),
         );
@@ -2832,10 +2945,9 @@ mod tests {
         });
         let ok_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{ok_port}/start"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(2),
         );
@@ -2918,10 +3030,9 @@ mod tests {
         });
         let big_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{big_port}/huge"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(3),
         );
@@ -2972,10 +3083,9 @@ mod tests {
         });
         let mut xorigin_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{origin_port}/start"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(2),
         );
@@ -3035,10 +3145,9 @@ mod tests {
         });
         let mut same_origin_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{proxy_port}/first"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(2),
         );
@@ -3079,10 +3188,9 @@ mod tests {
         });
         let loop_probe = build_container_safe_http_probe(
             &format!("http://127.0.0.1:{loop_port}/loop"),
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(2),
         );
@@ -3278,10 +3386,9 @@ mod tests {
         let url = format!("http://localhost:{v6_port}/health");
         let probe = build_container_safe_http_probe(
             &url,
-            None,
+            &[],
             None,
             false,
-            None,
             "localhost",
             Duration::from_secs(3),
         );
@@ -3345,7 +3452,7 @@ mod tests {
             proxy_port: None,
             proxy_https: false,
             route_hostname: None,
-            public_url: None,
+            loopback_rewrites: &[],
             routing_tld: "localhost",
             cwd: &cwd,
             env: &env,

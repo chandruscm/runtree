@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use runtree_core::paths::{ca_cert_path, ensure_secure_dir, expand_tilde_path, tls_dir_path};
+use runtree_core::paths::{
+    ca_bundle_path, ca_cert_path, ensure_secure_dir, expand_tilde_path, tls_dir_path,
+};
 use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 
 pub struct LocalCa {
@@ -281,6 +283,186 @@ impl ResolvesServerCert for DynamicSniResolver {
     }
 }
 
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt as _;
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+    }
+    false
+}
+
+fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
+    if let Ok(env_file) = std::env::var("SSL_CERT_FILE") {
+        let trimmed = env_file.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if !is_same_file(p, exclude_path)
+                && p.is_file()
+                && let Ok(content) = fs::read_to_string(p)
+                && content.contains("-----BEGIN CERTIFICATE-----")
+            {
+                return Some(content);
+            }
+        }
+    }
+    for candidate in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ] {
+        let p = Path::new(candidate);
+        if !is_same_file(p, exclude_path)
+            && p.is_file()
+            && let Ok(content) = fs::read_to_string(p)
+            && content.contains("-----BEGIN CERTIFICATE-----")
+        {
+            return Some(content);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("security")
+            .args([
+                "find-certificate",
+                "-a",
+                "-p",
+                "/System/Library/Keychains/SystemRootCertificates.keychain",
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(pem) = String::from_utf8(out.stdout)
+            && pem.contains("-----BEGIN CERTIFICATE-----")
+        {
+            return Some(pem);
+        }
+    }
+    let certs_dir = Path::new("/etc/ssl/certs");
+    if certs_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(certs_dir)
+    {
+        let mut combined = String::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("pem")
+                && !is_same_file(&p, exclude_path)
+                && let Ok(content) = fs::read_to_string(&p)
+                && content.contains("-----BEGIN CERTIFICATE-----")
+            {
+                combined.push_str(&content);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+static NEXT_CA_BUNDLE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ensures `<state-dir>/tls/ca-bundle.pem` exists by merging OS root CA certificates with
+/// `runtree`'s local CA certificate atomically without requiring root privileges.
+pub fn ensure_merged_ca_bundle() -> RuntreeResult<PathBuf> {
+    let dir = tls_dir_path()?;
+    ensure_merged_ca_bundle_in(&dir, None)
+}
+
+pub(crate) fn ensure_merged_ca_bundle_in(
+    dir: &Path,
+    extra_cert: Option<&Path>,
+) -> RuntreeResult<PathBuf> {
+    ensure_secure_dir(dir)?;
+    let bundle_path = dir.join("ca-bundle.pem");
+    let local_pem = if let Some(cert_p) = extra_cert {
+        fs::read_to_string(cert_p).map_err(|e| {
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!(
+                    "Failed reading custom TLS certificate {}: {e}",
+                    cert_p.display()
+                ),
+                ExitCode::GeneralError,
+            )
+        })?
+    } else {
+        let ca = ensure_local_ca_in(dir)?;
+        fs::read_to_string(&ca.cert_path).map_err(|e| {
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed reading {}: {e}", ca.cert_path.display()),
+                ExitCode::GeneralError,
+            )
+        })?
+    };
+
+    let mut merged = String::new();
+    if let Some(sys_pem) = read_system_ca_bundle_pem(&bundle_path) {
+        merged.push_str(&sys_pem);
+        if !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+    }
+    merged.push_str("# runtree Local Development CA\n");
+    merged.push_str(&local_pem);
+    if !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+
+    let seq = NEXT_CA_BUNDLE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("ca-bundle.pem.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(&tmp_path)
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    format!(
+                        "Failed creating temporary CA bundle {}: {e}",
+                        tmp_path.display()
+                    ),
+                    ExitCode::GeneralError,
+                )
+            })?;
+        f.write_all(merged.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed writing merged CA bundle: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+    }
+    fs::rename(&tmp_path, &bundle_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!(
+                "Failed finalizing merged CA bundle {}: {e}",
+                bundle_path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
+    Ok(bundle_path)
+}
+
 /// Builds a `rustls::ServerConfig` using either user-supplied PEM cert/key or `runtree`'s dynamic local CA.
 pub fn build_tls_server_config(
     custom_cert: Option<&str>,
@@ -340,6 +522,12 @@ pub(crate) fn build_tls_server_config_in(
                 )
             })?;
 
+        let target_dir = match ca_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => tls_dir_path()?,
+        };
+        ensure_merged_ca_bundle_in(&target_dir, Some(Path::new(&cert_expanded)))?;
+
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| {
@@ -352,8 +540,17 @@ pub(crate) fn build_tls_server_config_in(
             })?
     } else {
         let ca = match ca_dir {
-            Some(dir) => ensure_local_ca_in(dir)?,
-            None => ensure_local_ca()?,
+            Some(dir) => {
+                let ca = ensure_local_ca_in(dir)?;
+                ensure_merged_ca_bundle_in(dir, Some(&ca.cert_path))?;
+                ca
+            }
+            None => {
+                let dir = tls_dir_path()?;
+                let ca = ensure_local_ca_in(&dir)?;
+                ensure_merged_ca_bundle_in(&dir, Some(&ca.cert_path))?;
+                ca
+            }
         };
         let resolver = Arc::new(DynamicSniResolver::new(ca));
         ServerConfig::builder_with_provider(provider)
@@ -374,12 +571,16 @@ pub(crate) fn build_tls_server_config_in(
 pub struct TlsStatusInfo {
     pub ca_exists: bool,
     pub ca_cert_path: String,
+    pub ca_bundle_exists: bool,
+    pub ca_bundle_path: String,
     pub trusted: bool,
 }
 
 pub fn get_tls_status() -> RuntreeResult<TlsStatusInfo> {
     let cert_p = ca_cert_path()?;
+    let bundle_p = ca_bundle_path()?;
     let ca_exists = cert_p.is_file();
+    let ca_bundle_exists = bundle_p.is_file();
     let trusted = if ca_exists {
         is_ca_trusted(&cert_p)
     } else {
@@ -388,6 +589,8 @@ pub fn get_tls_status() -> RuntreeResult<TlsStatusInfo> {
     Ok(TlsStatusInfo {
         ca_exists,
         ca_cert_path: cert_p.to_string_lossy().to_string(),
+        ca_bundle_exists,
+        ca_bundle_path: bundle_p.to_string_lossy().to_string(),
         trusted,
     })
 }

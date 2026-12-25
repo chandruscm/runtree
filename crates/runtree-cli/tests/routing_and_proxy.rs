@@ -2135,7 +2135,10 @@ defaultPreset: local
     for entry in fs::read_dir(&state_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         assert!(
-            matches!(name.as_str(), "daemon.sock" | "daemon.lock" | "daemon.json"),
+            matches!(
+                name.as_str(),
+                "daemon.sock" | "daemon.lock" | "daemon.json" | "runs" | "worktree-data"
+            ),
             "unexpected file written to state_dir (secrets must stay RAM-only): {name}"
         );
     }
@@ -2415,4 +2418,425 @@ services:
         trace_cfg["sources"][0]["source"],
         "services.api.environments.local.envFiles[0].PORT"
     );
+}
+
+fn raw_http_get(port: u16, host_header: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn tls_override_serves_plain_http_preserves_public_https_and_merged_ca_bundle_verifies_proxy() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_plain = tmp.path().join("state-plain");
+    let state_tls = tmp.path().join("state-tls");
+    let _guard_plain = DaemonGuard::for_state_dir(&state_plain);
+    let _guard_tls = DaemonGuard::for_state_dir(&state_tls);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    let plain_port = free_port();
+    let tls_port = free_port();
+
+    fs::write(
+        repo.join("echo_proto.py"),
+        r#"import http.server, os, socketserver, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        proto = self.headers.get("X-Forwarded-Proto", "missing")
+        body = f"proto={proto} bundle={os.environ.get('RUNTREE_ROUTING_CA_BUNDLE', '')}".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with Server(("127.0.0.1", int(os.environ["PORT"])), Handler) as s:
+    s.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    // Part A: RUNTREE_TLS=off + --no-tls serves plain HTTP while preserving https:// publicUrl and X-Forwarded-Proto: https.
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: tls-override
+routing:
+  mode: proxy
+  https: true
+  port: {plain_port}
+services:
+  web:
+    environments:
+      local:
+        command: "python3 echo_proto.py"
+        route: true
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let explain_no_tls = cli_json(
+        &repo,
+        &state_plain,
+        &["explain", "web=local", "--no-tls", "--compact"],
+        0,
+    );
+    assert_eq!(explain_no_tls["routingHttps"], false);
+    let explain_text = Command::new(runtree_bin())
+        .args([
+            "--state-dir",
+            state_plain.to_str().unwrap(),
+            "explain",
+            "web=local",
+            "--no-tls",
+            "--text",
+        ])
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .output()
+        .unwrap();
+    assert!(explain_text.status.success());
+    let explain_stdout = String::from_utf8_lossy(&explain_text.stdout);
+    assert!(
+        !explain_stdout.contains("proxy https"),
+        "explain --no-tls --text should not advertise `proxy https`: {explain_stdout}"
+    );
+    assert!(explain_stdout.contains("Routing TLS: disabled (--no-tls)"));
+
+    let dry_no_tls = cli_json_with_env(
+        &repo,
+        &state_plain,
+        &["start", "web=local", "--dry-run", "--no-tls"],
+        &[("RUNTREE_PUBLIC_URL", "https://preview.example.test")],
+        0,
+    );
+    assert_eq!(dry_no_tls["routing"]["https"], false);
+    assert_eq!(
+        dry_no_tls["services"]["web"]["url"],
+        "https://preview.example.test"
+    );
+
+    // Live `start --no-tls` (without RUNTREE_TLS=off env var) serves plain HTTP on the proxy port.
+    let start_flag_plain = cli_json(
+        &repo,
+        &state_plain,
+        &["start", "web=local", "--no-tls", "--compact"],
+        0,
+    );
+    let flag_url = start_flag_plain["services"]["web"]["url"].as_str().unwrap();
+    assert!(
+        flag_url.starts_with("http://"),
+        "live `start --no-tls` must resolve http:// local proxy URL: {flag_url}"
+    );
+    let flag_host = flag_url.strip_prefix("http://").unwrap();
+    let flag_resp = raw_http_get(plain_port, flag_host, "/");
+    assert!(
+        flag_resp.contains("proto=http"),
+        "expected plain HTTP response under `start --no-tls`: {flag_resp}"
+    );
+    let flag_id = start_flag_plain["id"].as_str().unwrap().to_string();
+    cli_json(
+        &repo,
+        &state_plain,
+        &["stop", "--id", &flag_id, "--compact"],
+        0,
+    );
+
+    // Live `RUNTREE_TLS=off` + `RUNTREE_PUBLIC_URL=https://...` serves plain HTTP while forwarding X-Forwarded-Proto: https.
+    let start_plain = cli_json_with_env(
+        &repo,
+        &state_plain,
+        &["start", "web=local", "--compact"],
+        &[
+            ("RUNTREE_TLS", "off"),
+            ("RUNTREE_PUBLIC_URL", "https://preview.example.test"),
+        ],
+        0,
+    );
+    assert_eq!(
+        start_plain["services"]["web"]["url"],
+        "https://preview.example.test"
+    );
+    let plain_resp = raw_http_get(plain_port, "preview.example.test", "/");
+    assert!(
+        plain_resp.contains("proto=https"),
+        "expected plain HTTP proxy to forward X-Forwarded-Proto: https: {plain_resp}"
+    );
+
+    // Part B: HTTPS proxy generates non-root merged CA bundle, exposes RUNTREE_ROUTING_CA_BUNDLE,
+    // and Python's ssl context trusts the local HTTPS proxy using that merged bundle.
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: tls-bundle
+routing:
+  mode: proxy
+  https: true
+  port: {tls_port}
+services:
+  web:
+    environments:
+      local:
+        command: "python3 echo_proto.py"
+        route: true
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let start_tls = cli_json(&repo, &state_tls, &["start", "web=local", "--compact"], 0);
+    let tls_url = start_tls["services"]["web"]["url"].as_str().unwrap();
+    assert!(
+        tls_url.starts_with("https://"),
+        "expected https url: {tls_url}"
+    );
+
+    let tls_st = cli_json(&repo, &state_tls, &["daemon", "tls", "status"], 0);
+    assert_eq!(tls_st["caBundleExists"], true);
+    let bundle_path = tls_st["caBundlePath"].as_str().unwrap();
+    let bundle_pem = fs::read_to_string(bundle_path).unwrap();
+    assert!(bundle_pem.contains("BEGIN CERTIFICATE"));
+
+    let env_out = cli_json(&repo, &state_tls, &["env", "web", "--format", "json"], 0);
+    assert_eq!(
+        env_out["variables"]["RUNTREE_ROUTING_CA_BUNDLE"],
+        bundle_path
+    );
+
+    let host_only = tls_url
+        .strip_prefix("https://")
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    let verify_py = Command::new("python3")
+        .args([
+            "-c",
+            &format!(
+                "import ssl, socket\nctx = ssl.create_default_context(cafile={bundle_path:?})\nwith socket.create_connection(('127.0.0.1', {tls_port}), timeout=5) as raw:\n  with ctx.wrap_socket(raw, server_hostname={host_only:?}) as s:\n    s.sendall(b'GET / HTTP/1.1\\r\\nHost: {host_only}:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n')\n    chunks = []\n    while True:\n      c = s.recv(4096)\n      if not c: break\n      chunks.append(c)\n    data = b''.join(chunks).decode()\n    assert 'proto=https' in data, data\n    print('TLS_BUNDLE_VERIFIED')\n"
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_py.status.success(),
+        "merged CA bundle TLS verification failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify_py.stdout),
+        String::from_utf8_lossy(&verify_py.stderr)
+    );
+}
+
+#[test]
+fn parameterized_public_url_port_in_proxy_and_direct_modes() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    let proxy_port = free_port();
+    let direct_port = free_port();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: port-tpl
+routing:
+  mode: proxy
+  https: false
+  port: {proxy_port}
+services:
+  proxied:
+    environments:
+      local:
+        command: "sleep 30"
+        route: true
+  direct_svc:
+    environments:
+      local:
+        command: "sleep 30"
+        route:
+          mode: direct
+          appPort: {direct_port}
+"#
+        ),
+    )
+    .unwrap();
+
+    let dry = cli_json_with_env(
+        &repo,
+        &state,
+        &["start", "proxied=local", "direct_svc=local", "--dry-run"],
+        &[("RUNTREE_PUBLIC_URL", "https://{port}-sbx.example.test")],
+        0,
+    );
+    assert_eq!(
+        dry["services"]["proxied"]["url"],
+        format!("https://{proxy_port}-sbx.example.test")
+    );
+    assert_eq!(
+        dry["services"]["direct_svc"]["url"],
+        format!("https://{direct_port}-sbx.example.test")
+    );
+
+    let live = cli_json_with_env(
+        &repo,
+        &state,
+        &["start", "proxied=local", "direct_svc=local", "--compact"],
+        &[("RUNTREE_PUBLIC_URL", "https://{port}-sbx.example.test")],
+        0,
+    );
+    assert_eq!(
+        live["services"]["proxied"]["url"],
+        format!("https://{proxy_port}-sbx.example.test")
+    );
+    assert_eq!(
+        live["services"]["direct_svc"]["url"],
+        format!("https://{direct_port}-sbx.example.test")
+    );
+    let run_id = live["id"].as_str().unwrap().to_string();
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}
+
+#[test]
+fn daemon_default_route_switches_fallback_traffic_and_auto_clears_on_stop() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    let proxy_port = free_port();
+    fs::write(
+        repo.join("tag_server.py"),
+        r#"import http.server, os, socketserver
+
+TAG = os.environ["TAG"].encode()
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(TAG)))
+        self.end_headers()
+        self.wfile.write(TAG)
+    def log_message(self, *args): pass
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with Server(("127.0.0.1", int(os.environ["PORT"])), Handler) as s:
+    s.serve_forever()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: defroute
+routing:
+  mode: proxy
+  https: false
+  port: {proxy_port}
+  publicUrl: "https://external-preview.example.test"
+services:
+  web:
+    environments:
+      alpha:
+        command: "python3 tag_server.py"
+        env: {{ TAG: "FROM_RUN_A" }}
+        route: true
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+      beta:
+        command: "python3 tag_server.py"
+        env: {{ TAG: "FROM_RUN_B" }}
+        route: true
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let run_a = cli_json(&repo, &state, &["start", "web=alpha", "--compact"], 0);
+    let id_a = run_a["id"].as_str().unwrap().to_string();
+    let run_b = cli_json(&repo, &state, &["start", "web=beta", "--compact"], 0);
+    let id_b = run_b["id"].as_str().unwrap().to_string();
+
+    // Pin default-route to run A.
+    let set_a = cli_json(
+        &repo,
+        &state,
+        &["daemon", "default-route", "--id", &id_a],
+        0,
+    );
+    assert_eq!(set_a["defaultRouteRunId"], id_a);
+    let body_a = raw_http_get(proxy_port, "external-preview.example.test", "/");
+    assert!(
+        body_a.contains("FROM_RUN_A"),
+        "expected FROM_RUN_A: {body_a}"
+    );
+
+    // Switch default-route to run B.
+    let set_b = cli_json(
+        &repo,
+        &state,
+        &["daemon", "default-route", "--id", &id_b],
+        0,
+    );
+    assert_eq!(set_b["defaultRouteRunId"], id_b);
+    let body_b = raw_http_get(proxy_port, "external-preview.example.test", "/");
+    assert!(
+        body_b.contains("FROM_RUN_B"),
+        "expected FROM_RUN_B: {body_b}"
+    );
+
+    // Stopping run B auto-clears defaultRouteRunId.
+    cli_json(&repo, &state, &["stop", "--id", &id_b, "--compact"], 0);
+    let after_stop = cli_json(&repo, &state, &["daemon", "default-route"], 0);
+    assert!(
+        after_stop["defaultRouteRunId"].is_null(),
+        "default-route should auto-clear when target run stops: {after_stop}"
+    );
+
+    // Explicitly set back to A and clear with `--clear`.
+    cli_json(
+        &repo,
+        &state,
+        &["daemon", "default-route", "--id", &id_a],
+        0,
+    );
+    let cleared = cli_json(&repo, &state, &["daemon", "default-route", "--clear"], 0);
+    assert!(cleared["defaultRouteRunId"].is_null());
+
+    cli_json(&repo, &state, &["stop", "--id", &id_a, "--compact"], 0);
 }

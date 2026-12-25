@@ -153,15 +153,18 @@ impl RuntreeConfig {
                 ExitCode::InvalidArgs,
             ));
         }
-        if let Some(ref public_url) = self.routing.public_url {
-            let trimmed = public_url.trim();
-            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-                return Err(RuntreeError::new(
-                    "CONFIG_INVALID",
-                    "Invalid routing.publicUrl: must start with \"http://\" or \"https://\"",
-                    ExitCode::InvalidArgs,
-                ));
-            }
+        if let Some(ref public_url) = self.routing.public_url
+            && !valid_public_url_template(public_url)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid routing.publicUrl: must be an HTTP(S) URL without credentials (optional `{port}` placeholder supported)",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "routing.publicUrl".into())
+            .with_hint(
+                "Use an HTTP(S) origin like \"https://preview.example.test\" or \"https://{port}-preview.example.test\".",
+            ));
         }
         if self.routing.cert.is_some() != self.routing.key.is_some() {
             return Err(RuntreeError::new(
@@ -284,11 +287,21 @@ impl RuntreeConfig {
                         || svc.ports.is_some()
                         || svc.scope != ServiceScope::Run
                         || !svc.before_start.is_empty()
-                        || !svc.after_ready.is_empty())
+                        || !svc.after_ready.is_empty()
+                        || !svc.before_stop.is_empty()
+                        || !svc.after_stop.is_empty()
+                        || svc.stdio != StdioMode::Auto
+                        || svc.limits.is_some())
                 {
                     return Err(invalid(format!(
                         "{path}: process settings require a command"
                     )));
+                }
+                if let Some(ref limits) = svc.limits {
+                    parse_byte_size(&limits.max_memory).map_err(|mut err| {
+                        err.message = format!("{path}.limits.maxMemory: {}", err.message);
+                        err.with_detail("field", format!("{path}.limits.maxMemory").into())
+                    })?;
                 }
                 if let Some(url) = &svc.url {
                     if has_interpolation(url) {
@@ -581,48 +594,33 @@ impl RuntreeConfig {
                         ));
                     }
                 }
-                for task_id in &svc.before_start {
-                    if !self.tasks.contains_key(task_id) {
-                        let hint = if task_id.contains(char::is_whitespace) {
-                            "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
-                        } else {
-                            "Use a task ID declared under top-level `tasks:`."
-                        };
-                        return Err(RuntreeError::new(
-                            "CONFIG_INVALID",
-                            format!(
-                                "Service \"{svc_id}\" beforeStart references unknown task \"{task_id}\""
-                            ),
-                            ExitCode::InvalidArgs,
-                        )
-                        .with_detail("field", format!("{path}.beforeStart").into())
-                        .with_detail(
-                            "available",
-                            serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
-                        )
-                        .with_hint(hint));
-                    }
-                }
-                for task_id in &svc.after_ready {
-                    if !self.tasks.contains_key(task_id) {
-                        let hint = if task_id.contains(char::is_whitespace) {
-                            "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
-                        } else {
-                            "Use a task ID declared under top-level `tasks:`."
-                        };
-                        return Err(RuntreeError::new(
-                            "CONFIG_INVALID",
-                            format!(
-                                "Service \"{svc_id}\" afterReady references unknown task \"{task_id}\""
-                            ),
-                            ExitCode::InvalidArgs,
-                        )
-                        .with_detail("field", format!("{path}.afterReady").into())
-                        .with_detail(
-                            "available",
-                            serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
-                        )
-                        .with_hint(hint));
+                for (hook_name, task_ids) in [
+                    ("beforeStart", &svc.before_start),
+                    ("afterReady", &svc.after_ready),
+                    ("beforeStop", &svc.before_stop),
+                    ("afterStop", &svc.after_stop),
+                ] {
+                    for task_id in task_ids {
+                        if !self.tasks.contains_key(task_id) {
+                            let hint = if task_id.contains(char::is_whitespace) {
+                                "Declare a named task under top-level `tasks:` and reference its ID here instead of an inline command."
+                            } else {
+                                "Use a task ID declared under top-level `tasks:`."
+                            };
+                            return Err(RuntreeError::new(
+                                "CONFIG_INVALID",
+                                format!(
+                                    "Service \"{svc_id}\" {hook_name} references unknown task \"{task_id}\""
+                                ),
+                                ExitCode::InvalidArgs,
+                            )
+                            .with_detail("field", format!("{path}.{hook_name}").into())
+                            .with_detail(
+                                "available",
+                                serde_json::json!(self.tasks.keys().collect::<Vec<_>>()),
+                            )
+                            .with_hint(hint));
+                        }
                     }
                 }
             }
@@ -652,6 +650,26 @@ impl RuntreeConfig {
                     return Err(invalid(format!(
                         "tasks.{task_id}.watch requires relative paths inside the task directory"
                     )));
+                }
+                if opts.ignore.iter().any(|p| {
+                    let trimmed = p.trim();
+                    trimmed.is_empty()
+                        || trimmed.starts_with('/')
+                        || std::path::Path::new(trimmed)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                }) {
+                    return Err(RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!(
+                            "tasks.{task_id}.watch.ignore entries must be non-empty relative patterns without leading `/` or `..`"
+                        ),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("field", format!("tasks.{task_id}.watch.ignore").into())
+                    .with_hint(
+                        "Use relative glob patterns such as \"*.log\", \"dist/\", or \"generated/**\".",
+                    ));
                 }
                 if let Some(d) = opts.debounce {
                     duration_at(&d, &format!("tasks.{task_id}.watch.debounce"))?;

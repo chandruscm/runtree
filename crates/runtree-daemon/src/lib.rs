@@ -11,6 +11,7 @@ pub mod proxy;
 pub mod pty_manager;
 pub mod server;
 mod stop;
+pub mod telemetry;
 pub mod tls;
 mod triggers;
 
@@ -291,6 +292,10 @@ mod tests {
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -375,6 +380,10 @@ mod tests {
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 3,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -444,6 +453,10 @@ mod tests {
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 5,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -539,6 +552,10 @@ mod tests {
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -1060,6 +1077,9 @@ mod tests {
             routing_public_url: None,
             routing_cert: None,
             routing_key: None,
+            routing_ca_bundle: None,
+            run_dir: None,
+            worktree_data_dir: None,
         };
 
         let results = probes::run_verify_checks(&dep).await;
@@ -1283,6 +1303,10 @@ print(msg)
             restart: RestartPolicy::Never,
             max_restarts: 0,
             health: None,
+            stdio: runtree_protocol::StdioMode::Auto,
+            limits: None,
+            before_stop: vec![],
+            after_stop: vec![],
             cols: 80,
             rows: 24,
         };
@@ -1301,6 +1325,7 @@ print(msg)
             ),
             service_id: "web".into(),
             force: false,
+            skip_hooks: false,
         })
         .await
         .unwrap();
@@ -1465,6 +1490,9 @@ print(msg)
             routing_public_url: None,
             routing_cert: None,
             routing_key: None,
+            routing_ca_bundle: None,
+            run_dir: None,
+            worktree_data_dir: None,
         };
 
         let results = probes::run_verify_checks(&dep).await;
@@ -1530,6 +1558,10 @@ print(msg)
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 100,
                 rows: 30,
             })
@@ -1765,6 +1797,10 @@ print(msg)
                 restart: RestartPolicy::OnFailure,
                 max_restarts: 3,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 100,
                 rows: 30,
             })
@@ -1868,6 +1904,10 @@ print(msg)
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2114,6 +2154,10 @@ print(msg)
                     restart: RestartPolicy::Never,
                     max_restarts: 0,
                     health: None,
+                    stdio: runtree_protocol::StdioMode::Auto,
+                    limits: None,
+                    before_stop: vec![],
+                    after_stop: vec![],
                     cols: 80,
                     rows: 24,
                 })
@@ -2196,6 +2240,10 @@ print(msg)
                 restart: RestartPolicy::Never,
                 max_restarts: 0,
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2228,6 +2276,7 @@ print(msg)
                     ),
                     service_id: "webapp".into(),
                     force: true,
+                    skip_hooks: false,
                 })
                 .await;
         }
@@ -2273,6 +2322,7 @@ print(msg)
             failures: 2,
             action: HealthAction::Warn,
             startup_grace_ms: 0,
+            loopback_rewrites: vec![],
         };
         let started_warn = pty
             .start_service(StartServiceRequest {
@@ -2303,6 +2353,10 @@ print(msg)
                 restart: RestartPolicy::Never,
                 max_restarts: 3,
                 health: Some(warn_health),
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2377,6 +2431,7 @@ print(msg)
             ),
             service_id: "warn-svc".into(),
             force: true,
+            skip_hooks: false,
         })
         .await
         .unwrap();
@@ -2405,6 +2460,7 @@ print(msg)
             failures: 2,
             action: HealthAction::Restart,
             startup_grace_ms: 4_000,
+            loopback_rewrites: vec![],
         };
         let started_restart = pty
             .start_service(StartServiceRequest {
@@ -2442,6 +2498,10 @@ print(msg)
                 restart: RestartPolicy::Never,
                 max_restarts: 2,
                 health: Some(restart_health),
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2498,6 +2558,7 @@ print(msg)
             ),
             service_id: "restart-svc".into(),
             force: true,
+            skip_hooks: false,
         })
         .await
         .unwrap();
@@ -2957,6 +3018,7 @@ print(msg)
             scope: ServiceScope::Run,
             name: "api".into(),
             kind: PaneKind::Runner,
+            transport: runtree_protocol::PaneTransport::Pty,
             cwd: repo_root.clone(),
             command: "echo api".into(),
             pid: Some(1234),
@@ -2972,6 +3034,7 @@ print(msg)
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            telemetry: None,
         };
         let err = live::validate_verify_targets_with_shared(
             &feat_api,
@@ -3004,6 +3067,7 @@ print(msg)
             scope: ServiceScope::Repository,
             name: "db".into(),
             kind: PaneKind::Runner,
+            transport: runtree_protocol::PaneTransport::Pty,
             cwd: repo_root.clone(),
             command: "echo db".into(),
             pid: Some(2345),
@@ -3019,6 +3083,7 @@ print(msg)
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            telemetry: None,
         };
         let mut feat_db_run = feat_db.run_record();
         feat_db_run

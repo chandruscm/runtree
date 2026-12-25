@@ -129,8 +129,25 @@ pub fn render_pty_pane(
         _ => String::new(),
     };
 
+    let pipe_tag = if pane.transport == runtree_protocol::PaneTransport::Pipe {
+        " [pipe]"
+    } else {
+        ""
+    };
+    let telemetry_tag = if pane.running
+        && area.width >= 60
+        && let Some(t) = pane.telemetry
+    {
+        let rss = runtree_core::process_probe::format_bytes_compact(t.rss_bytes);
+        let sep = crate::menu::symbol("·", "|");
+        let warn = if t.memory_limit_exceeded { "!" } else { "" };
+        format!(" [{rss}{warn} {sep} {:.1}%]", t.cpu_percent)
+    } else {
+        String::new()
+    };
+
     let title = format!(
-        " {icon} {} {} {} ({status_tag}){health_tag}{scroll_tag}{mode_tag} ",
+        " {icon} {} {} {} ({status_tag}){health_tag}{scroll_tag}{mode_tag}{pipe_tag}{telemetry_tag} ",
         pane.service_id,
         crate::menu::symbol("·", "|"),
         pane.name

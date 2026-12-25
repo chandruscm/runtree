@@ -562,6 +562,7 @@ impl WorkspaceApp {
                     run_verify: true,
                     no_reuse: false,
                     proxy_override: None,
+                    tls_override: None,
                     preset: plan.preset,
                     env_passthrough: vec![],
                     progress: Default::default(),

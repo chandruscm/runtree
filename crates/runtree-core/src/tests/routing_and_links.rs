@@ -1095,6 +1095,7 @@ defaultPreset: local
         scope: ServiceScope::Run,
         name: "runner".into(),
         kind: PaneKind::Runner,
+        transport: runtree_protocol::PaneTransport::Pty,
         cwd: repo_root.clone(),
         command: "npm run dev".into(),
         pid: Some(std::process::id()),
@@ -1110,6 +1111,7 @@ defaultPreset: local
         last_healthy_at: None,
         last_health_error: None,
         restart_count: 0,
+        telemetry: None,
     };
 
     let (route_ports, named_map) = resolver::extract_live_allocated_ports(

@@ -2077,3 +2077,307 @@ services:
 
     cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
 }
+
+#[test]
+fn watch_ignore_and_gitignore_suppress_ignored_files() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("src/ignored_dir")).unwrap();
+    fs::create_dir_all(repo.join("src/custom_skip")).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(repo.join(".gitignore"), "ignored_dir/\n*.tmp\n").unwrap();
+    fs::write(repo.join("src/tracked.txt"), "v1\n").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: watch-ignore
+routing: { enabled: false }
+tasks:
+  bump:
+    scope: worktree
+    watch:
+      paths: [src]
+      ignore: ["src/custom_skip/**"]
+      useGitignore: true
+      debounce: 80ms
+    command: echo hit >> hits.log
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 40"
+        prepare: [bump]
+"#,
+    )
+    .unwrap();
+
+    let started = cli_json(&repo, &state, &["start", "app=local", "--compact"], 0);
+    let run_id = started["id"].as_str().unwrap().to_string();
+    let initial_hits = fs::read_to_string(repo.join("hits.log"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(initial_hits, 1);
+
+    // Give watcher a moment to settle, then touch ignored paths only.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    fs::write(repo.join("src/ignored_dir/a.txt"), "ignored\n").unwrap();
+    fs::write(repo.join("src/scratch.tmp"), "ignored\n").unwrap();
+    fs::write(repo.join("src/custom_skip/b.txt"), "ignored\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let after_ignored = fs::read_to_string(repo.join("hits.log"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        after_ignored, initial_hits,
+        "ignored files must NOT trigger watched task"
+    );
+
+    // Touch tracked file -> must trigger watched task!
+    fs::write(repo.join("src/tracked.txt"), "v2\n").unwrap();
+    let mut triggered = false;
+    for _ in 0..40 {
+        let count = fs::read_to_string(repo.join("hits.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if count > initial_hits {
+            triggered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(triggered, "tracked file change must trigger watched task");
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}
+
+#[test]
+fn notify_only_sets_stale_clears_on_restart_and_wait_settle_barrier() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("watched")).unwrap();
+    fs::create_dir_all(repo.join("rebuild_src")).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(repo.join("watched/cfg.txt"), "v1\n").unwrap();
+    fs::write(repo.join("rebuild_src/code.txt"), "v1\n").unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: stale-wait
+routing: { enabled: false }
+tasks:
+  rebuild_notice:
+    scope: worktree
+    watch:
+      paths: [watched]
+      debounce: 60ms
+      notifyOnly: true
+    check: cmp -s watched/cfg.txt .cfg_baseline || exit 1
+    command: cp watched/cfg.txt .cfg_baseline
+  slow_rebuild:
+    scope: worktree
+    watch:
+      paths: [rebuild_src]
+      debounce: 60ms
+    check: cmp -s rebuild_src/code.txt .code_baseline || exit 1
+    command: |
+      echo started > .rebuild_started.tmp && mv .rebuild_started.tmp .rebuild_started
+      if test -f .slow_mode; then sleep 0.7; fi
+      if test -f .very_slow; then sleep 3; fi
+      cp rebuild_src/code.txt .code_baseline
+      echo rebuilt > .rebuilt_marker.tmp && mv .rebuilt_marker.tmp .rebuilt_marker
+services:
+  api:
+    environments:
+      local:
+        command: "sleep 40"
+        prepare: [rebuild_notice]
+  worker:
+    environments:
+      local:
+        command: "sleep 40"
+        prepare: [slow_rebuild]
+"#,
+    )
+    .unwrap();
+
+    // 1. Start api with notifyOnly watch task, mutate watched/cfg.txt -> stale: true + staleTasks.
+    let api_start = cli_json(&repo, &state, &["start", "api=local", "--compact"], 0);
+    let api_id = api_start["id"].as_str().unwrap().to_string();
+
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    fs::write(repo.join("watched/cfg.txt"), "v2\n").unwrap();
+
+    let mut became_stale = false;
+    for _ in 0..40 {
+        let st = cli_json(&repo, &state, &["status", "--id", &api_id, "--compact"], 0);
+        let svc = &st["deployments"][0]["services"]["api"];
+        if svc["stale"] == true && svc["staleTasks"] == serde_json::json!(["rebuild_notice"]) {
+            became_stale = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        became_stale,
+        "notifyOnly change must surface stale=true and staleTasks"
+    );
+
+    // Restarting api clears stale flag.
+    cli_json(
+        &repo,
+        &state,
+        &["restart", "api", "--id", &api_id, "--compact"],
+        0,
+    );
+    let after_rs = cli_json(&repo, &state, &["status", "--id", &api_id, "--compact"], 0);
+    assert!(
+        after_rs["deployments"][0]["services"]["api"]
+            .get("stale")
+            .is_none(),
+        "restarting stale service must clear stale flag: {after_rs}"
+    );
+    cli_json(&repo, &state, &["stop", "--id", &api_id, "--compact"], 0);
+
+    // 2. `runtree wait` blocks until in-flight watch rebuild finishes and returns settled: true + cursor.
+    let w_start = cli_json(&repo, &state, &["start", "worker=local", "--compact"], 0);
+    let w_id = w_start["id"].as_str().unwrap().to_string();
+    let _ = fs::remove_file(repo.join(".rebuilt_marker"));
+    let _ = fs::remove_file(repo.join(".rebuild_started"));
+    fs::write(repo.join(".slow_mode"), "1").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    fs::write(repo.join("rebuild_src/code.txt"), "v2\n").unwrap();
+    // Poll until the watched rebuild is actually running before calling `runtree wait`.
+    let mut rebuild_started = false;
+    for _ in 0..60 {
+        if repo.join(".rebuild_started").is_file() {
+            rebuild_started = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        rebuild_started,
+        "watched slow_rebuild should start after rebuild_src/code.txt changes"
+    );
+    let waited = cli_json(
+        &repo,
+        &state,
+        &["wait", "--id", &w_id, "--timeout", "10s", "--compact"],
+        0,
+    );
+    assert_eq!(waited["settled"], true);
+    assert_eq!(waited["runId"], w_id);
+    assert!(waited["cursor"].is_u64());
+    assert!(
+        repo.join(".rebuilt_marker").is_file(),
+        "runtree wait must not return before in-flight watch rebuild writes .rebuilt_marker"
+    );
+
+    // 3. `runtree wait --timeout 150ms` fails with WAIT_TIMEOUT (exit 6) during a 3s rebuild.
+    let _ = fs::remove_file(repo.join(".slow_mode"));
+    let _ = fs::remove_file(repo.join(".rebuild_started"));
+    fs::write(repo.join(".very_slow"), "1").unwrap();
+    fs::write(repo.join("rebuild_src/code.txt"), "v3\n").unwrap();
+    let mut very_slow_started = false;
+    for _ in 0..60 {
+        if repo.join(".rebuild_started").is_file() {
+            very_slow_started = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        very_slow_started,
+        "very_slow rebuild should start before wait timeout check"
+    );
+    let timeout_err = cli_json(
+        &repo,
+        &state,
+        &["wait", "--id", &w_id, "--timeout", "150ms"],
+        6,
+    );
+    assert_eq!(timeout_err["error"]["code"], "WAIT_TIMEOUT");
+
+    cli_json(&repo, &state, &["stop", "--id", &w_id, "--compact"], 0);
+}
+
+#[test]
+fn watch_triggers_inside_checkout_named_build() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("build");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(repo.join("src/code.txt"), "v1\n").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: build-dir-watch
+routing: { enabled: false }
+tasks:
+  bump:
+    scope: worktree
+    watch:
+      paths: [src]
+      debounce: 60ms
+    command: echo hit >> hits.log
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 40"
+        prepare: [bump]
+"#,
+    )
+    .unwrap();
+
+    // Before daemon starts (and with no defaultPreset), `runtree wait` must return DAEMON_NOT_RUNNING (not SELECTION_REQUIRED).
+    let wait_down = cli_json(&repo, &state, &["wait"], 3);
+    assert_eq!(wait_down["error"]["code"], "DAEMON_NOT_RUNNING");
+
+    let started = cli_json(&repo, &state, &["start", "app=local", "--compact"], 0);
+    let run_id = started["id"].as_str().unwrap().to_string();
+    let initial_hits = fs::read_to_string(repo.join("hits.log"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(initial_hits, 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    fs::write(repo.join("src/code.txt"), "v2\n").unwrap();
+    let mut triggered = false;
+    for _ in 0..50 {
+        let count = fs::read_to_string(repo.join("hits.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if count > initial_hits {
+            triggered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    assert!(
+        triggered,
+        "watch must still trigger when checkout directory itself is named `build`"
+    );
+
+    cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}

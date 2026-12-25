@@ -99,6 +99,18 @@ fn resolve_task_context(
     })?;
 
     let run_id = crate::composition::run_id(repo_root, &worktree.path, selection);
+    let run_dir_str = deployment.and_then(|d| d.run_dir.clone()).or_else(|| {
+        crate::paths::run_scratch_dir(&run_id)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    });
+    let worktree_data_dir_str = deployment
+        .and_then(|d| d.worktree_data_dir.clone())
+        .or_else(|| {
+            crate::paths::worktree_data_dir(&worktree.path)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        });
     let root_path = Path::new(repo_root);
     let wt_path = if task_cfg.scope == ServiceScope::Repository {
         root_path
@@ -144,6 +156,28 @@ fn resolve_task_context(
         }
         if task_cfg.scope == ServiceScope::Run {
             env_map.insert("RUNTREE_RUN_ID".into(), run_id.clone());
+        }
+    }
+    // Always reconcile scratch directory env vars against the task's own scope, even when
+    // inheriting from a service with a broader or narrower scope via `envFrom`.
+    match task_cfg.scope {
+        ServiceScope::Repository => {
+            env_map.remove("RUNTREE_RUN_DIR");
+            env_map.remove("RUNTREE_WORKTREE_DATA_DIR");
+        }
+        ServiceScope::Worktree => {
+            env_map.remove("RUNTREE_RUN_DIR");
+            if let Some(ref dd) = worktree_data_dir_str {
+                env_map.insert("RUNTREE_WORKTREE_DATA_DIR".into(), dd.clone());
+            }
+        }
+        ServiceScope::Run => {
+            if let Some(ref dd) = worktree_data_dir_str {
+                env_map.insert("RUNTREE_WORKTREE_DATA_DIR".into(), dd.clone());
+            }
+            if let Some(ref rd) = run_dir_str {
+                env_map.insert("RUNTREE_RUN_DIR".into(), rd.clone());
+            }
         }
     }
     let mut service_endpoints = BTreeMap::new();
@@ -228,10 +262,12 @@ fn resolve_task_context(
         },
         sensitive: &sensitive,
         run_id: &run_id,
+        run_dir: run_dir_str.as_deref(),
         project: &config.project,
         scope: &format!("tasks.{task_id}"),
         service_id: task_cfg.env_from.as_deref(),
         worktree,
+        worktree_data_dir: worktree_data_dir_str.as_deref(),
         worktree_db_slug: &task_db_slug,
         worktree_slot: &task_slot_str,
         env_name: selection,

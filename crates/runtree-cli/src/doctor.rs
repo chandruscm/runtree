@@ -1060,318 +1060,366 @@ pub(crate) async fn handle_doctor_cmd(
             healthy,
             should_emit_json(json_flag),
         );
-    } else if should_emit_json(json_flag) {
-        let mut checks_obj = json!({
-            "git": {
-                "ok": git_version.is_some(),
-                "isGitRepo": ctx.is_git_repo,
-                "sandboxRestricted": ctx.git_sandbox_restricted,
-                "mainRepoRoot": ctx.repo_root,
-                "currentWorktree": {
-                    "slug": ctx.current_worktree.slug,
-                    "isMain": ctx.current_worktree.is_main,
-                    "origin": ctx.current_worktree.origin,
-                },
-                "version": git_version,
-            },
-            "daemon": {
-                "running": daemon_info.is_some(),
-                "sandboxRestricted": daemon_permission_denied.is_some(),
-                "error": daemon_permission_denied,
-                "info": daemon_info,
-            },
-            "routingProxy": proxy_port_check,
-            "processProbe": {
-                "restricted": proc_probe_snap.probe_restricted,
-                "warning": proc_probe_snap.probe_warning,
-            },
-            "tls": tls_status,
-            "wildcardLocalhostDns": {
-                "ok": wildcard_dns_ok,
-                "note": wildcard_dns_note,
-            },
-            "config": {
-                "ok": config_ok,
-                "path": config_path_str,
-                "sources": sources,
-                "error": config_err.as_ref().map(|e| &e.message),
-                "validPresets": preset_count,
-            },
-            "linkWarnings": link_warnings,
-            "envWarnings": env_warnings,
-            "detectWarnings": detect_warnings,
-            "configWarnings": config_warnings,
-            "portabilityWarnings": portability_warnings,
-            "userConfigWarnings": user_config_warnings,
-            "missingEnvFilesByEnv": missing_env_files_by_env,
-            "missingEnvTemplates": missing_env_templates,
-            "envErrorsByEnv": env_errors_by_env,
-            "unconfiguredEnvs": unconfigured_envs,
-            "freshCloneHint": fresh_clone_hint,
-            "cookieScope": cookie_advisory,
-            "agentSkill": skill_sync,
-        });
-        if let Some(err) = &config_err {
-            checks_obj["config"]["diagnostic"] = json!(err);
-        }
-        if !env_error_details.is_empty() {
-            checks_obj["envErrorDetailsByEnv"] = json!(env_error_details);
-        }
-        if let Some(ref svc_list) = service_checks
-            && let Some(map) = checks_obj.as_object_mut()
-        {
-            map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
-        }
-        if let Some(ref prereq_list) = prereq_checks
-            && let Some(map) = checks_obj.as_object_mut()
-        {
-            map.insert(
-                "prerequisites".into(),
-                serde_json::to_value(prereq_list).unwrap(),
-            );
-        }
-        print_json_status(
-            healthy,
-            json!({
-                "version": VERSION,
-                "healthy": healthy,
-                "isGitRepo": ctx.is_git_repo,
-                "runtime": runtime_env,
-                "sandboxRestricted": sandbox_restricted,
-                "sandboxWarning": sandbox_warning,
-                "zeroExternalDependencies": true,
-                "checks": checks_obj,
-            }),
-            &[],
-        );
     } else {
-        outln!("runtree doctor (v{VERSION})");
-        outln!(
-            "  {} git: {}{}",
-            if git_version.is_some() && ctx.is_git_repo && !ctx.git_sandbox_restricted {
-                "✓"
-            } else if ctx.git_sandbox_restricted {
-                "!"
-            } else {
-                "○"
-            },
-            git_version
-                .as_deref()
-                .unwrap_or("missing (optional in single-folder mode)"),
-            if ctx.git_sandbox_restricted {
-                " (linked worktree; main .git blocked by sandbox)"
-            } else if !ctx.is_git_repo {
-                " (non-git workspace)"
-            } else {
-                ""
+        let pty_available =
+            tokio::task::spawn_blocking(runtree_daemon::pty_manager::probe_pty_available)
+                .await
+                .unwrap_or(false);
+        let socket_info = runtree_core::paths::daemon_socket_path_info().ok();
+        let ca_bundle_info = runtree_core::paths::ca_bundle_path()
+            .ok()
+            .map(|p| (p.to_string_lossy().to_string(), p.is_file()));
+
+        if should_emit_json(json_flag) {
+            let mut checks_obj = json!({
+                "git": {
+                    "ok": git_version.is_some(),
+                    "isGitRepo": ctx.is_git_repo,
+                    "sandboxRestricted": ctx.git_sandbox_restricted,
+                    "mainRepoRoot": ctx.repo_root,
+                    "currentWorktree": {
+                        "slug": ctx.current_worktree.slug,
+                        "isMain": ctx.current_worktree.is_main,
+                        "origin": ctx.current_worktree.origin,
+                    },
+                    "version": git_version,
+                },
+                "daemon": {
+                    "running": daemon_info.is_some(),
+                    "sandboxRestricted": daemon_permission_denied.is_some(),
+                    "error": daemon_permission_denied,
+                    "info": daemon_info,
+                },
+                "routingProxy": proxy_port_check,
+                "processProbe": {
+                    "restricted": proc_probe_snap.probe_restricted,
+                    "warning": proc_probe_snap.probe_warning,
+                },
+                "tls": tls_status,
+                "wildcardLocalhostDns": {
+                    "ok": wildcard_dns_ok,
+                    "note": wildcard_dns_note,
+                },
+                "config": {
+                    "ok": config_ok,
+                    "path": config_path_str,
+                    "sources": sources,
+                    "error": config_err.as_ref().map(|e| &e.message),
+                    "validPresets": preset_count,
+                },
+                "linkWarnings": link_warnings,
+                "envWarnings": env_warnings,
+                "detectWarnings": detect_warnings,
+                "configWarnings": config_warnings,
+                "portabilityWarnings": portability_warnings,
+                "userConfigWarnings": user_config_warnings,
+                "missingEnvFilesByEnv": missing_env_files_by_env,
+                "missingEnvTemplates": missing_env_templates,
+                "envErrorsByEnv": env_errors_by_env,
+                "unconfiguredEnvs": unconfigured_envs,
+                "freshCloneHint": fresh_clone_hint,
+                "cookieScope": cookie_advisory,
+                "agentSkill": skill_sync,
+            });
+            if let Some(err) = &config_err {
+                checks_obj["config"]["diagnostic"] = json!(err);
             }
-        );
-        outln!(
-            "  proxy bind: {}{}",
-            runtime_env.effective_bind,
-            runtime_env
-                .public_url
-                .as_ref()
-                .map(|u| format!(", preview: {u}"))
-                .unwrap_or_default()
-        );
-        outln!(
-            "  {} daemon: {}",
-            if daemon_info.is_some() {
-                "✓"
-            } else if daemon_permission_denied.is_some() {
-                "!"
-            } else {
-                "○"
-            },
-            daemon_info
-                .as_ref()
-                .map(|d| format!(
-                    "running (PID {}, {} panes, {} routes)",
-                    d.pid, d.pane_count, d.route_count
-                ))
-                .or_else(|| {
-                    daemon_permission_denied
-                        .as_ref()
-                        .map(|e| format!("permission denied ({e} — sandboxed shell?)"))
-                })
-                .unwrap_or_else(|| "idle (auto-starts on `runtree start` or `runtree`)".into())
-        );
-        if proxy_port_conflict {
-            if let Some(hint) = proxy_port_check["hint"].as_str() {
-                outln!(
-                    "  ✖ {}. {hint}",
-                    proxy_port_check["error"]
-                        .as_str()
-                        .unwrap_or("Proxy conflict")
-                );
-            } else {
-                outln!(
-                    "  ✖ routing proxy port is already in use by another process — configure a different `routing.port`"
+            if !env_error_details.is_empty() {
+                checks_obj["envErrorDetailsByEnv"] = json!(env_error_details);
+            }
+            if let Some(ref svc_list) = service_checks
+                && let Some(map) = checks_obj.as_object_mut()
+            {
+                map.insert("services".into(), serde_json::to_value(svc_list).unwrap());
+            }
+            if let Some(ref prereq_list) = prereq_checks
+                && let Some(map) = checks_obj.as_object_mut()
+            {
+                map.insert(
+                    "prerequisites".into(),
+                    serde_json::to_value(prereq_list).unwrap(),
                 );
             }
-        } else if proxy_permission_denied {
-            let status_str = proxy_port_check
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("permission_denied");
-            if status_str == "unverified_in_use" {
-                outln!(
-                    "  ! routing proxy port is in use (unverified — daemon socket blocked by sandbox; re-run unsandboxed to confirm)"
-                );
-            } else {
-                outln!("  ! routing proxy port probe blocked by sandbox/OS permissions");
+            let mut runtime_json = serde_json::to_value(&runtime_env).unwrap_or_else(|_| json!({}));
+            if let Some(map) = runtime_json.as_object_mut() {
+                map.insert("ptyAvailable".into(), json!(pty_available));
+                if let Some((ref sp, fb)) = socket_info {
+                    map.insert("socketPath".into(), json!(sp.to_string_lossy().to_string()));
+                    map.insert("socketFallback".into(), json!(fb));
+                } else {
+                    map.insert("socketFallback".into(), json!(false));
+                }
+                if let Some((ref cbp, exists)) = ca_bundle_info {
+                    map.insert("caBundlePath".into(), json!(cbp));
+                    map.insert("caBundleExists".into(), json!(exists));
+                } else {
+                    map.insert("caBundleExists".into(), json!(false));
+                }
             }
-        }
-        outln!(
-            "  {} config: {}",
-            if config_ok { "✓" } else { "✖" },
-            config_err
-                .as_ref()
-                .map(|e| e.message.as_str())
-                .or(config_path_str.as_deref())
-                .unwrap_or("not found")
-        );
-        if config_ok {
-            outln!("  ✓ Valid presets: {preset_count}");
-        } else if let Some(hint) = config_err.as_ref().and_then(|e| e.hint.as_deref()) {
-            outln!("    → {hint}");
-        }
-        init::print_paths(&sources);
-        if let Some(ref note) = wildcard_dns_note {
-            outln!("  i dns: {note}");
-        }
-        if let Some(ref note) = cookie_advisory {
-            outln!("  i cookies: {note}");
-        }
-        if let Some(ref svc_list) = service_checks {
-            outln!(
-                "  Service setup checks ({}):",
-                service_check_env.as_deref().unwrap_or("default")
+            print_json_status(
+                healthy,
+                json!({
+                    "version": VERSION,
+                    "healthy": healthy,
+                    "isGitRepo": ctx.is_git_repo,
+                    "runtime": runtime_json,
+                    "sandboxRestricted": sandbox_restricted,
+                    "sandboxWarning": sandbox_warning,
+                    "zeroExternalDependencies": true,
+                    "checks": checks_obj,
+                }),
+                &[],
             );
-            for s in svc_list {
-                if s.ok {
-                    let ver = s
-                        .reuse
-                        .as_deref()
-                        .map(|v| format!(" ({v})"))
-                        .unwrap_or_default();
-                    let p = s.resolved_path.as_deref().unwrap_or(&s.binary);
-                    outln!("    ✓ {:<14} -> {p}{ver}", s.service);
-                    if let Some(hint) = &s.hint {
-                        outln!("      {hint}");
-                    }
-                } else if s.sandbox_restricted {
+        } else {
+            outln!("runtree doctor (v{VERSION})");
+            outln!(
+                "  {} git: {}{}",
+                if git_version.is_some() && ctx.is_git_repo && !ctx.git_sandbox_restricted {
+                    "✓"
+                } else if ctx.git_sandbox_restricted {
+                    "!"
+                } else {
+                    "○"
+                },
+                git_version
+                    .as_deref()
+                    .unwrap_or("missing (optional in single-folder mode)"),
+                if ctx.git_sandbox_restricted {
+                    " (linked worktree; main .git blocked by sandbox)"
+                } else if !ctx.is_git_repo {
+                    " (non-git workspace)"
+                } else {
+                    ""
+                }
+            );
+            outln!(
+                "  proxy bind: {}{}",
+                runtime_env.effective_bind,
+                runtime_env
+                    .public_url
+                    .as_ref()
+                    .map(|u| format!(", preview: {u}"))
+                    .unwrap_or_default()
+            );
+            outln!(
+                "  runtime: pty={}{}",
+                if pty_available {
+                    "available"
+                } else {
+                    "unavailable (pipe fallback)"
+                },
+                socket_info
+                    .as_ref()
+                    .map(|(p, fb)| if *fb {
+                        format!(", socket={} (short fallback)", p.display())
+                    } else {
+                        format!(", socket={}", p.display())
+                    })
+                    .unwrap_or_default()
+            );
+            if let Some((ref bundle_path, exists)) = ca_bundle_info
+                && exists
+            {
+                outln!("  ca bundle: {bundle_path}");
+            }
+            outln!(
+                "  {} daemon: {}",
+                if daemon_info.is_some() {
+                    "✓"
+                } else if daemon_permission_denied.is_some() {
+                    "!"
+                } else {
+                    "○"
+                },
+                daemon_info
+                    .as_ref()
+                    .map(|d| format!(
+                        "running (PID {}, {} panes, {} routes)",
+                        d.pid, d.pane_count, d.route_count
+                    ))
+                    .or_else(|| {
+                        daemon_permission_denied
+                            .as_ref()
+                            .map(|e| format!("permission denied ({e} — sandboxed shell?)"))
+                    })
+                    .unwrap_or_else(|| "idle (auto-starts on `runtree start` or `runtree`)".into())
+            );
+            if proxy_port_conflict {
+                if let Some(hint) = proxy_port_check["hint"].as_str() {
                     outln!(
-                        "    ! {:<14} -> {}",
-                        s.service,
-                        s.error
-                            .as_deref()
-                            .unwrap_or("blocked by sandbox permissions")
+                        "  ✖ {}. {hint}",
+                        proxy_port_check["error"]
+                            .as_str()
+                            .unwrap_or("Proxy conflict")
                     );
                 } else {
                     outln!(
-                        "    ✖ {:<14} -> {}",
-                        s.service,
-                        s.error.as_deref().unwrap_or("binary check failed")
+                        "  ✖ routing proxy port is already in use by another process — configure a different `routing.port`"
                     );
-                    if let Some(hint) = &s.hint {
-                        outln!("      {hint}");
+                }
+            } else if proxy_permission_denied {
+                let status_str = proxy_port_check
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("permission_denied");
+                if status_str == "unverified_in_use" {
+                    outln!(
+                        "  ! routing proxy port is in use (unverified — daemon socket blocked by sandbox; re-run unsandboxed to confirm)"
+                    );
+                } else {
+                    outln!("  ! routing proxy port probe blocked by sandbox/OS permissions");
+                }
+            }
+            outln!(
+                "  {} config: {}",
+                if config_ok { "✓" } else { "✖" },
+                config_err
+                    .as_ref()
+                    .map(|e| e.message.as_str())
+                    .or(config_path_str.as_deref())
+                    .unwrap_or("not found")
+            );
+            if config_ok {
+                outln!("  ✓ Valid presets: {preset_count}");
+            } else if let Some(hint) = config_err.as_ref().and_then(|e| e.hint.as_deref()) {
+                outln!("    → {hint}");
+            }
+            init::print_paths(&sources);
+            if let Some(ref note) = wildcard_dns_note {
+                outln!("  i dns: {note}");
+            }
+            if let Some(ref note) = cookie_advisory {
+                outln!("  i cookies: {note}");
+            }
+            if let Some(ref svc_list) = service_checks {
+                outln!(
+                    "  Service setup checks ({}):",
+                    service_check_env.as_deref().unwrap_or("default")
+                );
+                for s in svc_list {
+                    if s.ok {
+                        let ver = s
+                            .reuse
+                            .as_deref()
+                            .map(|v| format!(" ({v})"))
+                            .unwrap_or_default();
+                        let p = s.resolved_path.as_deref().unwrap_or(&s.binary);
+                        outln!("    ✓ {:<14} -> {p}{ver}", s.service);
+                        if let Some(hint) = &s.hint {
+                            outln!("      {hint}");
+                        }
+                    } else if s.sandbox_restricted {
+                        outln!(
+                            "    ! {:<14} -> {}",
+                            s.service,
+                            s.error
+                                .as_deref()
+                                .unwrap_or("blocked by sandbox permissions")
+                        );
+                    } else {
+                        outln!(
+                            "    ✖ {:<14} -> {}",
+                            s.service,
+                            s.error.as_deref().unwrap_or("binary check failed")
+                        );
+                        if let Some(hint) = &s.hint {
+                            outln!("      {hint}");
+                        }
                     }
                 }
             }
-        }
-        if let Some(ref prereq_list) = prereq_checks {
-            outln!("  prerequisites:");
-            for p in prereq_list {
-                if p.status == "skipped" {
-                    outln!(
-                        "    ○ {:<14} skipped ({})",
-                        p.id,
-                        p.hint.as_deref().unwrap_or("reused external service")
-                    );
-                } else if p.ok {
-                    if let Some(ref warn) = p.warning {
-                        outln!("    ! {:<14} ok ({}ms) — {warn}", p.id, p.duration_ms);
+            if let Some(ref prereq_list) = prereq_checks {
+                outln!("  prerequisites:");
+                for p in prereq_list {
+                    if p.status == "skipped" {
+                        outln!(
+                            "    ○ {:<14} skipped ({})",
+                            p.id,
+                            p.hint.as_deref().unwrap_or("reused external service")
+                        );
+                    } else if p.ok {
+                        if let Some(ref warn) = p.warning {
+                            outln!("    ! {:<14} ok ({}ms) — {warn}", p.id, p.duration_ms);
+                            if let Some(ref hint) = p.hint {
+                                outln!("        hint: {hint}");
+                            }
+                        } else {
+                            outln!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
+                        }
+                    } else {
+                        let icon = if p.required { "✖" } else { "!" };
+                        outln!(
+                            "    {icon} {:<14} {}",
+                            p.selection
+                                .as_ref()
+                                .map_or_else(|| p.id.clone(), |s| format!("{s} · {}", p.id)),
+                            p.error.as_deref().unwrap_or("prerequisite check failed")
+                        );
                         if let Some(ref hint) = p.hint {
                             outln!("        hint: {hint}");
                         }
-                    } else {
-                        outln!("    ✓ {:<14} ok ({}ms)", p.id, p.duration_ms);
-                    }
-                } else {
-                    let icon = if p.required { "✖" } else { "!" };
-                    outln!(
-                        "    {icon} {:<14} {}",
-                        p.selection
-                            .as_ref()
-                            .map_or_else(|| p.id.clone(), |s| format!("{s} · {}", p.id)),
-                        p.error.as_deref().unwrap_or("prerequisite check failed")
-                    );
-                    if let Some(ref hint) = p.hint {
-                        outln!("        hint: {hint}");
                     }
                 }
             }
-        }
-        if let Some(warn) = sandbox_warning {
-            outln!("  ! sandbox: {warn}");
-        }
-        for w in &link_warnings {
-            outln!("  ! link warning: {w}");
-        }
-        for w in &env_warnings {
-            outln!("  ! env warning: {w}");
-        }
-        for w in &detect_warnings {
-            outln!("  ! detect warning: {w}");
-        }
-        for w in &config_warnings {
-            outln!("  ! config warning: {w}");
-        }
-        for w in &portability_warnings {
-            outln!("  ! portability warning: {w}");
-        }
-        for w in &user_config_warnings {
-            outln!("  ! user config warning: {w}");
-        }
-        for (dst, tpl) in &missing_env_templates {
-            outln!(
-                "  i `{dst}` is missing. Use `runtree wt setup --from-example` to create it from `{tpl}`."
-            );
-        }
-        for (env_k, files) in &missing_env_files_by_env {
-            outln!(
-                "  i Missing optional environment files ({env_k}): {}",
-                files.join(", ")
-            );
-        }
-        if let Some(ref hint) = fresh_clone_hint {
-            outln!("  → {hint}");
-        }
-        for (env_k, err_msg) in &env_errors_by_env {
-            let icon = if service_check_env.as_deref() == Some(env_k.as_str()) {
-                "✖"
-            } else {
-                "i"
-            };
-            outln!("  {icon} Environment error ({env_k}): {err_msg}");
-            if let Some(hint) = env_error_details.get(env_k).and_then(|e| e.hint.as_deref()) {
-                outln!("    → {hint}");
+            if let Some(warn) = sandbox_warning {
+                outln!("  ! sandbox: {warn}");
             }
-        }
-        for (env_k, info) in &unconfigured_envs {
-            let msg = info
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("missing environment settings");
-            outln!("  i {env_k}: {msg}. Check this preset with `runtree doctor -p {env_k}`.");
-        }
-        if let Some(sk) = skill_sync
-            && sk.exists
-            && !sk.in_sync
-        {
-            outln!("  ! Update {} with `runtree init --agents-only`.", sk.path);
+            for w in &link_warnings {
+                outln!("  ! link warning: {w}");
+            }
+            for w in &env_warnings {
+                outln!("  ! env warning: {w}");
+            }
+            for w in &detect_warnings {
+                outln!("  ! detect warning: {w}");
+            }
+            for w in &config_warnings {
+                outln!("  ! config warning: {w}");
+            }
+            for w in &portability_warnings {
+                outln!("  ! portability warning: {w}");
+            }
+            for w in &user_config_warnings {
+                outln!("  ! user config warning: {w}");
+            }
+            for (dst, tpl) in &missing_env_templates {
+                outln!(
+                    "  i `{dst}` is missing. Use `runtree wt setup --from-example` to create it from `{tpl}`."
+                );
+            }
+            for (env_k, files) in &missing_env_files_by_env {
+                outln!(
+                    "  i Missing optional environment files ({env_k}): {}",
+                    files.join(", ")
+                );
+            }
+            if let Some(ref hint) = fresh_clone_hint {
+                outln!("  → {hint}");
+            }
+            for (env_k, err_msg) in &env_errors_by_env {
+                let icon = if service_check_env.as_deref() == Some(env_k.as_str()) {
+                    "✖"
+                } else {
+                    "i"
+                };
+                outln!("  {icon} Environment error ({env_k}): {err_msg}");
+                if let Some(hint) = env_error_details.get(env_k).and_then(|e| e.hint.as_deref()) {
+                    outln!("    → {hint}");
+                }
+            }
+            for (env_k, info) in &unconfigured_envs {
+                let msg = info
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("missing environment settings");
+                outln!("  i {env_k}: {msg}. Check this preset with `runtree doctor -p {env_k}`.");
+            }
+            if let Some(sk) = skill_sync
+                && sk.exists
+                && !sk.in_sync
+            {
+                outln!("  ! Update {} with `runtree init --agents-only`.", sk.path);
+            }
         }
     }
 

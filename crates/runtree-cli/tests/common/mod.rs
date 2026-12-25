@@ -160,12 +160,22 @@ pub fn personal_file(repo: &Path, state: &Path) -> std::path::PathBuf {
 }
 
 pub fn cli_json(repo: &Path, state: &Path, args: &[&str], exit: i32) -> Value {
-    let output = state_command(state)
-        .current_dir(repo)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
+    cli_json_with_env(repo, state, args, &[], exit)
+}
+
+pub fn cli_json_with_env(
+    repo: &Path,
+    state: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    exit: i32,
+) -> Value {
+    let mut cmd = state_command(state);
+    cmd.current_dir(repo).arg("--json").args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
     assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }

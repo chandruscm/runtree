@@ -13,10 +13,10 @@ Describe your services and how to run them in this project's `runtree.yaml` or y
 ## Highlights
 
 - **Composable services, environments and shared contexts:** Model each independently selectable capability as a `service` and each complete provider (`command`, declared `url`, or configuration-only `exports`) as an `environment`. Combine explicit `service=environment` selections (or opt-in `presets`), enforce selection-only rules with `requires` versus startup/readiness ordering with `dependsOn`, coordinate shared public settings and `confirm: true` protection with `contexts` and `bind`, and consume optional peers via `{{ services.<id>?.<prop> ?? <fallback> }}`.
-- **Worktree setup:** Bring missing files over from the main checkout with `worktree.copy`, `worktree.clone` or `worktree.symlink`. Automate recurring work with `tasks` (`prepare`, `beforeStart`, `afterReady`, `watch`, `interval`). runtree checks current files, processes and configured conditions on every run, so it can recognize work done outside runtree.
+- **Worktree setup and lifecycle tasks:** Bring missing files over from the main checkout with `worktree.copy`, `worktree.clone` or `worktree.symlink`. Automate recurring work with `tasks` (`prepare`, `beforeStart`, `afterReady`, `beforeStop`, `afterStop`, `watch`, `interval`), run stateless setup via `runtree prepare`, and wait for watch rebuilds to settle via `runtree wait`. runtree checks current files, processes and configured conditions on every run, so it can recognize work done outside runtree.
 - **Collision-free routing and isolated ownership:** Run multiple compositions concurrently in one checkout or across linked worktrees. Choose either direct routing (`routing.mode: direct`) or the built-in HTTP/WS/TLS reverse proxy (`routing.mode: proxy`, with optional `routing.shareCookies: true`). Resources are isolated per run by default, shareable at `worktree` or `repository` scope when compatible, and external reuse (`reuseExternal`) is opt-in — runtree never stops external processes, even with `--force`.
 - **Layered, redacted configuration and structured patches:** Resolve `envFiles`, `envCommand` (cached in daemon RAM, never written to disk; refresh via `--refresh-env`), `env`, `envJson` and `envJsonPatch` in order, plus public `exports` and `exportsPatch` with computed keys. Secrets are redacted across previews, diffs, traces, logs and errors.
-- **Observe, don't infer:** Managed processes run inside persistent OS pseudoterminals (PTYs) via a background daemon and interactive split-pane TUI. Availability, liveness and behavior come strictly from process lifecycle events, exit codes and explicitly configured `ready`, `health` and `verify` (HTTP, JSON, TCP, command) checks — never log heuristics or arbitrary startup delays.
+- **Observe, don't infer:** Managed processes run inside persistent OS pseudoterminals (PTYs) via a background daemon and interactive split-pane TUI — falling back automatically to piped stdio when PTYs are unavailable — with live process-tree RSS/CPU telemetry and optional memory limits. Availability, liveness and behavior come strictly from process lifecycle events, exit codes and explicitly configured `ready`, `health` and `verify` (HTTP, JSON, TCP, command) checks — never log heuristics or arbitrary startup delays.
 - **Built-in design audit, diffing and offline docs:** Audit whole configurations (`runtree inspect --text`), expand YAML anchors (`runtree inspect config`), compare resolved inputs side-by-side (`runtree inspect diff`), preview resolution (`runtree explain`, `runtree start --dry-run`), and query embedded documentation and JSON Schema (`runtree docs`).
 
 ## Built for People and AI Coding Agents
@@ -173,12 +173,14 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | Command | Description |
 |---|---|
 | `runtree` | Open the interactive split-pane TUI |
-| `runtree explain [SVC=ENV...]` | Review dependencies, shared settings, startup order and checks offline (`--text`, `--compact`) |
+| `runtree explain [SVC=ENV...]` | Review dependencies, shared settings, startup order and checks offline (`--text`, `--compact`, `--no-tls`) |
 | `runtree inspect [design\|config\|diff]` | Audit whole-config design (`design`), view anchor-expanded YAML (`config`), or diff resolved inputs (`diff`) |
-| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--save-preset`) |
+| `runtree prepare [SVC=ENV...\|--all]` | Run worktree file setup and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`, `--compact`) |
+| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--no-tls`, `--save-preset`) |
 | `runtree stop [SERVICES...]` | Release a run, stop specific services, or stop all owned runs (`--all`, `--force`, `--compact`) |
-| `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--refresh-env`) |
-| `runtree status` | Inspect active or retained runs, ports, routes, readiness and `lastVerify` (`--active`, `--compact`, `--routes`, `--logs N`) |
+| `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--no-tls`, `--refresh-env`) |
+| `runtree wait [--timeout DUR]` | Block until in-flight watch tasks finish and managed services settle (`--compact`) |
+| `runtree status` | Inspect active or retained runs, ports, routes, telemetry, readiness, staleness and `lastVerify` (`--active`, `--all-repos`, `--compact`, `--routes`, `--logs N`) |
 | `runtree verify [--check ID]` | Run configured post-start `verify:` checks or retry one exact check (`--compact`) |
 | `runtree logs [SERVICE] [-f]` | Read or follow redacted service logs (`-n/--tail`, `--plain`, `--grep <pattern>`, `--pane`) |
 | `runtree run [TASK]` | Run a one-shot task defined under `tasks:` (`--dry-run`, `--set KEY=VAL`, `--yes`) |
@@ -190,8 +192,8 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree env [SERVICE]` | Inspect redacted environment variables or trace one key (`--explain KEY`, `--configured`, `--format`, `--reveal`, `--refresh-env`) |
 | `runtree init` | Set up a project or manage existing files (`--personal`, `--mode`, `--from-repo`, `--dry-run`, `--agents`, `--agents-only`, `--agent-dir`, `--copy-prompt`) |
 | `runtree wt list \| setup \| new \| rm \| gc` | Manage Git worktrees, prepare missing files (`--from-example`, `--dry-run`), check disk usage (`--disk`), or prune stale worktrees |
-| `runtree doctor [--services]` | Check configuration, machine prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
-| `runtree daemon status \| stop \| routes \| tls` | Inspect or stop the background daemon, view active proxy routes, or manage the local HTTPS Root CA |
+| `runtree doctor [--services]` | Check configuration, runtime capabilities (PTY, socket fallback, CA bundle), prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
+| `runtree daemon status \| stop \| runs \| routes \| default-route \| tls` | Inspect or stop the daemon, list cross-repo active runs, view/retarget proxy routes, or manage the local HTTPS Root CA and merged CA bundle |
 | `runtree prompt [setup\|onboard\|operate\|debug]` | Generate or copy (`-c`) a prompt to configure a project, run it locally, manage services or investigate a run (`--id ID`) |
 | `runtree docs` | Embedded reference (`--section NAME\|list`) and JSON Schema (`--schema [DEF\|list]`, `--fields-only`, `--props`, `--field NAME`, `--compact`) |
 | `runtree completion <SHELL>` | Generate shell completions (`bash`, `zsh`, `fish`) |

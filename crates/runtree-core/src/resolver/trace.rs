@@ -353,7 +353,7 @@ impl EnvironmentTrace {
                 {
                     format!("services.{id}.{expr}")
                 } else if expr.starts_with("worktree.")
-                    || matches!(expr.as_str(), "project" | "run.id")
+                    || matches!(expr.as_str(), "project" | "run.id" | "run.dir")
                 {
                     expr.clone()
                 } else {

@@ -245,9 +245,31 @@
             "templates": "no"
           }
         },
+        "afterStop": {
+          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially right after this service exits (only when the service actually stops, e.g. last owner of a shared service). Skipped on `--force`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
+        },
         "beforeStart": {
           "default": [],
           "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially after `dependsOn` are ready and right before launching this service.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-runtree": {
+            "phase": "selection",
+            "templates": "no"
+          }
+        },
+        "beforeStop": {
+          "description": "One-shot task IDs (defined under top-level `tasks:`) executed sequentially right before signaling this service to stop (only when the service actually stops, e.g. last owner of a shared service). Skipped on `--force`.",
           "items": {
             "type": "string"
           },
@@ -466,6 +488,21 @@
             "templates": "no"
           }
         },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceLimitsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional resource watchdog limits evaluated against this service's process tree.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "links": {
           "additionalProperties": {
             "$ref": "#/$defs/LinkTarget"
@@ -644,6 +681,15 @@
             "templates": "nested"
           }
         },
+        "stdio": {
+          "$ref": "#/$defs/StdioMode",
+          "default": "auto",
+          "description": "Process I/O transport for this service (`auto` default: PTY with pipe fallback; `pty`: require PTY; `pipe`: piped stdout/stderr without PTY).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "stopSignal": {
           "$ref": "#/$defs/StopSignal",
           "default": "SIGINT",
@@ -700,6 +746,26 @@
         {
           "const": "restart",
           "description": "Restart the managed runner process group automatically (respects `maxRestarts`; never restarts external services).",
+          "type": "string"
+        }
+      ]
+    },
+    "LimitAction": {
+      "description": "Action taken when a managed service exceeds `limits.maxMemory`.",
+      "oneOf": [
+        {
+          "const": "warn",
+          "description": "Record a lifecycle event and mark telemetry over-limit without stopping the process (default).",
+          "type": "string"
+        },
+        {
+          "const": "restart",
+          "description": "Restart the managed service process group (respects `maxRestarts`).",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Stop the managed service process group cleanly (no auto-restart).",
           "type": "string"
         }
       ]
@@ -1336,7 +1402,7 @@
           }
         },
         "publicUrl": {
-          "description": "External public origin. `RUNTREE_PUBLIC_URL` takes precedence.",
+          "description": "External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
@@ -1612,6 +1678,30 @@
         "timeout": {
           "default": "5s",
           "description": "Per-probe timeout before counting a failure (minimum `\"200ms\"`, default `\"5s\"`).",
+          "type": "string",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "ServiceLimitsConfig": {
+      "additionalProperties": false,
+      "description": "Optional per-service resource watchdog limits (evaluated against the service's full process tree).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/LimitAction",
+          "default": "warn",
+          "description": "Action taken when `maxMemory` is exceeded (`warn` default | `restart` | `stop`).",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "maxMemory": {
+          "description": "Maximum resident memory (RSS) summed across the runner process tree (e.g. `\"512Mi\"`, `\"2Gi\"`).",
           "type": "string",
           "x-runtree": {
             "phase": "config",
@@ -1969,6 +2059,26 @@
         "vertical"
       ],
       "type": "string"
+    },
+    "StdioMode": {
+      "description": "Process I/O transport for a managed service runner.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Use an OS PTY when available and automatically fall back to piped stdout/stderr when PTY allocation is blocked (default).",
+          "type": "string"
+        },
+        {
+          "const": "pty",
+          "description": "Require an OS PTY; fail with `PTY_OPEN_FAILED` if unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "pipe",
+          "description": "Always launch with piped stdout/stderr (no PTY, no `FORCE_COLOR=1`).",
+          "type": "string"
+        }
+      ]
     },
     "StopSignal": {
       "enum": [
@@ -2329,6 +2439,17 @@
             "templates": "no"
           }
         },
+        "ignore": {
+          "description": "Relative glob or path patterns excluded from watching (in addition to `.git`, `.runtree`, and `.gitignore` when `useGitignore` is enabled).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
         "notifyOnly": {
           "default": false,
           "description": "Signal that work is required without running the command on a change.",
@@ -2341,6 +2462,15 @@
         "paths": {
           "$ref": "#/$defs/StringOrVec",
           "description": "Files or recursive directories relative to the task directory.",
+          "x-runtree": {
+            "phase": "config",
+            "templates": "no"
+          }
+        },
+        "useGitignore": {
+          "default": true,
+          "description": "Honor `.gitignore` files when watching directories (default `true`).",
+          "type": "boolean",
           "x-runtree": {
             "phase": "config",
             "templates": "no"
@@ -2581,7 +2711,7 @@
           }
         },
         "postRemove": {
-          "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`).",
+          "description": "Shell commands executed from the main repo root by `runtree wt gc` after a worktree directory was deleted externally (expanded with the deleted worktree's cached `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.dataDir }}`).",
           "items": {
             "type": "string"
           },
@@ -2629,7 +2759,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Root configuration for `runtree` (`runtree.yaml` or `runtree.yml`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ run.id }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,\n`{{ contexts.<id>.name }}`, `{{ contexts.<id>.values.<key> }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
+  "description": "Root configuration for `runtree` (`runtree.yaml` or `runtree.yml`).\n\nSupported template variables across `env`, `envJson`, `envJsonPatch`, `command`, `ready`, `verify`, `links`, `tasks`, and `worktree` hooks:\n`{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.slot }}`, `{{ worktree.slot % N }}`,\n`{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.mainPath }}`, `{{ worktree.dataDir }}`, `{{ run.id }}`, `{{ run.dir }}`, `{{ environment }}`, `{{ services.<id>.environment }}`, `{{ services.<id>.exports.<name> }}`,\n`{{ contexts.<id>.name }}`, `{{ contexts.<id>.values.<key> }}`,\n`{{ env.<VAR> }}`, `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ localUrl }}`, `{{ publicUrl }}`, `{{ hostname }}`,\n`{{ port }}`, `{{ internalUrl }}`, `{{ ports.<name> }}`, `{{ services.<id>.origin }}`, `{{ services.<id>.wsOrigin }}`,\n`{{ services.<id>.url }}`, `{{ services.<id>.localUrl }}`, `{{ services.<id>.publicUrl }}`, `{{ services.<id>.hostname }}`,\n`{{ services.<id>.port }}`, `{{ services.<id>.internalUrl }}`, `{{ services.<id>.ports.<name> }}`,\n`${VAR:-fallback}`, and `${VAR:?message}`.",
   "else": {
     "properties": {
       "services": {
@@ -2641,6 +2771,11 @@
                   "envCommand": {
                     "required": [
                       "command"
+                    ]
+                  },
+                  "limits": {
+                    "required": [
+                      "maxMemory"
                     ]
                   },
                   "links": {

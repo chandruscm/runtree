@@ -183,6 +183,9 @@ fn resolve_schema_alias(raw: &str) -> &str {
         "prerequisite" | "prerequisites" | "prereq" | "prereqs" => "PrerequisiteCheckConfig",
         "routemode" => "RouteMode",
         "routeprotocol" => "RouteProtocol",
+        "limits" | "servicelimits" | "servicelimitsconfig" => "ServiceLimitsConfig",
+        "limitaction" => "LimitAction",
+        "stdio" | "stdiomode" => "StdioMode",
         _ => raw.trim(),
     }
 }

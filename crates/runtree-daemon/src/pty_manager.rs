@@ -51,6 +51,24 @@ struct ManagedPane {
     stop_requested: Arc<AtomicBool>,
     health_restart_requested: Arc<AtomicBool>,
     health_task: Option<tokio::task::JoinHandle<()>>,
+    before_stop: Vec<runtree_protocol::TeardownHookSpec>,
+    after_stop: Vec<runtree_protocol::TeardownHookSpec>,
+    limits: Option<runtree_protocol::ResolvedServiceLimits>,
+    max_restarts: u32,
+    memory_limit_notified: bool,
+}
+
+pub(crate) struct MemoryLimitBreach {
+    pub action: runtree_protocol::LimitAction,
+    pub pid: u32,
+    pub stop_signal: StopSignal,
+    pub stop_timeout_ms: u64,
+}
+
+/// Checks whether the current OS/sandbox allows allocating a pseudo-terminal (`openpty`).
+/// Must be called from a blocking context (e.g., `tokio::task::spawn_blocking`).
+pub fn probe_pty_available() -> bool {
+    open_pty_pair(24, 80).is_ok()
 }
 
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
@@ -96,6 +114,29 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
             .as_deref()
             .map(normalize_path_for_fingerprint)
     };
+    let fingerprint_caller_env: BTreeMap<&str, &str> = req
+        .caller_env
+        .iter()
+        .filter(|(k, _)| k.as_str() != "NO_COLOR")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    fn digest_hooks(hooks: &[runtree_protocol::TeardownHookSpec]) -> u64 {
+        let items: Vec<_> = hooks
+            .iter()
+            .map(|h| {
+                (
+                    &h.task.id,
+                    &h.task.command,
+                    &h.task.file,
+                    &h.task.cwd,
+                    &h.task.shell,
+                    h.task.timeout_ms,
+                    &h.task.env,
+                )
+            })
+            .collect();
+        digest(items)
+    }
     // Keep only hashes on the live pane. Expose categories, never values.
     BTreeMap::from([
         ("cwd", digest(&req.cwd)),
@@ -104,32 +145,57 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
         ("route", digest(&req.route)),
         ("ports", digest(&req.allocated_ports)),
         ("env", digest(&req.env)),
-        ("callerEnv", digest(&req.caller_env)),
+        ("callerEnv", digest(&fingerprint_caller_env)),
         ("callerPath", digest(&effective_caller_path)),
         ("stop", digest((req.stop_signal, req.stop_timeout_ms))),
         ("restart", digest((req.restart, req.max_restarts))),
         ("health", digest(&req.health)),
+        ("limits", digest(&req.limits)),
+        ("stdio", digest(req.stdio)),
+        ("beforeStop", digest_hooks(&req.before_stop)),
+        ("afterStop", digest_hooks(&req.after_stop)),
     ])
 }
 
-type SpawnedPtyTuple = (
-    Box<dyn MasterPty + Send>,
-    Box<dyn Write + Send>,
-    Box<dyn Read + Send>,
-    Box<dyn portable_pty::Child + Send + Sync>,
-    Option<u32>,
-);
+enum ManagedChild {
+    Pty(Box<dyn portable_pty::Child + Send + Sync>),
+    Pipe(std::process::Child),
+}
+
+impl ManagedChild {
+    fn wait_exit_code(&mut self) -> Option<i32> {
+        match self {
+            Self::Pty(child) => child.wait().ok().map(|st| st.exit_code() as i32),
+            Self::Pipe(child) => {
+                use std::os::unix::process::ExitStatusExt as _;
+                child.wait().ok().map(|st| {
+                    st.code()
+                        .or_else(|| st.signal().map(|s| 128 + s))
+                        .unwrap_or(1)
+                })
+            }
+        }
+    }
+}
+
+struct SpawnedProcess {
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Box<dyn Write + Send>,
+    reader: Box<dyn Read + Send>,
+    child: ManagedChild,
+    pid: Option<u32>,
+    transport: runtree_protocol::PaneTransport,
+}
 
 const OPENPTY_ENXIO_BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
 
-fn is_openpty_enxio(err: &(dyn std::error::Error + 'static)) -> bool {
-    let enxio = nix::errno::Errno::ENXIO as i32;
+fn error_matches_os_code(err: &(dyn std::error::Error + 'static), codes: &[i32]) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(cause) = current {
-        if cause
+        if let Some(code) = cause
             .downcast_ref::<std::io::Error>()
             .and_then(std::io::Error::raw_os_error)
-            == Some(enxio)
+            && codes.contains(&code)
         {
             return true;
         }
@@ -137,8 +203,52 @@ fn is_openpty_enxio(err: &(dyn std::error::Error + 'static)) -> bool {
     }
     // portable-pty formats `io::Error::last_os_error()` with `{:?}` into an error string
     // (`failed to openpty: Os { code: 6, ... }`) rather than preserving the io::Error source.
-    let debug_code = format!("Os {{ code: {enxio},");
-    err.to_string().contains(&debug_code)
+    let msg = err.to_string();
+    codes
+        .iter()
+        .any(|code| msg.contains(&format!("Os {{ code: {code},")))
+}
+
+fn is_openpty_enxio(err: &(dyn std::error::Error + 'static)) -> bool {
+    error_matches_os_code(err, &[nix::errno::Errno::ENXIO as i32])
+}
+
+fn is_pty_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
+    use nix::errno::Errno;
+    error_matches_os_code(
+        err,
+        &[
+            Errno::EPERM as i32,
+            Errno::EACCES as i32,
+            Errno::ENOENT as i32,
+            Errno::ENOSYS as i32,
+            Errno::ENOSPC as i32,
+            Errno::EROFS as i32,
+            Errno::ENODEV as i32,
+            Errno::ENXIO as i32,
+        ],
+    )
+}
+
+fn has_non_empty_no_color(
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    env.get("NO_COLOR")
+        .or_else(|| caller_env.get("NO_COLOR"))
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Detects host sleep or VM pause/resume by comparing wall-clock elapsed time against
+/// monotonic elapsed time (which pauses across suspend/hibernation and matches wall time
+/// during normal long-running health probes).
+fn is_health_clock_jump(
+    wall_elapsed: Duration,
+    mono_elapsed: Duration,
+    interval: Duration,
+) -> bool {
+    wall_elapsed.saturating_sub(mono_elapsed)
+        > interval.saturating_mul(3).max(Duration::from_secs(60))
 }
 
 fn retry_openpty<T, E>(
@@ -156,23 +266,16 @@ fn retry_openpty<T, E>(
     open()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_child_pty(
-    launch: &LaunchCommand,
-    cwd: &str,
-    caller_path: Option<&str>,
-    caller_env: &BTreeMap<String, String>,
-    env: &BTreeMap<String, String>,
-    cols: u16,
-    rows: u16,
-    service_id: &str,
-    name: &str,
-    display_cmd: &str,
-) -> RuntreeResult<SpawnedPtyTuple> {
+struct OpenPtyFailure {
+    message: String,
+    unavailable: bool,
+}
+
+fn open_pty_pair(rows: u16, cols: u16) -> Result<portable_pty::PtyPair, OpenPtyFailure> {
     let pty_system = native_pty_system();
     // macOS XNU's tty_ptmx.c can transiently return ENXIO during concurrent
     // open/close across 16-slot vector boundaries; retry ENXIO with short backoff.
-    let pair = retry_openpty(
+    retry_openpty(
         || {
             pty_system.openpty(PtySize {
                 rows,
@@ -184,14 +287,22 @@ fn spawn_child_pty(
         |e| is_openpty_enxio(e.as_ref()),
         std::thread::sleep,
     )
-    .map_err(|e| {
-        RuntreeError::new(
-            "PTY_OPEN_FAILED",
-            format!("Failed opening OS PTY for {service_id}/{name}: {e}"),
-            ExitCode::GeneralError,
-        )
-    })?;
+    .map_err(|e| OpenPtyFailure {
+        unavailable: is_pty_unavailable_err(e.as_ref()),
+        message: e.to_string(),
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_child_on_pty_pair(
+    pair: portable_pty::PtyPair,
+    launch: &LaunchCommand,
+    cwd: &str,
+    caller_path: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    display_cmd: &str,
+) -> RuntreeResult<SpawnedProcess> {
     let mut cmd = match launch {
         LaunchCommand::Direct(argv) => {
             // portable-pty can search PATH for `scripts/example`. Match exec
@@ -219,7 +330,9 @@ fn spawn_child_pty(
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd.env("FORCE_COLOR", "1");
+    if !has_non_empty_no_color(caller_env, env) {
+        cmd.env("FORCE_COLOR", "1");
+    }
     // Apply invoking client's passthrough env & PATH first so explicit config/.env overrides always win.
     for (k, v) in caller_env {
         cmd.env(k, v);
@@ -259,7 +372,169 @@ fn spawn_child_pty(
         )
     })?;
 
-    Ok((pair.master, writer, reader, child, child_pid))
+    Ok(SpawnedProcess {
+        master: Some(pair.master),
+        writer,
+        reader,
+        child: ManagedChild::Pty(child),
+        pid: child_pid,
+        transport: runtree_protocol::PaneTransport::Pty,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_child_pipe(
+    launch: &LaunchCommand,
+    cwd: &str,
+    caller_path: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    display_cmd: &str,
+) -> RuntreeResult<SpawnedProcess> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let (pipe_reader, pipe_writer) = std::io::pipe().map_err(|e| {
+        RuntreeError::new(
+            "PIPE_OPEN_FAILED",
+            format!("Failed creating stdio pipe for `{display_cmd}`: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+    let stderr_writer = pipe_writer.try_clone().map_err(|e| {
+        RuntreeError::new(
+            "PIPE_OPEN_FAILED",
+            format!("Failed cloning stdio pipe for `{display_cmd}`: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let mut cmd = match launch {
+        LaunchCommand::Direct(argv) => {
+            let program = std::path::Path::new(&argv[0]);
+            let mut cb = if program.is_relative() && argv[0].contains('/') {
+                Command::new(std::path::Path::new(cwd).join(program))
+            } else {
+                Command::new(program)
+            };
+            if argv.len() > 1 {
+                cb.args(&argv[1..]);
+            }
+            cb
+        }
+        LaunchCommand::Shell(script) => {
+            let mut cb = Command::new(runtree_core::command::SERVICE_SHELL);
+            cb.args(["-c", script]);
+            cb
+        }
+    };
+
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.current_dir(cwd);
+    for (k, v) in caller_env {
+        cmd.env(k, v);
+    }
+    if let Some(p) = caller_path {
+        cmd.env("PATH", p);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::from(pipe_writer))
+        .stderr(Stdio::from(stderr_writer))
+        .process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        RuntreeError::new(
+            "PTY_SPAWN_FAILED",
+            format!("Failed spawning `{display_cmd}` in {cwd}: {e}"),
+            ExitCode::GeneralError,
+        )
+        .with_hint(
+            "Check that the executable exists on PATH (or run `runtree doctor --services`) and verify the working directory and command syntax.",
+        )
+    })?;
+    let child_pid = Some(child.id());
+    let stdin_writer: Box<dyn Write + Send> = match child.stdin.take() {
+        Some(stdin) => Box::new(stdin),
+        None => Box::new(std::io::sink()),
+    };
+
+    Ok(SpawnedProcess {
+        master: None,
+        writer: stdin_writer,
+        reader: Box::new(pipe_reader),
+        child: ManagedChild::Pipe(child),
+        pid: child_pid,
+        transport: runtree_protocol::PaneTransport::Pipe,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_child_with_stdio(
+    stdio: runtree_protocol::StdioMode,
+    launch: &LaunchCommand,
+    cwd: &str,
+    caller_path: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+    cols: u16,
+    rows: u16,
+    service_id: &str,
+    name: &str,
+    display_cmd: &str,
+) -> RuntreeResult<SpawnedProcess> {
+    match stdio {
+        runtree_protocol::StdioMode::Pipe => {
+            spawn_child_pipe(launch, cwd, caller_path, caller_env, env, display_cmd)
+        }
+        runtree_protocol::StdioMode::Pty => {
+            let pair = open_pty_pair(rows, cols).map_err(|e| {
+                RuntreeError::new(
+                    "PTY_OPEN_FAILED",
+                    format!("Failed opening OS PTY for {service_id}/{name}: {}", e.message),
+                    ExitCode::GeneralError,
+                )
+                .with_hint(
+                    "Set `stdio: pipe` on this environment or export `RUNTREE_STDIO=pipe` when running without `/dev/pts`.",
+                )
+            })?;
+            spawn_child_on_pty_pair(pair, launch, cwd, caller_path, caller_env, env, display_cmd)
+        }
+        runtree_protocol::StdioMode::Auto => match open_pty_pair(rows, cols) {
+            Ok(pair) => {
+                spawn_child_on_pty_pair(pair, launch, cwd, caller_path, caller_env, env, display_cmd)
+            }
+            Err(err) if err.unavailable => {
+                spawn_child_pipe(launch, cwd, caller_path, caller_env, env, display_cmd)
+            }
+            Err(err) => Err(RuntreeError::new(
+                "PTY_OPEN_FAILED",
+                format!(
+                    "Failed opening OS PTY for {service_id}/{name}: {}",
+                    err.message
+                ),
+                ExitCode::GeneralError,
+            )
+            .with_hint(
+                "Set `stdio: pipe` on this environment or export `RUNTREE_STDIO=pipe` when running without `/dev/pts`.",
+            )),
+        },
+    }
+}
+
+fn normalize_pipe_crlf(chunk: &[u8], prev_was_cr: &mut bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunk.len() + 16);
+    for &b in chunk {
+        if b == b'\n' && !*prev_was_cr {
+            out.push(b'\r');
+        }
+        out.push(b);
+        *prev_was_cr = b == b'\r';
+    }
+    out
 }
 
 fn spawn_reader_thread(
@@ -267,15 +542,23 @@ fn spawn_reader_thread(
     reader_pane: Arc<Mutex<ManagedPane>>,
     reader_tx: broadcast::Sender<RpcPushEvent>,
     reader_pane_id: String,
+    normalize_crlf: bool,
 ) -> mpsc::Receiver<()> {
     let (done, drained) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; READ_BUF_BYTES];
+        let mut prev_was_cr = false;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let chunk = &buf[..n];
+                    let normalized;
+                    let chunk: &[u8] = if normalize_crlf {
+                        normalized = normalize_pipe_crlf(&buf[..n], &mut prev_was_cr);
+                        &normalized
+                    } else {
+                        &buf[..n]
+                    };
                     let seq = if let Ok(mut g) = reader_pane.lock() {
                         g.push_output(chunk)
                     } else {
@@ -611,6 +894,146 @@ impl PtyManager {
         self.panes.lock().expect("panes map lock").len()
     }
 
+    pub(crate) fn runner_telemetry_targets(&self) -> Vec<(String, u32)> {
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = Vec::new();
+        for pane in map.values() {
+            if let Ok(g) = pane.lock()
+                && g.info.running
+                && g.info.kind == PaneKind::Runner
+                && let Some(pid) = g.info.pid
+            {
+                out.push((g.info.pane_id.clone(), pid));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn apply_telemetry(
+        &self,
+        pane_id: &str,
+        sampled_pid: u32,
+        mut telemetry: runtree_protocol::ProcessTelemetry,
+    ) -> Option<MemoryLimitBreach> {
+        let pane_arc = {
+            let map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(pane_id).cloned()
+        }?;
+        let mut g = pane_arc.lock().ok()?;
+        if !g.info.running || g.info.pid != Some(sampled_pid) {
+            return None;
+        }
+        let Some(lim) = g.limits.clone() else {
+            g.info.telemetry = Some(telemetry);
+            return None;
+        };
+        let exceeded = telemetry.rss_bytes > lim.max_memory_bytes;
+        telemetry.memory_limit_exceeded = exceeded;
+        g.info.telemetry = Some(telemetry);
+
+        if !exceeded {
+            g.memory_limit_notified = false;
+            return None;
+        }
+        if g.memory_limit_notified || g.stop_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        g.memory_limit_notified = true;
+
+        let rss_human = runtree_core::process_probe::format_bytes_compact(telemetry.rss_bytes);
+        let lim_human = runtree_core::process_probe::format_bytes_compact(lim.max_memory_bytes);
+        let action_label = match lim.action {
+            runtree_protocol::LimitAction::Warn => "warn",
+            runtree_protocol::LimitAction::Restart => "restart",
+            runtree_protocol::LimitAction::Stop => "stop",
+        };
+        let dep_key = g.info.deployment_key();
+        let svc_id = g.info.service_id.clone();
+        let gen_id = g.event_ring.generation();
+        g.observation.record_lifecycle(
+            &dep_key,
+            Some(svc_id),
+            Some(gen_id),
+            "memory-limit-exceeded".into(),
+            None,
+            Some(format!(
+                "rss={rss_human} limit={lim_human} action={action_label}"
+            )),
+        );
+
+        let can_restart = lim.action == runtree_protocol::LimitAction::Restart
+            && g.info.restart_count < g.max_restarts
+            && !g.health_restart_requested.load(Ordering::SeqCst);
+        let notice = match lim.action {
+            runtree_protocol::LimitAction::Warn => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); action=warn.\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Restart if can_restart => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); restarting service...\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Restart => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); maxRestarts reached, not restarting.\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Stop => format!(
+                "\r\n\x1b[31m[runtree] memory limit exceeded ({rss_human} > {lim_human}); stopping service.\x1b[0m\r\n"
+            ),
+        };
+        let seq = g.push_output(notice.as_bytes());
+        let _ = self.events_tx.send(RpcPushEvent::PaneOutput {
+            pane_id: pane_id.to_string(),
+            seq,
+            data_b64: B64.encode(notice.as_bytes()),
+        });
+
+        match lim.action {
+            runtree_protocol::LimitAction::Warn => None,
+            runtree_protocol::LimitAction::Restart => {
+                if can_restart {
+                    g.health_restart_requested.store(true, Ordering::SeqCst);
+                    Some(MemoryLimitBreach {
+                        action: runtree_protocol::LimitAction::Restart,
+                        pid: sampled_pid,
+                        stop_signal: g.stop_signal,
+                        stop_timeout_ms: g.stop_timeout_ms,
+                    })
+                } else {
+                    None
+                }
+            }
+            runtree_protocol::LimitAction::Stop => {
+                g.stop_requested.store(true, Ordering::SeqCst);
+                if let Some(h) = g.health_task.take() {
+                    h.abort();
+                }
+                Some(MemoryLimitBreach {
+                    action: runtree_protocol::LimitAction::Stop,
+                    pid: sampled_pid,
+                    stop_signal: g.stop_signal,
+                    stop_timeout_ms: g.stop_timeout_ms,
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn enforce_memory_limit(&self, breach: MemoryLimitBreach) {
+        match breach.action {
+            runtree_protocol::LimitAction::Warn => {}
+            runtree_protocol::LimitAction::Restart => {
+                let pid = breach.pid;
+                let _ = tokio::task::spawn_blocking(move || cleanup_process_group_sync(pid)).await;
+            }
+            runtree_protocol::LimitAction::Stop => {
+                let pid = breach.pid;
+                let sig = breach.stop_signal;
+                let timeout = breach.stop_timeout_ms;
+                let _ = tokio::task::spawn_blocking(move || {
+                    stop_process_group_graceful_sync(pid, sig, timeout);
+                })
+                .await;
+            }
+        }
+    }
+
     /// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held by another
     /// active runtree pane or external OS listener, returning an actionable `PORT_IN_USE` (`exit 5`)
     /// conflict error.
@@ -804,7 +1227,7 @@ impl PtyManager {
             );
         }
 
-        let splits = if req.splits.is_empty() {
+        let mut splits = if req.splits.is_empty() {
             vec![
                 runtree_protocol::SplitLaunchSpec {
                     name: "runner".into(),
@@ -824,16 +1247,30 @@ impl PtyManager {
         } else {
             req.splits.clone()
         };
+        // Ensure Runner splits launch before Shell splits so auto-fallback `Pipe` transport
+        // is determined before deciding whether to skip PTY-dependent interactive shells.
+        splits.sort_by_key(|s| s.kind != PaneKind::Runner);
 
         let mut spawned_panes: Vec<PaneInfo> = Vec::new();
         let mut runner_pane_id = String::new();
         let mut runner_pid: Option<u32> = None;
+        let mut runner_transport = runtree_protocol::PaneTransport::Pty;
 
         let cols = req.cols.max(40);
         let rows = req.rows.max(12);
 
         for split in &splits {
             let is_runner = split.kind == PaneKind::Runner;
+            // In pipe mode (explicit or auto-fallback when PTYs are unavailable), skip
+            // companion interactive shell splits that require a PTY.
+            if !is_runner
+                && split.kind == PaneKind::Shell
+                && split.command.is_none()
+                && (runner_transport == runtree_protocol::PaneTransport::Pipe
+                    || req.stdio == runtree_protocol::StdioMode::Pipe)
+            {
+                continue;
+            }
             let launch = if is_runner {
                 let raw_cmd = split.command.as_deref().unwrap_or(&req.command);
                 build_launch_command(raw_cmd)
@@ -859,6 +1296,7 @@ impl PtyManager {
                     req.scope,
                     &split.name,
                     split.kind,
+                    req.stdio,
                     &split.cwd,
                     &display_cmd,
                     &launch,
@@ -895,13 +1333,24 @@ impl PtyManager {
                 }
             };
 
-            if let Some(pane) = self.panes.lock().unwrap().get(&pane_info.pane_id) {
-                let mut pane = pane.lock().unwrap();
+            if let Some(pane) = self
+                .panes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pane_info.pane_id)
+            {
+                let mut pane = pane.lock().unwrap_or_else(|e| e.into_inner());
                 pane.launch = Some(launch_fingerprint(&req));
+                if is_runner {
+                    pane.before_stop = req.before_stop.clone();
+                    pane.after_stop = req.after_stop.clone();
+                    pane.limits = req.limits.clone();
+                }
             }
             if is_runner || runner_pane_id.is_empty() {
                 runner_pane_id = pane_info.pane_id.clone();
                 runner_pid = pane_info.pid;
+                runner_transport = pane_info.transport;
             }
             spawned_panes.push(pane_info);
         }
@@ -1016,9 +1465,36 @@ impl PtyManager {
                     let mut seen_healthy = false;
                     let mut phase_started = Instant::now();
                     let mut last_seen_restart_count: u32 = 0;
+                    let mut last_tick_wall = std::time::SystemTime::now();
+                    let mut last_tick_mono = Instant::now();
 
                     loop {
                         tokio::time::sleep(interval).await;
+
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = Instant::now();
+                        let wall_elapsed =
+                            now_wall.duration_since(last_tick_wall).unwrap_or_default();
+                        let mono_elapsed = now_mono.saturating_duration_since(last_tick_mono);
+                        last_tick_wall = now_wall;
+                        last_tick_mono = now_mono;
+                        if is_health_clock_jump(wall_elapsed, mono_elapsed, interval) {
+                            // Host sleep or VM pause/resume detected: reset consecutive failures
+                            // and grant one thaw interval before probing again (unless stopped).
+                            let should_stop = if let Ok(mut g) = mon_pane_arc.lock() {
+                                g.info.consecutive_failures = 0;
+                                g.stop_requested.load(Ordering::SeqCst) || !g.info.running
+                            } else {
+                                true
+                            };
+                            if should_stop {
+                                break;
+                            }
+                            tokio::time::sleep(interval).await;
+                            last_tick_wall = std::time::SystemTime::now();
+                            last_tick_mono = Instant::now();
+                            continue;
+                        }
 
                         let (
                             still_running,
@@ -1052,6 +1528,8 @@ impl PtyManager {
                             phase_started = Instant::now();
                         }
 
+                        let probe_start_wall = std::time::SystemTime::now();
+                        let probe_start_mono = Instant::now();
                         let probe_res = crate::probes::run_health_probe_once(
                             &health_chk,
                             &health_cwd,
@@ -1063,6 +1541,10 @@ impl PtyManager {
                             &routing_tld,
                         )
                         .await;
+                        let probe_end_wall = std::time::SystemTime::now();
+                        let probe_end_mono = Instant::now();
+                        last_tick_wall = probe_end_wall;
+                        last_tick_mono = probe_end_mono;
 
                         let stop_now = mon_pane_arc
                             .lock()
@@ -1111,6 +1593,21 @@ impl PtyManager {
                                 }
                             }
                             Err(err_msg) => {
+                                let probe_wall_elapsed = probe_end_wall
+                                    .duration_since(probe_start_wall)
+                                    .unwrap_or_default();
+                                let probe_mono_elapsed =
+                                    probe_end_mono.saturating_duration_since(probe_start_mono);
+                                if is_health_clock_jump(
+                                    probe_wall_elapsed,
+                                    probe_mono_elapsed,
+                                    interval,
+                                ) {
+                                    if let Ok(mut g) = mon_pane_arc.lock() {
+                                        g.info.consecutive_failures = 0;
+                                    }
+                                    continue;
+                                }
                                 if !seen_healthy && phase_started.elapsed() < startup_grace {
                                     continue;
                                 }
@@ -1278,6 +1775,11 @@ impl PtyManager {
             LaunchCommand::Direct(argv) => req.sensitive.redact_argv(argv).join(" "),
             LaunchCommand::Shell(s) => req.sensitive.redact(s),
         };
+        let stdio = if kind == PaneKind::Shell {
+            runtree_protocol::StdioMode::Pty
+        } else {
+            runtree_protocol::StdioMode::Auto
+        };
         self.spawn_pty_pane(
             &req.deployment_id,
             &req.repo_root,
@@ -1288,6 +1790,7 @@ impl PtyManager {
             req.scope,
             &req.name,
             kind,
+            stdio,
             &req.cwd,
             &display_cmd,
             &launch,
@@ -1320,6 +1823,7 @@ impl PtyManager {
         scope: runtree_protocol::ServiceScope,
         name: &str,
         kind: PaneKind,
+        stdio: runtree_protocol::StdioMode,
         cwd: &str,
         display_cmd: &str,
         launch: &LaunchCommand,
@@ -1345,8 +1849,9 @@ impl PtyManager {
         let service_id_owned = service_id.to_string();
         let name_owned = name.to_string();
         let display_cmd_owned = display_cmd.to_string();
-        let (master, writer, reader, child, child_pid) = tokio::task::spawn_blocking(move || {
-            spawn_child_pty(
+        let spawned = tokio::task::spawn_blocking(move || {
+            spawn_child_with_stdio(
+                stdio,
                 &launch_owned,
                 &cwd_owned,
                 caller_path_owned.as_deref(),
@@ -1380,9 +1885,10 @@ impl PtyManager {
             scope,
             name: name.to_string(),
             kind,
+            transport: spawned.transport,
             cwd: cwd.to_string(),
             command: display_cmd.to_string(),
-            pid: child_pid,
+            pid: spawned.pid,
             running: true,
             exit_code: None,
             cols,
@@ -1395,6 +1901,7 @@ impl PtyManager {
             last_healthy_at: None,
             last_health_error: None,
             restart_count: 0,
+            telemetry: None,
         };
 
         let stop_requested = Arc::new(AtomicBool::new(false));
@@ -1415,8 +1922,8 @@ impl PtyManager {
             sensitive,
             launch: None,
             info: info.clone(),
-            master: Some(master),
-            writer: Some(Arc::new(Mutex::new(writer))),
+            master: spawned.master,
+            writer: Some(Arc::new(Mutex::new(spawned.writer))),
             replay_ring: VecDeque::with_capacity(16 * 1024),
             max_replay_bytes,
             seq: 0,
@@ -1428,6 +1935,11 @@ impl PtyManager {
             stop_requested: Arc::clone(&stop_requested),
             health_restart_requested: Arc::clone(&health_restart_requested),
             health_task: None,
+            before_stop: Vec::new(),
+            after_stop: Vec::new(),
+            limits: None,
+            max_restarts,
+            memory_limit_notified: false,
         }));
 
         {
@@ -1440,10 +1952,11 @@ impl PtyManager {
             .send(RpcPushEvent::PaneAdded(Box::new(info.clone())));
 
         let mut reader_drained = spawn_reader_thread(
-            reader,
+            spawned.reader,
             Arc::clone(&managed),
             self.events_tx.clone(),
             pane_id.clone(),
+            spawned.transport == runtree_protocol::PaneTransport::Pipe,
         );
 
         // Background child waiter thread -> exponential-backoff auto-restart OR instant fail-fast exit + route teardown
@@ -1461,14 +1974,15 @@ impl PtyManager {
         let restart_svc = service_id.to_string();
         let restart_name = name.to_string();
         let restart_display = display_cmd.to_string();
+        let restart_stdio = stdio;
         std::thread::spawn(move || {
             const STABLE_BOOT_WINDOW: Duration = Duration::from_secs(2);
-            let mut current_child = child;
+            let mut current_child = spawned.child;
             let mut attempts: u32 = 0;
             let mut has_stabilized = false;
             loop {
                 let started_at = Instant::now();
-                let status = current_child.wait();
+                let exit_code = current_child.wait_exit_code();
                 let uptime = started_at.elapsed();
                 // Exit flushes partial lines in log subscribers. Let the reader
                 // publish the last bytes first, including any split secrets.
@@ -1480,7 +1994,6 @@ impl PtyManager {
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
-                let exit_code = status.ok().map(|st| st.exit_code() as i32);
                 let code_label =
                     || exit_code.map_or_else(|| "unknown".into(), |code| code.to_string());
 
@@ -1570,7 +2083,8 @@ impl PtyManager {
                             if let Some(old_pid) = old_pid_opt {
                                 cleanup_process_group_sync(old_pid);
                             }
-                            match spawn_child_pty(
+                            match spawn_child_with_stdio(
+                                restart_stdio,
                                 &restart_launch,
                                 &restart_cwd,
                                 restart_caller_path.as_deref(),
@@ -1582,17 +2096,22 @@ impl PtyManager {
                                 &restart_name,
                                 &restart_display,
                             ) {
-                                Ok((new_master, new_writer, new_reader, new_child, new_pid)) => {
+                                Ok(new_spawned) => {
+                                    let new_pid = new_spawned.pid;
+                                    let new_transport = new_spawned.transport;
                                     if let Ok(mut g) = waiter_pane.lock() {
-                                        g.master = Some(new_master);
-                                        g.writer = Some(Arc::new(Mutex::new(new_writer)));
+                                        g.master = new_spawned.master;
+                                        g.writer = Some(Arc::new(Mutex::new(new_spawned.writer)));
                                         g.info.pid = new_pid;
+                                        g.info.transport = new_transport;
                                         g.info.running = true;
                                         g.info.exit_code = None;
                                         g.info.restart_count =
                                             g.info.restart_count.saturating_add(1);
                                         g.info.consecutive_failures = 0;
                                         g.info.last_health_error = None;
+                                        g.info.telemetry = None;
+                                        g.memory_limit_notified = false;
                                         let new_gen = g.bump_generation();
                                         g.observation.record_lifecycle(
                                             &waiter_deployment,
@@ -1604,10 +2123,11 @@ impl PtyManager {
                                         );
                                     }
                                     reader_drained = spawn_reader_thread(
-                                        new_reader,
+                                        new_spawned.reader,
                                         Arc::clone(&waiter_pane),
                                         waiter_tx.clone(),
                                         waiter_pane_id.clone(),
+                                        new_transport == runtree_protocol::PaneTransport::Pipe,
                                     );
                                     let _ = waiter_tx.send(RpcPushEvent::PaneStatus {
                                         pane_id: waiter_pane_id.clone(),
@@ -1624,7 +2144,7 @@ impl PtyManager {
                                             reason: "service-restarted",
                                         });
                                     }
-                                    current_child = new_child;
+                                    current_child = new_spawned.child;
                                     continue;
                                 }
                                 Err(err) => {
@@ -1693,16 +2213,29 @@ impl PtyManager {
 
     pub async fn stop_service(&self, req: &StopServiceRequest) -> RuntreeResult<()> {
         let mut is_shared_key = req.deployment.worktree_path.is_none();
+        let mut before_stop = Vec::new();
+        let mut after_stop = Vec::new();
         let target_ids: Vec<String> = {
-            let map = self.panes.lock().expect("panes map lock");
+            let map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             map.values()
                 .filter_map(|p| {
-                    let g = p.lock().ok()?;
+                    let mut g = p.lock().ok()?;
                     if g.info.deployment_key() == req.deployment
                         && g.info.service_id == req.service_id
                     {
                         if g.info.scope != runtree_protocol::ServiceScope::Run {
                             is_shared_key = true;
+                        }
+                        // Suppress auto-restart, health monitors, and memory watchdogs BEFORE
+                        // awaiting `beforeStop` hooks so an exit during `beforeStop` cannot
+                        // spawn a replacement process mid-teardown.
+                        g.stop_requested.store(true, Ordering::SeqCst);
+                        if let Some(h) = g.health_task.take() {
+                            h.abort();
+                        }
+                        if g.info.kind == PaneKind::Runner {
+                            before_stop = std::mem::take(&mut g.before_stop);
+                            after_stop = std::mem::take(&mut g.after_stop);
                         }
                         Some(g.info.pane_id.clone())
                     } else {
@@ -1711,6 +2244,18 @@ impl PtyManager {
                 })
                 .collect()
         };
+
+        let run_hooks = !req.force && !req.skip_hooks;
+        if run_hooks && !before_stop.is_empty() {
+            execute_teardown_hooks(
+                &self.observation,
+                &req.deployment,
+                &req.service_id,
+                "before-stop",
+                before_stop,
+            )
+            .await;
+        }
 
         // Stop all panes for this service (`runner` + companion `shell` splits) concurrently
         let mut join_set = tokio::task::JoinSet::new();
@@ -1737,12 +2282,24 @@ impl PtyManager {
                 return Err(e);
             }
         }
+
+        if run_hooks && !after_stop.is_empty() {
+            execute_teardown_hooks(
+                &self.observation,
+                &req.deployment,
+                &req.service_id,
+                "after-stop",
+                after_stop,
+            )
+            .await;
+        }
+
         // Clean up shared-service (`worktree`/`repository`) observation timelines once no panes remain for that key.
         if is_shared_key {
             let has_remaining = self
                 .panes
                 .lock()
-                .expect("panes map lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .any(|p| {
                     p.lock()
@@ -2106,6 +2663,40 @@ impl PtyManager {
     }
 }
 
+async fn execute_teardown_hooks(
+    observation: &Arc<ObservationStore>,
+    deployment: &runtree_protocol::DeploymentKey,
+    service_id: &str,
+    phase: &str,
+    hooks: Vec<runtree_protocol::TeardownHookSpec>,
+) {
+    for mut spec in hooks {
+        // Rehydrate provenance-only sensitive values stripped by `#[serde(skip)]` over RPC.
+        spec.task.sensitive = spec.sensitive.clone();
+        let task_id = spec.task.id.clone();
+        observation.record_lifecycle(
+            deployment,
+            Some(service_id.to_string()),
+            None,
+            format!("{phase}-started"),
+            None,
+            Some(format!("task={task_id}")),
+        );
+        if let Err(err) = crate::orchestrator::execute_task(&spec.task).await {
+            let redacted = spec.sensitive.redact_error(err);
+            let detail = format!("task={task_id}: {}", redacted.message);
+            observation.record_lifecycle(
+                deployment,
+                Some(service_id.to_string()),
+                None,
+                format!("{phase}-failed"),
+                None,
+                Some(spec.sensitive.redact(&detail)),
+            );
+        }
+    }
+}
+
 fn pid_is_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
@@ -2151,6 +2742,44 @@ fn signal_process_tree(root_pid: u32, tracked_pids: &BTreeSet<u32>, sig: Signal)
     }
     for pg in distinct_pgids {
         let _ = killpg(Pid::from_raw(pg as i32), sig);
+    }
+}
+
+fn stop_process_group_graceful_sync(old_pid: u32, stop_signal: StopSignal, stop_timeout_ms: u64) {
+    let my_pid = std::process::id();
+    let my_pgid = getpgrp().as_raw().max(0) as u32;
+    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
+        return;
+    }
+    let root_alive = pid_is_alive(old_pid);
+    if !pgid_has_members(old_pid) && !root_alive {
+        return;
+    }
+    let mut tracked = if root_alive {
+        let mut set = SystemProcessSnapshot::capture_descendants(&[old_pid]);
+        set.insert(old_pid);
+        set
+    } else {
+        BTreeSet::new()
+    };
+    tracked.remove(&my_pid);
+    tracked.remove(&0);
+    tracked.remove(&1);
+
+    let still_alive =
+        |set: &BTreeSet<u32>| pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p));
+
+    let first_sig = match stop_signal {
+        StopSignal::SIGINT => Signal::SIGINT,
+        StopSignal::SIGTERM => Signal::SIGTERM,
+    };
+    signal_process_tree(old_pid, &tracked, first_sig);
+    let deadline = Instant::now() + Duration::from_millis(stop_timeout_ms.clamp(250, 15_000));
+    while Instant::now() < deadline && still_alive(&tracked) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if still_alive(&tracked) {
+        signal_process_tree(old_pid, &tracked, Signal::SIGKILL);
     }
 }
 
@@ -2421,6 +3050,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2552,6 +3185,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("broker".into(), ext_port)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2588,6 +3225,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("grpc".into(), free)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2617,6 +3258,10 @@ mod tests {
                 allocated_ports: BTreeMap::from([("grpc".into(), free)]),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2670,6 +3315,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2725,6 +3374,10 @@ mod tests {
                 allocated_ports: BTreeMap::new(),
                 splits: vec![],
                 health: None,
+                stdio: runtree_protocol::StdioMode::Auto,
+                limits: None,
+                before_stop: vec![],
+                after_stop: vec![],
                 cols: 80,
                 rows: 24,
             })
@@ -2756,5 +3409,70 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), write_task)
             .await
             .expect("blocked send_input_async task must unblock after pane teardown");
+    }
+
+    #[test]
+    fn pty_unavailable_clock_jump_no_color_and_pipe_crlf_helpers_work() {
+        let eperm = std::io::Error::from_raw_os_error(nix::errno::Errno::EPERM as i32);
+        assert!(is_pty_unavailable_err(&eperm));
+        let enospc = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOSPC as i32);
+        assert!(is_pty_unavailable_err(&enospc));
+        let erofs = std::io::Error::from_raw_os_error(nix::errno::Errno::EROFS as i32);
+        assert!(is_pty_unavailable_err(&erofs));
+        let formatted = std::io::Error::other(format!(
+            "failed to openpty: Os {{ code: {}, kind: NotFound }}",
+            nix::errno::Errno::ENOENT as i32
+        ));
+        assert!(is_pty_unavailable_err(&formatted));
+        let einval = std::io::Error::from_raw_os_error(nix::errno::Errno::EINVAL as i32);
+        assert!(!is_pty_unavailable_err(&einval));
+        let emfile = std::io::Error::from_raw_os_error(nix::errno::Errno::EMFILE as i32);
+        assert!(!is_pty_unavailable_err(&emfile));
+
+        // Health monitor wall-vs-monotonic clock jump grace:
+        // Slow probes advance wall and monotonic clocks together (not a sleep jump).
+        assert!(!is_health_clock_jump(
+            Duration::from_secs(65),
+            Duration::from_secs(65),
+            Duration::from_secs(5),
+        ));
+        // Host sleep / VM pause advances wall clock while monotonic clock stays frozen.
+        assert!(!is_health_clock_jump(
+            Duration::from_secs(64),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        assert!(is_health_clock_jump(
+            Duration::from_secs(66),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        assert!(!is_health_clock_jump(
+            Duration::from_secs(120),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        ));
+        assert!(is_health_clock_jump(
+            Duration::from_secs(121),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        ));
+
+        // NO_COLOR hygiene
+        let empty = BTreeMap::new();
+        let caller_nc = BTreeMap::from([("NO_COLOR".to_string(), "1".to_string())]);
+        let env_empty_nc = BTreeMap::from([("NO_COLOR".to_string(), String::new())]);
+        assert!(!has_non_empty_no_color(&empty, &empty));
+        assert!(has_non_empty_no_color(&caller_nc, &empty));
+        assert!(!has_non_empty_no_color(&caller_nc, &env_empty_nc));
+
+        // Pipe CRLF normalization across chunk boundaries
+        let mut prev_cr = false;
+        assert_eq!(
+            normalize_pipe_crlf(b"a\nb\r\nc\r", &mut prev_cr),
+            b"a\r\nb\r\nc\r"
+        );
+        assert!(prev_cr);
+        assert_eq!(normalize_pipe_crlf(b"\nd\n", &mut prev_cr), b"\nd\r\n");
     }
 }

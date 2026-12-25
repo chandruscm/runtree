@@ -146,7 +146,7 @@ fn template_metadata(definition: &str, field: &str) -> Value {
         (
             "EnvironmentConfig",
             "dependsOn" | "requires" | "compatibleWith" | "bind" | "prepare" | "beforeStart"
-            | "afterReady",
+            | "afterReady" | "beforeStop" | "afterStop",
         ) => ("no", "selection"),
         ("EnvironmentConfig", "links" | "splits" | "ready" | "health" | "verify" | "logs") => {
             ("nested", "launch")

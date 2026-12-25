@@ -265,7 +265,15 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             return Ok(ExitCode::Ok);
         }
         Some(Commands::Daemon { action }) => {
-            return handle_daemon_cmd(action, g_json, g_quiet).await;
+            return handle_daemon_cmd(action, g_id.as_deref(), g_json, g_quiet).await;
+        }
+        Some(Commands::Status {
+            all_repos: true,
+            routes,
+            compact,
+            ..
+        }) => {
+            return status::handle_status_all_repos_cmd(routes, compact, g_json, g_quiet).await;
         }
         _ => {}
     }
@@ -401,6 +409,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             ))
             .await
         }
+        Some(cmd @ Commands::Prepare { .. }) => {
+            Box::pin(lifecycle::handle_prepare_cmd(
+                make_run(cli.selectors.select),
+                cmd,
+            ))
+            .await
+        }
         Some(cmd @ Commands::Start { .. }) => {
             Box::pin(lifecycle::handle_start_cmd(
                 make_run(cli.selectors.select),
@@ -417,6 +432,13 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
         }
         Some(cmd @ Commands::Restart { .. }) => {
             Box::pin(lifecycle::handle_restart_cmd(
+                make_run(cli.selectors.select),
+                cmd,
+            ))
+            .await
+        }
+        Some(cmd @ Commands::Wait { .. }) => {
+            Box::pin(lifecycle::handle_wait_cmd(
                 make_run(cli.selectors.select),
                 cmd,
             ))
@@ -441,6 +463,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             routes,
             compact,
             active,
+            all_repos: _,
             logs,
         }) => {
             Box::pin(handle_status_cmd(

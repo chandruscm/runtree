@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use runtree_protocol::RoutingGlobalConfig;
+use runtree_protocol::{RoutingGlobalConfig, StdioMode, valid_public_url_template};
 
 /// Networking preferences and desktop availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,10 @@ pub struct RuntimeEnvironmentInfo {
     pub effective_bind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio_override: Option<StdioMode>,
 }
 
 fn non_empty_env<F>(get_env: &F, key: &str) -> Option<String>
@@ -26,6 +30,23 @@ where
 
 fn trim_trailing_slash(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
+}
+
+fn parse_tls_override(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "false" | "0" => Some(false),
+        "on" | "true" | "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn parse_stdio_override(raw: &str) -> Option<StdioMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(StdioMode::Auto),
+        "pty" => Some(StdioMode::Pty),
+        "pipe" => Some(StdioMode::Pipe),
+        _ => None,
+    }
 }
 
 /// Only explicit settings may change proxy exposure.
@@ -44,7 +65,10 @@ where
     let public_url = non_empty_env(&get_env, "RUNTREE_PUBLIC_URL")
         .or_else(|| cfg_public_url.map(str::to_string))
         .map(|u| trim_trailing_slash(&u))
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        .filter(|u| valid_public_url_template(u));
+    let tls_override = non_empty_env(&get_env, "RUNTREE_TLS").and_then(|v| parse_tls_override(&v));
+    let stdio_override =
+        non_empty_env(&get_env, "RUNTREE_STDIO").and_then(|v| parse_stdio_override(&v));
     let default_bind = "127.0.0.1".to_string();
 
     // Precedence for bind IP: RUNTREE_BIND > routing.bind > default_bind
@@ -68,6 +92,8 @@ where
         default_bind,
         effective_bind,
         public_url,
+        tls_override,
+        stdio_override,
     }
 }
 
@@ -96,4 +122,37 @@ pub fn default_interactive_shell() -> String {
         }
     }
     "/bin/sh".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tls_stdio_and_parameterized_public_url_overrides() {
+        let env = |k: &str| match k {
+            "RUNTREE_TLS" => Some("off".into()),
+            "RUNTREE_STDIO" => Some("PIPE".into()),
+            "RUNTREE_PUBLIC_URL" => Some("https://{port}-sbx.example.test/".into()),
+            _ => None,
+        };
+        let info = detect_runtime_environment_from(env, false, None, None);
+        assert_eq!(info.tls_override, Some(false));
+        assert_eq!(info.stdio_override, Some(StdioMode::Pipe));
+        assert_eq!(
+            info.public_url.as_deref(),
+            Some("https://{port}-sbx.example.test")
+        );
+
+        let bad_env = |k: &str| match k {
+            "RUNTREE_TLS" => Some("maybe".into()),
+            "RUNTREE_STDIO" => Some("invalid".into()),
+            "RUNTREE_PUBLIC_URL" => Some("https://{host}.example.test".into()),
+            _ => None,
+        };
+        let bad = detect_runtime_environment_from(bad_env, false, None, None);
+        assert_eq!(bad.tls_override, None);
+        assert_eq!(bad.stdio_override, None);
+        assert_eq!(bad.public_url, None);
+    }
 }

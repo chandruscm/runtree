@@ -10,8 +10,9 @@ use std::path::Path;
 pub use env_files::{EnvFilePreview, find_env_file_template};
 pub(crate) use routing::port_preview;
 pub use routing::{
-    apply_route_environment, compute_route_spec, contains_unallocated_port,
-    extract_live_allocated_ports, planned_route_overrides,
+    apply_route_environment, compute_route_spec, compute_route_spec_with_tls,
+    contains_unallocated_port, expand_public_url, extract_live_allocated_ports,
+    loopback_rewrites_for_routes, planned_route_overrides,
 };
 pub use tasks::{
     resolve_exec_target, resolve_preparation, resolve_task, resolve_task_with_overrides,
@@ -30,16 +31,16 @@ use template_eval::{
 };
 
 use runtree_protocol::{
-    EnvFileEntry, ExitCode, HealthAction, ResolvedDeployment, ResolvedDetectRule,
-    ResolvedHealthCheck, ResolvedLink, ResolvedReadyCheck, ResolvedRouteSpec, ResolvedService,
-    ResolvedServiceLogs, ResolvedSplit, ResolvedVerifyCheck, RouteMode, RuntreeConfig,
-    RuntreeError, RuntreeResult, ServiceHealthConfig, ServiceRouteConfig, ServiceScope,
-    VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
+    DEFAULT_HTTP_PROXY_PORT, DEFAULT_HTTPS_PROXY_PORT, EnvFileEntry, ExitCode, HealthAction,
+    ResolvedDeployment, ResolvedDetectRule, ResolvedHealthCheck, ResolvedLink, ResolvedReadyCheck,
+    ResolvedRouteSpec, ResolvedService, ResolvedServiceLogs, ResolvedSplit, ResolvedVerifyCheck,
+    RouteMode, RuntreeConfig, RuntreeError, RuntreeResult, ServiceHealthConfig, ServiceRouteConfig,
+    ServiceScope, VerifyCheckConfig, WorktreeInfo, parse_duration_ms,
 };
 
 use crate::opener::resolve_preferred_app;
 
-use crate::paths::{ca_cert_path, expand_tilde_path};
+use crate::paths::{ca_bundle_path, ca_cert_path, expand_tilde_path};
 use crate::runtime::detect_runtime_environment;
 use crate::state::get_or_assign_worktree_slot;
 use crate::worktrees::{db_slug, slugify};
@@ -72,6 +73,9 @@ pub fn with_resolution_context(
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
     pub proxy_override: Option<bool>,
+    /// Optional runtime TLS override (`--no-tls` -> `Some(false)`), taking precedence over
+    /// `RUNTREE_TLS` and `routing.https`.
+    pub tls_override: Option<bool>,
     /// Pre-allocated HTTP route loopback ports keyed by service ID so `{{ services.<id>.port }}`
     /// and `{{ services.<id>.internalUrl }}` resolve to live ports before launch.
     pub allocated_ports: BTreeMap<String, u16>,
@@ -154,6 +158,15 @@ pub fn resolve_inputs(
     let env_name = key.as_str();
     let run_id = crate::composition::run_id(repo_root, &worktree.path, env_name);
     let runtime_env = detect_runtime_environment(&config.routing);
+    let effective_https = options
+        .tls_override
+        .or(runtime_env.tls_override)
+        .unwrap_or(config.routing.https);
+    let effective_proxy_port = config.routing.port.unwrap_or(if effective_https {
+        DEFAULT_HTTPS_PROXY_PORT
+    } else {
+        DEFAULT_HTTP_PROXY_PORT
+    });
     let is_default_wt = config
         .routing
         .default_worktree
@@ -201,7 +214,7 @@ pub fn resolve_inputs(
         // The proxy rejects ambiguous fallback hosts across concurrent compositions.
         let is_default_fallback = is_primary_host && (shared || is_default_wt);
         let resolved_route = eff_route_cfg.and_then(|rc| {
-            compute_route_spec(
+            compute_route_spec_with_tls(
                 config,
                 svc_id,
                 worktree,
@@ -215,6 +228,7 @@ pub fn resolve_inputs(
                 pre_alloc,
                 is_default_fallback,
                 runtime_env.public_url.as_deref(),
+                Some(effective_https),
             )
         });
 
@@ -294,12 +308,23 @@ pub fn resolve_inputs(
         runtree_env.insert(k.clone(), v.clone());
         map.insert(k, v);
     };
+    let run_dir_str = crate::paths::run_scratch_dir(&run_id)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let worktree_data_dir_str = crate::paths::worktree_data_dir(&worktree.path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let run_dir_ref = run_dir_str.as_deref();
+    let worktree_data_dir_ref = worktree_data_dir_str.as_deref();
     insert_runtree_var(
         &mut env_base,
         "RUNTREE_PROJECT".into(),
         config.project.clone(),
     );
     insert_runtree_var(&mut env_base, "RUNTREE_RUN_ID".into(), run_id.clone());
+    if let Some(ref rd) = run_dir_str {
+        insert_runtree_var(&mut env_base, "RUNTREE_RUN_DIR".into(), rd.clone());
+    }
     insert_runtree_var(
         &mut env_base,
         "RUNTREE_WORKTREE_SLUG".into(),
@@ -320,6 +345,13 @@ pub fn resolve_inputs(
         "RUNTREE_WORKTREE_PATH".into(),
         worktree.path.clone(),
     );
+    if let Some(ref dd) = worktree_data_dir_str {
+        insert_runtree_var(
+            &mut env_base,
+            "RUNTREE_WORKTREE_DATA_DIR".into(),
+            dd.clone(),
+        );
+    }
     for (svc_id, ep) in &service_endpoints {
         let upper = to_env_ident(svc_id);
         if let Some(ref origin) = ep.origin {
@@ -409,14 +441,15 @@ pub fn resolve_inputs(
     let resolved_routing_cert = config.routing.cert.as_deref().map(expand_tilde_path);
     let resolved_routing_key = config.routing.key.as_deref().map(expand_tilde_path);
 
-    // Expose the local route certificate independently of the outbound proxy.
+    // Expose the local route certificate and merged CA bundle independently of the outbound proxy.
     let has_proxy_https_route = config.routing.enabled
-        && config.routing.https
+        && effective_https
         && service_routes.values().any(|r| {
             r.as_ref()
                 .map(|spec| spec.mode == RouteMode::Proxy)
                 .unwrap_or(false)
         });
+    let mut routing_ca_bundle: Option<String> = None;
     if has_proxy_https_route {
         let ca_file = resolved_routing_cert
             .clone()
@@ -424,7 +457,18 @@ pub fn resolve_inputs(
         if let Some(ca) = ca_file {
             insert_runtree_var(&mut env_base, "RUNTREE_ROUTING_CA_CERT".into(), ca);
         }
+        if let Ok(bundle_p) = ca_bundle_path() {
+            let bundle = bundle_p.to_string_lossy().to_string();
+            insert_runtree_var(
+                &mut env_base,
+                "RUNTREE_ROUTING_CA_BUNDLE".into(),
+                bundle.clone(),
+            );
+            routing_ca_bundle = Some(bundle);
+        }
     }
+    let deployment_loopback_rewrites =
+        loopback_rewrites_for_routes(service_routes.values().flatten());
 
     let env_resolved = env_base;
     let mut env_warnings: Vec<String> = Vec::new();
@@ -516,9 +560,11 @@ pub fn resolve_inputs(
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
+            run_dir: run_dir_ref,
             scope: &svc_scope,
             service_id: Some(svc_id),
             worktree,
+            worktree_data_dir: worktree_data_dir_ref,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
             env_name,
@@ -709,9 +755,25 @@ pub fn resolve_inputs(
             let mut svc_tainted = BTreeSet::new();
             let mut svc_explicit_keys = base_explicit_keys.clone();
             if base_svc.scope != ServiceScope::Run {
-                // A repository provider must not inherit the first consumer's worktree
+                // A shared provider must not inherit the first consumer's run-scoped
                 // or unrelated endpoint variables. Bind dependencies explicitly via env.
-                svc_env.retain(|key, _| !runtree_env.contains_key(key) || key == "RUNTREE_PROJECT");
+                let scope = base_svc.scope;
+                let svc_uses_proxy_https = config.routing.enabled
+                    && effective_https
+                    && service_routes
+                        .get(svc_id)
+                        .and_then(|r| r.as_ref())
+                        .is_some_and(|spec| spec.mode == RouteMode::Proxy);
+                svc_env.retain(|key, _| {
+                    !runtree_env.contains_key(key)
+                        || key == "RUNTREE_PROJECT"
+                        || (svc_uses_proxy_https
+                            && matches!(
+                                key.as_str(),
+                                "RUNTREE_ROUTING_CA_CERT" | "RUNTREE_ROUTING_CA_BUNDLE"
+                            ))
+                        || (scope == ServiceScope::Worktree && key == "RUNTREE_WORKTREE_DATA_DIR")
+                });
             }
             let mut svc_missing_files = Vec::new();
             let mut svc_missing_templates = BTreeMap::new();
@@ -1110,7 +1172,7 @@ pub fn resolve_inputs(
 
         let health_cfg = base_svc.health.as_ref();
         let mut health_inherits_ready = false;
-        let health = match health_cfg {
+        let mut health = match health_cfg {
             None | Some(ServiceHealthConfig::Enabled(false)) => None,
             Some(ServiceHealthConfig::Enabled(true)) => {
                 health_inherits_ready = true;
@@ -1134,6 +1196,7 @@ pub fn resolve_inputs(
                     failures: 3,
                     action: HealthAction::Warn,
                     startup_grace_ms: r.timeout_ms,
+                    loopback_rewrites: Vec::new(),
                 })
             }
             Some(ServiceHealthConfig::Detailed(h)) => {
@@ -1162,6 +1225,7 @@ pub fn resolve_inputs(
                         failures: h.failures,
                         action: h.action,
                         startup_grace_ms,
+                        loopback_rewrites: Vec::new(),
                     })
                 } else {
                     if !h.interpolate && h.command.as_deref().unwrap_or("").contains("$${") {
@@ -1252,10 +1316,28 @@ pub fn resolve_inputs(
                         failures: h.failures,
                         action: h.action,
                         startup_grace_ms,
+                        loopback_rewrites: Vec::new(),
                     })
                 }
             }
         };
+        if let Some(ref mut h) = health
+            && let Some(ref raw_url) = h.http
+        {
+            // Scope rewrites to the origins relevant to this health URL so shared-service
+            // launch fingerprints remain independent of unrelated run-scoped services.
+            h.loopback_rewrites = deployment_loopback_rewrites
+                .iter()
+                .filter(|rw| {
+                    raw_url
+                        .strip_prefix(rw.public_origin.as_str())
+                        .is_some_and(|rest| {
+                            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+                        })
+                })
+                .cloned()
+                .collect();
+        }
 
         if let Some(r) = ready_cfg
             && let Some(ref env_from) = r.env_from
@@ -1411,6 +1493,21 @@ pub fn resolve_inputs(
             depends_on,
             before_start,
             after_ready,
+            before_stop: base_svc.before_stop.clone(),
+            after_stop: base_svc.after_stop.clone(),
+            stdio: runtime_env.stdio_override.unwrap_or(base_svc.stdio),
+            limits: base_svc
+                .limits
+                .as_ref()
+                .map(|l| {
+                    runtree_protocol::parse_byte_size(&l.max_memory).map(|max_memory_bytes| {
+                        runtree_protocol::ResolvedServiceLimits {
+                            max_memory_bytes,
+                            action: l.action,
+                        }
+                    })
+                })
+                .transpose()?,
             route: route_spec,
             named_ports: service_named_ports.remove(svc_id).unwrap_or_default(),
             allocated_ports: service_alloc_ports.remove(svc_id).unwrap_or_default(),
@@ -1470,9 +1567,11 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
+                    run_dir: run_dir_ref,
                     service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.ready", resolved_services[svc_idx].id),
                     worktree,
+                    worktree_data_dir: worktree_data_dir_ref,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
                     env_name,
@@ -1540,9 +1639,11 @@ pub fn resolve_inputs(
                     sensitive: &sensitive,
                     project: &config.project,
                     run_id: &run_id,
+                    run_dir: run_dir_ref,
                     service_id: Some(env_from_id.as_str()),
                     scope: &format!("services.{}.health", resolved_services[svc_idx].id),
                     worktree,
+                    worktree_data_dir: worktree_data_dir_ref,
                     worktree_db_slug: &wt_db_slug,
                     worktree_slot: &wt_slot_str,
                     env_name,
@@ -1671,9 +1772,11 @@ pub fn resolve_inputs(
             sensitive: &sensitive,
             project: &config.project,
             run_id: &run_id,
+            run_dir: run_dir_ref,
             scope: &config_path,
             service_id: chk.env_from.as_deref(),
             worktree,
+            worktree_data_dir: worktree_data_dir_ref,
             worktree_db_slug: &wt_db_slug,
             worktree_slot: &wt_slot_str,
             env_name,
@@ -1819,12 +1922,15 @@ pub fn resolve_inputs(
         proxy_url,
         proxy_ca_cert,
         routing_enabled: config.routing.enabled,
-        routing_https: config.routing.https,
-        routing_port: config.routing.effective_port(),
+        routing_https: effective_https,
+        routing_port: effective_proxy_port,
         routing_bind: runtime_env.effective_bind,
         routing_tld: config.routing.tld.clone(),
         routing_public_url: runtime_env.public_url,
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
+        routing_ca_bundle,
+        run_dir: run_dir_str,
+        worktree_data_dir: worktree_data_dir_str,
     })
 }

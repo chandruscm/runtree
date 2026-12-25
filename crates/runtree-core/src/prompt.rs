@@ -19,17 +19,17 @@ pub fn build_setup_prompt(repo_root: &Path, repo_name: &str) -> String {
 
 pub fn build_authoring_prompt(repo_root: &Path, repo_name: &str, destination: &str) -> String {
     format!(
-        r#"Set up runtree for `{repo_name}` in `{}`. Use the supplied runtree binary for all commands.
+        r#"Set up runtree for `{repo_name}` in `{}`. Use the supplied binary.
 
 **Stage 1 — First runnable loop (start here):**
 1. Inspect commands, inputs and checks. Read `runtree docs --section authoring`.
 2. Check `runtree inspect config --paths`. {destination} Preserve sources and `.env`. Mark secrets with `secrets:` or `envFiles: [{{path, secret: true}}]`; add `logs:` on `url:` environments if remote logs exist. Start with one safe `service=environment` selection for the primary application.
 3. Preview with `runtree start PAIRS --dry-run --text`, launch with `runtree start PAIRS --compact --json`, and verify the primary application live (not only backing infrastructure). Do not stop at `--dry-run` when `prepare`/`beforeStart` tasks can install or build missing checkout dependencies. On `VERIFY_FAILED`, inspect `error.details.checks[0]` and retry with `runtree verify --id ID --check CHECK --compact --json`.
-If this repository only has 1–2 standalone services, skip straight to Stage 3.
+For 1–2 standalone services, skip straight to Stage 3.
 
 **Stage 2 — Expand combinations & checkout setup (only if needed):**
 4. Answer three questions from repository evidence: what can run together, what must agree, and what each selection supplies. Cover every operational variant in repository scripts/docs (tiers, zones, modes, special targets) or record deliberate exclusions with evidence. Consult `runtree docs --section list` as needed. Use `requires` for selection-only rules, `dependsOn` only for startup order, and stateless repository checks for `prepare`.
-5. Check worktree isolation and listener safety: use dynamic ports and loopback binds (`127.0.0.1`/`localhost`) on `run`/`worktree` services unless remote access is requested; scope mutable paths and DB/container/project names via `{{{{ worktree.slug }}}}`, `{{{{ worktree.dbSlug }}}}`, `{{{{ worktree.slot }}}}`, `{{{{ run.id }}}}`, keeping `scope: repository` launch inputs invariant (no `worktree.*`/`run.id`); audit every wrapped container/orchestrator service for fixed names, `0.0.0.0` binds and host socket mounts; and verify real payload/origin agreement via `{{{{ services.<ui>.origin }}}}` (not placeholder HTTP 200).
+5. Check worktree isolation and listener safety: use dynamic ports and loopback binds (`127.0.0.1`/`localhost`) on `run`/`worktree` services unless remote access is requested; scope mutable paths and names via `{{{{ worktree.slug }}}}`, `{{{{ worktree.dbSlug }}}}`, `{{{{ worktree.slot }}}}`, `{{{{ worktree.dataDir }}}}`, `{{{{ run.id }}}}` and `{{{{ run.dir }}}}`, keeping `scope: repository` launch inputs invariant (no `worktree.*`/`run.*`); audit wrapped containers/orchestrators for fixed names, `0.0.0.0` binds and host socket mounts; and verify real payload/origin agreement via `{{{{ services.<ui>.origin }}}}` (not placeholder HTTP 200).
 6. Audit with `runtree inspect --text`, `runtree wt setup --dry-run --text` (keep `git status` clean) and `runtree inspect diff A --vs B --text`. Verify the primary application and representative combinations live where safe, plus requested presets once added.
 
 **Stage 3 — Handoff ledger:**

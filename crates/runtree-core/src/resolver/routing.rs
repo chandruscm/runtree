@@ -191,6 +191,75 @@ pub(super) fn http_origin_to_ws(origin: &str) -> String {
     }
 }
 
+/// Expands `{port}` in a `RUNTREE_PUBLIC_URL` / `routing.publicUrl` template and trims any trailing slash.
+pub fn expand_public_url(template: &str, port_str: &str) -> String {
+    template
+        .replace("{port}", port_str)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Builds container-safe loopback probe rewrites for all routed services carrying a public URL
+/// (both built-in `proxy` mode and `direct` mode with `{port}` public URLs), sorted longest-prefix first.
+pub fn loopback_rewrites_for_routes<'a>(
+    routes: impl IntoIterator<Item = &'a ResolvedRouteSpec>,
+) -> Vec<runtree_protocol::LoopbackRewrite> {
+    let mut rewrites: Vec<runtree_protocol::LoopbackRewrite> = Vec::new();
+    for route in routes {
+        if route.public_url.is_none() {
+            continue;
+        }
+        let public_origin = route.origin.trim_end_matches('/').to_string();
+        if public_origin.is_empty() {
+            continue;
+        }
+        match route.mode {
+            RouteMode::Proxy => {
+                if route.proxy_port == 0 {
+                    continue;
+                }
+                let local_scheme = if route.https { "https" } else { "http" }.to_string();
+                rewrites.push(runtree_protocol::LoopbackRewrite {
+                    public_origin,
+                    local_scheme,
+                    local_port: route.proxy_port,
+                    host_header: Some(format_host_port(&route.hostname, route.proxy_port)),
+                    is_local_proxy: true,
+                });
+            }
+            RouteMode::Direct => {
+                let Some(port) = route.allocated_port else {
+                    continue;
+                };
+                let local_scheme = if route.https { "https" } else { "http" }.to_string();
+                rewrites.push(runtree_protocol::LoopbackRewrite {
+                    public_origin,
+                    local_scheme,
+                    local_port: port,
+                    host_header: Some(format_host_port(&route.hostname, port)),
+                    is_local_proxy: false,
+                });
+            }
+        }
+    }
+    rewrites.sort_by(|a, b| {
+        b.public_origin
+            .len()
+            .cmp(&a.public_origin.len())
+            .then_with(|| a.public_origin.cmp(&b.public_origin))
+    });
+    rewrites.dedup_by(|a, b| a.public_origin == b.public_origin);
+    rewrites
+}
+
 /// Computes the deterministic routed hostname, origin, wsOrigin & full URL for a service
 /// (supporting both built-in `proxy` mode and direct app-served HTTP/HTTPS `direct` mode).
 #[allow(clippy::too_many_arguments)]
@@ -204,6 +273,33 @@ pub fn compute_route_spec(
     allocated_port: Option<u16>,
     is_default_fallback: bool,
     public_origin: Option<&str>,
+) -> Option<ResolvedRouteSpec> {
+    compute_route_spec_with_tls(
+        config,
+        service_id,
+        worktree,
+        env_name,
+        shared,
+        service_route,
+        allocated_port,
+        is_default_fallback,
+        public_origin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_route_spec_with_tls(
+    config: &RuntreeConfig,
+    service_id: &str,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    shared: bool,
+    service_route: &ServiceRouteConfig,
+    allocated_port: Option<u16>,
+    is_default_fallback: bool,
+    public_origin: Option<&str>,
+    https_override: Option<bool>,
 ) -> Option<ResolvedRouteSpec> {
     let (
         explicit_mode,
@@ -251,30 +347,51 @@ pub fn compute_route_spec(
     };
 
     let effective_mode = explicit_mode.unwrap_or(config.routing.mode);
+    let effective_https = https_override.unwrap_or(config.routing.https);
 
     if effective_mode == RouteMode::Direct {
         let https = match protocol {
             Some(RouteProtocol::Https) => true,
             Some(RouteProtocol::Http) => false,
-            None => config.routing.https,
+            None => effective_https,
         };
         let scheme = if https { "https" } else { "http" };
         let hostname = direct_host
             .or_else(|| config.routing.host.clone())
             .unwrap_or_else(|| "localhost".to_string());
         let effective_port = app_port.or(allocated_port);
-        let origin = match effective_port {
+        let local_origin = match effective_port {
             Some(p) if (!https && p == 80) || (https && p == 443) => {
                 format!("{scheme}://{hostname}")
             }
             Some(p) => format!("{scheme}://{hostname}:{p}"),
             None => format!("{scheme}://{hostname}:{}", port_preview(service_id, None)),
         };
+        let local_url = match entry_path.as_deref() {
+            Some(p) => format!("{local_origin}{p}"),
+            None => local_origin.clone(),
+        };
+        let resolved_public_origin =
+            public_origin
+                .filter(|raw| raw.contains("{port}"))
+                .map(|raw| {
+                    let port_str = effective_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| port_preview(service_id, None));
+                    expand_public_url(raw, &port_str)
+                });
+        let origin = resolved_public_origin
+            .clone()
+            .unwrap_or_else(|| local_origin.clone());
         let ws_origin = http_origin_to_ws(&origin);
         let url = match entry_path.as_deref() {
             Some(p) => format!("{origin}{p}"),
             None => origin.clone(),
         };
+        let resolved_public_url = resolved_public_origin.map(|po| match entry_path.as_deref() {
+            Some(p) => format!("{po}{p}"),
+            None => po,
+        });
         let internal_url = effective_port.map(|p| format!("{scheme}://127.0.0.1:{p}"));
 
         return Some(ResolvedRouteSpec {
@@ -285,9 +402,9 @@ pub fn compute_route_spec(
             paths: vec![],
             origin,
             ws_origin,
-            url: url.clone(),
-            local_url: Some(url),
-            public_url: None,
+            url,
+            local_url: Some(local_url),
+            public_url: resolved_public_url,
             is_default_fallback: false,
             allocated_port: effective_port,
             internal_url,
@@ -322,9 +439,13 @@ pub fn compute_route_spec(
 
     let route_name = labels.join(".");
     let hostname = format!("{route_name}.{}", config.routing.tld);
-    let https = config.routing.https;
-    let proxy_port = config.routing.effective_port();
-    let scheme = config.routing.scheme();
+    let https = effective_https;
+    let proxy_port = config.routing.port.unwrap_or(if https {
+        runtree_protocol::DEFAULT_HTTPS_PROXY_PORT
+    } else {
+        runtree_protocol::DEFAULT_HTTP_PROXY_PORT
+    });
+    let scheme = if https { "https" } else { "http" };
     let is_standard_port = (!https && proxy_port == 80) || (https && proxy_port == 443);
     let local_origin = if is_standard_port {
         format!("{scheme}://{hostname}")
@@ -333,7 +454,7 @@ pub fn compute_route_spec(
     };
 
     let resolved_public_origin = if is_default_fallback {
-        public_origin.map(|s| s.trim_end_matches('/').to_string())
+        public_origin.map(|raw| expand_public_url(raw, &proxy_port.to_string()))
     } else {
         None
     };

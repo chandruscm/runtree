@@ -143,6 +143,8 @@ pub struct StartOptions {
     /// External reuse can be prohibited; daemon-managed starts remain idempotent.
     pub no_reuse: bool,
     pub proxy_override: Option<bool>,
+    /// Optional runtime TLS override (`--no-tls` -> `Some(false)`).
+    pub tls_override: Option<bool>,
     pub preset: Option<String>,
     /// Additional invoking-shell env variable names to forward (`--env-passthrough`).
     pub env_passthrough: Vec<String>,
@@ -455,6 +457,12 @@ pub struct Preparation {
     locks: BTreeMap<String, runtree_core::worktree_state::WorktreeLockGuard>,
 }
 
+impl Preparation {
+    pub fn into_results(self) -> Vec<TaskExecutionResult> {
+        self.results
+    }
+}
+
 /// Fails fast with `PORT_IN_USE` before running expensive `prepare` tasks when any
 /// non-reused managed service in `plan` declares a fixed `route.appPort` or fixed named
 /// `ports.<name>` already held by another runtree deployment or (unless eligible for
@@ -603,6 +611,38 @@ pub async fn prepare_with_progress(
             }
         }
     }
+    if !ids.is_empty() {
+        let wt_data_dir = runtree_core::paths::worktree_data_dir(&wt.path).ok();
+        let need_run_dir = launching
+            && ids.iter().any(|id| {
+                config
+                    .tasks
+                    .get(*id)
+                    .is_some_and(|t| t.scope == ServiceScope::Run)
+            });
+        let run_dir = need_run_dir
+            .then(|| runtree_core::paths::run_scratch_dir(&run_id).ok())
+            .flatten();
+        if wt_data_dir.is_some() || run_dir.is_some() {
+            tokio::task::spawn_blocking(move || {
+                if let Some(ref dd) = wt_data_dir {
+                    runtree_core::paths::ensure_scratch_dir(dd)?;
+                }
+                if let Some(ref rd) = run_dir {
+                    runtree_core::paths::ensure_scratch_dir(rd)?;
+                }
+                Ok::<(), RuntreeError>(())
+            })
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+        }
+    }
     for id in ids {
         let task = resolve(id)?;
         if let Some(client) = &mut client {
@@ -622,6 +662,85 @@ pub async fn prepare_with_progress(
         prepared.results.push(result);
     }
     Ok(prepared)
+}
+
+/// Evaluates an explicit deduplicated list of `prepare:` task IDs (used by `runtree prepare --all`)
+/// without spawning the background daemon.
+pub async fn prepare_task_ids_with_progress(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    wt: &WorktreeInfo,
+    ids: &[&str],
+    progress: impl Fn(&str, &str),
+) -> RuntreeResult<Vec<TaskExecutionResult>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, "__prepare_all__");
+    let mut keys = BTreeSet::new();
+    for &id in ids {
+        let task_cfg = config.tasks.get(id).ok_or_else(|| {
+            RuntreeError::new(
+                "TASK_NOT_FOUND",
+                format!("Task \"{id}\" not found in config"),
+                ExitCode::NotFound,
+            )
+            .with_hint("Check `tasks:` in the active configuration.")
+        })?;
+        keys.insert(runtree_core::resolver::task_lock_key(
+            task_cfg.scope,
+            id,
+            &ctx.repo_root,
+            wt,
+            &run_id,
+        ));
+    }
+    let mut locks = BTreeMap::new();
+    for key in keys {
+        locks.insert(key.clone(), lock_task(key).await?);
+    }
+    let mut client = DaemonClient::try_connect().await?;
+    // Check the whole batch before the first mutation.
+    if let Some(client) = &mut client {
+        for &id in ids {
+            if let Ok(task) =
+                runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)
+            {
+                crate::triggers::preflight(client, &run_id, config, &task, false).await?;
+            }
+        }
+    }
+    if let Ok(wt_data_dir) = runtree_core::paths::worktree_data_dir(&wt.path) {
+        tokio::task::spawn_blocking(move || runtree_core::paths::ensure_scratch_dir(&wt_data_dir))
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+    }
+    let mut results = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let task = runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)?;
+        if let Some(client) = &mut client {
+            crate::triggers::preflight(client, &run_id, config, &task, false).await?;
+        }
+        let result = evaluate_locked(&locks[&task.lock_key], &task, false, |status| {
+            progress(id, status)
+        })
+        .await
+        .map_err(|error| {
+            error
+                .with_detail("trigger", "prepare".into())
+                .with_detail("id", run_id.clone().into())
+                .with_detail("worktree", wt.slug.clone().into())
+        })?;
+        progress(id, result.status);
+        results.push(result);
+    }
+    Ok(results)
 }
 
 /// Hold the same OS lock across check, execution and validation, even across clients.
@@ -1045,6 +1164,7 @@ async fn check_ownership(
 /// A preview uses the same read-only comparison without allocating ports or starting a daemon.
 pub async fn check_managed_reuse(
     client: &mut DaemonClient,
+    config: &RuntreeConfig,
     plan: &ResolvedDeployment,
     existing: &DeploymentStatus,
     passthrough: &[String],
@@ -1056,7 +1176,7 @@ pub async fn check_managed_reuse(
             .iter()
             .any(|e| e.id == svc.id && e.origin == ServiceOrigin::Runtree)
         {
-            let request = build_start_service_request(plan, svc, passthrough);
+            let request = build_start_service_request(config, plan, svc, passthrough)?;
             client
                 .call(RpcMethod::CheckLaunch(Box::new(request)))
                 .await?;
@@ -1246,6 +1366,7 @@ impl<'a> LaunchBatch<'a> {
                         deployment: plan.service_key(svc),
                         service_id: svc.id.clone(),
                         force: false,
+                        skip_hooks: false,
                     })
                     .await;
             }
@@ -1256,6 +1377,7 @@ impl<'a> LaunchBatch<'a> {
     async fn launch(
         &mut self,
         client: &mut DaemonClient,
+        config: &RuntreeConfig,
         resolved: &ResolvedDeployment,
         svc: &'a ResolvedService,
         passthrough: &[String],
@@ -1263,7 +1385,7 @@ impl<'a> LaunchBatch<'a> {
         replacing_owned: bool,
         pending: Option<(&mut RunRecord, u64)>,
     ) -> RuntreeResult<ServiceActionResult> {
-        let request = build_start_service_request(resolved, svc, passthrough);
+        let request = build_start_service_request(config, resolved, svc, passthrough)?;
         if !replacing_owned {
             self.launched.push(svc);
         }
@@ -1303,6 +1425,9 @@ impl<'a> LaunchBatch<'a> {
             .and_then(|p| p.pid);
         if wait_ready && let Some(ready) = &svc.ready {
             let allocated_port = started.allocated_port.or_else(|| svc.single_named_port());
+            let loopback_rewrites = runtree_core::resolver::loopback_rewrites_for_routes(
+                resolved.services.iter().filter_map(|s| s.route.as_ref()),
+            );
             wait_for_service_ready(&ReadyProbeContext {
                 service_id: &svc.id,
                 runner_pane_id: Some(&started.runner_pane_id),
@@ -1311,11 +1436,7 @@ impl<'a> LaunchBatch<'a> {
                 proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
                 proxy_https: resolved.routing_https,
                 route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
-                public_url: svc
-                    .route
-                    .as_ref()
-                    .and_then(|r| r.public_url.as_deref())
-                    .or(resolved.routing_public_url.as_deref()),
+                loopback_rewrites: &loopback_rewrites,
                 routing_tld: &resolved.routing_tld,
                 cwd: &svc.cwd,
                 env: &svc.env,
@@ -1406,6 +1527,7 @@ pub async fn start_deployment(
         &ctx.repo_root,
         &ResolveOptions {
             proxy_override: opts.proxy_override,
+            tls_override: opts.tls_override,
             allow_missing_required_env: true,
             ..Default::default()
         },
@@ -1487,6 +1609,7 @@ async fn start_prepared(
         }
     };
     inputs.proxy_override = opts.proxy_override;
+    inputs.tls_override = opts.tls_override;
     inputs.env_passthrough = opts.env_passthrough.clone();
     let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes);
     let existing_dep = runtime.evaluate(initial);
@@ -1496,7 +1619,14 @@ async fn start_prepared(
     prepare_allocated_ports(&mut client, &panes, initial, &mut inputs).await?;
 
     let resolved = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
-    check_managed_reuse(&mut client, &resolved, &existing_dep, &opts.env_passthrough).await?;
+    check_managed_reuse(
+        &mut client,
+        config,
+        &resolved,
+        &existing_dep,
+        &opts.env_passthrough,
+    )
+    .await?;
 
     let target_services = &resolved.services;
     let prev_run = client.ping().await.ok().and_then(|p| {
@@ -1533,6 +1663,28 @@ async fn start_prepared(
     let mut batch = LaunchBatch::default();
     let launch_res: RuntreeResult<DeploymentKey> = {
         let launch_fut = async {
+            // Materialize run and worktree scratch directories before beforeStart hooks or service launch.
+            {
+                let run_dir = resolved.run_dir.clone();
+                let wt_data_dir = resolved.worktree_data_dir.clone();
+                tokio::task::spawn_blocking(move || -> RuntreeResult<()> {
+                    if let Some(ref rd) = run_dir {
+                        runtree_core::paths::ensure_scratch_dir(std::path::Path::new(rd))?;
+                    }
+                    if let Some(ref wd) = wt_data_dir {
+                        runtree_core::paths::ensure_scratch_dir(std::path::Path::new(wd))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    RuntreeError::new(
+                        "IO_ERROR",
+                        format!("Scratch directory setup failed: {e}"),
+                        ExitCode::GeneralError,
+                    )
+                })??;
+            }
             // Ensure built-in reverse proxy is running ONLY when at least one targeted service uses `mode: proxy`
             if resolved.routing_enabled
                 && target_services.iter().any(|s| {
@@ -1547,6 +1699,9 @@ async fn start_prepared(
                     .await?;
             }
 
+            let deployment_rewrites = runtree_core::resolver::loopback_rewrites_for_routes(
+                resolved.services.iter().filter_map(|s| s.route.as_ref()),
+            );
             for svc in target_services {
                 let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
 
@@ -1560,10 +1715,10 @@ async fn start_prepared(
                             runner_pane_id: None,
                             runner_pid: None,
                             allocated_port: None,
-                            proxy_port: None,
-                            proxy_https: false,
+                            proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
+                            proxy_https: resolved.routing_https,
                             route_hostname: None,
-                            public_url: None,
+                            loopback_rewrites: &deployment_rewrites,
                             routing_tld: &resolved.routing_tld,
                             cwd: &svc.cwd,
                             env: &svc.env,
@@ -1635,11 +1790,7 @@ async fn start_prepared(
                                     .then_some(resolved.routing_port),
                                 proxy_https: resolved.routing_https,
                                 route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
-                                public_url: svc
-                                    .route
-                                    .as_ref()
-                                    .and_then(|r| r.public_url.as_deref())
-                                    .or(resolved.routing_public_url.as_deref()),
+                                loopback_rewrites: &deployment_rewrites,
                                 routing_tld: &resolved.routing_tld,
                                 cwd: &svc.cwd,
                                 env: &svc.env,
@@ -1750,6 +1901,7 @@ async fn start_prepared(
                     batch
                         .launch(
                             &mut client,
+                            config,
                             &resolved,
                             svc,
                             &opts.env_passthrough,
@@ -2034,12 +2186,38 @@ pub async fn restart_service_or_deployment(
 pub async fn restart_service_or_deployment_with_refresh(
     ctx: &RepoContext,
     config: &RuntreeConfig,
+    config_path: &Path,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    services: &[String],
+    wait_ready: bool,
+    refresh_env: bool,
+) -> RuntreeResult<StartDeploymentResult> {
+    Box::pin(restart_service_or_deployment_with_options(
+        ctx,
+        config,
+        config_path,
+        worktree,
+        env_name,
+        services,
+        wait_ready,
+        refresh_env,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn restart_service_or_deployment_with_options(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
     _config_path: &Path,
     worktree: &WorktreeInfo,
     env_name: &str,
     services: &[String],
     wait_ready: bool,
     refresh_env: bool,
+    tls_override: Option<bool>,
 ) -> RuntreeResult<StartDeploymentResult> {
     let plan = runtree_core::composition::catalog(config).resolve(env_name)?;
     for id in services {
@@ -2058,6 +2236,7 @@ pub async fn restart_service_or_deployment_with_refresh(
         &ctx.repo_root,
         &ResolveOptions {
             allow_missing_required_env: true,
+            tls_override,
             ..Default::default()
         },
     )?;
@@ -2116,7 +2295,10 @@ pub async fn restart_service_or_deployment_with_refresh(
             None
         };
         let existing_panes = client.list_panes().await?;
-        let mut inputs = ResolveOptions::default();
+        let mut inputs = ResolveOptions {
+            tls_override,
+            ..Default::default()
+        };
         let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
         let existing = runtime.evaluate(&initial);
         for s in &existing.services {
@@ -2193,7 +2375,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             {
                 client
                     .call(RpcMethod::CheckLaunch(Box::new(
-                        build_start_service_request(&resolved, svc, &[]),
+                        build_start_service_request(config, &resolved, svc, &[])?,
                     )))
                     .await?;
             }
@@ -2232,6 +2414,27 @@ pub async fn restart_service_or_deployment_with_refresh(
                 .ensure_proxy(crate::proxy::listener_settings(&resolved))
                 .await?;
         }
+        {
+            let run_dir_to_create = resolved.run_dir.clone();
+            let wt_dir_to_create = resolved.worktree_data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Some(ref rd) = run_dir_to_create {
+                    runtree_core::paths::ensure_scratch_dir(Path::new(rd))?;
+                }
+                if let Some(ref dd) = wt_dir_to_create {
+                    runtree_core::paths::ensure_scratch_dir(Path::new(dd))?;
+                }
+                Ok::<(), RuntreeError>(())
+            })
+            .await
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TASK_JOIN_ERROR",
+                    format!("Scratch directory setup task panicked: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })??;
+        }
 
         let mut results = Vec::new();
         let mut batch = LaunchBatch::default();
@@ -2249,11 +2452,13 @@ pub async fn restart_service_or_deployment_with_refresh(
                         deployment: resolved.service_key(svc),
                         service_id: svc.id.clone(),
                         force: false,
+                        skip_hooks: true,
                     })
                     .await?;
                 let mut action = batch
                     .launch(
                         &mut client,
+                        config,
                         &resolved,
                         svc,
                         &[],
@@ -2363,6 +2568,7 @@ pub async fn restart_service_or_deployment_with_refresh(
     let inputs = ResolveOptions {
         env_command_values,
         missing_env_commands,
+        tls_override,
         ..Default::default()
     };
     let validated = resolve_deployment(config, worktree, env_name, &ctx.repo_root, &inputs)?;
@@ -2405,6 +2611,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             run_verify: wait_ready,
             no_reuse: false,
             proxy_override: None,
+            tls_override,
             preset: initial.preset.clone(),
             env_passthrough: vec![],
             progress: Default::default(),
@@ -2489,6 +2696,7 @@ pub fn collect_caller_env(
                 | "LOGNAME"
                 | "SHELL"
                 | "LANG"
+                | "NO_COLOR"
                 | "TMPDIR"
                 | "TMP"
                 | "TEMP"
@@ -2512,11 +2720,32 @@ pub fn collect_caller_env(
     (caller_path, caller_env)
 }
 
+fn resolve_teardown_hooks(
+    config: &RuntreeConfig,
+    resolved: &ResolvedDeployment,
+    task_ids: &[String],
+) -> RuntreeResult<Vec<runtree_protocol::TeardownHookSpec>> {
+    let mut hooks = Vec::with_capacity(task_ids.len());
+    let caller_path = std::env::var("PATH").ok();
+    for task_id in task_ids {
+        let mut task = resolve_task(config, resolved, task_id)?;
+        if let Some(ref path) = caller_path {
+            task.env
+                .entry("PATH".into())
+                .or_insert_with(|| path.clone());
+        }
+        let sensitive = task.sensitive.clone();
+        hooks.push(runtree_protocol::TeardownHookSpec { task, sensitive });
+    }
+    Ok(hooks)
+}
+
 fn build_start_service_request(
+    config: &RuntreeConfig,
     resolved: &ResolvedDeployment,
     svc: &ResolvedService,
     cli_passthrough: &[String],
-) -> StartServiceRequest {
+) -> RuntreeResult<StartServiceRequest> {
     let eff_dep_id = match svc.scope {
         ServiceScope::Repository => {
             runtree_core::resolver::make_shared_deployment_id(&resolved.project, &svc.environment)
@@ -2572,6 +2801,8 @@ fn build_start_service_request(
     });
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);
+    let before_stop = resolve_teardown_hooks(config, resolved, &svc.before_stop)?;
+    let after_stop = resolve_teardown_hooks(config, resolved, &svc.after_stop)?;
 
     let sensitive = resolved.sensitive.relevant_to(&format!(
         "{}\n{}\n{}\n{}\n{}",
@@ -2585,7 +2816,7 @@ fn build_start_service_request(
             .join("\n"),
         serde_json::to_string(&svc.health).expect("serializable health check")
     ));
-    StartServiceRequest {
+    Ok(StartServiceRequest {
         sensitive,
         deployment_id: eff_dep_id,
         repo_root: resolved.repo_root.clone(),
@@ -2607,9 +2838,13 @@ fn build_start_service_request(
         restart: svc.restart,
         max_restarts: svc.max_restarts,
         health: svc.health.clone(),
+        stdio: svc.stdio,
+        limits: svc.limits.clone(),
+        before_stop,
+        after_stop,
         cols: 100,
         rows: 30,
-    }
+    })
 }
 
 async fn check_service_fixed_ports_available(

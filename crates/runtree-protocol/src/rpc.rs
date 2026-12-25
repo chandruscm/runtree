@@ -1,16 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::config::{EnvCommandFormat, RestartPolicy, RouteMode, ServiceScope, StopSignal};
+use crate::config::{
+    EnvCommandFormat, RestartPolicy, RouteMode, ServiceScope, StdioMode, StopSignal,
+};
 use crate::exit_code::RuntreeError;
 use crate::status::{
     DaemonInfo, EventStreamRequest, LastVerifySummary, LogMark, LogQueryRequest, LogQueryResponse,
-    LogSummaryResponse, ObservationEvent, PaneInfo, PaneKind, ResolvedHealthCheck, RouteInfo,
-    ServiceHealthState, TrafficQueryRequest, TrafficQueryResponse, TrafficRecord,
-    TrafficStreamRequest, VerifyCheckObservation,
+    LogSummaryResponse, ObservationEvent, PaneInfo, PaneKind, ResolvedHealthCheck,
+    ResolvedServiceLimits, RouteInfo, ServiceHealthState, TrafficQueryRequest,
+    TrafficQueryResponse, TrafficRecord, TrafficStreamRequest, VerifyCheckObservation,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
 
 /// For a checkout, env_name is the canonical, reversible selection key. For
 /// shared processes it is the exact service environment, independent of consumers.
@@ -72,6 +78,8 @@ fn is_zero_usize(v: &usize) -> bool {
 pub struct RunRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tasks: BTreeMap<String, TaskStatus>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stale_services: BTreeMap<String, Vec<String>>,
     pub id: String,
     pub key: DeploymentKey,
     pub worktree_slug: String,
@@ -183,6 +191,7 @@ impl crate::ResolvedDeployment {
     pub fn run_record(&self) -> RunRecord {
         RunRecord {
             tasks: BTreeMap::new(),
+            stale_services: BTreeMap::new(),
             id: self.deployment_id.clone(),
             key: DeploymentKey::new(
                 &self.repo_root,
@@ -256,6 +265,15 @@ pub struct SplitLaunchSpec {
     pub size_pct: Option<u8>,
 }
 
+/// Private RAM-only teardown hook payload sent to the daemon at launch time (never persisted to disk).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeardownHookSpec {
+    pub task: crate::ResolvedTask,
+    #[serde(default)]
+    pub sensitive: crate::SensitiveValues,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteRegistrationSpec {
@@ -319,6 +337,14 @@ pub struct StartServiceRequest {
     pub max_restarts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<ResolvedHealthCheck>,
+    #[serde(default)]
+    pub stdio: StdioMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ResolvedServiceLimits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_stop: Vec<TeardownHookSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_stop: Vec<TeardownHookSpec>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -340,6 +366,8 @@ pub struct StopServiceRequest {
     pub deployment: DeploymentKey,
     pub service_id: String,
     pub force: bool,
+    #[serde(default)]
+    pub skip_hooks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,9 +425,33 @@ pub struct TaskSubscription {
     pub sensitive: crate::SensitiveValues,
     pub consumers: Vec<String>,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_gitignore: bool,
     pub debounce_ms: u64,
     pub notify_only: bool,
     pub interval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitSettledRequest {
+    pub key: DeploymentKey,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitSettledResponse {
+    pub run_id: String,
+    pub settled: bool,
+    pub waited_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stale_services: BTreeMap<String, Vec<String>>,
+    pub cursor: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +531,11 @@ pub enum RpcMethod {
     CheckLaunch(Box<StartServiceRequest>),
     ListPanes,
     ListRoutes,
+    SetDefaultRoute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deployment_id: Option<String>,
+    },
+    WaitSettled(WaitSettledRequest),
     AllocatePorts {
         count: usize,
     },
@@ -645,6 +702,11 @@ pub enum RpcResultData {
     Pong(DaemonInfo),
     Panes(Vec<PaneInfo>),
     Routes(Vec<RouteInfo>),
+    DefaultRoute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deployment_id: Option<String>,
+    },
+    WaitSettled(WaitSettledResponse),
     AllocatedPorts(Vec<u16>),
     ProxyReady {
         listening: bool,
@@ -764,6 +826,7 @@ mod tests {
             origins: BTreeMap::new(),
             preset: None,
             tasks: BTreeMap::new(),
+            stale_services: BTreeMap::new(),
             startup_readiness: BTreeMap::new(),
             verify_observations: BTreeMap::new(),
             verify_configured_count: configured,

@@ -2243,3 +2243,587 @@ services:
     assert_eq!(first_stopped["services"]["app"]["environment"], "local");
     assert!(first_stopped["services"]["app"].get("pid").is_none());
 }
+
+#[test]
+fn before_stop_after_stop_ref_counted_survives_config_delete_and_redacts() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    let events_file = repo.join("hook_events.log");
+    let shared_events = repo.join("shared_hooks.log");
+    let force_events = repo.join("force_hooks.log");
+    let ext_events = repo.join("ext_hooks.log");
+    let ext_port = free_port();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: teardown-hooks
+routing: {{ enabled: false }}
+tasks:
+  run_before:
+    command: |
+      pid=$(cat run.pid)
+      if kill -0 "$pid" 2>/dev/null; then
+        echo "before:alive" >> "{events}"
+      else
+        echo "before:dead" >> "{events}"
+      fi
+  run_after:
+    command: |
+      pid=$(cat run.pid)
+      if kill -0 "$pid" 2>/dev/null; then
+        echo "after:alive" >> "{events}"
+      else
+        echo "after:dead" >> "{events}"
+      fi
+  shared_before:
+    scope: repository
+    command: echo "shared-before" >> "{shared}"
+  shared_after:
+    scope: repository
+    command: echo "shared-after" >> "{shared}"
+  force_before:
+    command: echo "force-before" >> "{force}"
+  force_after:
+    command: echo "force-after" >> "{force}"
+  ext_before:
+    command: echo "ext-before" >> "{ext}"
+  ext_after:
+    command: echo "ext-after" >> "{ext}"
+  failing_secret_hook:
+    secrets: [TEARDOWN_SECRET]
+    env: {{ TEARDOWN_SECRET: "ultra-secret-teardown-val" }}
+    command: |
+      echo "hook boom secret=$TEARDOWN_SECRET" >&2
+      exit 19
+services:
+  solo:
+    environments:
+      local:
+        command: "sh -c 'echo $$ > run.pid.tmp && mv run.pid.tmp run.pid; sleep 60'"
+        beforeStop: [run_before]
+        afterStop: [run_after]
+  shared:
+    environments:
+      local:
+        scope: repository
+        command: "sleep 60"
+        beforeStop: [shared_before]
+        afterStop: [shared_after]
+  consumer:
+    environments:
+      a: {{ command: "sleep 60", requires: [shared] }}
+      b: {{ command: "sleep 60", requires: [shared] }}
+  forced:
+    environments:
+      local:
+        command: "sleep 60"
+        beforeStop: [force_before]
+        afterStop: [force_after]
+  reusable:
+    environments:
+      local:
+        command: "sleep 60"
+        ports: {{ tcp: {ext_port} }}
+        reuseExternal: {{ port: {ext_port}, matchCwd: false }}
+        beforeStop: [ext_before]
+        afterStop: [ext_after]
+  secretfail:
+    environments:
+      local:
+        command: "sleep 60"
+        beforeStop: [failing_secret_hook]
+"#,
+            events = events_file.display(),
+            shared = shared_events.display(),
+            force = force_events.display(),
+            ext = ext_events.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Dry-run and explain expose beforeStop/afterStop.
+    let dry = cli_json(&repo, &state, &["start", "solo=local", "--dry-run"], 0);
+    assert_eq!(
+        dry["services"]["solo"]["beforeStop"],
+        serde_json::json!(["run_before"])
+    );
+    assert_eq!(
+        dry["services"]["solo"]["afterStop"],
+        serde_json::json!(["run_after"])
+    );
+    let explained = cli_json(&repo, &state, &["explain", "solo=local", "--compact"], 0);
+    assert_eq!(
+        explained["services"]["solo"]["beforeStop"],
+        serde_json::json!(["run_before"])
+    );
+    assert_eq!(
+        explained["services"]["solo"]["afterStop"],
+        serde_json::json!(["run_after"])
+    );
+
+    // 2. Start solo, wait until run.pid exists, then delete runtree.yaml and stop:
+    //    hooks must still execute from daemon RAM, beforeStop while PID alive and afterStop after exit.
+    let solo_start = cli_json(&repo, &state, &["start", "solo=local", "--compact"], 0);
+    let solo_id = solo_start["id"].as_str().unwrap().to_string();
+    for _ in 0..40 {
+        if repo.join("run.pid").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(repo.join("run.pid").is_file());
+    let saved_yaml = fs::read_to_string(repo.join("runtree.yaml")).unwrap();
+    fs::remove_file(repo.join("runtree.yaml")).unwrap();
+
+    cli_json(&repo, &state, &["stop", "--id", &solo_id, "--compact"], 0);
+    let recorded = fs::read_to_string(&events_file).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["before:alive", "after:dead"],
+        "beforeStop must run while process is alive and afterStop after exit, even if runtree.yaml disappeared"
+    );
+
+    // Restore runtree.yaml for subsequent cases.
+    fs::write(repo.join("runtree.yaml"), saved_yaml).unwrap();
+
+    // 3. Ref-count-aware shared service: hooks skip while second owner remains, then run on last owner.
+    let run_a = cli_json(
+        &repo,
+        &state,
+        &["start", "consumer=a", "shared=local", "--compact"],
+        0,
+    );
+    let id_a = run_a["id"].as_str().unwrap().to_string();
+    let run_b = cli_json(
+        &repo,
+        &state,
+        &["start", "consumer=b", "shared=local", "--compact"],
+        0,
+    );
+    let id_b = run_b["id"].as_str().unwrap().to_string();
+
+    let stop_a = cli_json(&repo, &state, &["stop", "--id", &id_a, "--compact"], 0);
+    assert_eq!(stop_a["services"]["shared"]["action"], "kept-shared");
+    assert!(
+        !shared_events.exists(),
+        "teardown hooks must NOT run while another owner still holds shared service"
+    );
+
+    let stop_b = cli_json(&repo, &state, &["stop", "--id", &id_b, "--compact"], 0);
+    assert_eq!(stop_b["services"]["shared"]["action"], "stopped");
+    assert_eq!(
+        fs::read_to_string(&shared_events)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["shared-before", "shared-after"]
+    );
+
+    // 4. `stop --force` skips beforeStop/afterStop hooks.
+    let f_start = cli_json(&repo, &state, &["start", "forced=local", "--compact"], 0);
+    let f_id = f_start["id"].as_str().unwrap().to_string();
+    cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &f_id, "--force", "--compact"],
+        0,
+    );
+    assert!(
+        !force_events.exists(),
+        "stop --force must skip beforeStop and afterStop hooks"
+    );
+
+    // 5. External reused service (`kept-external`) skips beforeStop/afterStop hooks and stays alive.
+    let ext_child = Command::new("python3")
+        .args([
+            "-c",
+            &format!(
+                "import socket, time\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {ext_port}))\ns.listen(5)\ntime.sleep(30)\n"
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    let _ext_guard = ChildGuard::new(ext_child);
+    let mut ext_listening = false;
+    for _ in 0..40 {
+        if std::net::TcpStream::connect(("127.0.0.1", ext_port)).is_ok() {
+            ext_listening = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ext_listening, "external TCP fixture should bind {ext_port}");
+    let ext_start = cli_json(&repo, &state, &["start", "reusable=local", "--compact"], 0);
+    assert_eq!(ext_start["services"]["reusable"]["action"], "reused");
+    assert_eq!(ext_start["services"]["reusable"]["ownership"], "external");
+    let ext_id = ext_start["id"].as_str().unwrap().to_string();
+    let ext_stop = cli_json(&repo, &state, &["stop", "--id", &ext_id, "--compact"], 0);
+    assert_eq!(ext_stop["services"]["reusable"]["action"], "kept-external");
+    assert!(
+        !ext_events.exists(),
+        "teardown hooks must NOT run for kept-external processes"
+    );
+
+    // 6. Failing beforeStop hook does NOT abort stop and redacts secret values in lifecycle logs.
+    let sf_start = cli_json(
+        &repo,
+        &state,
+        &["start", "secretfail=local", "forced=local", "--compact"],
+        0,
+    );
+    let sf_id = sf_start["id"].as_str().unwrap().to_string();
+    let sf_stop = cli_json(
+        &repo,
+        &state,
+        &["stop", "secretfail", "--id", &sf_id, "--compact"],
+        0,
+    );
+    assert_eq!(sf_stop["services"]["secretfail"]["action"], "stopped");
+    let sf_logs = cli_json(
+        &repo,
+        &state,
+        &["logs", "--id", &sf_id, "--include-lifecycle"],
+        0,
+    );
+    let serialized = sf_logs.to_string();
+    assert!(
+        serialized.contains("before-stop-failed"),
+        "expected before-stop-failed lifecycle event: {serialized}"
+    );
+    assert!(
+        !serialized.contains("ultra-secret-teardown-val"),
+        "secret leaked in lifecycle logs: {serialized}"
+    );
+    cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &sf_id, "--force", "--compact"],
+        0,
+    );
+}
+
+#[test]
+fn scratch_dirs_exist_enforce_scope_variance_and_auto_prune() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    let linked_gc = tmp.path().join("linked-gc");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: scratch-test
+routing: { enabled: false }
+services:
+  app:
+    environments:
+      local:
+        command: |
+          sh -c '
+            test -d "$RUNTREE_RUN_DIR" && test -d "$RUNTREE_WORKTREE_DATA_DIR"
+            echo ok > "$RUNTREE_RUN_DIR/run.txt"
+            echo ok > "$RUNTREE_WORKTREE_DATA_DIR/wt.txt"
+            printf "%s\n%s\n" "$RUNTREE_RUN_DIR" "$RUNTREE_WORKTREE_DATA_DIR" > dirs.txt.tmp && mv dirs.txt.tmp dirs.txt
+            sleep 60
+          '
+        env:
+          TPL_RUN_DIR: "{{ run.dir }}"
+          TPL_WT_DATA_DIR: "{{ worktree.dataDir }}"
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=d@example.org",
+            "commit",
+            "-m",
+            "add config",
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-scratch",
+            linked.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-scratch-gc",
+            linked_gc.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Scope variance validation rejects run.dir in worktree scope and worktree.dataDir in repository scope.
+    let bad_wt = tmp.path().join("bad-wt.yaml");
+    fs::write(
+        &bad_wt,
+        r#"
+version: 1
+project: bad-wt
+routing: { enabled: false }
+services:
+  bad_wt:
+    environments:
+      local:
+        scope: worktree
+        command: "sleep 10"
+        env: { LEAK: "{{ run.dir }}" }
+"#,
+    )
+    .unwrap();
+    let bad_repo = tmp.path().join("bad-repo.yaml");
+    fs::write(
+        &bad_repo,
+        r#"
+version: 1
+project: bad-repo
+routing: { enabled: false }
+services:
+  bad_repo:
+    environments:
+      local:
+        scope: repository
+        command: "sleep 10"
+        env: { LEAK: "{{ worktree.dataDir }}" }
+"#,
+    )
+    .unwrap();
+    let err_wt = cli_json(
+        &repo,
+        &state,
+        &[
+            "--config",
+            bad_wt.to_str().unwrap(),
+            "explain",
+            "bad_wt=local",
+        ],
+        2,
+    );
+    assert_eq!(err_wt["error"]["code"], "SHARED_SCOPE_VARIANCE");
+    let err_repo = cli_json(
+        &repo,
+        &state,
+        &[
+            "--config",
+            bad_repo.to_str().unwrap(),
+            "explain",
+            "bad_repo=local",
+        ],
+        2,
+    );
+    assert_eq!(err_repo["error"]["code"], "SHARED_SCOPE_VARIANCE");
+
+    // 2. Start in linked worktree, verify both scratch dirs exist with files, stop prunes run.dir, wt rm prunes worktree.dataDir.
+    let started = cli_json(&linked, &state, &["start", "app=local", "--compact"], 0);
+    let run_id = started["id"].as_str().unwrap().to_string();
+    for _ in 0..40 {
+        if linked.join("dirs.txt").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let dirs_raw = fs::read_to_string(linked.join("dirs.txt")).unwrap();
+    let mut lines = dirs_raw.lines();
+    let run_dir = std::path::PathBuf::from(lines.next().unwrap());
+    let wt_data_dir = std::path::PathBuf::from(lines.next().unwrap());
+    assert!(run_dir.join("run.txt").is_file());
+    assert!(wt_data_dir.join("wt.txt").is_file());
+
+    cli_json(&linked, &state, &["stop", "--id", &run_id, "--compact"], 0);
+    assert!(
+        !run_dir.exists(),
+        "run.dir should be pruned on stop: {}",
+        run_dir.display()
+    );
+    assert!(
+        wt_data_dir.exists(),
+        "worktree.dataDir should survive stop until worktree removal"
+    );
+
+    cli_json(&repo, &state, &["wt", "rm", "feat-scratch", "--force"], 0);
+    assert!(
+        !wt_data_dir.exists(),
+        "worktree.dataDir should be pruned on wt rm: {}",
+        wt_data_dir.display()
+    );
+
+    // 3. Externally deleted linked worktree cleaned via `wt gc --prune-git` also prunes worktree.dataDir.
+    let gc_start = cli_json(&linked_gc, &state, &["start", "app=local", "--compact"], 0);
+    assert_eq!(gc_start["ok"], true);
+    for _ in 0..40 {
+        if linked_gc.join("dirs.txt").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let gc_dirs_raw = fs::read_to_string(linked_gc.join("dirs.txt")).unwrap();
+    let gc_wt_data_dir = std::path::PathBuf::from(gc_dirs_raw.lines().nth(1).unwrap());
+    assert!(gc_wt_data_dir.join("wt.txt").is_file());
+    fs::remove_dir_all(&linked_gc).unwrap();
+
+    cli_json(&repo, &state, &["wt", "gc", "--prune-git"], 0);
+    assert!(
+        !gc_wt_data_dir.exists(),
+        "worktree.dataDir should be pruned on wt gc: {}",
+        gc_wt_data_dir.display()
+    );
+}
+
+#[test]
+fn prepare_command_hydrates_and_runs_tasks_without_spawning_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let linked = tmp.path().join("linked");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(repo.join(".env.shared"), "SHARED=1\n").unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: prep-phase
+routing: { enabled: false }
+contexts:
+  tier:
+    dev: { values: { label: "dev" } }
+    prod: { values: { label: "prod" }, confirm: true }
+worktree:
+  copy: [.env.shared]
+tasks:
+  build_a:
+    scope: worktree
+    check: test -f .built_a
+    command: echo built-a > .built_a
+  build_b:
+    scope: worktree
+    check: test -f .built_b
+    command: echo built-b > .built_b
+  build_prod:
+    scope: worktree
+    check: test -f .built_prod
+    command: echo built-prod > .built_prod
+services:
+  alpha:
+    environments:
+      local:
+        bind: { tier: dev }
+        prepare: [build_a]
+        command: "sleep 30"
+      prod:
+        bind: { tier: prod }
+        prepare: [build_prod]
+        command: "sleep 30"
+  beta:
+    environments:
+      local:
+        bind: { tier: dev }
+        prepare: [build_b]
+        command: "sleep 30"
+"#,
+    )
+    .unwrap();
+    run_git(&repo, &["add", "runtree.yaml"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=d@example.org",
+            "commit",
+            "-m",
+            "config",
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-prep",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Dry-run prepare previews without touching disk or spawning daemon, and uses `setup` key.
+    let dry = cli_json(&linked, &state, &["prepare", "--all", "--dry-run"], 0);
+    assert_eq!(dry["dryRun"], true);
+    assert_eq!(dry["all"], true);
+    assert!(dry.get("setup").is_some());
+    assert!(dry.get("hydration").is_none());
+    assert!(!linked.join(".env.shared").exists());
+    assert!(!linked.join(".built_a").exists());
+
+    // 2. `prepare --all` refuses without `--yes` when any environment with `prepare:` is protected (even via context confirm).
+    let confirm_err = cli_json(&linked, &state, &["prepare", "--all"], 4);
+    assert_eq!(confirm_err["error"]["code"], "CONFIRMATION_REQUIRED");
+    assert_eq!(
+        confirm_err["error"]["details"]["protected"],
+        serde_json::json!(["alpha=prod"])
+    );
+
+    // 3. Live `runtree prepare --all --yes` works with `contexts:`, sets up files, and runs all prepare tasks without spawning daemon.
+    let prep = cli_json(
+        &linked,
+        &state,
+        &["prepare", "--all", "--yes", "--compact"],
+        0,
+    );
+    assert_eq!(prep["ok"], true);
+    assert_eq!(prep["dryRun"], false);
+    assert!(prep.get("setup").is_some());
+    assert!(prep.get("hydration").is_none());
+    assert!(
+        prep["nextActions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected nextActions in prepare JSON: {prep}"
+    );
+    assert!(linked.join(".env.shared").is_file());
+    assert!(linked.join(".built_a").is_file());
+    assert!(linked.join(".built_b").is_file());
+    assert!(linked.join(".built_prod").is_file());
+
+    let daemon_st = cli_json(&linked, &state, &["daemon", "status"], 0);
+    assert_eq!(
+        daemon_st["running"], false,
+        "runtree prepare must never spawn the daemon"
+    );
+
+    // 4. Subsequent `runtree start` observes satisfied check gates (`skipped`).
+    let started = cli_json(&linked, &state, &["start", "alpha=local", "--compact"], 0);
+    assert_eq!(started["tasks"]["build_a"]["status"], "skipped");
+    let run_id = started["id"].as_str().unwrap().to_string();
+    cli_json(&linked, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}

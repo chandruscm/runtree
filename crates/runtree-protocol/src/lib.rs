@@ -1081,4 +1081,118 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parses_byte_sizes_and_validates_new_config_fields() {
+        assert_eq!(parse_byte_size("512Mi").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_byte_size("2Gi").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("100MB").unwrap(), 100_000_000);
+        assert_eq!(parse_byte_size("256k").unwrap(), 256_000);
+        assert_eq!(parse_byte_size("64Ki").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("1024B").unwrap(), 1024);
+        assert!(parse_byte_size("0").is_err());
+        assert!(parse_byte_size("0Mi").is_err());
+        assert!(parse_byte_size("-5Mi").is_err());
+        assert!(parse_byte_size("512Xi").is_err());
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("99999999999999Ti").is_err());
+
+        assert!(valid_public_url_template("https://preview.example.test"));
+        assert!(valid_public_url_template("https://{port}-sbx.example.test"));
+        assert!(valid_public_url_template(
+            "http://preview.example.test:{port}"
+        ));
+        assert!(!valid_public_url_template("https://{host}.example.test"));
+        assert!(!valid_public_url_template("https://user:pass@example.test"));
+        assert!(!valid_public_url_template("ftp://example.test"));
+
+        let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "portability",
+            "routing": { "publicUrl": "https://{port}-sbx.example.test" },
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": {
+                            "command": "./serve",
+                            "stdio": "pipe",
+                            "limits": { "maxMemory": "512Mi", "action": "restart" },
+                            "beforeStop": ["flush"],
+                            "afterStop": ["cleanup"]
+                        }
+                    }
+                }
+            },
+            "tasks": {
+                "flush": { "command": "echo flush" },
+                "cleanup": { "command": "echo cleanup" },
+                "rebuild": {
+                    "command": "echo rebuild",
+                    "watch": {
+                        "paths": ["src"],
+                        "ignore": ["*.log", "generated/**"],
+                        "useGitignore": false,
+                        "notifyOnly": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+
+        // Reject invalid limits, unknown stop hooks, non-managed process fields, and bad watch.ignore.
+        for bad in [
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://{unknown}.example.test" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://preview.example.test?token=1" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://preview.example.test#frag" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "routing": { "publicUrl": "https://preview.example.test:1{port}" },
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "services": { "a": { "environments": { "local": { "command": "./a", "limits": { "maxMemory": "0Mi" } } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "services": { "a": { "environments": { "local": { "command": "./a", "beforeStop": ["missing"] } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "services": { "a": { "environments": { "remote": { "url": "https://a.test", "stdio": "pipe" } } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } },
+                "tasks": { "t": { "command": "echo ok", "watch": { "paths": ["."], "ignore": ["../escape"] } } }
+            }),
+            serde_json::json!({
+                "version": 1, "project": "p",
+                "services": { "a": { "environments": { "local": { "command": "./a" } } } },
+                "tasks": { "t": { "command": "echo ok", "watch": { "paths": ["."], "ignore": ["/abs"] } } }
+            }),
+        ] {
+            let cfg: RuntreeConfig = serde_json::from_value(bad).unwrap();
+            assert!(cfg.validate().is_err(), "expected validation failure");
+        }
+        // Missing required `maxMemory` fails at deserialization (matching JSON Schema).
+        let empty_limits = serde_json::json!({
+            "version": 1, "project": "p",
+            "services": { "a": { "environments": { "local": { "command": "./a", "limits": {} } } } }
+        });
+        assert!(serde_json::from_value::<RuntreeConfig>(empty_limits).is_err());
+    }
 }

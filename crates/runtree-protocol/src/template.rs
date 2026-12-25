@@ -214,7 +214,12 @@ pub fn exact_standalone_expr(raw: &str) -> Option<&str> {
 pub fn is_worktree_varying_builtin(other: &str) -> bool {
     if matches!(
         other,
-        "worktree.slug" | "worktree.dbSlug" | "worktree.slot" | "worktree.branch" | "worktree.path"
+        "worktree.slug"
+            | "worktree.dbSlug"
+            | "worktree.slot"
+            | "worktree.branch"
+            | "worktree.path"
+            | "worktree.dataDir"
     ) {
         return true;
     }
@@ -227,7 +232,7 @@ pub fn is_worktree_varying_builtin(other: &str) -> bool {
 
 /// Built-in templates whose value varies across runs within the same checkout.
 pub fn is_run_varying_builtin(other: &str) -> bool {
-    other == "run.id"
+    matches!(other, "run.id" | "run.dir")
 }
 
 /// Returns true when `other` names a built-in runtree template variable (as opposed to an
@@ -662,5 +667,29 @@ mod tests {
                 "expected InvalidSyntax for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn recognizes_scratch_dir_builtins_and_variance() {
+        assert!(is_run_varying_builtin("run.dir"));
+        assert!(is_run_varying_builtin("run.id"));
+        assert!(!is_worktree_varying_builtin("run.dir"));
+
+        assert!(is_worktree_varying_builtin("worktree.dataDir"));
+        assert!(!is_run_varying_builtin("worktree.dataDir"));
+
+        assert!(is_known_builtin_term("run.dir"));
+        assert!(is_known_builtin_term("worktree.dataDir"));
+
+        assert_eq!(
+            parse_expr("run.dir").unwrap(),
+            TemplateExpr::Single(CoalesceTerm::Other("run.dir".into()))
+        );
+        assert_eq!(
+            parse_expr("worktree.dataDir").unwrap(),
+            TemplateExpr::Single(CoalesceTerm::Other("worktree.dataDir".into()))
+        );
+        let fallback = parse_expr("services.cache?.exports.dir ?? run.dir").unwrap();
+        assert_eq!(fallback.terms()[1], CoalesceTerm::Other("run.dir".into()));
     }
 }

@@ -30,11 +30,13 @@ Getting Started:
 
 Core Workflow:
   explain [SVC=ENV...]   Inspect a preset or explicit selection and its dependencies offline
+  prepare [SVC=ENV...]   Run worktree file setup and `prepare:` tasks without starting services
   start [SVC=ENV...]     Start a preset or explicit selections (-i, -p, --save-preset) [alias: up]
   stop [SERVICES...]     Stop services, a run or all runs (--all)       [alias: down]
   restart [SERVICES...]  Restart services or a run (--compact)          [alias: rs]
+  wait                   Block until in-flight watch tasks finish and services settle
   verify [--check ID]    Run smoke checks or retry one exact check (--compact)
-  status                 Inspect runs (--compact, --active, --routes, --logs N) [aliases: ps, ls]
+  status                 Inspect runs (--compact, --active, --all-repos, --routes, --logs N) [aliases: ps, ls]
   logs [SERVICES...]     Observe, filter, summarize, and checkpoint logs (--summary, --after, --grep, -f)
   traffic [SERVICE]      Inspect or stream reverse-proxy HTTP traffic (--errors, --status, --request-id, -f)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
@@ -55,7 +57,7 @@ Setup & Worktrees:
   doctor                 Check configuration, prerequisites and binaries (--services, --compact)
 
 System & Agents:
-  daemon                 Manage background daemon: status, stop, routes, tls
+  daemon                 Manage background daemon: status, stop, runs, routes, default-route, tls
   prompt [KIND]          Generate or copy AI prompts (setup | onboard | operate | debug)
   docs                   Offline reference (--section NAME) & schema (--schema DEF --fields-only)
   completion <SHELL>     Generate shell completions (bash, zsh, fish)
@@ -205,12 +207,36 @@ pub(crate) enum Commands {
         /// Include exhaustive per-field YAML requirement paths in text output
         #[arg(long)]
         verbose: bool,
+        /// Disable local reverse-proxy HTTPS termination (equivalent to RUNTREE_TLS=off)
+        #[arg(long = "no-tls")]
+        no_tls: bool,
     },
     /// Inspect whole-configuration design (`design`, default), expanded YAML/JSON (`config`), or side-by-side input diffs (`diff`)
     Inspect {
         #[command(subcommand)]
         action: Option<InspectAction>,
         /// Emit concise single-line JSON output (for default `design` review)
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Run worktree file setup and `prepare:` tasks without starting services or the daemon
+    Prepare {
+        /// Explicit service=environment pairs (exclusive with -p and --all)
+        #[arg(value_name = "SERVICE=ENV")]
+        services: Vec<String>,
+        /// Prepare every service environment declared in the active config
+        #[arg(long, conflicts_with = "services")]
+        all: bool,
+        /// Preview planned file setup and preparation tasks without running them
+        #[arg(long)]
+        dry_run: bool,
+        /// Seed missing `.env` files from sibling `.env.example` / `.env.sample` templates
+        #[arg(long)]
+        from_example: bool,
+        /// Approve environments, shared settings and preparation tasks that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Emit concise single-line JSON
         #[arg(long)]
         compact: bool,
     },
@@ -256,6 +282,9 @@ pub(crate) enum Commands {
         /// Skip post-start `verify:` smoke checks
         #[arg(long)]
         no_verify: bool,
+        /// Disable local reverse-proxy HTTPS termination (equivalent to RUNTREE_TLS=off)
+        #[arg(long = "no-tls")]
+        no_tls: bool,
         /// Set outbound HTTP proxy environment variables
         #[arg(long)]
         proxy: bool,
@@ -300,9 +329,22 @@ pub(crate) enum Commands {
         /// Approve environments, shared settings and tasks that require confirmation
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Disable local reverse-proxy HTTPS termination (equivalent to RUNTREE_TLS=off)
+        #[arg(long = "no-tls")]
+        no_tls: bool,
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
         #[arg(long)]
         refresh_env: bool,
+    },
+
+    /// Block until in-flight watch tasks finish and managed services are settled
+    Wait {
+        /// Maximum duration to wait before failing with exit code 6 (`WAIT_TIMEOUT`)
+        #[arg(long, default_value = "30s", value_name = "DUR")]
+        timeout: String,
+        /// Emit concise single-line JSON
+        #[arg(long)]
+        compact: bool,
     },
 
     /// Show observed service state, ports and routes across worktrees and runs
@@ -317,8 +359,11 @@ pub(crate) enum Commands {
         /// Show active runs, including runs made up entirely of configured providers
         #[arg(long)]
         active: bool,
+        /// List active runs across every repository registered with the running daemon
+        #[arg(long)]
+        all_repos: bool,
         /// Include up to N recent redacted lines per managed runner (8 KiB maximum)
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "all_repos")]
         logs: Option<u32>,
     },
 
@@ -825,8 +870,23 @@ pub(crate) enum DaemonCommands {
     Status,
     /// Gracefully stop all managed PTYs, close reverse proxy, and shut down daemon
     Stop,
+    /// List active runs across every repository registered with the background daemon
+    Runs {
+        /// Include active runs across all repositories (default behavior; kept as an explicit alias)
+        #[arg(long)]
+        all_repos: bool,
+        /// Emit concise minified JSON
+        #[arg(long)]
+        compact: bool,
+    },
     /// List all live routes registered in runtree's built-in reverse proxy across repos
     Routes,
+    /// Set, inspect, or clear the dynamic fallback target run for reverse-proxy external requests
+    DefaultRoute {
+        /// Clear the dynamic default-route override and return to normal fallback selection
+        #[arg(long)]
+        clear: bool,
+    },
     /// Trust or inspect runtree's built-in local HTTPS Root CA
     Tls {
         #[command(subcommand)]
