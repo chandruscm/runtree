@@ -54,6 +54,15 @@ struct ManagedPane {
     before_stop: Vec<runtree_protocol::TeardownHookSpec>,
     after_stop: Vec<runtree_protocol::TeardownHookSpec>,
     limits: Option<runtree_protocol::ResolvedServiceLimits>,
+    max_restarts: u32,
+    memory_limit_notified: bool,
+}
+
+pub(crate) struct MemoryLimitBreach {
+    pub action: runtree_protocol::LimitAction,
+    pub pid: u32,
+    pub stop_signal: StopSignal,
+    pub stop_timeout_ms: u64,
 }
 
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
@@ -848,6 +857,138 @@ impl PtyManager {
 
     pub fn pane_count(&self) -> usize {
         self.panes.lock().expect("panes map lock").len()
+    }
+
+    pub(crate) fn runner_telemetry_targets(&self) -> Vec<(String, u32)> {
+        let map = self.panes.lock().expect("panes map lock");
+        let mut out = Vec::new();
+        for pane in map.values() {
+            if let Ok(g) = pane.lock()
+                && g.info.running
+                && g.info.kind == PaneKind::Runner
+                && let Some(pid) = g.info.pid
+            {
+                out.push((g.info.pane_id.clone(), pid));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn apply_telemetry(
+        &self,
+        pane_id: &str,
+        mut telemetry: runtree_protocol::ProcessTelemetry,
+    ) -> Option<MemoryLimitBreach> {
+        let pane_arc = {
+            let map = self.panes.lock().expect("panes map lock");
+            map.get(pane_id).cloned()
+        }?;
+        let mut g = pane_arc.lock().ok()?;
+        if !g.info.running {
+            return None;
+        }
+        let Some(lim) = g.limits.clone() else {
+            g.info.telemetry = Some(telemetry);
+            return None;
+        };
+        let exceeded = telemetry.rss_bytes > lim.max_memory_bytes;
+        telemetry.memory_limit_exceeded = exceeded;
+        g.info.telemetry = Some(telemetry);
+
+        if !exceeded {
+            g.memory_limit_notified = false;
+            return None;
+        }
+        if g.memory_limit_notified || g.stop_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        g.memory_limit_notified = true;
+
+        let rss_human = runtree_core::process_probe::format_bytes_compact(telemetry.rss_bytes);
+        let lim_human = runtree_core::process_probe::format_bytes_compact(lim.max_memory_bytes);
+        let action_label = match lim.action {
+            runtree_protocol::LimitAction::Warn => "warn",
+            runtree_protocol::LimitAction::Restart => "restart",
+            runtree_protocol::LimitAction::Stop => "stop",
+        };
+        let dep_key = g.info.deployment_key();
+        let svc_id = g.info.service_id.clone();
+        let gen_id = g.event_ring.generation();
+        g.observation.record_lifecycle(
+            &dep_key,
+            Some(svc_id),
+            Some(gen_id),
+            "memory-limit-exceeded".into(),
+            None,
+            Some(format!(
+                "rss={rss_human} limit={lim_human} action={action_label}"
+            )),
+        );
+
+        let notice = match lim.action {
+            runtree_protocol::LimitAction::Warn => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); action=warn.\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Restart => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); restarting service...\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Stop => format!(
+                "\r\n\x1b[31m[runtree] memory limit exceeded ({rss_human} > {lim_human}); stopping service.\x1b[0m\r\n"
+            ),
+        };
+        let seq = g.push_output(notice.as_bytes());
+        let _ = self.events_tx.send(RpcPushEvent::PaneOutput {
+            pane_id: pane_id.to_string(),
+            seq,
+            data_b64: B64.encode(notice.as_bytes()),
+        });
+
+        match lim.action {
+            runtree_protocol::LimitAction::Warn => None,
+            runtree_protocol::LimitAction::Restart => {
+                if g.info.restart_count < g.max_restarts
+                    && !g.health_restart_requested.load(Ordering::SeqCst)
+                {
+                    g.health_restart_requested.store(true, Ordering::SeqCst);
+                    g.info.pid.map(|pid| MemoryLimitBreach {
+                        action: runtree_protocol::LimitAction::Restart,
+                        pid,
+                        stop_signal: g.stop_signal,
+                        stop_timeout_ms: g.stop_timeout_ms,
+                    })
+                } else {
+                    None
+                }
+            }
+            runtree_protocol::LimitAction::Stop => {
+                g.stop_requested.store(true, Ordering::SeqCst);
+                g.info.pid.map(|pid| MemoryLimitBreach {
+                    action: runtree_protocol::LimitAction::Stop,
+                    pid,
+                    stop_signal: g.stop_signal,
+                    stop_timeout_ms: g.stop_timeout_ms,
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn enforce_memory_limit(&self, breach: MemoryLimitBreach) {
+        match breach.action {
+            runtree_protocol::LimitAction::Warn => {}
+            runtree_protocol::LimitAction::Restart => {
+                let pid = breach.pid;
+                let _ = tokio::task::spawn_blocking(move || cleanup_process_group_sync(pid)).await;
+            }
+            runtree_protocol::LimitAction::Stop => {
+                let pid = breach.pid;
+                let sig = breach.stop_signal;
+                let timeout = breach.stop_timeout_ms;
+                let _ = tokio::task::spawn_blocking(move || {
+                    stop_process_group_graceful_sync(pid, sig, timeout);
+                })
+                .await;
+            }
+        }
     }
 
     /// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held by another
@@ -1709,6 +1850,8 @@ impl PtyManager {
             before_stop: Vec::new(),
             after_stop: Vec::new(),
             limits: None,
+            max_restarts,
+            memory_limit_notified: false,
         }));
 
         {
@@ -1879,6 +2022,8 @@ impl PtyManager {
                                             g.info.restart_count.saturating_add(1);
                                         g.info.consecutive_failures = 0;
                                         g.info.last_health_error = None;
+                                        g.info.telemetry = None;
+                                        g.memory_limit_notified = false;
                                         let new_gen = g.bump_generation();
                                         g.observation.record_lifecycle(
                                             &waiter_deployment,
@@ -2507,6 +2652,44 @@ fn signal_process_tree(root_pid: u32, tracked_pids: &BTreeSet<u32>, sig: Signal)
     }
     for pg in distinct_pgids {
         let _ = killpg(Pid::from_raw(pg as i32), sig);
+    }
+}
+
+fn stop_process_group_graceful_sync(old_pid: u32, stop_signal: StopSignal, stop_timeout_ms: u64) {
+    let my_pid = std::process::id();
+    let my_pgid = getpgrp().as_raw().max(0) as u32;
+    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
+        return;
+    }
+    let root_alive = pid_is_alive(old_pid);
+    if !pgid_has_members(old_pid) && !root_alive {
+        return;
+    }
+    let mut tracked = if root_alive {
+        let mut set = SystemProcessSnapshot::capture_descendants(&[old_pid]);
+        set.insert(old_pid);
+        set
+    } else {
+        BTreeSet::new()
+    };
+    tracked.remove(&my_pid);
+    tracked.remove(&0);
+    tracked.remove(&1);
+
+    let still_alive =
+        |set: &BTreeSet<u32>| pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p));
+
+    let first_sig = match stop_signal {
+        StopSignal::SIGINT => Signal::SIGINT,
+        StopSignal::SIGTERM => Signal::SIGTERM,
+    };
+    signal_process_tree(old_pid, &tracked, first_sig);
+    let deadline = Instant::now() + Duration::from_millis(stop_timeout_ms.clamp(250, 15_000));
+    while Instant::now() < deadline && still_alive(&tracked) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if still_alive(&tracked) {
+        signal_process_tree(old_pid, &tracked, Signal::SIGKILL);
     }
 }
 

@@ -661,23 +661,41 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                         let Some(ctx) = weak_ctx.upgrade() else {
                             break;
                         };
-                        let mut runs = ctx.runs.lock().unwrap();
-                        for run in runs.values_mut() {
-                            if run.verify_observed_at.is_some()
-                                && !run.verify_observations.is_empty()
-                                && run.origins.get(&ev.service_id)
-                                    == Some(&runtree_protocol::ServiceOrigin::Runtree)
-                                && run.try_service_key(&ev.service_id).as_ref()
-                                    == Some(&ev.deployment)
-                            {
-                                run.verify_stale_reason = Some(ev.reason.into());
+                        let runs_snapshot: Vec<runtree_protocol::RunRecord> = {
+                            let mut runs = ctx.runs.lock().unwrap();
+                            for run in runs.values_mut() {
+                                if run.verify_observed_at.is_some()
+                                    && !run.verify_observations.is_empty()
+                                    && run.origins.get(&ev.service_id)
+                                        == Some(&runtree_protocol::ServiceOrigin::Runtree)
+                                    && run.try_service_key(&ev.service_id).as_ref()
+                                        == Some(&ev.deployment)
+                                {
+                                    run.verify_stale_reason = Some(ev.reason.into());
+                                }
                             }
+                            if ev.reason == "service-restarted" {
+                                runs.values().cloned().collect()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        if !runs_snapshot.is_empty() {
+                            ctx.workers.lock().unwrap().clear_stale_for_matching_runs(
+                                &runs_snapshot,
+                                &ev.service_id,
+                                &ev.deployment,
+                            );
                         }
                     }
                 }
             }
         });
     }
+
+    // Background process-tree telemetry sampler & per-service memory watchdog.
+    let _telemetry_handle =
+        crate::telemetry::spawn_telemetry_loop(Arc::clone(&ctx.pty), shutdown_tx.subscribe());
 
     // Listen for SIGINT / SIGTERM to shut down cleanly
     let sig_tx = shutdown_tx.clone();
@@ -1924,11 +1942,9 @@ async fn process_client_line(
                 })
             }
         },
-        RpcMethod::WaitSettled(_) => Err(RuntreeError::new(
-            "UNSUPPORTED",
-            "WaitSettled is not yet enabled",
-            ExitCode::GeneralError,
-        )),
+        RpcMethod::WaitSettled(wait_req) => Box::pin(handle_wait_settled(ctx, wait_req))
+            .await
+            .map(RpcResultData::WaitSettled),
         RpcMethod::AllocatePorts { count } => {
             if count == 0 || count > MAX_ALLOCATE_PORTS_COUNT {
                 Err(RuntreeError::new(
@@ -1954,11 +1970,26 @@ async fn process_client_line(
                     port,
                 })
         }
-        RpcMethod::StartService(s_req) => ctx
-            .pty
-            .start_service(*s_req)
-            .await
-            .map(RpcResultData::Started),
+        RpcMethod::StartService(s_req) => {
+            let svc_id = s_req.service_id.clone();
+            let dep_key = runtree_protocol::DeploymentKey::new(
+                &s_req.repo_root,
+                &s_req.env_name,
+                &s_req.worktree_path,
+                s_req.scope,
+            );
+            let res = ctx.pty.start_service(*s_req).await;
+            if res.is_ok() {
+                let runs_snapshot: Vec<runtree_protocol::RunRecord> =
+                    ctx.runs.lock().unwrap().values().cloned().collect();
+                ctx.workers.lock().unwrap().clear_stale_for_matching_runs(
+                    &runs_snapshot,
+                    &svc_id,
+                    &dep_key,
+                );
+            }
+            res.map(RpcResultData::Started)
+        }
         RpcMethod::StopService(stop_req) => ctx
             .pty
             .stop_service(&stop_req)
@@ -2754,6 +2785,155 @@ async fn process_client_line(
         }
     }
     true
+}
+
+async fn handle_wait_settled(
+    ctx: &Arc<DaemonCtx>,
+    req: runtree_protocol::WaitSettledRequest,
+) -> RuntreeResult<runtree_protocol::WaitSettledResponse> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(req.timeout_ms.max(100));
+    let mut settled_rx = ctx.workers.lock().unwrap().subscribe_settled();
+    let mut events_rx = ctx.events_tx.subscribe();
+
+    loop {
+        let run_opt = {
+            let runs = ctx.runs.lock().unwrap();
+            if let Some(r) = runs.get(&req.key) {
+                Some(r.clone())
+            } else {
+                let pending = ctx.pending_starts.lock().unwrap();
+                pending.get(&req.key).map(|e| e.run.clone())
+            }
+        };
+        let Some(run) = run_opt else {
+            return Err(RuntreeError::new(
+                "RUN_NOT_FOUND",
+                format!("No active run found for selection `{}`", req.key.env_name),
+                ExitCode::NotFound,
+            )
+            .with_hint(
+                "Start the run first or check active runs with `runtree status --active`.",
+            ));
+        };
+
+        // 1. Fail fast if any attached watch/scheduled task failed.
+        let failed_tasks = ctx.workers.lock().unwrap().failed_tasks_for_run(&run.id);
+        if let Some((task_id, status)) = failed_tasks.into_iter().next() {
+            if let Some(failure) = status.failure {
+                return Err(*failure);
+            }
+            return Err(RuntreeError::new(
+                "TASK_FAILED",
+                format!("Watched task `{task_id}` failed"),
+                ExitCode::GeneralError,
+            )
+            .with_detail("task", task_id.into())
+            .with_detail("runId", run.id.into())
+            .with_hint(
+                "Inspect `runtree status --active --compact --json` and fix the failing task.",
+            ));
+        }
+
+        // 2. Inspect owned managed runner panes for exits or active health degradation.
+        let panes = ctx.pty.list_panes();
+        let mut unsettled_services: Vec<String> = Vec::new();
+        for (svc_id, origin) in &run.origins {
+            if *origin != runtree_protocol::ServiceOrigin::Runtree {
+                continue;
+            }
+            let Some(svc_key) = run.try_service_key(svc_id) else {
+                continue;
+            };
+            let runner = panes.iter().find(|p| {
+                p.kind == runtree_protocol::PaneKind::Runner
+                    && p.service_id == *svc_id
+                    && p.deployment_key() == svc_key
+            });
+            if let Some(pane) = runner {
+                if !pane.running {
+                    let excerpt = ctx
+                        .pty
+                        .recent_logs(&pane.pane_id, 40)
+                        .ok()
+                        .map(|e| e.recent_logs);
+                    let mut err = RuntreeError::new(
+                        "SERVICE_EXITED",
+                        format!(
+                            "Service `{svc_id}` exited while waiting for run `{}` to settle (exit code {:?})",
+                            run.id, pane.exit_code
+                        ),
+                        ExitCode::ServiceExited,
+                    )
+                    .with_detail("service", svc_id.clone().into())
+                    .with_detail("runId", run.id.clone().into())
+                    .with_detail("exitCode", serde_json::json!(pane.exit_code))
+                    .with_hint(format!(
+                        "Inspect logs with `runtree logs {svc_id} --tail 80` and fix the failure."
+                    ));
+                    if let Some(lines) = excerpt {
+                        err = err.with_detail("recentLogs", serde_json::json!(lines));
+                    }
+                    return Err(err);
+                }
+                if matches!(
+                    pane.health,
+                    Some(
+                        runtree_protocol::ServiceHealthState::Unhealthy
+                            | runtree_protocol::ServiceHealthState::Degraded
+                    )
+                ) {
+                    unsettled_services.push(svc_id.clone());
+                }
+            }
+        }
+
+        let (in_flight_tasks, stale_services) = {
+            let workers = ctx.workers.lock().unwrap();
+            (
+                workers.in_flight_tasks_for_run(&run.id),
+                workers.stale_services_for_run(&run.id),
+            )
+        };
+
+        if !run.starting && in_flight_tasks.is_empty() && unsettled_services.is_empty() {
+            return Ok(runtree_protocol::WaitSettledResponse {
+                run_id: run.id,
+                settled: true,
+                waited_ms: started.elapsed().as_millis() as u64,
+                stale: !stale_services.is_empty(),
+                stale_services,
+                cursor: ctx.observation.current_cursor(),
+            });
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntreeError::new(
+                "WAIT_TIMEOUT",
+                format!(
+                    "Timed out after {}ms waiting for run `{}` to settle",
+                    req.timeout_ms, run.id
+                ),
+                ExitCode::ReadyTimeout,
+            )
+            .with_detail("runId", run.id.into())
+            .with_detail("starting", serde_json::json!(run.starting))
+            .with_detail("inFlightTasks", serde_json::json!(in_flight_tasks))
+            .with_detail("unsettledServices", serde_json::json!(unsettled_services))
+            .with_hint(
+                "Inspect `runtree status --active --compact --json` or pass a longer `--timeout`.",
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let slice = remaining.min(Duration::from_millis(150));
+        tokio::select! {
+            _ = settled_rx.changed() => {}
+            _ = events_rx.recv() => {}
+            _ = tokio::time::sleep(slice) => {}
+        }
+    }
 }
 
 #[cfg(test)]

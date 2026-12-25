@@ -11,6 +11,7 @@ pub mod proxy;
 pub mod pty_manager;
 pub mod server;
 mod stop;
+pub mod telemetry;
 pub mod tls;
 mod triggers;
 

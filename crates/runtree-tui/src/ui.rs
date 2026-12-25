@@ -516,6 +516,17 @@ fn render_sidebar(
             } else {
                 ""
             };
+            let stale_tag = if svc.stale { " ~stale" } else { "" };
+            let mem_tag = svc
+                .telemetry
+                .filter(|_| svc.state == ServiceState::Running)
+                .map(|t| {
+                    format!(
+                        " {}",
+                        runtree_core::process_probe::format_bytes_compact(t.rss_bytes)
+                    )
+                })
+                .unwrap_or_default();
             let port_tag = svc.port.map(|p| format!(" :{p}")).unwrap_or_default();
             let prefix = if is_selected {
                 symbol("› ", "> ")
@@ -538,6 +549,15 @@ fn render_sidebar(
                 ),
                 Span::styled(port_tag, Style::default().fg(Color::Cyan)),
                 Span::styled(shared_tag, Style::default().fg(Color::Yellow)),
+                Span::styled(stale_tag, Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    mem_tag,
+                    if svc.telemetry.is_some_and(|t| t.memory_limit_exceeded) {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    },
+                ),
             ]);
             let style = if is_selected {
                 Style::default().add_modifier(Modifier::BOLD)

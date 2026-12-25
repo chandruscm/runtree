@@ -94,13 +94,29 @@ pub fn subscriptions(
     Ok(tasks.into_values().collect())
 }
 
-#[derive(Default)]
-pub struct Workers(BTreeMap<String, Worker>);
+pub struct Workers {
+    map: BTreeMap<String, Worker>,
+    settled_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        let (settled_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            map: BTreeMap::new(),
+            settled_tx,
+        }
+    }
+}
 
 struct Worker {
     spec: Arc<TaskSubscription>,
     owners: BTreeMap<String, Vec<String>>,
     state: Arc<Mutex<TaskStatus>>,
+    events: Arc<Events>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    stale_seq: Arc<std::sync::atomic::AtomicU64>,
+    cleared_stale: BTreeMap<(String, String), u64>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -150,6 +166,135 @@ pub async fn prepare_subscriptions(
 }
 
 impl Workers {
+    pub fn subscribe_settled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.settled_tx.subscribe()
+    }
+
+    pub fn in_flight_tasks_for_run(&self, run_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in self.map.values() {
+            if w.owners.contains_key(run_id)
+                && (w.busy.load(std::sync::atomic::Ordering::Acquire)
+                    || w.events
+                        .pending_event
+                        .load(std::sync::atomic::Ordering::Acquire))
+            {
+                out.push(w.spec.task.id.clone());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn failed_tasks_for_run(&self, run_id: &str) -> Vec<(String, TaskStatus)> {
+        let mut out = Vec::new();
+        for w in self.map.values() {
+            if w.owners.contains_key(run_id) {
+                let st = w.state.lock().unwrap().clone();
+                if st.status == "failed" {
+                    out.push((w.spec.task.id.clone(), st));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn stale_services_for_run(&self, run_id: &str) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for w in self.map.values() {
+            let Some(consumers) = w.owners.get(run_id) else {
+                continue;
+            };
+            if !w.spec.notify_only {
+                continue;
+            }
+            let is_pending = w.state.lock().unwrap().status == "pending";
+            if !is_pending {
+                continue;
+            }
+            let seq = w.stale_seq.load(std::sync::atomic::Ordering::Acquire);
+            for svc in consumers {
+                let cleared = w
+                    .cleared_stale
+                    .get(&(run_id.to_string(), svc.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if cleared < seq {
+                    let entry = out.entry(svc.clone()).or_default();
+                    if !entry.contains(&w.spec.task.id) {
+                        entry.push(w.spec.task.id.clone());
+                    }
+                }
+            }
+        }
+        for tasks in out.values_mut() {
+            tasks.sort();
+        }
+        out
+    }
+
+    /// Marks `notifyOnly` staleness cleared for `(run_id, service_id)` after that service restarts.
+    pub fn clear_stale_for_service(&mut self, run_id: &str, service_id: &str) {
+        let mut changed = false;
+        for w in self.map.values_mut() {
+            let owns_svc = w
+                .owners
+                .get(run_id)
+                .is_some_and(|consumers| consumers.iter().any(|c| c == service_id));
+            if !owns_svc || !w.spec.notify_only {
+                continue;
+            }
+            let seq = w.stale_seq.load(std::sync::atomic::Ordering::Acquire);
+            w.cleared_stale
+                .insert((run_id.to_string(), service_id.to_string()), seq);
+            changed = true;
+
+            // If no remaining owner/service pair is still stale for this worker, reset status to watching.
+            let any_still_stale = w.owners.iter().any(|(rid, svcs)| {
+                svcs.iter().any(|svc| {
+                    w.cleared_stale
+                        .get(&(rid.clone(), svc.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                        < seq
+                })
+            });
+            if !any_still_stale {
+                let mut st = w.state.lock().unwrap();
+                if st.status == "pending" {
+                    st.status = if w.spec.paths.is_empty() {
+                        "scheduled"
+                    } else {
+                        "watching"
+                    }
+                    .into();
+                }
+            }
+        }
+        if changed {
+            let next = self.settled_tx.borrow().wrapping_add(1);
+            let _ = self.settled_tx.send(next);
+        }
+    }
+
+    /// Clears `notifyOnly` staleness for every run referencing `service_id` on the matching deployment key.
+    pub fn clear_stale_for_matching_runs(
+        &mut self,
+        runs: &[RunRecord],
+        service_id: &str,
+        pane_dep_key: &runtree_protocol::DeploymentKey,
+    ) {
+        for run in runs {
+            if run
+                .try_service_key(service_id)
+                .is_some_and(|k| k == *pane_dep_key)
+            {
+                self.clear_stale_for_service(&run.id, service_id);
+            }
+        }
+    }
+
     /// Compare effective inputs, ignoring presentation and ownership metadata.
     /// Only stable field names may leave the daemon, never environment values.
     pub fn check(
@@ -158,7 +303,7 @@ impl Workers {
         spec: &TaskSubscription,
         reconcile: bool,
     ) -> RuntreeResult<bool> {
-        let Some(worker) = self.0.get(&spec.task.lock_key) else {
+        let Some(worker) = self.map.get(&spec.task.lock_key) else {
             return Ok(true);
         };
         let old = &worker.spec;
@@ -204,6 +349,11 @@ impl Workers {
             _ => compare("check", true),
         }
         compare("watch.paths", old.paths != spec.paths);
+        compare("watch.ignore", old.ignore != spec.ignore);
+        compare(
+            "watch.useGitignore",
+            old.use_gitignore != spec.use_gitignore,
+        );
         compare("watch.debounce", old.debounce_ms != spec.debounce_ms);
         compare("watch.notifyOnly", old.notify_only != spec.notify_only);
         compare("interval", old.interval_ms != spec.interval_ms);
@@ -240,17 +390,19 @@ impl Workers {
 
     pub fn snapshot(&self, mut run: RunRecord) -> RunRecord {
         run.tasks.clear();
-        for w in self.0.values().filter(|w| w.owners.contains_key(&run.id)) {
+        for w in self.map.values().filter(|w| w.owners.contains_key(&run.id)) {
             let mut state = w.state.lock().unwrap().clone();
             state.owners = w.owners.len();
             run.tasks.insert(w.spec.task.id.clone(), state);
         }
+        run.stale_services = self.stale_services_for_run(&run.id);
         run
     }
 
     pub fn forget(&mut self, id: &str) {
-        self.0.retain(|_, w| {
+        self.map.retain(|_, w| {
             w.owners.remove(id);
+            w.cleared_stale.retain(|(rid, _), _| rid != id);
             !w.owners.is_empty()
         });
     }
@@ -274,13 +426,15 @@ impl Workers {
     ) -> RuntreeResult<()> {
         let Some(specs) = specs else {
             // Partial stop: use recorded consumers, even if the config disappeared.
-            self.0.retain(|_, w| {
+            self.map.retain(|_, w| {
                 if let Some(ids) = w.owners.get_mut(&run.id) {
                     ids.retain(|id| run.origins.contains_key(id));
                     if ids.is_empty() {
                         w.owners.remove(&run.id);
                     }
                 }
+                w.cleared_stale
+                    .retain(|(rid, svc), _| rid != &run.id || run.origins.contains_key(svc));
                 !w.owners.is_empty()
             });
             return Ok(());
@@ -316,23 +470,38 @@ impl Workers {
                 failure_phase: None,
                 failure: None,
             }));
+            let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stale_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let spec = Arc::new(spec);
-            let handle = tokio::spawn(drive(spec.clone(), events, watcher, state.clone()));
-            self.0.insert(
+            let handle = tokio::spawn(drive(
+                spec.clone(),
+                events.clone(),
+                watcher,
+                state.clone(),
+                busy.clone(),
+                stale_seq.clone(),
+                self.settled_tx.clone(),
+            ));
+            self.map.insert(
                 key,
                 Worker {
                     spec,
                     owners: BTreeMap::new(),
                     state,
+                    events,
+                    busy,
+                    stale_seq,
+                    cleared_stale: BTreeMap::new(),
                     handle,
                 },
             );
         }
-        self.0.retain(|key, w| {
+        self.map.retain(|key, w| {
             if let Some(consumers) = claims.remove(key) {
                 w.owners.insert(run.id.clone(), consumers);
             } else {
                 w.owners.remove(&run.id);
+                w.cleared_stale.retain(|(rid, _), _| rid != &run.id);
             }
             !w.owners.is_empty()
         });
@@ -345,6 +514,327 @@ struct Events {
     // Notify retains one permit, so a busy task has at most one pending evaluation.
     changed: Notify,
     rearm: std::sync::atomic::AtomicBool,
+    pending_event: std::sync::atomic::AtomicBool,
+}
+
+const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".runtree",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    ".turbo",
+    ".cache",
+];
+
+#[cfg(target_os = "linux")]
+const MAX_LINUX_WATCH_DIRS: usize = 4_096;
+
+#[derive(Debug, Clone)]
+struct IgnoreRule {
+    base_dir: PathBuf,
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    has_slash: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WatchIgnoreMatcher {
+    explicit_dir_names: std::collections::BTreeSet<String>,
+    rules: Vec<IgnoreRule>,
+}
+
+fn parse_ignore_pattern(base_dir: &Path, raw_line: &str) -> Option<IgnoreRule> {
+    let trimmed = raw_line.trim_end_matches('\r');
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut pat = trimmed.trim();
+    if pat.is_empty() || pat.starts_with('#') {
+        return None;
+    }
+    let negated = if let Some(rest) = pat.strip_prefix('!') {
+        pat = rest;
+        true
+    } else {
+        false
+    };
+    let dir_only = if let Some(rest) = pat.strip_suffix('/') {
+        pat = rest;
+        true
+    } else {
+        false
+    };
+    let anchored = if let Some(rest) = pat.strip_prefix('/') {
+        pat = rest;
+        true
+    } else {
+        false
+    };
+    let pat = pat.trim_start_matches("./");
+    if pat.is_empty() {
+        return None;
+    }
+    let has_slash = pat.contains('/');
+    Some(IgnoreRule {
+        base_dir: base_dir.to_path_buf(),
+        pattern: pat.to_string(),
+        negated,
+        dir_only,
+        anchored: anchored || has_slash,
+        has_slash,
+    })
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice(p: &[char], t: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
+        // Collapse consecutive '*'
+        let mut next = 2;
+        while next < p.len() && p[next] == '*' {
+            next += 1;
+        }
+        // `**/` can match zero or more path segments
+        if next < p.len() && p[next] == '/' {
+            let rest = &p[next + 1..];
+            if glob_match_slice(rest, t) {
+                return true;
+            }
+            for i in 0..t.len() {
+                if t[i] == '/' && glob_match_slice(rest, &t[i + 1..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Trailing `**` matches anything
+        let rest = &p[next..];
+        if rest.is_empty() {
+            return true;
+        }
+        for i in 0..=t.len() {
+            if glob_match_slice(rest, &t[i..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if p[0] == '*' {
+        // Single `*` matches any sequence except `/`
+        let rest = &p[1..];
+        for i in 0..=t.len() {
+            if glob_match_slice(rest, &t[i..]) {
+                return true;
+            }
+            if i < t.len() && t[i] == '/' {
+                break;
+            }
+        }
+        return false;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    if p[0] == '?' && t[0] != '/' {
+        return glob_match_slice(&p[1..], &t[1..]);
+    }
+    if p[0] == t[0] {
+        return glob_match_slice(&p[1..], &t[1..]);
+    }
+    false
+}
+
+impl IgnoreRule {
+    fn matches(&self, path: &Path, is_dir: bool) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.base_dir) else {
+            return false;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            return false;
+        }
+        if self.anchored {
+            if self.dir_only {
+                if is_dir && glob_match(&self.pattern, &rel_str) {
+                    return true;
+                }
+                // Check ancestor directory prefixes when checking a file inside an ignored dir.
+                for anc in rel.ancestors().skip(1) {
+                    let s = anc.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() && glob_match(&self.pattern, &s) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if glob_match(&self.pattern, &rel_str) {
+                return true;
+            }
+            if !self.has_slash {
+                // Anchored single segment (e.g. `/build`): also ignores descendants inside it.
+                for anc in rel.ancestors().skip(1) {
+                    let s = anc.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() && glob_match(&self.pattern, &s) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Unanchored pattern (e.g. `*.log`, `node_modules`, `tmp/`): match basename or any ancestor component.
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if comps.is_empty() {
+            return false;
+        }
+        let check_len = if self.dir_only && !is_dir {
+            comps.len().saturating_sub(1)
+        } else {
+            comps.len()
+        };
+        comps[..check_len]
+            .iter()
+            .any(|seg| glob_match(&self.pattern, seg))
+    }
+}
+
+impl WatchIgnoreMatcher {
+    fn build(cwd: &Path, watch_paths: &[String], ignore: &[String], use_gitignore: bool) -> Self {
+        let mut explicit_dir_names = std::collections::BTreeSet::new();
+        for raw in watch_paths {
+            for comp in Path::new(raw).components() {
+                if let std::path::Component::Normal(os) = comp {
+                    explicit_dir_names.insert(os.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut rules = Vec::new();
+        if use_gitignore {
+            // Walk upward to git root (if any) so root `.gitignore` applies before deeper ones.
+            let mut dirs = Vec::new();
+            let mut cur = Some(cwd);
+            while let Some(d) = cur {
+                dirs.push(d.to_path_buf());
+                if d.join(".git").exists() {
+                    break;
+                }
+                cur = d.parent();
+            }
+            dirs.reverse();
+            for d in dirs {
+                Self::load_gitignore_into(&d, &mut rules);
+            }
+        }
+        for pat in ignore {
+            if let Some(rule) = parse_ignore_pattern(cwd, pat) {
+                rules.push(rule);
+            }
+        }
+        Self {
+            explicit_dir_names,
+            rules,
+        }
+    }
+
+    fn load_gitignore_into(dir: &Path, rules: &mut Vec<IgnoreRule>) {
+        let gi = dir.join(".gitignore");
+        if let Ok(content) = std::fs::read_to_string(&gi) {
+            for line in content.lines() {
+                if let Some(rule) = parse_ignore_pattern(dir, line) {
+                    rules.push(rule);
+                }
+            }
+        }
+    }
+
+    fn push_dir_gitignore(&mut self, dir: &Path) {
+        Self::load_gitignore_into(dir, &mut self.rules);
+    }
+
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        // Default ignored directory names (unless explicitly referenced in watch.paths).
+        let comps: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let dir_check_len = if is_dir {
+            comps.len()
+        } else {
+            comps.len().saturating_sub(1)
+        };
+        let mut ignored = comps[..dir_check_len].iter().any(|seg| {
+            DEFAULT_IGNORED_DIRS.contains(&seg.as_str()) && !self.explicit_dir_names.contains(seg)
+        });
+        for rule in &self.rules {
+            if rule.matches(path, is_dir) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_unignored_dirs(
+    root: &Path,
+    matcher: &mut WatchIgnoreMatcher,
+    use_gitignore: bool,
+    out: &mut std::collections::BTreeSet<PathBuf>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= MAX_LINUX_WATCH_DIRS {
+            break;
+        }
+        if !out.insert(dir.clone()) {
+            continue;
+        }
+        if use_gitignore && dir != root {
+            matcher.push_dir_gitignore(&dir);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Skip symlinks to prevent directory traversal cycles.
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let p = entry.path();
+            if matcher.is_ignored(&p, true) {
+                continue;
+            }
+            stack.push(p);
+        }
+    }
 }
 
 fn subscribe(
@@ -367,6 +857,8 @@ fn subscribe(
         .canonicalize()
         .map_err(|_| fail())?;
     let paths: Vec<_> = spec.paths.iter().map(|p| cwd.join(p)).collect();
+    let mut matcher =
+        WatchIgnoreMatcher::build(&cwd, &spec.paths, &spec.ignore, spec.use_gitignore);
     let mut roots = BTreeMap::<PathBuf, bool>::new();
     for path in &paths {
         // Watch parents too: editors replace files with rename, and a removed
@@ -381,7 +873,22 @@ fn subscribe(
             roots.insert(path.clone(), true);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    let linux_dirs: std::collections::BTreeSet<PathBuf> = {
+        let mut dirs = std::collections::BTreeSet::new();
+        for (path, recursive) in &roots {
+            if *recursive {
+                collect_unignored_dirs(path, &mut matcher, spec.use_gitignore, &mut dirs);
+            } else {
+                dirs.insert(path.clone());
+            }
+        }
+        dirs
+    };
+
     let events = events.clone();
+    let matcher = Arc::new(matcher);
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let mut rearm = true;
         if let Ok(event) = event
@@ -390,38 +897,65 @@ fn subscribe(
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
-            rearm = event
+            let relevant_paths: Vec<&PathBuf> = event
                 .paths
                 .iter()
-                .any(|p| paths.iter().any(|root| root.starts_with(p)));
-            if !rearm
-                && !event
-                    .paths
-                    .iter()
-                    .any(|p| paths.iter().any(|root| p.starts_with(root)))
-            {
+                .filter(|p| {
+                    let is_ancestor_of_root = paths.iter().any(|root| root.starts_with(p));
+                    if is_ancestor_of_root {
+                        return true;
+                    }
+                    let inside_root = paths.iter().any(|root| p.starts_with(root));
+                    if !inside_root {
+                        return false;
+                    }
+                    !matcher.is_ignored(p, p.is_dir())
+                })
+                .collect();
+            if relevant_paths.is_empty() {
                 return;
             }
+            let new_dir_created = matches!(event.kind, EventKind::Create(_))
+                && relevant_paths.iter().any(|p| p.is_dir());
+            rearm = new_dir_created
+                || relevant_paths
+                    .iter()
+                    .any(|p| paths.iter().any(|root| root.starts_with(p)));
         }
         if rearm {
             events
                 .rearm
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        events
+            .pending_event
+            .store(true, std::sync::atomic::Ordering::Release);
         events.changed.notify_one();
     })
     .map_err(|_| fail())?;
-    for (path, recursive) in roots {
-        watcher
-            .watch(
-                &path,
-                if recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                },
-            )
-            .map_err(|_| fail())?;
+
+    #[cfg(target_os = "linux")]
+    {
+        for dir in linux_dirs {
+            watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .map_err(|_| fail())?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        for (path, recursive) in roots {
+            watcher
+                .watch(
+                    &path,
+                    if recursive {
+                        RecursiveMode::Recursive
+                    } else {
+                        RecursiveMode::NonRecursive
+                    },
+                )
+                .map_err(|_| fail())?;
+        }
     }
     Ok(Some(watcher))
 }
@@ -431,6 +965,9 @@ async fn drive(
     events: Arc<Events>,
     mut watcher: Option<RecommendedWatcher>,
     state: Arc<Mutex<TaskStatus>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    stale_seq: Arc<std::sync::atomic::AtomicU64>,
+    settled_tx: tokio::sync::watch::Sender<u64>,
 ) {
     let mut interval = spec.interval_ms.map(|ms| {
         let duration = Duration::from_millis(ms);
@@ -458,6 +995,10 @@ async fn drive(
             _ = change => spec.notify_only,
             _ = tick => false,
         };
+        busy.store(true, std::sync::atomic::Ordering::Release);
+        events
+            .pending_event
+            .store(false, std::sync::atomic::Ordering::Release);
         if events
             .rearm
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -483,6 +1024,9 @@ async fn drive(
                         s.failure_phase = Some("watch".into());
                         s.failure = Some(Box::new(e));
                     }
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                    let next = settled_tx.borrow().wrapping_add(1);
+                    let _ = settled_tx.send(next);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     events
                         .rearm
@@ -500,21 +1044,31 @@ async fn drive(
             s.failure = None;
         })
         .await;
-        let mut s = state.lock().unwrap();
-        s.watching = watcher.is_some();
-        match result {
-            Ok(result) => s.status = result.status.into(),
-            Err(error) => {
-                s.status = "failed".into();
-                s.error_code = Some(error.code.clone());
-                s.failure_phase = error
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("phase")?.as_str())
-                    .map(str::to_owned);
-                s.failure = Some(Box::new(error));
+        {
+            let mut s = state.lock().unwrap();
+            s.watching = watcher.is_some();
+            match result {
+                Ok(result) => {
+                    s.status = result.status.into();
+                    if notify_only && s.status == "pending" {
+                        stale_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                Err(error) => {
+                    s.status = "failed".into();
+                    s.error_code = Some(error.code.clone());
+                    s.failure_phase = error
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("phase")?.as_str())
+                        .map(str::to_owned);
+                    s.failure = Some(Box::new(error));
+                }
             }
         }
+        busy.store(false, std::sync::atomic::Ordering::Release);
+        let next = settled_tx.borrow().wrapping_add(1);
+        let _ = settled_tx.send(next);
     }
 }
 
@@ -573,12 +1127,16 @@ mod tests {
             failure_phase: None,
             failure: None,
         }));
-        workers.0.insert(
+        workers.map.insert(
             base.task.lock_key.clone(),
             Worker {
                 spec: Arc::new(base),
                 owners: BTreeMap::from([("run-a".into(), vec!["app".into()])]),
                 state,
+                events: Arc::new(Events::default()),
+                busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stale_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                cleared_stale: BTreeMap::new(),
                 handle: tokio::spawn(async {}),
             },
         );
@@ -596,6 +1154,87 @@ mod tests {
             err.details.unwrap()["changedFields"],
             serde_json::json!(["env"])
         );
+    }
+
+    #[test]
+    fn watch_ignore_matcher_handles_defaults_gitignore_globs_and_negation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "# comment\n*.log\n!important.log\ngenerated/\n/root-only.txt\n",
+        )
+        .unwrap();
+
+        let matcher = WatchIgnoreMatcher::build(
+            root,
+            &[".".into()],
+            &["**/*.tmp".into(), "scratch/".into()],
+            true,
+        );
+        // Defaults
+        assert!(matcher.is_ignored(&root.join("node_modules/pkg/index.js"), false));
+        assert!(matcher.is_ignored(&root.join("target"), true));
+        assert!(matcher.is_ignored(&root.join(".git/HEAD"), false));
+        // .gitignore + negation
+        assert!(matcher.is_ignored(&root.join("app.log"), false));
+        assert!(!matcher.is_ignored(&root.join("important.log"), false));
+        assert!(matcher.is_ignored(&root.join("generated/out.rs"), false));
+        assert!(matcher.is_ignored(&root.join("root-only.txt"), false));
+        assert!(!matcher.is_ignored(&root.join("sub/root-only.txt"), false));
+        // Explicit ignore
+        assert!(matcher.is_ignored(&root.join("src/a/foo.tmp"), false));
+        assert!(matcher.is_ignored(&root.join("scratch/data.bin"), false));
+        // Normal tracked source
+        assert!(!matcher.is_ignored(&root.join("src/main.rs"), false));
+    }
+
+    #[tokio::test]
+    async fn stale_services_surface_pending_notify_only_tasks_and_clear_on_restart() {
+        let mut spec = sample_spec("/usr/bin", None);
+        spec.paths = vec!["src".into()];
+        spec.notify_only = true;
+        let mut workers = Workers::default();
+        let state = Arc::new(Mutex::new(TaskStatus {
+            status: "pending".into(),
+            scope: ServiceScope::Worktree,
+            watching: true,
+            scheduled: false,
+            owners: 1,
+            error_code: None,
+            failure_phase: None,
+            failure: None,
+        }));
+        workers.map.insert(
+            spec.task.lock_key.clone(),
+            Worker {
+                spec: Arc::new(spec),
+                owners: BTreeMap::from([("run-a".into(), vec!["api".into(), "web".into()])]),
+                state: state.clone(),
+                events: Arc::new(Events::default()),
+                busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stale_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                cleared_stale: BTreeMap::new(),
+                handle: tokio::spawn(async {}),
+            },
+        );
+
+        let stale = workers.stale_services_for_run("run-a");
+        assert_eq!(stale.get("api"), Some(&vec!["sync".to_string()]));
+        assert_eq!(stale.get("web"), Some(&vec!["sync".to_string()]));
+
+        // Restarting `api` clears staleness for `api` while keeping `web` stale.
+        workers.clear_stale_for_service("run-a", "api");
+        let stale2 = workers.stale_services_for_run("run-a");
+        assert!(!stale2.contains_key("api"));
+        assert_eq!(stale2.get("web"), Some(&vec!["sync".to_string()]));
+        assert_eq!(state.lock().unwrap().status, "pending");
+
+        // Restarting `web` clears the remaining stale consumer and resets worker status to watching.
+        workers.clear_stale_for_service("run-a", "web");
+        assert!(workers.stale_services_for_run("run-a").is_empty());
+        assert_eq!(state.lock().unwrap().status, "watching");
     }
 
     #[tokio::test]
