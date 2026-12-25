@@ -652,14 +652,47 @@ def is_pure_env_assignment(tokens: list[str]) -> bool:
     return idx < len(tokens) and all(ENV_ASSIGN_RE.match(t) for t in tokens[idx:])
 
 
+def _skip_env_wrapper(tokens: list[str], idx: int) -> int:
+    """Skip leading KEY=VAL assignments and POSIX `env` wrapper flags/assignments."""
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if tok == "env" or tok.endswith("/env"):
+            idx += 1
+            while idx < len(tokens):
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-i", "-", "-0", "--ignore-environment", "--null"):
+                    idx += 1
+                    continue
+                if arg in ("-u", "--unset", "-C", "--chdir"):
+                    idx += 2
+                    continue
+                if arg.startswith(("--unset=", "--chdir=")):
+                    idx += 1
+                    continue
+                if arg.startswith("-u") and len(arg) > 2:
+                    idx += 1
+                    continue
+                if ENV_ASSIGN_RE.match(arg):
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    return idx
+
+
 def parse_runtree_invocation(
     tokens: list[str],
     runtree_bin: str | None,
     bin_aliases: set[str] | None = None,
 ) -> tuple[str, list[str]] | None:
-    idx = 0
-    while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
+    idx = _skip_env_wrapper(tokens, 0)
     if idx >= len(tokens) or not is_runtree_bin_token(tokens[idx], runtree_bin, bin_aliases):
         return None
     idx += 1
