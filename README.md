@@ -173,12 +173,14 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | Command | Description |
 |---|---|
 | `runtree` | Open the interactive split-pane TUI |
-| `runtree explain [SVC=ENV...]` | Review dependencies, shared settings, startup order and checks offline (`--text`, `--compact`) |
+| `runtree explain [SVC=ENV...]` | Review dependencies, shared settings, startup order and checks offline (`--text`, `--compact`, `--no-tls`) |
 | `runtree inspect [design\|config\|diff]` | Audit whole-config design (`design`), view anchor-expanded YAML (`config`), or diff resolved inputs (`diff`) |
-| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--save-preset`) |
+| `runtree prepare [SVC=ENV...\|--all]` | Run worktree hydration and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`, `--compact`) |
+| `runtree start [SVC=ENV...]` | Start a preset (`-p`) or explicit selection (`-i`, `--dry-run`, `--configured`, `--compact`, `--foreground`, `--no-tls`, `--save-preset`) |
 | `runtree stop [SERVICES...]` | Release a run, stop specific services, or stop all owned runs (`--all`, `--force`, `--compact`) |
-| `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--refresh-env`) |
-| `runtree status` | Inspect active or retained runs, ports, routes, readiness and `lastVerify` (`--active`, `--compact`, `--routes`, `--logs N`) |
+| `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--no-tls`, `--refresh-env`) |
+| `runtree wait [--timeout DUR]` | Block until in-flight watch tasks finish and managed services settle (`--compact`) |
+| `runtree status` | Inspect active or retained runs, ports, routes, telemetry, readiness, staleness and `lastVerify` (`--active`, `--all-repos`, `--compact`, `--routes`, `--logs N`) |
 | `runtree verify [--check ID]` | Run configured post-start `verify:` checks or retry one exact check (`--compact`) |
 | `runtree logs [SERVICE] [-f]` | Read or follow redacted service logs (`-n/--tail`, `--plain`, `--grep <pattern>`, `--pane`) |
 | `runtree run [TASK]` | Run a one-shot task defined under `tasks:` (`--dry-run`, `--set KEY=VAL`, `--yes`) |
@@ -190,8 +192,8 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree env [SERVICE]` | Inspect redacted environment variables or trace one key (`--explain KEY`, `--configured`, `--format`, `--reveal`, `--refresh-env`) |
 | `runtree init` | Set up a project or manage existing files (`--personal`, `--mode`, `--from-repo`, `--dry-run`, `--agents`, `--agents-only`, `--agent-dir`, `--copy-prompt`) |
 | `runtree wt list \| setup \| new \| rm \| gc` | Manage Git worktrees, prepare missing files (`--from-example`, `--dry-run`), check disk usage (`--disk`), or prune stale worktrees |
-| `runtree doctor [--services]` | Check configuration, machine prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
-| `runtree daemon status \| stop \| routes \| tls` | Inspect or stop the background daemon, view active proxy routes, or manage the local HTTPS Root CA |
+| `runtree doctor [--services]` | Check configuration, runtime capabilities (PTY, socket fallback, CA bundle), prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
+| `runtree daemon status \| stop \| runs \| routes \| default-route \| tls` | Inspect or stop the daemon, list cross-repo active runs, view/retarget proxy routes, or manage the local HTTPS Root CA and merged CA bundle |
 | `runtree prompt [setup\|onboard\|operate\|debug]` | Generate or copy (`-c`) a prompt to configure a project, run it locally, manage services or investigate a run (`--id ID`) |
 | `runtree docs` | Embedded reference (`--section NAME\|list`) and JSON Schema (`--schema [DEF\|list]`, `--fields-only`, `--props`, `--field NAME`, `--compact`) |
 | `runtree completion <SHELL>` | Generate shell completions (`bash`, `zsh`, `fish`) |

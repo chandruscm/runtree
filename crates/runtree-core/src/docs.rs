@@ -342,9 +342,33 @@ auxiliary resources that should be removed on `stop` even in `main`, see `worktr
 traps. `SERVICE_CONFIG_CHANGED` lists `changedFields` without values. For `callerPath`, check the
 requesting shell's PATH. Restore compatible inputs or coordinate a restart with other owners.
 
-Managed processes run in daemon-owned PTYs. The default panes are the runner and a debug
-`$SHELL` in the service directory with resolved variables. Customize `layout` and `splits`.
-Declared URLs and configuration providers have no runner. `configured` alone establishes no availability.
+Managed processes run in daemon-owned PTYs by default (`stdio: auto`). When PTY allocation is blocked
+(such as in headless sandboxes without `/dev/pts`), `stdio: auto` falls back cleanly to piped
+stdout/stderr (`transport: "pipe"`, skipping the companion shell split and `FORCE_COLOR=1`). Set
+`stdio: pipe` or `RUNTREE_STDIO=pipe` to force pipe mode, or `stdio: pty` to require a PTY
+(`PTY_OPEN_FAILED`). `NO_COLOR` suppresses `FORCE_COLOR=1` in PTY mode; `attach --raw` rejects pipe
+panes with `PANE_NOT_A_PTY`. The default PTY panes are the runner and a debug `$SHELL` in the service
+directory with resolved variables. Customize `layout` and `splits`. Declared URLs and configuration
+providers have no runner. `configured` alone establishes no availability.
+
+### Ephemeral scratch directories, telemetry and runtime portability
+
+- **Ephemeral scratch directories:** `{{ run.dir }}` (`RUNTREE_RUN_DIR`) provides a `0700` per-run
+  directory under `<state-dir>/runs/<run-id>`, pruned when the run stops or when a fresh daemon boots.
+  `{{ worktree.dataDir }}` (`RUNTREE_WORKTREE_DATA_DIR`) provides a `0700` per-worktree directory under
+  `<state-dir>/worktree-data/`, pruned on `wt rm` and `wt gc`. Both enforce scope-variance rules
+  (`run.dir` is rejected in `worktree`/`repository` scopes; `worktree.dataDir` is rejected in
+  `repository` scope).
+- **Live telemetry and memory limits:** The daemon samples each managed runner's full process tree
+  (`rssBytes`, `cpuPercent`, `processCount`) in `status` and the TUI. Optional
+  `limits: {maxMemory: "512Mi", action: warn | restart | stop}` emits a `memory-limit-exceeded`
+  lifecycle event and applies the configured action (`warn` by default; `restart` respects `maxRestarts`).
+- **Short sockets and pause/resume resilience:** If `<state-dir>/daemon.sock` exceeds the OS Unix
+  socket path limit or resides on WSL2 DrvFS, runtree automatically places the socket in a `0700`
+  short path (`socketFallback: true` in `daemon status` and `doctor`) while keeping `daemon.lock` and
+  state inside `<state-dir>`. Daemon liveness uses `flock` on `daemon.lock` (surviving recycled PIDs
+  after VM snapshot restores), `envCommand` caches expire by both monotonic and wall-clock time, and
+  health monitors grant a thaw window across large wall-clock jumps.
 
 ### External processes
 
@@ -415,11 +439,20 @@ Use `links` for additional destinations.
   or `{{ internalUrl }}/api/health` for readiness. When forwarding through the proxy, send the
   target Host header or connect directly to `{{ services.api.internalUrl }}` to avoid loops.
 - Set `routing.bind` and `routing.publicUrl` explicitly for remote access. `RUNTREE_BIND` and
-  `RUNTREE_PUBLIC_URL` override these. Public fallback uses a primary host without `name` or
-  `subdomain` in the default checkout or a repository route. Use an explicit hostname if ambiguous.
+  `RUNTREE_PUBLIC_URL` override these. `publicUrl` supports a `{port}` placeholder in both `proxy`
+  and `direct` modes (for example `https://{port}-preview.example.test`), expanding to the proxy port
+  or allocated direct port while keeping `ready`, `health` and `verify` HTTP probes pinned to
+  loopback `127.0.0.1`. Public fallback uses a primary host without `name` or `subdomain` in the
+  default checkout or a repository route, or a run pinned via `runtree daemon default-route --id ID`
+  (`--clear` resets it, and stopping the target run clears it automatically).
+- Pass `--no-tls` (on `start`, `restart` or `explain`) or set `RUNTREE_TLS=off` to disable local
+  reverse-proxy TLS termination while preserving an external `https://` `RUNTREE_PUBLIC_URL` and
+  forwarding `X-Forwarded-Proto: https`. When local HTTPS proxy routing is active, runtree also
+  materializes a non-root merged CA bundle combining OS root certificates with the local CA and
+  exposes its path via `RUNTREE_ROUTING_CA_BUNDLE` (in addition to `RUNTREE_ROUTING_CA_CERT`).
 - `routing.shareCookies: true` rewrites eligible proxy cookies to `Domain=<project>.<tld>`,
   excluding `__Host-` cookies and unrelated domains. Ports on the same host do not isolate cookies.
-- Inspect local certificates with `runtree daemon tls status`. `daemon tls trust` installs trust."#;
+- Inspect local certificates and the merged CA bundle with `runtree daemon tls status`. `daemon tls trust` installs trust."#;
 
 const ENV_SECTION: &str = r#"## Process inputs and exports (`env`)
 
@@ -614,9 +647,17 @@ services:
   It runs before service inputs resolve; no service references, `envFrom` or `dependsOn` are available.
   Checkout-local dependency installs and builds belong in `scope: worktree` `prepare` tasks rather
   than `prerequisites` (which `doctor` evaluates without blocking `start`).
-  `runtree wt setup reader=local` prepares without launch. Previews leave checks unevaluated.
+  `runtree prepare reader=local` (or `runtree prepare --all`, or `runtree wt setup reader=local`)
+  runs hydration and `prepare` tasks statelessly without starting services or spawning the daemon.
+  Previews leave checks unevaluated.
 - `beforeStart` runs after dependencies are ready, immediately before launch. `afterReady` runs
   after readiness and before dependents start. Reused processes skip both launch hooks.
+- `beforeStop` and `afterStop` run around final managed process teardown (`beforeStop` before
+  stopping the process group, `afterStop` after exit). They are ref-count-aware: skipped while
+  another owner still shares a `worktree`/`repository` service, skipped for external processes, and
+  skipped under `stop --force`. Resolved hook commands and redaction provenance stay in daemon RAM
+  so teardown still runs even if configuration files disappear; a failing hook records a redacted
+  lifecycle warning without aborting process teardown.
 - Full and targeted restarts evaluate preparation. A named managed restart keeps live ports and
   skips launch hooks and verification. A full restart runs the lifecycle again.
 - `runtree run sync --id ID --dry-run --json` previews a manual task. Omit `--dry-run` to run it.
@@ -663,9 +704,14 @@ requested work after execution. Inspect `error.details.phase`, `field` and redac
 
 Attach tasks to the relevant lifecycle hooks. `watch` observes files and recursive directories
 relative to the task directory. Keep generated output outside watched paths.
-`watch: {paths: [sources], debounce: 250ms, notifyOnly: true}` reports pending work on changes
-without suppressing initial preparation. `interval: 5m` evaluates periodically. Both triggers can
-coexist. Bursts coalesce, missed ticks are skipped and failures wait for the next evaluation.
+`watch: {paths: [sources], ignore: ["generated/**"], useGitignore: true, debounce: 250ms, notifyOnly: true}`
+skips common build/dependency directories and `.gitignore` rules by default (`useGitignore: true`;
+on Linux, ignored trees are pruned before registering non-recursive `inotify` watches). With
+`notifyOnly: true`, changes mark owning services `stale: true` with `staleTasks` in `status` and
+the TUI without suppressing initial preparation; restarting the affected service clears staleness.
+`interval: 5m` evaluates periodically. Both triggers can coexist. Bursts coalesce, missed ticks are
+skipped and failures wait for the next evaluation. Use `runtree wait --id ID --timeout 30s` to block
+until in-flight watch tasks finish and managed services settle (`WAIT_TIMEOUT`, exit 6).
 The last owner stops the worker. Manual runs, previews and standalone setup never subscribe.
 
 Inspect `tasks` in `status --active --compact --json` for owners, `watching`, `scheduled`, status
@@ -753,9 +799,10 @@ Review candidates carefully; `--force` can bypass safeguards including mounted-v
   per-worktree containers, volumes or logical databases on `wt rm`.
 - **Teardown on `stop` vs. `wt rm`:** `worktree.preRemove` runs only when removing a linked
   worktree (never on `main`). If a service launch script creates auxiliary resources (such as
-  temporary networks, sub-stacks or lock files) that must be removed on `runtree stop`, trap
-  `INT`/`TERM` in a POSIX `/bin/sh` wrapper (`child=$!; trap cleanup INT TERM; wait "$child"`)
-  with `stopSignal`/`stopTimeout` instead of replacing the shell with `exec`.
+  temporary networks, sub-stacks or lock files) that must be removed on `runtree stop`, attach
+  ref-count-aware `beforeStop`/`afterStop` service hooks (`tasks`), or trap `INT`/`TERM` in a
+  POSIX `/bin/sh` wrapper (`child=$!; trap cleanup INT TERM; wait "$child"`) with
+  `stopSignal`/`stopTimeout` instead of replacing the shell with `exec`.
 - **Checkout-local prerequisites:** Relative `file:` prerequisites look in the selected worktree
   first and fall back to the main checkout (`matchedIn: "main"`). When files in `main` must not
   satisfy a linked worktree, check the active checkout directly with `command: test -f <path>`."#;
@@ -769,10 +816,10 @@ Structural fields such as `dir`, `dependsOn` and `route` are literal.
 
 | Context | Examples |
 |---|---|
-| Project and checkout | `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.branch }}`, `{{ worktree.path }}` |
+| Project and checkout | `{{ project }}`, `{{ worktree.slug }}`, `{{ worktree.dbSlug }}`, `{{ worktree.branch }}`, `{{ worktree.path }}`, `{{ worktree.dataDir }}` |
 | Numeric slot | `{{ worktree.slot }}` (main: 0), `{{ worktree.slot % 16 }}` (wraps and can collide) |
-| Removal hooks | `{{ worktree.mainPath }}` for the main checkout |
-| Run and selection | `{{ run.id }}`, `{{ environment }}`, `{{ services.api.environment }}` |
+| Removal hooks | `{{ worktree.mainPath }}` for the main checkout, `{{ worktree.dataDir }}` for per-worktree scratch data |
+| Run and selection | `{{ run.id }}`, `{{ run.dir }}`, `{{ environment }}`, `{{ services.api.environment }}` |
 | Current process inputs | `{{ env.NAME }}`, `${NAME:-fallback}`, `${NAME:?message}` |
 | Own endpoints | `{{ origin }}`, `{{ wsOrigin }}`, `{{ url }}`, `{{ hostname }}`, `{{ localUrl }}`, `{{ publicUrl }}` |
 | Process bindings | `{{ port }}`, `{{ ports.rpc }}`, `{{ internalUrl }}` (direct loopback for HTTP routes) |
@@ -1156,6 +1203,7 @@ preview can have symbolic ports and untested behavior.
 
 Remove `--dry-run` to start. Add `--foreground` to stream logs and stop on SIGINT/SIGTERM.
 `--no-wait` skips readiness, verification and the final process check. `--no-verify` skips verification.
+`--no-tls` disables local reverse-proxy HTTPS termination (equivalent to `RUNTREE_TLS=off`).
 With `--json`, `ok` describes the requested operation. Inspect:
 
 - `id`, `worktree`, `selections` and `services` keyed by ID. Each routed or remote service reports
@@ -1172,11 +1220,16 @@ With `--json`, `ok` describes the requested operation. Inspect:
 
 ### Target an existing run
 
-`runtree status --active --compact --json` returns `deployments[]`, even for zero or one run.
+`runtree status --active --compact --json` returns `deployments[]`, even for zero or one run
+(pass `--all-repos` or run `runtree daemon runs` to list active runs across every repository on
+the daemon).
 In compact status, read ephemeral RAM-only verification and startup-readiness state at
 `deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness` (named `readiness` in
 `start --json`); in full `runtree status --json` (which groups runs under `worktrees[]`), read
 `worktrees[].deployments[].lastVerify` and `worktrees[].deployments[].services.<id>.startupReadiness`.
+Compact service entries also surface live process-tree telemetry (`rssBytes`, `cpuPercent`,
+`processCount`, `memoryLimitExceeded`), `transport: "pipe"` when running without a PTY, and
+`stale: true` / `staleTasks` when `notifyOnly: true` watched tasks have pending work.
 `lastVerify` reports `status`, `passed`, `failed`, `configured`, `failedChecks`, `observedAt` plus
 `stale`/`staleReason` after targeted restarts, auto-restarts or runner exits, and clears on `stop`
 or daemon shutdown. Omit `--active` to include retained exited runners. Passive status never
@@ -1184,6 +1237,10 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 
 | Command | Purpose |
 |---|---|
+| `runtree prepare [SVC=ENV...\|--all]` | Run worktree hydration and `prepare:` tasks without starting services or the daemon (`--dry-run`, `--from-example`). |
+| `runtree wait --id ID --timeout 30s` | Block until in-flight watch tasks finish and managed services settle (`WAIT_TIMEOUT`, exit 6). |
+| `runtree status --all-repos --compact --json` | List active runs across every repository registered with the daemon (or use `runtree daemon runs`). |
+| `runtree daemon default-route --id ID` | Retarget fallback reverse-proxy traffic to an active run (`--clear` resets it). |
 | `runtree url SERVICE --id ID` | Print a live URL. Use `open --list` to inspect links. |
 | `runtree logs --summary --id ID --text` | One-call factual overview of service states, log rates, on-demand remote log providers (`onDemandLogs`), and proxy errors. |
 | `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). Explicitly naming a `url:` service runs its on-demand `logs:` hook. |

@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:13\n{}",
+        "guide:14\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -277,7 +277,7 @@ Replace PAIRS with every required `service=environment` pair. Use explicit choic
 
 In a terminal, use `runtree start -i <service>=<environment>` to complete a selection. Use ↑/↓ and Enter to choose services and environments. Tab cycles through compatible choices. Save a personal copy with `--save-preset NAME` on start.
 
-Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Respect other owners and external processes. Keep secrets private.
+Target the returned ID: `runtree status --id ID --compact --json`, `runtree env SERVICE --id ID --explain KEY --json`, `runtree wait --id ID --compact --json`, `runtree restart --id ID --compact --json`, `runtree stop --id ID --compact --json`. Use `runtree prepare {start_target}` to run hydration and `prepare:` tasks without starting services or the daemon. Respect other owners and external processes. Keep secrets private.
 
 For help running the project locally use `runtree prompt onboard`. To investigate a run use `runtree prompt debug --id ID`."#));
     if !config.verify.is_empty() || config.environments().any(|e| !e.verify.is_empty()) {
