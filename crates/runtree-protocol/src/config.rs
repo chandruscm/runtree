@@ -877,7 +877,7 @@ pub struct EnvironmentConfig {
     /// Graceful signal sent when stopping this service.
     #[serde(default)]
     pub stop_signal: StopSignal,
-    /// Grace period before escalating to SIGTERM and SIGKILL.
+    /// Grace period before escalating to SIGTERM and SIGKILL (default `"15s"`).
     #[serde(default = "default_stop_timeout")]
     pub stop_timeout: String,
     /// Crash auto-restart policy (`never`, `on-failure`, or `always`).

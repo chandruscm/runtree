@@ -364,7 +364,7 @@ pub(super) fn default_health_failures() -> u32 {
 }
 
 pub(super) fn default_stop_timeout() -> String {
-    "5s".to_string()
+    "15s".to_string()
 }
 
 pub(super) fn default_max_restarts() -> u32 {

@@ -1298,4 +1298,25 @@ mod tests {
         });
         assert!(serde_json::from_value::<RuntreeConfig>(empty_limits).is_err());
     }
+
+    #[test]
+    fn default_stop_timeout_is_15s() {
+        let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "project": "p",
+            "services": {
+                "api": {
+                    "environments": {
+                        "local": { "command": "./serve" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.services["api"].environments["local"].stop_timeout,
+            "15s"
+        );
+    }
 }

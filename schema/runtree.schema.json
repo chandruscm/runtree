@@ -703,8 +703,8 @@
           }
         },
         "stopTimeout": {
-          "default": "5s",
-          "description": "Grace period before escalating to SIGTERM and SIGKILL.",
+          "default": "15s",
+          "description": "Grace period before escalating to SIGTERM and SIGKILL (default `\"15s\"`).",
           "type": "string",
           "x-runtree": {
             "phase": "config",
