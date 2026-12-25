@@ -10,7 +10,7 @@
         },
         {
           "const": "tty-only",
-          "description": "Require an interactive human TTY for protected selections/tasks; reject `--yes` in non-TTY sessions.",
+          "description": "Require an interactive human TTY confirmation prompt for protected selections/tasks even when `--yes` is supplied; reject non-TTY invocations.",
           "type": "string"
         },
         {
@@ -34,7 +34,7 @@
         "maxActiveRuns": {
           "description": "Maximum concurrent active runs across all repos on this machine.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -48,24 +48,28 @@
       "description": "Machine-wide proxy listener defaults (overridable by `runtree.yaml` and `runtree.local.yaml`).",
       "properties": {
         "bind": {
+          "description": "Default bind IP address for the built-in proxy when not set by repository or personal config (e.g. `\"127.0.0.1\"`).",
           "type": [
             "string",
             "null"
           ]
         },
         "cert": {
+          "description": "Default custom TLS certificate path for the built-in proxy (must be paired with `key`).",
           "type": [
             "string",
             "null"
           ]
         },
         "key": {
+          "description": "Default custom TLS private key path for the built-in proxy (must be paired with `cert`).",
           "type": [
             "string",
             "null"
           ]
         },
         "port": {
+          "description": "Default built-in reverse-proxy listening port when not set by repository or personal config.",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -75,6 +79,7 @@
           ]
         },
         "tld": {
+          "description": "Default local domain suffix in `proxy` mode when not set by repository or personal config (e.g. `\"localhost\"` or `\"test\"`).",
           "type": [
             "string",
             "null"
@@ -113,7 +118,7 @@
     },
     "OpenPreferencesConfig": {
       "additionalProperties": false,
-      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).",
+      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml`, `/etc/runtree/config.yaml`, or an active out-of-tree `runtree.local.yaml`).",
       "properties": {
         "apps": {
           "additionalProperties": {
@@ -130,7 +135,7 @@
           "type": "object"
         },
         "trustedSchemes": {
-          "description": "Additional URI schemes trusted for native links. Use scheme names without `:`.",
+          "description": "Additional URI schemes trusted for native links. Use bare scheme names without `:`. Only machine config (`~/.runtree/config.yaml` / `/etc/runtree/config.yaml`) or an active out-of-tree personal `runtree.local.yaml` can authorize custom schemes.",
           "items": {
             "type": "string"
           },
@@ -151,7 +156,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Confirmation policy for `confirm: true` selections and tasks (`allow-yes` default | `tty-only` | `deny-all`)."
         }
       },
       "type": "object"
@@ -192,7 +198,8 @@
   "properties": {
     "limits": {
       "$ref": "#/$defs/MachineLimitsConfig",
-      "default": {}
+      "default": {},
+      "description": "Machine-wide concurrency and idle-timeout limits across active runs."
     },
     "open": {
       "anyOf": [
@@ -202,11 +209,13 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Default link-opening preferences (trusted schemes, per-scheme handlers, and app remaps)."
     },
     "policy": {
       "$ref": "#/$defs/PolicyConfig",
-      "default": {}
+      "default": {},
+      "description": "Machine-wide security policy settings (e.g. confirmation rules for protected selections/tasks)."
     },
     "proxy": {
       "anyOf": [
@@ -216,7 +225,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Default outbound HTTP/HTTPS intercepting proxy settings."
     },
     "routing": {
       "anyOf": [
@@ -226,11 +236,13 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Default local reverse-proxy listener settings (overridable by repository or personal config)."
     },
     "runtime": {
       "$ref": "#/$defs/MachineRuntimeConfig",
-      "default": {}
+      "default": {},
+      "description": "Machine-wide runtime safety boundaries (e.g. external process reuse)."
     },
     "worktree": {
       "anyOf": [
@@ -240,7 +252,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Machine-wide worktree placement defaults for `runtree wt new`."
     }
   },
   "title": "Machine runtree configuration",

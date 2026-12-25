@@ -835,7 +835,7 @@
     },
     "OpenPreferencesConfig": {
       "additionalProperties": false,
-      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).",
+      "description": "Optional personal link-opening preferences (configured in `~/.runtree/config.yaml`, `/etc/runtree/config.yaml`, or an active out-of-tree `runtree.local.yaml`).",
       "properties": {
         "apps": {
           "additionalProperties": {
@@ -860,7 +860,7 @@
           }
         },
         "trustedSchemes": {
-          "description": "Additional URI schemes trusted for native links. Use scheme names without `:`.",
+          "description": "Additional URI schemes trusted for native links. Use bare scheme names without `:`. Only machine config (`~/.runtree/config.yaml` / `/etc/runtree/config.yaml`) or an active out-of-tree personal `runtree.local.yaml` can authorize custom schemes.",
           "items": {
             "type": "string"
           },
@@ -1402,7 +1402,7 @@
           }
         },
         "publicDomain": {
-          "description": "Wildcard public preview domain suffix (e.g. `\"preview.example.test\"`). Mints single-label `<flattened>.<publicDomain>` HTTPS preview origins for every proxy-routed service. `RUNTREE_PUBLIC_DOMAIN` takes precedence.",
+          "description": "Wildcard public preview domain suffix (e.g. `\"preview.example.test\"`). Mints single-label `<flattened>.<publicDomain>` preview origins for every proxy-routed service (default scheme `https`; override with `RUNTREE_PUBLIC_SCHEME`). `RUNTREE_PUBLIC_DOMAIN` takes precedence.",
           "type": [
             "string",
             "null"
@@ -1413,7 +1413,7 @@
           }
         },
         "publicUrl": {
-          "description": "External public origin (supports optional `{port}` and `{host}` placeholders for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.",
+          "description": "External public origin (supports optional `{port}` in `proxy` and `direct` modes, and `{host}` in `proxy` mode). `RUNTREE_PUBLIC_URL` takes precedence.",
           "type": [
             "string",
             "null"
@@ -1424,7 +1424,7 @@
           }
         },
         "shareCookies": {
-          "description": "When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.",
+          "description": "When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` on local routes or `Domain=<publicDomain>` on `publicDomain` preview routes (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.",
           "type": "boolean",
           "x-runtree": {
             "phase": "config",
