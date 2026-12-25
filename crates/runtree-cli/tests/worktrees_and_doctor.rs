@@ -2167,3 +2167,92 @@ fn machine_worktree_base_dir_auto_namespaces_expands_repo_and_honors_cli_overrid
         cli_override.canonicalize().unwrap().join("override-feat")
     );
 }
+
+#[test]
+fn wt_rm_force_stops_services_gracefully_and_runs_teardown_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let wt_dir = tmp.path().join("wt-force-stop");
+    let events_log = tmp.path().join("teardown-events.log");
+    let ready_flag = tmp.path().join("trapper.ready");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+    run_git(&repo, &["config", "user.name", "Dev"]);
+
+    let _guard = DaemonGuard::for_state_dir(&state);
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: wt-force-graceful
+routing: {{ enabled: false }}
+tasks:
+  before_down:
+    command: "echo BEFORE_STOP >> '{}'"
+  after_down:
+    command: "echo AFTER_STOP >> '{}'"
+services:
+  trapper:
+    environments:
+      local:
+        beforeStop: [before_down]
+        afterStop: [after_down]
+        command: "sh -c 'trap \"echo TRAPPED_TERM >> \\\"{}\\\"; exit 0\" TERM INT HUP; touch \"{}\"; while :; do sleep 0.1 & wait $!; done'"
+        ready:
+          command: "test -f '{}'"
+          timeout: "5s"
+          interval: "50ms"
+"#,
+            events_log.display(),
+            events_log.display(),
+            events_log.display(),
+            ready_flag.display(),
+            ready_flag.display(),
+        ),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-force-rm",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+
+    // Dirty the linked worktree with an untracked file so `wt rm` requires `--force`.
+    fs::write(wt_dir.join("dirty.tmp"), "untracked artifact\n").unwrap();
+
+    let started = cli_json(&wt_dir, &state, &["start", "trapper=local"], 0);
+    assert_eq!(started["ok"], true);
+
+    let removed = cli_json(&repo, &state, &["wt", "rm", "feat-force-rm", "--force"], 0);
+    assert_eq!(removed["ok"], true);
+    assert!(
+        !wt_dir.exists(),
+        "dirty worktree directory should be removed by `wt rm --force`"
+    );
+
+    let log = fs::read_to_string(&events_log).unwrap_or_default();
+    assert!(
+        log.contains("BEFORE_STOP"),
+        "expected beforeStop hook to run under `wt rm --force`, got: {log}"
+    );
+    assert!(
+        log.contains("TRAPPED_TERM"),
+        "expected graceful SIGTERM trap to run under `wt rm --force`, got: {log}"
+    );
+    assert!(
+        log.contains("AFTER_STOP"),
+        "expected afterStop hook to run under `wt rm --force`, got: {log}"
+    );
+}

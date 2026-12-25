@@ -453,11 +453,14 @@ pub(crate) async fn handle_wt_cmd(
             require_unrestricted_git("rm")?;
             let target = resolve_worktree(ctx, Some(&worktree))?;
             let loaded_cfg = load_config(Path::new(&target.path), &repo_root, explicit_cfg).ok();
+            // Always stop managed services gracefully first so shell traps and
+            // `beforeStop`/`afterStop` hooks run (escalating to SIGKILL only after
+            // `stopTimeout`). `--force` applies to `git worktree remove --force`.
             stop_all_deployments(
                 ctx,
                 Some(&target.path),
                 &StopOptions {
-                    force,
+                    force: false,
                     ..Default::default()
                 },
             )

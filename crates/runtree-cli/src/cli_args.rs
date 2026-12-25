@@ -985,6 +985,7 @@ pub(crate) enum WtCommands {
     /// Stop managed services in a worktree and remove it
     Rm {
         worktree: String,
+        /// Force Git worktree removal even with modified or untracked files (managed services still stop gracefully)
         #[arg(long)]
         force: bool,
     },

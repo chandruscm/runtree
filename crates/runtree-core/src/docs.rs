@@ -860,8 +860,10 @@ File status `not-configured` means no file steps apply; inspect `prepare` separa
 `start --dry-run` can preview pending copied or symlinked env files from confined main-checkout sources.
 Outputs of preparation or optional clones can remain unverified. Review `validation` (`commands`).
 
-`wt list --disk` adds apparent and allocated bytes. `wt rm` stops managed services and runs configured
-`preRemove` hooks. External deletion triggers daemon cleanup of orphaned panes, routes and ownership.
+`wt list --disk` adds apparent and allocated bytes. `wt rm` stops managed services gracefully (running
+`beforeStop`/`afterStop` hooks and `stopSignal`/`stopTimeout` even when `--force` is passed for dirty
+Git worktrees) and runs configured `preRemove` hooks. External deletion triggers daemon cleanup of
+orphaned panes, routes and ownership.
 `wt gc --dry-run` previews cleanup of orphaned state, slots and `postRemove` hooks. `--prune-git`
 also prunes Git metadata. `--stale 7d` considers inactive, clean, fully pushed linked checkouts.
 Review candidates carefully; `--force` can bypass safeguards including mounted-volume protection.
