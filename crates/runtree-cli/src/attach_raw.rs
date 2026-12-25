@@ -44,6 +44,21 @@ pub async fn attach_pane_raw(pane_id: &str) -> RuntreeResult<()> {
     let mut sub = DaemonClient::connect_or_spawn().await?;
     let mut rpc = DaemonClient::connect_or_spawn().await?;
 
+    let snap = rpc.snapshot_pane(pane_id).await?;
+    if snap.pane.transport == runtree_protocol::PaneTransport::Pipe {
+        return Err(RuntreeError::new(
+            "PANE_NOT_A_PTY",
+            format!(
+                "Service `{}` (pane `{pane_id}`) is running in pipe mode without a PTY.",
+                snap.pane.service_id
+            ),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "This service is running in pipe mode (no PTY). Follow its output with `runtree logs {} -f`.",
+            snap.pane.service_id
+        )));
+    }
     let (cols, rows) = size().unwrap_or((100, 30));
     let _ = rpc.resize_pane(pane_id, cols, rows).await;
     sub.subscribe(vec![pane_id.to_string()]).await?;

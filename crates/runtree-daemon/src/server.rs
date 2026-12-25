@@ -20,7 +20,8 @@ const MAX_ALLOCATE_PORTS_COUNT: usize = 128;
 
 use runtree_core::config::load_config;
 use runtree_core::paths::{
-    daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
+    daemon_lock_path, daemon_meta_path, daemon_socket_path_info, ensure_secure_dir,
+    remove_scratch_dir_if_exists, runs_scratch_root, runtree_home_dir,
 };
 use runtree_core::state::{
     load_shared_state, release_all_shared_owners_for_worktree, release_worktree_slot,
@@ -176,11 +177,13 @@ struct CachedEnvEntry {
     vars: std::collections::BTreeMap<String, String>,
     fetched_at: String,
     expires_at: Instant,
+    expires_at_wall: std::time::SystemTime,
     inserted_at: Instant,
 }
 
 /// Strictly RAM-only bounded cache for `envCommand:` outputs.
 /// Never serialized to disk; automatically purged when the daemon shuts down.
+/// Checks both monotonic and wall-clock expiry so tokens expire properly across VM suspend/resume.
 pub(crate) struct EnvCommandCache {
     entries: Mutex<HashMap<String, CachedEnvEntry>>,
 }
@@ -196,10 +199,18 @@ impl EnvCommandCache {
         &self,
         key: &str,
     ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
-        let now = Instant::now();
+        self.get_at(key, Instant::now(), std::time::SystemTime::now())
+    }
+
+    pub(crate) fn get_at(
+        &self,
+        key: &str,
+        now: Instant,
+        now_wall: std::time::SystemTime,
+    ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
         let mut guard = self.entries.lock().ok()?;
         if let Some(entry) = guard.get(key) {
-            if now < entry.expires_at {
+            if now < entry.expires_at && now_wall < entry.expires_at_wall {
                 return Some((entry.vars.clone(), entry.fetched_at.clone()));
             }
             guard.remove(key);
@@ -214,14 +225,33 @@ impl EnvCommandCache {
         fetched_at: String,
         ttl_ms: u64,
     ) {
+        self.insert_at(
+            key,
+            vars,
+            fetched_at,
+            ttl_ms,
+            Instant::now(),
+            std::time::SystemTime::now(),
+        );
+    }
+
+    pub(crate) fn insert_at(
+        &self,
+        key: String,
+        vars: std::collections::BTreeMap<String, String>,
+        fetched_at: String,
+        ttl_ms: u64,
+        now: Instant,
+        now_wall: std::time::SystemTime,
+    ) {
         if ttl_ms == 0 {
             return;
         }
-        let now = Instant::now();
+        let ttl = Duration::from_millis(ttl_ms);
         let Ok(mut guard) = self.entries.lock() else {
             return;
         };
-        guard.retain(|_, v| now < v.expires_at);
+        guard.retain(|_, v| now < v.expires_at && now_wall < v.expires_at_wall);
         if guard.len() >= MAX_ENV_COMMAND_CACHE_ENTRIES
             && !guard.contains_key(&key)
             && let Some(oldest_key) = guard
@@ -236,7 +266,8 @@ impl EnvCommandCache {
             CachedEnvEntry {
                 vars,
                 fetched_at,
-                expires_at: now + Duration::from_millis(ttl_ms),
+                expires_at: now + ttl,
+                expires_at_wall: now_wall + ttl,
                 inserted_at: now,
             },
         );
@@ -265,6 +296,7 @@ struct DaemonCtx {
     next_start_token: AtomicU64,
     version: String,
     socket_path: PathBuf,
+    socket_fallback: bool,
     started_at: String,
     proxy: Arc<ProxyManager>,
     pty: Arc<PtyManager>,
@@ -467,14 +499,17 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     let home = runtree_home_dir()?;
     ensure_secure_dir(&home)?;
 
-    let sock_path = daemon_socket_path()?;
+    let (sock_path, socket_fallback) = daemon_socket_path_info()?;
     if let Some(parent) = sock_path.parent() {
         ensure_secure_dir(parent)?;
     }
 
     // Acquire a non-blocking exclusive flock before touching `daemon.sock` so concurrent
     // `connect_or_spawn()` races never unlink a live daemon's socket and orphan it.
-    let lock_path = sock_path.with_extension("lock");
+    let lock_path = daemon_lock_path()?;
+    if let Some(lock_parent) = lock_path.parent() {
+        ensure_secure_dir(lock_parent)?;
+    }
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -512,6 +547,17 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     };
 
     runtree_core::state::reset_daemon_owners()?;
+    // Prune any orphaned per-run scratch directories left behind after a crash or VM snapshot restore.
+    if let Ok(runs_root) = runs_scratch_root() {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(entries) = fs::read_dir(&runs_root) {
+                for entry in entries.flatten() {
+                    remove_scratch_dir_if_exists(&entry.path());
+                }
+            }
+        })
+        .await;
+    }
     // Remove stale socket file if present (safe now that we exclusively own `daemon.lock`)
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
@@ -576,6 +622,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     let ctx = Arc::new(DaemonCtx {
         version,
         socket_path: sock_path.clone(),
+        socket_fallback,
         started_at,
         proxy,
         pty,
@@ -1451,7 +1498,7 @@ async fn process_client_line(
                 pid: std::process::id(),
                 version: ctx.version.clone(),
                 socket_path: ctx.socket_path.to_string_lossy().to_string(),
-                socket_fallback: false,
+                socket_fallback: ctx.socket_fallback,
                 default_route_run_id: None,
                 started_at: ctx.started_at.clone(),
                 pane_count: ctx.pty.pane_count(),
@@ -2651,4 +2698,44 @@ async fn process_client_line(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_command_cache_expires_when_wall_clock_jumps_past_ttl() {
+        let cache = EnvCommandCache::new();
+        let mono_t0 = Instant::now();
+        let wall_t0 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let vars = std::collections::BTreeMap::from([("TOKEN".to_string(), "fresh".to_string())]);
+        cache.insert_at(
+            "k1".into(),
+            vars.clone(),
+            "2026-01-01T00:00:00Z".into(),
+            60_000,
+            mono_t0,
+            wall_t0,
+        );
+
+        // Before TTL on both clocks -> hit
+        let hit = cache.get_at(
+            "k1",
+            mono_t0 + Duration::from_secs(10),
+            wall_t0 + Duration::from_secs(10),
+        );
+        assert_eq!(hit.map(|(v, _)| v), Some(vars));
+
+        // Simulate VM suspend/resume: monotonic clock barely moved, wall clock jumped 2 hours -> miss
+        let miss = cache.get_at(
+            "k1",
+            mono_t0 + Duration::from_secs(11),
+            wall_t0 + Duration::from_secs(7_200),
+        );
+        assert!(
+            miss.is_none(),
+            "cache entry must expire when wall clock exceeds TTL even if monotonic clock paused"
+        );
+    }
 }

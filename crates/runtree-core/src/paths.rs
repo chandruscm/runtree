@@ -197,20 +197,136 @@ pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
     }
 }
 
-pub fn daemon_socket_path() -> RuntreeResult<PathBuf> {
+fn is_wsl_env() -> bool {
+    let non_empty = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty());
+    cfg!(target_os = "linux") && (non_empty("WSL_DISTRO_NAME") || non_empty("WSL_INTEROP"))
+}
+
+fn is_wsl_drvfs_path_with(path: &Path, is_wsl: bool) -> bool {
+    if !is_wsl {
+        return false;
+    }
+    let mut comps = path.components();
+    if comps.next() != Some(std::path::Component::RootDir) {
+        return false;
+    }
+    let Some(std::path::Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    if first != "mnt" {
+        return false;
+    }
+    let Some(std::path::Component::Normal(drive)) = comps.next() else {
+        return false;
+    };
+    let Some(drive_str) = drive.to_str() else {
+        return false;
+    };
+    drive_str.len() == 1 && drive_str.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// Returns `true` when running on WSL2 and `path` lives on a DrvFS Windows mount (`/mnt/<drive>/...`),
+/// where Unix domain sockets cannot be reliably bound.
+pub fn is_wsl_drvfs_path(path: &Path) -> bool {
+    is_wsl_drvfs_path_with(path, is_wsl_env())
+}
+
+fn short_fallback_socket_path_with(
+    home: &Path,
+    xdg_runtime_dir: Option<&Path>,
+    euid: u32,
+) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let normalized = normalize_state_path(home.to_path_buf());
+    let digest = Sha256::digest(normalized.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let rel_dir = format!("rt-{euid}");
+    let sock_name = format!("d-{hex}.sock");
+
+    if let Some(xdg) = xdg_runtime_dir
+        && xdg.is_absolute()
+        && let Ok(meta) = fs::symlink_metadata(xdg)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == euid
+        && nix::unistd::access(
+            xdg,
+            nix::unistd::AccessFlags::W_OK | nix::unistd::AccessFlags::X_OK,
+        )
+        .is_ok()
+    {
+        let candidate = xdg.join(&rel_dir).join(&sock_name);
+        if std::os::unix::net::SocketAddr::from_pathname(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from("/tmp").join(rel_dir).join(sock_name)
+}
+
+/// Returns `(socket_path, used_fallback)` without creating directories.
+///
+/// Honors explicit `RUNTREE_DAEMON_SOCKET` without fallback. Otherwise uses
+/// `<state-dir>/daemon.sock` when it fits the OS Unix socket path limit (`sun_path`)
+/// and is not on WSL2 DrvFS, falling back deterministically to
+/// `<XDG_RUNTIME_DIR or /tmp>/rt-<uid>/d-<sha256_16(state-dir)>.sock`.
+pub fn daemon_socket_path_info() -> RuntreeResult<(PathBuf, bool)> {
     if let Ok(sock) = std::env::var("RUNTREE_DAEMON_SOCKET") {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
-                && !parent.as_os_str().is_empty()
-            {
-                return Ok(normalize_state_path(parent.to_path_buf()).join(name));
-            }
-            return Ok(p);
+            let resolved = match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                    normalize_state_path(parent.to_path_buf()).join(name)
+                }
+                _ => p,
+            };
+            return Ok((resolved, false));
         }
     }
-    Ok(runtree_home_dir()?.join("daemon.sock"))
+    let home = runtree_home_dir()?;
+    let candidate = home.join("daemon.sock");
+    if !is_wsl_drvfs_path(&candidate)
+        && std::os::unix::net::SocketAddr::from_pathname(&candidate).is_ok()
+    {
+        return Ok((candidate, false));
+    }
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let euid = nix::unistd::geteuid().as_raw();
+    Ok((
+        short_fallback_socket_path_with(&home, xdg.as_deref(), euid),
+        true,
+    ))
+}
+
+pub fn daemon_socket_path() -> RuntreeResult<PathBuf> {
+    daemon_socket_path_info().map(|(path, _)| path)
+}
+
+/// Returns the exclusive daemon lockfile path (`<state-dir>/daemon.lock`, or
+/// `<explicit-socket>.lock` when `RUNTREE_DAEMON_SOCKET` is explicitly overridden).
+pub fn daemon_lock_path() -> RuntreeResult<PathBuf> {
+    if let Ok(sock) = std::env::var("RUNTREE_DAEMON_SOCKET") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                    normalize_state_path(parent.to_path_buf()).join(name)
+                }
+                _ => p,
+            };
+            return Ok(resolved.with_extension("lock"));
+        }
+    }
+    Ok(runtree_home_dir()?.join("daemon.lock"))
 }
 
 pub fn daemon_meta_path() -> RuntreeResult<PathBuf> {
@@ -460,4 +576,49 @@ pub fn expand_tilde_path(raw: &str) -> String {
         return home.join(rest).to_string_lossy().to_string();
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wsl_drvfs_detection_requires_wsl_and_single_letter_drive() {
+        assert!(is_wsl_drvfs_path_with(
+            Path::new("/mnt/c/Users/dev/.runtree/daemon.sock"),
+            true
+        ));
+        assert!(is_wsl_drvfs_path_with(Path::new("/mnt/D/state"), true));
+        assert!(!is_wsl_drvfs_path_with(
+            Path::new("/mnt/c/Users/dev/.runtree/daemon.sock"),
+            false
+        ));
+        assert!(!is_wsl_drvfs_path_with(
+            Path::new("/mnt/wslg/runtime/daemon.sock"),
+            true
+        ));
+        assert!(!is_wsl_drvfs_path_with(
+            Path::new("/home/dev/.runtree/daemon.sock"),
+            true
+        ));
+    }
+
+    #[test]
+    fn short_fallback_socket_is_deterministic_and_distinct_per_state_dir() {
+        let a =
+            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/a"), None, 1000);
+        let a2 =
+            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/a"), None, 1000);
+        let b =
+            short_fallback_socket_path_with(Path::new("/tmp/very/deep/state/dir/b"), None, 1000);
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert!(a.starts_with("/tmp/rt-1000"));
+        assert!(
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("d-") && n.ends_with(".sock"))
+        );
+        assert!(std::os::unix::net::SocketAddr::from_pathname(&a).is_ok());
+    }
 }

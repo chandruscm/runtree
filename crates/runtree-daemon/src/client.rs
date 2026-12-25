@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::net::SocketAddr;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use runtree_core::paths::{
-    daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
+    daemon_lock_path, daemon_meta_path, daemon_socket_path, ensure_secure_dir, runtree_home_dir,
 };
 use runtree_protocol::{
     CancelStartResponse, CreateSplitRequest, DaemonInfo, DeploymentKey, EnsureProxyRequest,
@@ -18,7 +18,7 @@ use runtree_protocol::{
     ObservationEvent, PaneInfo, PaneSnapshot, RouteInfo, RpcMethod, RpcPushEvent, RpcRequest,
     RpcResultData, RunRecord, RuntreeError, RuntreeResult, ServerFrame, StartServiceRequest,
     StartServiceResponse, StopServiceRequest, TrafficQueryRequest, TrafficQueryResponse,
-    TrafficRecord, TrafficStreamRequest,
+    TrafficRecord, TrafficStreamRequest, WaitSettledRequest, WaitSettledResponse,
 };
 
 use crate::server::DaemonMetaFile;
@@ -69,7 +69,7 @@ pub fn daemon_unreachable_error(
             sock_path.display()
         )
     } else {
-        "Use a shorter `--state-dir` / `RUNTREE_HOME` (e.g. `/tmp/runtree`), verify `RUNTREE_DAEMON_SOCKET`, or reset the daemon with `runtree daemon stop`.".to_string()
+        "Verify `RUNTREE_DAEMON_SOCKET` fits the OS Unix socket path limit, unset it to allow automatic short-socket fallback, use a shorter `--state-dir` / `RUNTREE_HOME`, or reset the daemon with `runtree daemon stop`.".to_string()
     };
     let mut err = RuntreeError::new(
         "DAEMON_UNREACHABLE",
@@ -88,19 +88,67 @@ pub fn daemon_unreachable_error(
     err
 }
 
+enum LockLiveness {
+    /// Lockfile exists and we acquired an exclusive non-blocking lock (no live daemon holds it).
+    Unlocked,
+    /// Lockfile exists and another live process currently holds the exclusive lock.
+    HeldByLiveDaemon,
+    /// Lockfile does not exist; fall back to `daemon.json` PID liveness.
+    Absent,
+    /// Permission denied opening the lockfile.
+    PermissionDenied(String),
+    /// Unexpected error inspecting the lockfile.
+    Unknown,
+}
+
+fn probe_lock_liveness(lock_path: &Path) -> LockLiveness {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockLiveness::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return LockLiveness::PermissionDenied(e.to_string());
+        }
+        Err(_) => return LockLiveness::Unknown,
+    };
+    match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+        Ok(guard) => {
+            drop(guard);
+            LockLiveness::Unlocked
+        }
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => LockLiveness::HeldByLiveDaemon,
+        Err(_) => LockLiveness::Unknown,
+    }
+}
+
 impl DaemonClient {
-    /// Probes daemon connectivity while distinguishing genuine `NotRunning` (socket absent
-    /// or stale socket whose `daemon.json` PID is dead) from `PermissionDenied` and
-    /// `Unreachable` (overlong Unix socket path, live-PID `ConnectionRefused`, or other I/O errors).
+    /// Probes daemon connectivity while distinguishing genuine `NotRunning` (socket absent,
+    /// unlocked `daemon.lock` after crash/snapshot restore, or stale socket whose `daemon.json`
+    /// PID is dead) from `PermissionDenied` and `Unreachable` (overlong Unix socket path,
+    /// live-daemon `ConnectionRefused`, or other I/O errors).
     pub async fn try_connect_probe() -> RuntreeResult<DaemonConnectProbe> {
         let sock_path = daemon_socket_path()?;
         let meta_path = daemon_meta_path()?;
-        Ok(Self::try_connect_probe_at(&sock_path, &meta_path).await)
+        let lock_path = daemon_lock_path()?;
+        Ok(Self::try_connect_probe_with_lock(&sock_path, &meta_path, &lock_path).await)
     }
 
+    #[cfg(test)]
     pub(crate) async fn try_connect_probe_at(
         sock_path: &Path,
         meta_path: &Path,
+    ) -> DaemonConnectProbe {
+        let lock_path = sock_path.with_extension("lock");
+        Self::try_connect_probe_with_lock(sock_path, meta_path, &lock_path).await
+    }
+
+    pub(crate) async fn try_connect_probe_with_lock(
+        sock_path: &Path,
+        meta_path: &Path,
+        lock_path: &Path,
     ) -> DaemonConnectProbe {
         if let Err(e) = SocketAddr::from_pathname(sock_path) {
             return DaemonConnectProbe::Unreachable(format!(
@@ -134,6 +182,33 @@ impl DaemonClient {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConnectProbe::NotRunning,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let lock_path_owned = lock_path.to_path_buf();
+                let liveness =
+                    tokio::task::spawn_blocking(move || probe_lock_liveness(&lock_path_owned))
+                        .await
+                        .unwrap_or(LockLiveness::Unknown);
+                match liveness {
+                    LockLiveness::Unlocked => {
+                        // Kernel releases flock on process exit and never carries it across VM
+                        // snapshot restore, so an unlocked lockfile guarantees no live daemon owns
+                        // this state directory even if `daemon.json`'s PID was recycled.
+                        return DaemonConnectProbe::NotRunning;
+                    }
+                    LockLiveness::HeldByLiveDaemon => {
+                        let pid_note = fs::read_to_string(meta_path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<DaemonMetaFile>(&raw).ok())
+                            .map(|meta| format!("daemon PID {}", meta.pid))
+                            .unwrap_or_else(|| "live daemon holding daemon.lock".to_string());
+                        return DaemonConnectProbe::Unreachable(format!(
+                            "{pid_note} refused connection: {e}"
+                        ));
+                    }
+                    LockLiveness::PermissionDenied(msg) => {
+                        return DaemonConnectProbe::PermissionDenied(msg);
+                    }
+                    LockLiveness::Absent | LockLiveness::Unknown => {}
+                }
                 match fs::read_to_string(meta_path) {
                     Ok(raw) => match serde_json::from_str::<DaemonMetaFile>(&raw) {
                         Ok(meta) => {
@@ -215,7 +290,7 @@ impl DaemonClient {
         // while holding exclusive `daemon.lock` (avoids unlinking a racing daemon's live socket).
         ensure_secure_dir(&home)?;
 
-        let spawned_pid = spawn_detached_daemon(&sock_path)?;
+        let spawned_pid = spawn_detached_daemon(&home)?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
@@ -908,6 +983,37 @@ impl DaemonClient {
         }
     }
 
+    pub async fn set_default_route(
+        &mut self,
+        deployment_id: Option<String>,
+    ) -> RuntreeResult<Option<String>> {
+        match self
+            .call(RpcMethod::SetDefaultRoute { deployment_id })
+            .await?
+        {
+            RpcResultData::DefaultRoute { deployment_id } => Ok(deployment_id),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected setDefaultRoute reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
+    pub async fn wait_settled(
+        &mut self,
+        req: WaitSettledRequest,
+    ) -> RuntreeResult<WaitSettledResponse> {
+        match self.call(RpcMethod::WaitSettled(req)).await? {
+            RpcResultData::WaitSettled(resp) => Ok(resp),
+            _ => Err(RuntreeError::new(
+                "RPC_UNEXPECTED",
+                "Unexpected waitSettled reply",
+                ExitCode::GeneralError,
+            )),
+        }
+    }
+
     pub async fn shutdown(&mut self) -> RuntreeResult<()> {
         let _ = self.call(RpcMethod::Shutdown).await?;
         // Wait briefly for the daemon to finish tearing down panes/proxy and close our socket cleanly.
@@ -928,7 +1034,7 @@ fn terminate_spawned_daemon(pid: u32) {
     }
 }
 
-fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
+fn spawn_detached_daemon(home: &Path) -> RuntreeResult<u32> {
     let exe = std::env::current_exe().map_err(|e| {
         RuntreeError::new(
             "EXE_NOT_FOUND",
@@ -945,6 +1051,9 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
         "SHELL",
         "TMPDIR",
         "LANG",
+        "XDG_RUNTIME_DIR",
+        "WSL_DISTRO_NAME",
+        "WSL_INTEROP",
         "RUNTREE_HOME",
         "RUNTREE_DAEMON_IDLE_TIMEOUT_SECS",
         "RUNTREE_DAEMON_WATCHDOG_MS",
@@ -954,8 +1063,17 @@ fn spawn_detached_daemon(sock_path: &PathBuf) -> RuntreeResult<u32> {
             cmd.env(key, value);
         }
     }
+    // Preserve explicit RUNTREE_DAEMON_SOCKET only when the caller explicitly set it;
+    // otherwise pass RUNTREE_HOME so the daemon derives the same state directory,
+    // lockfile, metadata, and (when needed) short fallback socket path.
+    if let Ok(explicit_sock) = std::env::var("RUNTREE_DAEMON_SOCKET")
+        && !explicit_sock.trim().is_empty()
+    {
+        cmd.env("RUNTREE_DAEMON_SOCKET", explicit_sock);
+    } else {
+        cmd.env("RUNTREE_HOME", home);
+    }
     cmd.arg("__daemon")
-        .env("RUNTREE_DAEMON_SOCKET", sock_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

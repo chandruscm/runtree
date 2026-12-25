@@ -71,12 +71,22 @@ fn state_command(state: &Path) -> Command {
 }
 
 fn cli_json(cwd: &Path, state: &Path, args: &[&str], expected_exit: i32) -> Value {
-    let out = state_command(state)
-        .args(args)
-        .arg("--json")
-        .current_dir(cwd)
-        .output()
-        .expect("run runtree");
+    cli_json_with_env(cwd, state, args, &[], expected_exit)
+}
+
+fn cli_json_with_env(
+    cwd: &Path,
+    state: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    expected_exit: i32,
+) -> Value {
+    let mut cmd = state_command(state);
+    cmd.args(args).arg("--json").current_dir(cwd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run runtree");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
@@ -160,13 +170,27 @@ services:
     assert_eq!(stop_idle["ok"], true);
     assert_eq!(stop_idle["stopped"].as_array().unwrap().len(), 0);
 
-    // 2. Overlong Unix socket path -> status and stop --all fail with DAEMON_UNREACHABLE (exit 1),
-    // never silently returning idle / zero active runs.
+    // 2a. Deep `--state-dir` (>120 bytes) automatically falls back to a short Unix socket path
+    // instead of failing with sun_path overflow.
     let overlong_state = tmp.path().join("x".repeat(120)).join("state");
-    let status_unreach = cli_json(
+    let status_fallback_idle = cli_json(
         &repo,
         &overlong_state,
         &["status", "--active", "--compact"],
+        0,
+    );
+    assert_eq!(status_fallback_idle["ok"], true);
+    assert_eq!(status_fallback_idle["daemonRunning"], false);
+
+    // 2b. Explicitly overlong `RUNTREE_DAEMON_SOCKET` -> status, stop --all, target::resolve,
+    // and wt rm fail with DAEMON_UNREACHABLE (exit 1), never silently returning idle.
+    let overlong_sock = overlong_state.join("daemon.sock");
+    let env_overlong = [("RUNTREE_DAEMON_SOCKET", overlong_sock.to_str().unwrap())];
+    let status_unreach = cli_json_with_env(
+        &repo,
+        &overlong_state,
+        &["status", "--active", "--compact"],
+        &env_overlong,
         1,
     );
     assert_eq!(status_unreach["ok"], false);
@@ -175,16 +199,23 @@ services:
         status_unreach["error"]["hint"]
             .as_str()
             .unwrap_or("")
-            .contains("--state-dir"),
+            .contains("RUNTREE_DAEMON_SOCKET"),
         "expected recovery hint: {status_unreach}"
     );
 
-    let stop_unreach = cli_json(&repo, &overlong_state, &["stop", "--all"], 1);
+    let stop_unreach =
+        cli_json_with_env(&repo, &overlong_state, &["stop", "--all"], &env_overlong, 1);
     assert_eq!(stop_unreach["ok"], false);
     assert_eq!(stop_unreach["error"]["code"], "DAEMON_UNREACHABLE");
 
     // `target::resolve` (e.g. `stop --id`) and `wt rm` also surface DAEMON_UNREACHABLE rather than RUN_NOT_FOUND/idle.
-    let target_unreach = cli_json(&repo, &overlong_state, &["stop", "--id", "nonexistent"], 1);
+    let target_unreach = cli_json_with_env(
+        &repo,
+        &overlong_state,
+        &["stop", "--id", "nonexistent"],
+        &env_overlong,
+        1,
+    );
     assert_eq!(target_unreach["error"]["code"], "DAEMON_UNREACHABLE");
 
     let wt_rm_dir = tmp.path().join("wt-rm-test");
@@ -198,10 +229,11 @@ services:
             wt_rm_dir.to_str().unwrap(),
         ],
     );
-    let wt_rm_unreach = cli_json(
+    let wt_rm_unreach = cli_json_with_env(
         &repo,
         &overlong_state,
         &["wt", "rm", wt_rm_dir.to_str().unwrap()],
+        &env_overlong,
         1,
     );
     assert_eq!(wt_rm_unreach["error"]["code"], "DAEMON_UNREACHABLE");
