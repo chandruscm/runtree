@@ -16,6 +16,13 @@ use runtree_protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+struct ServiceContextFlags {
+    refresh: bool,
+    configured: bool,
+    include_planned_route_overrides: bool,
+    allow_external_reuse: bool,
+}
+
 /// Service shells and exec see final environment overrides for managed routes.
 /// Tasks, links and checks use configured values with live endpoint bindings.
 pub async fn resolve_service_context(
@@ -26,8 +33,72 @@ pub async fn resolve_service_context(
     refresh: bool,
     configured: bool,
 ) -> RuntreeResult<ResolvedDeployment> {
+    if !refresh && !configured {
+        return resolve_service_context_with_options(
+            config,
+            repo_root,
+            wt,
+            selector,
+            ResolveOptions::default(),
+        )
+        .await;
+    }
     resolve_service_context_inner(
-        config, repo_root, wt, selector, refresh, configured, false, None,
+        config,
+        repo_root,
+        wt,
+        selector,
+        ResolveOptions::default(),
+        ServiceContextFlags {
+            refresh,
+            configured,
+            include_planned_route_overrides: false,
+            allow_external_reuse: true,
+        },
+        None,
+    )
+    .await
+}
+
+/// Resolves live service context (including managed route overrides) while honoring
+/// caller-supplied [`ResolveOptions`] such as `env_passthrough`, `proxy_override`,
+/// and `tls_override`.
+pub async fn resolve_service_context_with_options(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    options: ResolveOptions,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_service_context_with_options_and_reuse(
+        config, repo_root, worktree, env_name, options, true,
+    )
+    .await
+}
+
+/// Variant of [`resolve_service_context_with_options`] that also lets the caller
+/// disable external-process detection/reuse (e.g. `runtree ci --no-external-reuse`).
+pub async fn resolve_service_context_with_options_and_reuse(
+    config: &RuntreeConfig,
+    repo_root: &str,
+    worktree: &WorktreeInfo,
+    env_name: &str,
+    options: ResolveOptions,
+    allow_external_reuse: bool,
+) -> RuntreeResult<ResolvedDeployment> {
+    resolve_service_context_inner(
+        config,
+        repo_root,
+        worktree,
+        env_name,
+        options,
+        ServiceContextFlags {
+            refresh: false,
+            configured: false,
+            include_planned_route_overrides: false,
+            allow_external_reuse,
+        },
+        None,
     )
     .await
 }
@@ -51,23 +122,25 @@ pub async fn resolve_service_context_with_trace(
         repo_root,
         wt,
         selector,
-        refresh,
-        configured,
-        include_planned,
+        ResolveOptions::default(),
+        ServiceContextFlags {
+            refresh,
+            configured,
+            include_planned_route_overrides: include_planned,
+            allow_external_reuse: true,
+        },
         trace,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resolve_service_context_inner(
     config: &RuntreeConfig,
     repo_root: &str,
     wt: &WorktreeInfo,
     selector: &str,
-    refresh: bool,
-    configured: bool,
-    include_planned_route_overrides: bool,
+    mut inputs: ResolveOptions,
+    flags: ServiceContextFlags,
     mut trace: Option<&mut EnvironmentTrace>,
 ) -> RuntreeResult<ResolvedDeployment> {
     let mut client = DaemonClient::try_connect().await?;
@@ -85,18 +158,25 @@ async fn resolve_service_context_inner(
         repo_root,
         wt,
         selector,
-        refresh,
-        false,
+        flags.refresh,
+        inputs.allow_missing_required_env,
         client.as_mut(),
     )
     .await?;
-    let mut inputs = ResolveOptions {
-        allocated_ports,
-        allocated_named_ports,
-        env_command_values,
-        missing_env_commands,
-        ..Default::default()
-    };
+    for (svc, port) in allocated_ports {
+        inputs.allocated_ports.entry(svc).or_insert(port);
+    }
+    for (key, port) in allocated_named_ports {
+        inputs.allocated_named_ports.entry(key).or_insert(port);
+    }
+    for (scope, vals) in env_command_values {
+        inputs.env_command_values.entry(scope).or_insert(vals);
+    }
+    for scope in missing_env_commands {
+        if !inputs.missing_env_commands.contains(&scope) {
+            inputs.missing_env_commands.push(scope);
+        }
+    }
     let mut resolved = resolve_inputs(
         config,
         wt,
@@ -107,7 +187,7 @@ async fn resolve_service_context_inner(
         trace.as_deref_mut(),
     )?;
     let mut external_reused = std::collections::BTreeSet::new();
-    if resolved.services.iter().any(|svc| svc.detect.is_some()) {
+    if flags.allow_external_reuse && resolved.services.iter().any(|svc| svc.detect.is_some()) {
         let observed =
             RuntimeSnapshot::capture(config, repo_root, &panes, &routes).evaluate(&resolved);
         for st in &observed.services {
@@ -126,7 +206,7 @@ async fn resolve_service_context_inner(
             trace.as_deref_mut(),
         )?;
     }
-    if !configured {
+    if !flags.configured {
         for svc in resolved.services.iter_mut() {
             if managed.contains(&svc.id) {
                 if let (Some(route), Some(&port)) =
@@ -147,7 +227,7 @@ async fn resolve_service_context_inner(
                         svc.env.insert(key, val);
                     }
                 }
-            } else if include_planned_route_overrides
+            } else if flags.include_planned_route_overrides
                 && svc.managed
                 && !external_reused.contains(&svc.id)
                 && let Some(route) = &svc.route

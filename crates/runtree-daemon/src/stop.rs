@@ -601,34 +601,47 @@ pub async fn stop_all_deployments_bounded(
     };
     client.ensure_compatible().await?;
     let deadline = timeout_override_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let matching_runs: Vec<(RunRecord, StopOptions)> = client
+        .ping()
+        .await?
+        .runs
+        .into_iter()
+        .filter_map(|run| {
+            if run.key.repo_root != ctx.repo_root
+                || worktree_path.is_some_and(|p| run.key.worktree_path.as_deref() != Some(p))
+            {
+                return None;
+            }
+            let mut selected = opts.clone();
+            if run.starting {
+                selected
+                    .services
+                    .retain(|id| run.selections.contains_key(id));
+            } else {
+                selected.services.retain(|id| run.origins.contains_key(id));
+            }
+            if !opts.services.is_empty() && selected.services.is_empty() {
+                return None;
+            }
+            Some((run, selected))
+        })
+        .collect();
+    let total_runs = matching_runs.len();
     let mut results = Vec::new();
-    for run in client.ping().await?.runs {
-        if run.key.repo_root != ctx.repo_root
-            || worktree_path.is_some_and(|p| run.key.worktree_path.as_deref() != Some(p))
-        {
-            continue;
-        }
-        let mut selected = opts.clone();
-        if run.starting {
-            selected
-                .services
-                .retain(|id| run.selections.contains_key(id));
-        } else {
-            selected.services.retain(|id| run.origins.contains_key(id));
-        }
-        if !opts.services.is_empty() && selected.services.is_empty() {
-            continue;
-        }
+    for (idx, (run, selected)) in matching_runs.into_iter().enumerate() {
         let Some(mut conn) = DaemonClient::try_connect().await? else {
             break;
         };
         conn.ensure_compatible().await?;
         let repo_root = run.key.repo_root.clone();
         let dep_lock = run.key.lock_key();
-        let remaining_ms =
-            deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let remaining_runs = total_runs.saturating_sub(idx);
+        let run_budget_ms = deadline.map(|dl| {
+            let remaining_ms = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
+            compute_wave_budget_ms(remaining_ms, remaining_runs)
+        });
         let step_result =
-            stop_single_run_in_batch(&mut conn, run, &selected, &dep_lock, remaining_ms).await;
+            stop_single_run_in_batch(&mut conn, run, &selected, &dep_lock, run_budget_ms).await;
         // Explicitly release locks before the next iteration opens a fresh connection;
         // relying on socket EOF cleanup races with `acquire_op_lock(..., wait_ms: 0)`.
         release_stop_locks(&mut conn, &repo_root, &dep_lock).await;

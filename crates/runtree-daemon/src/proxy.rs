@@ -207,6 +207,96 @@ impl TrafficRunScope {
     }
 }
 
+fn insert_bounded_instant<K: Ord + Clone>(map: &mut BTreeMap<K, Instant>, key: K, now: Instant) {
+    if !map.contains_key(&key)
+        && map.len() >= MAX_TRACKED_DEPLOYMENTS
+        && let Some(oldest_key) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+    map.insert(key, now);
+}
+
+#[derive(Default)]
+struct ActivityTracker {
+    by_deployment: BTreeMap<String, Instant>,
+    by_service: BTreeMap<(String, String), Instant>,
+    by_pane: BTreeMap<String, (Option<String>, Instant)>,
+}
+
+impl ActivityTracker {
+    fn clear(&mut self) {
+        self.by_deployment.clear();
+        self.by_service.clear();
+        self.by_pane.clear();
+    }
+
+    fn record(&mut self, rec: &TrafficRecord, now: Instant) {
+        if let Some(ref dep_id) = rec.deployment_id {
+            insert_bounded_instant(&mut self.by_deployment, dep_id.clone(), now);
+            if let Some(ref svc) = rec.service {
+                insert_bounded_instant(&mut self.by_service, (dep_id.clone(), svc.clone()), now);
+            }
+        }
+        if let Some(ref pane_id) = rec.pane_id {
+            if !self.by_pane.contains_key(pane_id)
+                && self.by_pane.len() >= MAX_TRACKED_DEPLOYMENTS
+                && let Some(oldest_key) = self
+                    .by_pane
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.by_pane.remove(&oldest_key);
+            }
+            self.by_pane
+                .insert(pane_id.clone(), (rec.service.clone(), now));
+        }
+    }
+
+    fn latest_for_scope(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+    ) -> Option<Instant> {
+        let mut latest: Option<Instant> = None;
+        let mut bump = |ts: Instant| {
+            if latest.is_none_or(|prev| ts > prev) {
+                latest = Some(ts);
+            }
+        };
+        for pane_id in &scope.pane_ids {
+            if let Some((svc, ts)) = self.by_pane.get(pane_id)
+                && (allowed_services.is_empty()
+                    || svc.as_deref().is_some_and(|s| allowed_services.contains(s)))
+            {
+                bump(*ts);
+            }
+        }
+        for pair in &scope.service_pairs {
+            if (allowed_services.is_empty() || allowed_services.contains(&pair.1))
+                && let Some(&ts) = self.by_service.get(pair)
+            {
+                bump(ts);
+            }
+        }
+        for dep_id in &scope.deployment_ids {
+            if allowed_services.is_empty() {
+                if let Some(&ts) = self.by_deployment.get(dep_id) {
+                    bump(ts);
+                }
+            } else {
+                for svc in allowed_services {
+                    if let Some(&ts) = self.by_service.get(&(dep_id.clone(), svc.clone())) {
+                        bump(ts);
+                    }
+                }
+            }
+        }
+        latest
+    }
+}
+
 /// Segregated RAM-only ring store for reverse-proxy traffic and probe telemetry.
 /// Keeps `Ready`/`Health` probes in a separate 256-entry ring so background polling
 /// never evicts real `Traffic` or `Verify` records from the 2,000-entry ring.
@@ -215,7 +305,7 @@ pub struct TrafficStore {
     probe_ring: Mutex<VecDeque<TrafficRecord>>,
     pane_secrets: RwLock<HashMap<String, SensitiveValues>>,
     union_secrets: RwLock<SensitiveValues>,
-    latest_activity: RwLock<BTreeMap<String, Instant>>,
+    latest_activity: RwLock<ActivityTracker>,
     clock: Arc<EventClock>,
     observation: Option<Arc<ObservationStore>>,
     traffic_tx: broadcast::Sender<TrafficRecord>,
@@ -229,7 +319,7 @@ impl TrafficStore {
             probe_ring: Mutex::new(VecDeque::with_capacity(32)),
             pane_secrets: RwLock::new(HashMap::new()),
             union_secrets: RwLock::new(SensitiveValues::default()),
-            latest_activity: RwLock::new(BTreeMap::new()),
+            latest_activity: RwLock::new(ActivityTracker::default()),
             clock,
             observation,
             traffic_tx,
@@ -288,7 +378,21 @@ impl TrafficStore {
         self.latest_activity
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .by_deployment
             .clone()
+    }
+
+    /// Returns the most recent monotonic non-probe proxy traffic timestamp for a run scope,
+    /// covering both `run`-scoped services and shared `worktree`/`repository` services.
+    pub fn latest_activity_for_scope(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+    ) -> Option<Instant> {
+        self.latest_activity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_for_scope(scope, allowed_services)
     }
 
     /// Snapshots the matched pane's secrets (plus the current proxy union) before an
@@ -424,20 +528,12 @@ impl TrafficStore {
             upstream_error,
         };
         let is_probe = matches!(source, TrafficSource::Ready | TrafficSource::Health);
-        if !is_probe
-            && let Some(ref dep_id) = rec.deployment_id
-            && let Ok(mut activity) = self.latest_activity.write()
-        {
-            if !activity.contains_key(dep_id)
-                && activity.len() >= MAX_TRACKED_DEPLOYMENTS
-                && let Some(oldest_key) = activity
-                    .iter()
-                    .min_by_key(|(_, ts)| *ts)
-                    .map(|(k, _)| k.clone())
-            {
-                activity.remove(&oldest_key);
-            }
-            activity.insert(dep_id.clone(), Instant::now());
+        if !is_probe && (rec.deployment_id.is_some() || rec.pane_id.is_some()) {
+            let mut activity = self
+                .latest_activity
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            activity.record(&rec, Instant::now());
         }
         if is_probe {
             if let Ok(mut ring) = self.probe_ring.lock() {
@@ -925,8 +1021,17 @@ impl ProxyManager {
         self.traffic.latest_activity_by_deployment()
     }
 
+    pub fn latest_activity_for_scope(
+        &self,
+        scope: &TrafficRunScope,
+        allowed_services: &BTreeSet<String>,
+    ) -> Option<Instant> {
+        self.traffic
+            .latest_activity_for_scope(scope, allowed_services)
+    }
+
     pub fn list_routes(&self) -> Vec<RouteInfo> {
-        let guard = self.routes.read().expect("routes lock");
+        let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
         let mut list: Vec<RouteInfo> = guard
             .by_host
             .values()
@@ -942,7 +1047,7 @@ impl ProxyManager {
 
     fn active_ports(&self) -> HashSet<u16> {
         let mut ports: HashSet<u16> = {
-            let guard = self.routes.read().expect("routes lock");
+            let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .by_host
                 .values()
@@ -950,7 +1055,7 @@ impl ProxyManager {
                 .collect()
         };
         {
-            let dp = self.direct_ports.read().expect("direct_ports lock");
+            let dp = self.direct_ports.read().unwrap_or_else(|e| e.into_inner());
             ports.extend(dp.values().flat_map(|v| v.iter().copied()));
         }
         ports
@@ -959,7 +1064,7 @@ impl ProxyManager {
     // Keep leases through registration: the PTY can exist before its child
     // listens. A port may also have several proxy paths sharing the same owner.
     pub(crate) fn reconcile_port_leases(&self) -> HashSet<u16> {
-        let mut reservations = self.reservations.lock().expect("reservations lock");
+        let mut reservations = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
         let mut ports = self.active_ports();
         reservations.retain(|port, reservation| {
             if ports.contains(port) {
@@ -985,7 +1090,7 @@ impl ProxyManager {
         let leases = reserve_free_ports(&in_use, count)?;
         let mut allocated = Vec::with_capacity(count);
         let now = Instant::now();
-        let mut reservations = self.reservations.lock().expect("reservations lock");
+        let mut reservations = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
         for (port, lease) in leases {
             reservations.insert(
                 port,
@@ -1006,7 +1111,7 @@ impl ProxyManager {
             return;
         }
         {
-            let mut dp = self.direct_ports.write().expect("direct_ports lock");
+            let mut dp = self.direct_ports.write().unwrap_or_else(|e| e.into_inner());
             dp.insert(pane_id.to_string(), ports);
         }
         self.reconcile_port_leases();
@@ -1020,7 +1125,7 @@ impl ProxyManager {
     pub fn register_route(&self, route: RouteInfo) {
         let key = route.hostname.to_ascii_lowercase();
         {
-            let mut guard = self.routes.write().expect("routes lock");
+            let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
             let bucket = guard.by_host.entry(key).or_default();
             bucket.retain(|existing| existing.path_prefix != route.path_prefix);
             bucket.push(route);
@@ -1105,7 +1210,7 @@ impl ProxyManager {
     ) {
         let mut removed_panes = Vec::new();
         {
-            let mut guard = self.routes.write().expect("routes lock");
+            let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
             for bucket in guard.by_host.values_mut() {
                 bucket.retain(|r| {
                     let drop_route = r.repo_root == repo_root
@@ -1145,7 +1250,11 @@ impl ProxyManager {
 
         let mut guard = self.listener.lock().await;
         if let Some(ref active) = *guard {
-            let has_routes = !self.routes.read().expect("routes lock").is_empty();
+            let has_routes = !self
+                .routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
             if check_listener(&active.settings, req, has_routes)? {
                 return Ok((true, req.https, req.port));
             }
@@ -1408,7 +1517,11 @@ fn normalize_host_authority(raw: &str) -> Option<String> {
         return None;
     }
     let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next()?
+        let (bracketed, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        bracketed
     } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
         trimmed
     } else {
@@ -1427,23 +1540,75 @@ fn extract_request_host(req: &Request<Incoming>) -> Option<String> {
     normalize_host_authority(raw)
 }
 
-fn extract_forwarded_host(req: &Request<Incoming>) -> Option<(String, String)> {
-    let raw = req.headers().get("x-forwarded-host")?.to_str().ok()?;
-    let first = raw.split(',').next()?.trim();
-    let normalized = normalize_host_authority(first)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForwardedHostHeader {
+    Absent,
+    Malformed(String),
+    Valid { normalized: String, raw: String },
+}
+
+fn extract_forwarded_host(req: &Request<Incoming>) -> ForwardedHostHeader {
+    let Some(val) = req.headers().get("x-forwarded-host") else {
+        return ForwardedHostHeader::Absent;
+    };
+    let Ok(raw) = val.to_str() else {
+        return ForwardedHostHeader::Malformed("<non-utf8>".to_string());
+    };
+    let first = raw.split(',').next().unwrap_or("").trim();
+    let Some(normalized) = normalize_host_authority(first) else {
+        return ForwardedHostHeader::Malformed(raw.trim().to_string());
+    };
     let safe_raw = if !first.contains('@') && first.parse::<http::uri::Authority>().is_ok() {
         first.to_string()
     } else {
         normalized.clone()
     };
-    Some((normalized, safe_raw))
+    ForwardedHostHeader::Valid {
+        normalized,
+        raw: safe_raw,
+    }
 }
 
 fn is_local_proxy_host(host: &str, bind_host: &str) -> bool {
-    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+    if host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
         return true;
     }
     normalize_host_authority(bind_host).is_some_and(|bound| bound == host)
+}
+
+fn resolve_forwarded_proto(
+    raw_header: Option<&str>,
+    is_https: bool,
+    trust_forwarded_proto: bool,
+    route_url: &str,
+) -> &'static str {
+    if trust_forwarded_proto && let Some(first) = raw_header.and_then(|h| h.split(',').next()) {
+        let token = first.trim();
+        if token.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if token.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if is_https || (trust_forwarded_proto && route_url.starts_with("https://")) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+fn cookie_domain_matches_host(domain: &str, host: &str) -> bool {
+    let dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let h = host.trim().to_ascii_lowercase();
+    if dom.is_empty() || h.is_empty() {
+        return false;
+    }
+    h == dom || h.ends_with(&format!(".{dom}"))
 }
 
 fn is_upgrade_request(req: &Request<Incoming>) -> bool {
@@ -1479,7 +1644,10 @@ pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> Strin
         .split_once('=')
         .map(|(n, _)| n.trim())
         .unwrap_or_else(|| first.trim());
-    if cookie_name.starts_with("__Host-") {
+    if cookie_name
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__host-"))
+    {
         return raw.to_string();
     }
 
@@ -1690,9 +1858,15 @@ fn match_default_override(
     Some(match_bucket(by_prefix.into_values(), req_path))
 }
 
+enum ForwardedHostInput<'a> {
+    Absent,
+    Malformed(&'a str),
+    Valid(&'a str, &'a str),
+}
+
 struct RouteMatchInput<'a> {
     host: &'a str,
-    forwarded_host: Option<(&'a str, &'a str)>,
+    forwarded_host: ForwardedHostInput<'a>,
     req_path: &'a str,
     tld: &'a str,
     bind_host: &'a str,
@@ -1702,9 +1876,10 @@ struct RouteMatchInput<'a> {
 /// Resolves the target route for an incoming proxy request.
 /// 1. Exact local `*.<tld>` host matches take priority.
 /// 2. Exact registered `public_hostname` matches (`*.<publicDomain>` or `{host}` template) match next.
-/// 3. When `Host` is a local proxy address and active public routes exist, an allowlisted
+/// 3. When active public routes exist and either the proxy is bound to a non-loopback address
+///    (e.g. `0.0.0.0` behind an ingress gateway) or `Host` is a local proxy address, an allowlisted
 ///    `X-Forwarded-Host` is matched strictly against active `public_hostname`s (or active external
-///    `publicUrl` fallback hosts); unmatched `X-Forwarded-Host` values are rejected.
+///    `publicUrl` fallback hosts); malformed or unmatched `X-Forwarded-Host` values fail closed.
 /// 4. Requests arriving via an external hostname, bare localhost or an IP can use an unambiguous
 ///    fallback route. Unrecognized external `Host` headers on loopback listeners are rejected with
 ///    `403 Forbidden` to prevent browser DNS-rebinding attacks.
@@ -1737,68 +1912,87 @@ fn match_route(
         };
     }
 
-    if let Some((xfh, raw_xfh)) = input.forwarded_host
-        && is_local_proxy_host(input.host, input.bind_host)
+    if (!input.bind_is_loopback || is_local_proxy_host(input.host, input.bind_host))
         && has_active_public_routes(table, input.tld)
     {
-        if let Some(bucket) = table.by_public_host.get(xfh) {
-            return match match_bucket(bucket.iter(), input.req_path) {
-                Some(r) => RouteLookup::Matched(MatchedRoute {
-                    route: Box::new(r),
-                    via_fallback: false,
-                    matched_via_public: true,
-                    forwarded_host_override: Some(raw_xfh.to_string()),
-                }),
-                None => RouteLookup::NotFound,
-            };
-        }
-
-        let matching_external_fallback: Vec<&RouteInfo> = table
-            .by_host
-            .values()
-            .flat_map(|b| b.iter())
-            .filter(|r| {
-                r.is_default_fallback
-                    && route_external_url_host(r, input.tld).as_deref() == Some(xfh)
-            })
-            .collect();
-        if let Some(first) = matching_external_fallback.first() {
-            if let Some(ov) = default_route_override
-                && let Some(ov_match) = match_default_override(&table.by_host, ov, input.req_path)
-            {
-                return match ov_match {
-                    Some(r) => RouteLookup::Matched(MatchedRoute {
-                        route: Box::new(r),
-                        via_fallback: true,
-                        matched_via_public: true,
-                        forwarded_host_override: Some(raw_xfh.to_string()),
-                    }),
-                    None => RouteLookup::NotFound,
+        match input.forwarded_host {
+            ForwardedHostInput::Absent => {}
+            ForwardedHostInput::Malformed(raw) => {
+                return if input.bind_is_loopback {
+                    RouteLookup::RejectedForwardedHost(if raw.is_empty() {
+                        "<empty>".to_string()
+                    } else {
+                        raw.to_string()
+                    })
+                } else {
+                    RouteLookup::NotFound
                 };
             }
-            if matching_external_fallback.iter().any(|r| {
-                r.repo_root != first.repo_root
-                    || r.env_name != first.env_name
-                    || !r.hostname.eq_ignore_ascii_case(&first.hostname)
-            }) {
-                return RouteLookup::AmbiguousFallback;
-            }
-            return match match_bucket(matching_external_fallback.into_iter(), input.req_path) {
-                Some(r) => RouteLookup::Matched(MatchedRoute {
-                    route: Box::new(r),
-                    via_fallback: true,
-                    matched_via_public: true,
-                    forwarded_host_override: Some(raw_xfh.to_string()),
-                }),
-                None => RouteLookup::NotFound,
-            };
-        }
+            ForwardedHostInput::Valid(xfh, raw_xfh) => {
+                if let Some(bucket) = table.by_public_host.get(xfh) {
+                    return match match_bucket(bucket.iter(), input.req_path) {
+                        Some(r) => RouteLookup::Matched(MatchedRoute {
+                            route: Box::new(r),
+                            via_fallback: false,
+                            matched_via_public: true,
+                            forwarded_host_override: Some(raw_xfh.to_string()),
+                        }),
+                        None => RouteLookup::NotFound,
+                    };
+                }
 
-        return if input.bind_is_loopback {
-            RouteLookup::RejectedForwardedHost(xfh.to_string())
-        } else {
-            RouteLookup::NotFound
-        };
+                let matching_external_fallback: Vec<&RouteInfo> = table
+                    .by_host
+                    .values()
+                    .flat_map(|b| b.iter())
+                    .filter(|r| {
+                        r.is_default_fallback
+                            && route_external_url_host(r, input.tld).as_deref() == Some(xfh)
+                    })
+                    .collect();
+                if let Some(first) = matching_external_fallback.first() {
+                    if let Some(ov) = default_route_override
+                        && let Some(ov_match) =
+                            match_default_override(&table.by_host, ov, input.req_path)
+                    {
+                        return match ov_match {
+                            Some(r) => RouteLookup::Matched(MatchedRoute {
+                                route: Box::new(r),
+                                via_fallback: true,
+                                matched_via_public: true,
+                                forwarded_host_override: Some(raw_xfh.to_string()),
+                            }),
+                            None => RouteLookup::NotFound,
+                        };
+                    }
+                    if matching_external_fallback.iter().any(|r| {
+                        r.repo_root != first.repo_root
+                            || r.env_name != first.env_name
+                            || !r.hostname.eq_ignore_ascii_case(&first.hostname)
+                    }) {
+                        return RouteLookup::AmbiguousFallback;
+                    }
+                    return match match_bucket(
+                        matching_external_fallback.into_iter(),
+                        input.req_path,
+                    ) {
+                        Some(r) => RouteLookup::Matched(MatchedRoute {
+                            route: Box::new(r),
+                            via_fallback: true,
+                            matched_via_public: true,
+                            forwarded_host_override: Some(raw_xfh.to_string()),
+                        }),
+                        None => RouteLookup::NotFound,
+                    };
+                }
+
+                return if input.bind_is_loopback {
+                    RouteLookup::RejectedForwardedHost(xfh.to_string())
+                } else {
+                    RouteLookup::NotFound
+                };
+            }
+        }
     }
 
     // Never silently fall back for unknown `*.<tld>` worktree hostnames (e.g. `stopped.localhost`)
@@ -2154,11 +2348,16 @@ async fn handle_proxy_request(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let guard = routes.read().unwrap_or_else(|e| e.into_inner());
+        let forwarded_input = match &forwarded_host {
+            ForwardedHostHeader::Absent => ForwardedHostInput::Absent,
+            ForwardedHostHeader::Malformed(raw) => ForwardedHostInput::Malformed(raw.as_str()),
+            ForwardedHostHeader::Valid { normalized, raw } => {
+                ForwardedHostInput::Valid(normalized.as_str(), raw.as_str())
+            }
+        };
         let input = RouteMatchInput {
             host: &host,
-            forwarded_host: forwarded_host
-                .as_ref()
-                .map(|(norm, raw)| (norm.as_str(), raw.as_str())),
+            forwarded_host: forwarded_input,
             req_path: &req_path,
             tld: &tld,
             bind_host: &bind_host,
@@ -2251,11 +2450,15 @@ async fn handle_proxy_request(
         .as_deref()
         .and_then(normalize_host_authority)
         .unwrap_or_else(|| host.clone());
-    let effective_cookie_domain = if matched_via_public {
+    let candidate_cookie_domain = if matched_via_public {
         route.public_cookie_domain.as_deref()
+    } else if via_fallback {
+        None
     } else {
         route.cookie_domain.as_deref()
     };
+    let effective_cookie_domain =
+        candidate_cookie_domain.filter(|dom| cookie_domain_matches_host(dom, &effective_host));
 
     // Snapshot matched pane + proxy secrets before awaiting upstream so a pane crash/stop
     // mid-request cannot drop its redaction set before `traffic.record` runs.
@@ -2337,24 +2540,19 @@ async fn handle_proxy_request(
     let forwarded_host_header = forwarded_host_override
         .clone()
         .unwrap_or_else(|| orig_host.clone());
-    // Honor the protocol supplied by an outer reverse proxy; when public or external fallback
-    // traffic arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://` public
-    // URL, preserve `https` without mislabeling direct local HTTP requests.
-    let forwarded_proto = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if is_https
-                || ((via_fallback || matched_via_public) && route.url.starts_with("https://"))
-            {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            }
-        });
+    // Only honor incoming `X-Forwarded-Proto` for external fallback or public-domain traffic,
+    // strictly accepting `http` or `https` (first comma-separated token). When public or external
+    // fallback traffic arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://`
+    // public URL, fall back to `https` without mislabeling direct local HTTP requests.
+    let trust_forwarded_proto = via_fallback || matched_via_public;
+    let forwarded_proto = resolve_forwarded_proto(
+        req.headers()
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok()),
+        is_https,
+        trust_forwarded_proto,
+        &route.url,
+    );
     let forwarded_for = match req
         .headers()
         .get("x-forwarded-for")
@@ -2434,7 +2632,7 @@ async fn handle_proxy_request(
     out_builder = out_builder
         .header(HOST, &upstream_host)
         .header("x-forwarded-host", &forwarded_host_header)
-        .header("x-forwarded-proto", &forwarded_proto)
+        .header("x-forwarded-proto", forwarded_proto)
         .header("x-forwarded-for", &forwarded_for)
         .header("x-request-id", &request_id)
         .header("traceparent", &traceparent)
@@ -3413,5 +3611,282 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "ROUTE_IN_USE");
+    }
+
+    #[test]
+    fn host_authority_and_cookie_and_proto_helpers_enforce_invariants() {
+        // Unclosed IPv6 bracket must be rejected cleanly.
+        assert_eq!(normalize_host_authority("[::1"), None);
+        assert_eq!(normalize_host_authority("[::1]garbage"), None);
+        assert_eq!(normalize_host_authority("[::1]"), Some("::1".into()));
+        assert_eq!(normalize_host_authority("[::1]:8443"), Some("::1".into()));
+
+        // Loopback IPv4/IPv6 ranges (including 127.0.0.2) are recognized as local proxy hosts.
+        assert!(is_local_proxy_host("127.0.0.2", "127.0.0.1"));
+        assert!(is_local_proxy_host("::1", "127.0.0.1"));
+        assert!(!is_local_proxy_host("172.18.0.5", "127.0.0.1"));
+
+        // Case-insensitive `__Host-` prefix must never receive a `Domain=` attribute.
+        let host_upper = "__HOST-csrf=abc; Path=/; Secure";
+        assert_eq!(
+            rewrite_set_cookie_domain(host_upper, "preview.example.test"),
+            host_upper
+        );
+        let host_mixed = "__hOsT-sid=xyz; Path=/; Secure";
+        assert_eq!(
+            rewrite_set_cookie_domain(host_mixed, "preview.example.test"),
+            host_mixed
+        );
+
+        // `resolve_forwarded_proto` ignores incoming header for direct local routes and
+        // strictly accepts only `http` / `https` on trusted public/fallback paths.
+        assert_eq!(
+            resolve_forwarded_proto(Some("https"), false, false, "http://app.localhost"),
+            "http"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(Some("http"), true, false, "https://app.localhost"),
+            "https"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(
+                Some("javascript"),
+                false,
+                true,
+                "https://app.preview.example.test"
+            ),
+            "https"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(
+                Some("javascript"),
+                false,
+                true,
+                "http://app.preview.example.test"
+            ),
+            "http"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(
+                Some("HTTPS, http"),
+                false,
+                true,
+                "http://app.preview.example.test"
+            ),
+            "https"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(
+                Some(", https"),
+                false,
+                true,
+                "http://app.preview.example.test"
+            ),
+            "http"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_hardening_proto_xfh_wildcard_bind_malformed_and_fallback_cookies() {
+        let (upstream_a, task_a) = spawn_echo_upstream().await;
+        let (upstream_b, task_b) = spawn_echo_upstream().await;
+
+        // 1. Loopback listener with active public route: test local XFP spoofing,
+        // invalid XFP, malformed XFH fail-closed, DNS-rebinding with valid XFH, and fallback cookies.
+        let proxy_lo = ProxyManager::new();
+        let (_, _, lo_port) = proxy_lo
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("127.0.0.1".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy_lo.register_route(RouteInfo {
+            hostname: "local.myproj.localhost".into(),
+            public_hostname: Some("local-myproj.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://local-myproj.preview.example.test".into(),
+            target_port: upstream_a,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("pane-lo-web".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: Some("myproj.localhost".into()),
+            public_cookie_domain: Some("preview.example.test".into()),
+            deployment_id: Some("run-lo-web".into()),
+        });
+
+        // Direct local `*.localhost` MUST ignore spoofed `X-Forwarded-Proto: https`.
+        let local_spoof_xfp = send_raw_http(
+            lo_port,
+            "GET /local HTTP/1.1\r\nHost: local.myproj.localhost\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            local_spoof_xfp.starts_with("HTTP/1.1 200 OK"),
+            "{local_spoof_xfp}"
+        );
+        assert!(
+            local_spoof_xfp.contains("x-forwarded-proto: http"),
+            "direct local route must not honor spoofed X-Forwarded-Proto: {local_spoof_xfp}"
+        );
+
+        // Invalid `X-Forwarded-Proto: javascript` on public route is ignored (falls back to route https).
+        let bad_xfp = send_raw_http(
+            lo_port,
+            "GET /pub HTTP/1.1\r\nHost: local-myproj.preview.example.test\r\nX-Forwarded-Proto: javascript\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(bad_xfp.starts_with("HTTP/1.1 200 OK"), "{bad_xfp}");
+        assert!(
+            bad_xfp.contains("x-forwarded-proto: https"),
+            "invalid X-Forwarded-Proto must fall back cleanly: {bad_xfp}"
+        );
+
+        // Malformed `X-Forwarded-Host: , evil.test` on loopback MUST return 403 (fail closed).
+        let malformed_xfh = send_raw_http(
+            lo_port,
+            "GET /bad HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: , evil.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            malformed_xfh.starts_with("HTTP/1.1 403 Forbidden"),
+            "malformed X-Forwarded-Host must fail closed with 403: {malformed_xfh}"
+        );
+
+        // Loopback `Host: evil.com` + valid `X-Forwarded-Host` MUST still fail DNS-rebinding with 403.
+        let dns_rebind_xfh = send_raw_http(
+            lo_port,
+            "GET /rebind HTTP/1.1\r\nHost: evil.com\r\nX-Forwarded-Host: local-myproj.preview.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            dns_rebind_xfh.starts_with("HTTP/1.1 403 Forbidden"),
+            "loopback DNS rebinding must not be bypassed via X-Forwarded-Host: {dns_rebind_xfh}"
+        );
+
+        // Fallback via `Host: 127.0.0.1` (no X-Forwarded-Host) MUST NOT stamp `Domain=myproj.localhost`.
+        let fallback_resp = send_raw_http(
+            lo_port,
+            "GET /fb HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            fallback_resp.starts_with("HTTP/1.1 200 OK"),
+            "{fallback_resp}"
+        );
+        assert!(
+            fallback_resp.contains("set-cookie: sid=abc; Path=/; HttpOnly\r\n"),
+            "fallback response must keep Set-Cookie host-only: {fallback_resp}"
+        );
+        assert!(
+            !fallback_resp.contains("Domain=myproj.localhost"),
+            "fallback response must never stamp .localhost cookie domain: {fallback_resp}"
+        );
+
+        proxy_lo.shutdown().await;
+
+        // 2. Wildcard `0.0.0.0` listener behind an ingress gateway sending container IP in `Host`.
+        let proxy_any = ProxyManager::new();
+        let (_, _, any_port) = proxy_any
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("0.0.0.0".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+
+        proxy_any.register_route(RouteInfo {
+            hostname: "local.web.myproj.localhost".into(),
+            public_hostname: Some("web.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://web.preview.example.test".into(),
+            target_port: upstream_a,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "web".into(),
+            pane_id: Some("pane-any-web".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: Some("myproj.localhost".into()),
+            public_cookie_domain: Some("preview.example.test".into()),
+            deployment_id: Some("run-any-web".into()),
+        });
+        proxy_any.register_route(RouteInfo {
+            hostname: "local.api.myproj.localhost".into(),
+            public_hostname: Some("api.preview.example.test".into()),
+            path_prefix: None,
+            url: "https://api.preview.example.test".into(),
+            target_port: upstream_b,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "api".into(),
+            pane_id: Some("pane-any-api".into()),
+            pid: None,
+            https: false,
+            is_default_fallback: false,
+            cookie_domain: Some("myproj.localhost".into()),
+            public_cookie_domain: Some("preview.example.test".into()),
+            deployment_id: Some("run-any-api".into()),
+        });
+
+        // Gateway sends `Host: 172.18.0.5` + allowlisted `X-Forwarded-Host: api.preview.example.test`.
+        let gw_ok = send_raw_http(
+            any_port,
+            "GET /items HTTP/1.1\r\nHost: 172.18.0.5\r\nX-Forwarded-Host: api.preview.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(gw_ok.starts_with("HTTP/1.1 200 OK"), "{gw_ok}");
+        assert!(
+            gw_ok.contains(&format!("host: localhost:{upstream_b}")),
+            "expected gateway XFH to route to upstream_b: {gw_ok}"
+        );
+        assert!(
+            gw_ok
+                .contains("set-cookie: sid=abc; Path=/; HttpOnly; Domain=preview.example.test\r\n"),
+            "{gw_ok}"
+        );
+
+        // Gateway sends `Host: 172.18.0.5` + untrusted `X-Forwarded-Host: evil.test` -> 404 (not fallback!).
+        let gw_spoof = send_raw_http(
+            any_port,
+            "GET /steal HTTP/1.1\r\nHost: 172.18.0.5\r\nX-Forwarded-Host: evil.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            gw_spoof.starts_with("HTTP/1.1 404 Not Found"),
+            "untrusted X-Forwarded-Host on 0.0.0.0 must fail closed with 404: {gw_spoof}"
+        );
+
+        // Gateway sends `Host: 172.18.0.5` + malformed `X-Forwarded-Host: , evil.test` -> 404.
+        let gw_malformed = send_raw_http(
+            any_port,
+            "GET /bad HTTP/1.1\r\nHost: 172.18.0.5\r\nX-Forwarded-Host: , evil.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            gw_malformed.starts_with("HTTP/1.1 404 Not Found"),
+            "malformed X-Forwarded-Host on 0.0.0.0 must fail closed with 404: {gw_malformed}"
+        );
+
+        proxy_any.shutdown().await;
+        task_a.abort();
+        task_b.abort();
     }
 }
