@@ -247,7 +247,13 @@ impl EnvCommandCache {
         if ttl_ms == 0 {
             return;
         }
-        let ttl = Duration::from_millis(ttl_ms);
+        const MAX_ENV_CACHE_TTL_MS: u64 = 30 * 86_400_000;
+        let ttl = Duration::from_millis(ttl_ms.min(MAX_ENV_CACHE_TTL_MS));
+        let (Some(expires_at), Some(expires_at_wall)) =
+            (now.checked_add(ttl), now_wall.checked_add(ttl))
+        else {
+            return;
+        };
         let Ok(mut guard) = self.entries.lock() else {
             return;
         };
@@ -266,8 +272,8 @@ impl EnvCommandCache {
             CachedEnvEntry {
                 vars,
                 fetched_at,
-                expires_at: now + ttl,
-                expires_at_wall: now_wall + ttl,
+                expires_at,
+                expires_at_wall,
                 inserted_at: now,
             },
         );
@@ -304,6 +310,9 @@ struct DaemonCtx {
     locks: Arc<OpLockManager>,
     env_cache: Arc<EnvCommandCache>,
     events_tx: broadcast::Sender<RpcPushEvent>,
+    /// Monotonic counter bumped on non-output run/pane lifecycle changes so `WaitSettled`
+    /// never subscribes to `events_tx` (avoiding base64 broadcast overhead on idle PTY output).
+    state_changed_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     teardown_done_rx: watch::Receiver<bool>,
     active_connections: AtomicUsize,
@@ -311,6 +320,11 @@ struct DaemonCtx {
 }
 
 impl DaemonCtx {
+    fn notify_state_changed(&self) {
+        let next = self.state_changed_tx.borrow().wrapping_add(1);
+        let _ = self.state_changed_tx.send(next);
+    }
+
     fn touch_activity(&self) {
         if let Ok(mut g) = self.last_activity.lock() {
             *g = Instant::now();
@@ -464,9 +478,28 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
                         })
                         .map(|p| p.pane_id)
                         .collect();
-                    for spid in shared_panes {
-                        if pty.stop_and_remove_pane(&spid, false).await.is_ok() {
-                            stopped_total += 1;
+                    if !shared_panes.is_empty() {
+                        if Path::new(&repo_root).is_dir() {
+                            let stop_req = runtree_protocol::StopServiceRequest {
+                                deployment: runtree_protocol::DeploymentKey::new(
+                                    &repo_root,
+                                    &env_name,
+                                    "",
+                                    ServiceScope::Repository,
+                                ),
+                                service_id: service_id.clone(),
+                                force: false,
+                                skip_hooks: false,
+                            };
+                            if pty.stop_service(&stop_req).await.is_ok() {
+                                stopped_total += shared_panes.len();
+                            }
+                        } else {
+                            for spid in shared_panes {
+                                if pty.stop_and_remove_pane(&spid, false).await.is_ok() {
+                                    stopped_total += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -506,11 +539,13 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
 
     // Acquire a non-blocking exclusive flock before touching `daemon.sock` so concurrent
     // `connect_or_spawn()` races never unlink a live daemon's socket and orphan it.
+    // Retry briefly on EWOULDBLOCK so a polling client's transient `probe_lock_liveness`
+    // cannot cause a freshly spawned daemon to exit prematurely.
     let lock_path = daemon_lock_path()?;
     if let Some(lock_parent) = lock_path.parent() {
         ensure_secure_dir(lock_parent)?;
     }
-    let lock_file = OpenOptions::new()
+    let mut lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -528,39 +563,57 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
             )
         })?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-    let _daemon_flock = match Flock::lock(lock_file, FlockArg::LockExclusiveNonblock) {
-        Ok(guard) => guard,
-        Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
-            // Another daemon already owns this state directory; exit cleanly without disrupting it.
-            return Ok(());
+    let mut flock_guard = None;
+    for attempt in 0..10 {
+        match Flock::lock(lock_file, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => {
+                flock_guard = Some(guard);
+                break;
+            }
+            Err((f, nix::errno::Errno::EWOULDBLOCK)) => {
+                if attempt == 9 {
+                    // Another live daemon holds this state directory; exit cleanly without disrupting it.
+                    return Ok(());
+                }
+                lock_file = f;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err((_, e)) => {
+                return Err(RuntreeError::new(
+                    "DAEMON_LOCK_FAILED",
+                    format!(
+                        "Failed acquiring daemon lockfile {}: {e}",
+                        lock_path.display()
+                    ),
+                    ExitCode::GeneralError,
+                ));
+            }
         }
-        Err((_, e)) => {
-            return Err(RuntreeError::new(
-                "DAEMON_LOCK_FAILED",
-                format!(
-                    "Failed acquiring daemon lockfile {}: {e}",
-                    lock_path.display()
-                ),
-                ExitCode::GeneralError,
-            ));
-        }
-    };
+    }
+    let _daemon_flock = flock_guard.expect("loop exits with guard or returns");
+
+    // Unlink any stale socket immediately after acquiring `daemon.lock` so polling clients
+    // see `NotRunning` rather than `ConnectionRefused` while startup housekeeping runs.
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
 
     runtree_core::state::reset_daemon_owners()?;
-    // Prune any orphaned per-run scratch directories left behind after a crash or VM snapshot restore.
+    // Prune any orphaned per-run scratch directories left behind after a crash or VM snapshot restore,
+    // verifying both `<state-dir>` and `<state-dir>/runs` are non-symlink owned directories first.
     if let Ok(runs_root) = runs_scratch_root() {
+        let home_for_prune = home.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(entries) = fs::read_dir(&runs_root) {
+            if runtree_core::paths::is_owned_non_symlink_dir(&home_for_prune)
+                && runtree_core::paths::is_owned_non_symlink_dir(&runs_root)
+                && let Ok(entries) = fs::read_dir(&runs_root)
+            {
                 for entry in entries.flatten() {
                     remove_scratch_dir_if_exists(&entry.path());
                 }
             }
         })
         .await;
-    }
-    // Remove stale socket file if present (safe now that we exclusively own `daemon.lock`)
-    if sock_path.exists() {
-        let _ = fs::remove_file(&sock_path);
     }
 
     let listener = UnixListener::bind(&sock_path).map_err(|e| {
@@ -605,6 +658,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     }
 
     let (events_tx, _) = broadcast::channel::<RpcPushEvent>(2048);
+    let (state_changed_tx, _) = watch::channel(0u64);
     let observation = Arc::new(ObservationStore::new());
     let proxy = Arc::new(ProxyManager::new().with_observation(Arc::clone(&observation)));
     let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::channel(1024);
@@ -634,6 +688,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         next_start_token: AtomicU64::new(1),
         workers: Mutex::default(),
         events_tx,
+        state_changed_tx,
         shutdown_tx: shutdown_tx.clone(),
         teardown_done_rx,
         active_connections: AtomicUsize::new(0),
@@ -662,7 +717,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                             break;
                         };
                         let runs_snapshot: Vec<runtree_protocol::RunRecord> = {
-                            let mut runs = ctx.runs.lock().unwrap();
+                            let mut runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
                             for run in runs.values_mut() {
                                 if run.verify_observed_at.is_some()
                                     && !run.verify_observations.is_empty()
@@ -681,12 +736,16 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                             }
                         };
                         if !runs_snapshot.is_empty() {
-                            ctx.workers.lock().unwrap().clear_stale_for_matching_runs(
-                                &runs_snapshot,
-                                &ev.service_id,
-                                &ev.deployment,
-                            );
+                            ctx.workers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear_stale_for_matching_runs(
+                                    &runs_snapshot,
+                                    &ev.service_id,
+                                    &ev.deployment,
+                                );
                         }
+                        ctx.notify_state_changed();
                     }
                 }
             }
@@ -799,6 +858,16 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                                     !missing
                                 });
                             if !removed_run_ids.is_empty() {
+                                let mut cleared_default = false;
+                                for rid in &removed_run_ids {
+                                    if rec_ctx.proxy.clear_default_route_if_run(rid) {
+                                        cleared_default = true;
+                                    }
+                                }
+                                if cleared_default {
+                                    let _ = rec_ctx.events_tx.send(RpcPushEvent::RoutesChanged);
+                                }
+                                rec_ctx.notify_state_changed();
                                 let _ = tokio::task::spawn_blocking(move || {
                                     for rid in removed_run_ids {
                                         if let Ok(dir) = runtree_core::paths::run_scratch_dir(&rid)
@@ -1790,6 +1859,7 @@ async fn process_client_line(
                                                 );
                                             }
                                             runs.insert(run.key.clone(), run);
+                                            ctx.notify_state_changed();
                                             RpcResultData::Ok
                                         })
                                 }
@@ -1859,8 +1929,16 @@ async fn process_client_line(
             Ok(RpcResultData::Ok)
         }
         RpcMethod::ForgetRun(key) => {
-            let removed_id = if let Some(run) = ctx.runs.lock().unwrap().remove(&key) {
-                ctx.workers.lock().unwrap().forget(&run.id);
+            let removed_id = if let Some(run) = ctx
+                .runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key)
+            {
+                ctx.workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget(&run.id);
                 Some(run.id)
             } else {
                 None
@@ -1869,7 +1947,10 @@ async fn process_client_line(
             ctx.observation
                 .clear_rollback_archive(&key, removed_id.as_deref());
             if let Some(run_id) = removed_id {
-                ctx.proxy.clear_default_route_if_run(&run_id);
+                if ctx.proxy.clear_default_route_if_run(&run_id) {
+                    let _ = ctx.events_tx.send(RpcPushEvent::RoutesChanged);
+                }
+                ctx.notify_state_changed();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(dir) = runtree_core::paths::run_scratch_dir(&run_id) {
                         runtree_core::paths::remove_scratch_dir_if_exists(&dir);
@@ -2784,19 +2865,30 @@ async fn handle_wait_settled(
     ctx: &Arc<DaemonCtx>,
     req: runtree_protocol::WaitSettledRequest,
 ) -> RuntreeResult<runtree_protocol::WaitSettledResponse> {
+    const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(req.timeout_ms.max(100));
-    let mut settled_rx = ctx.workers.lock().unwrap().subscribe_settled();
-    let mut events_rx = ctx.events_tx.subscribe();
+    let clamped_ms = req.timeout_ms.min(MAX_WAIT_TIMEOUT_MS);
+    let deadline = started
+        .checked_add(Duration::from_millis(clamped_ms))
+        .unwrap_or(started);
+    let mut settled_rx = ctx
+        .workers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .subscribe_settled();
+    let mut state_rx = ctx.state_changed_tx.subscribe();
 
     loop {
         let run_opt = {
-            let runs = ctx.runs.lock().unwrap();
+            let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = runs.get(&req.key) {
                 Some(r.clone())
             } else {
-                let pending = ctx.pending_starts.lock().unwrap();
-                pending.get(&req.key).map(|e| e.run.clone())
+                let pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
+                pending
+                    .get(&req.key)
+                    .filter(|e| !e.cancelled)
+                    .map(|e| e.run.clone())
             }
         };
         let Some(run) = run_opt else {
@@ -2811,7 +2903,11 @@ async fn handle_wait_settled(
         };
 
         // 1. Fail fast if any attached watch/scheduled task failed.
-        let failed_tasks = ctx.workers.lock().unwrap().failed_tasks_for_run(&run.id);
+        let failed_tasks = ctx
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_tasks_for_run(&run.id);
         if let Some((task_id, status)) = failed_tasks.into_iter().next() {
             if let Some(failure) = status.failure {
                 return Err(*failure);
@@ -2828,7 +2924,7 @@ async fn handle_wait_settled(
             ));
         }
 
-        // 2. Inspect owned managed runner panes for exits or active health degradation.
+        // 2. Inspect owned managed runner panes for exits, vanished panes, or health degradation.
         let panes = ctx.pty.list_panes();
         let mut unsettled_services: Vec<String> = Vec::new();
         for (svc_id, origin) in &run.origins {
@@ -2843,46 +2939,65 @@ async fn handle_wait_settled(
                     && p.service_id == *svc_id
                     && p.deployment_key() == svc_key
             });
-            if let Some(pane) = runner {
-                if !pane.running {
-                    let excerpt = ctx
-                        .pty
-                        .recent_logs(&pane.pane_id, 40)
-                        .ok()
-                        .map(|e| e.recent_logs);
-                    let mut err = RuntreeError::new(
+            match runner {
+                Some(pane) => {
+                    if !pane.running {
+                        let excerpt = ctx
+                            .pty
+                            .recent_logs(&pane.pane_id, 40)
+                            .ok()
+                            .map(|e| e.recent_logs);
+                        let mut err = RuntreeError::new(
+                            "SERVICE_EXITED",
+                            format!(
+                                "Service `{svc_id}` exited while waiting for run `{}` to settle (exit code {:?})",
+                                run.id, pane.exit_code
+                            ),
+                            ExitCode::ServiceExited,
+                        )
+                        .with_detail("service", svc_id.clone().into())
+                        .with_detail("runId", run.id.clone().into())
+                        .with_detail("exitCode", serde_json::json!(pane.exit_code))
+                        .with_hint(format!(
+                            "Inspect logs with `runtree logs {svc_id} --tail 80` and fix the failure."
+                        ));
+                        if let Some(lines) = excerpt {
+                            err = err.with_detail("recentLogs", serde_json::json!(lines));
+                        }
+                        return Err(err);
+                    }
+                    if matches!(
+                        pane.health,
+                        Some(
+                            runtree_protocol::ServiceHealthState::Unhealthy
+                                | runtree_protocol::ServiceHealthState::Degraded
+                        )
+                    ) {
+                        unsettled_services.push(svc_id.clone());
+                    }
+                }
+                None if !run.starting => {
+                    return Err(RuntreeError::new(
                         "SERVICE_EXITED",
                         format!(
-                            "Service `{svc_id}` exited while waiting for run `{}` to settle (exit code {:?})",
-                            run.id, pane.exit_code
+                            "Managed runner for service `{svc_id}` is no longer present in run `{}`",
+                            run.id
                         ),
                         ExitCode::ServiceExited,
                     )
                     .with_detail("service", svc_id.clone().into())
                     .with_detail("runId", run.id.clone().into())
-                    .with_detail("exitCode", serde_json::json!(pane.exit_code))
                     .with_hint(format!(
-                        "Inspect logs with `runtree logs {svc_id} --tail 80` and fix the failure."
-                    ));
-                    if let Some(lines) = excerpt {
-                        err = err.with_detail("recentLogs", serde_json::json!(lines));
-                    }
-                    return Err(err);
+                        "Inspect status with `runtree status --id {}` or restart `{svc_id}`.",
+                        run.id
+                    )));
                 }
-                if matches!(
-                    pane.health,
-                    Some(
-                        runtree_protocol::ServiceHealthState::Unhealthy
-                            | runtree_protocol::ServiceHealthState::Degraded
-                    )
-                ) {
-                    unsettled_services.push(svc_id.clone());
-                }
+                None => {}
             }
         }
 
         let (in_flight_tasks, stale_services) = {
-            let workers = ctx.workers.lock().unwrap();
+            let workers = ctx.workers.lock().unwrap_or_else(|e| e.into_inner());
             (
                 workers.in_flight_tasks_for_run(&run.id),
                 workers.stale_services_for_run(&run.id),
@@ -2923,7 +3038,7 @@ async fn handle_wait_settled(
         let slice = remaining.min(Duration::from_millis(150));
         tokio::select! {
             _ = settled_rx.changed() => {}
-            _ = events_rx.recv() => {}
+            _ = state_rx.changed() => {}
             _ = tokio::time::sleep(slice) => {}
         }
     }

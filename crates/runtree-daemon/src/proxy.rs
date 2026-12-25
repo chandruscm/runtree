@@ -942,13 +942,16 @@ impl ProxyManager {
             .map(|ov| ov.run_id.clone())
     }
 
-    pub fn clear_default_route_if_run(&self, run_id: &str) {
+    pub fn clear_default_route_if_run(&self, run_id: &str) -> bool {
         let mut guard = self
             .default_route_override
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|ov| ov.run_id == run_id) {
             *guard = None;
+            true
+        } else {
+            false
         }
     }
 

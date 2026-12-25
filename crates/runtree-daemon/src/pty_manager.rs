@@ -68,14 +68,7 @@ pub(crate) struct MemoryLimitBreach {
 /// Checks whether the current OS/sandbox allows allocating a pseudo-terminal (`openpty`).
 /// Must be called from a blocking context (e.g., `tokio::task::spawn_blocking`).
 pub fn probe_pty_available() -> bool {
-    native_pty_system()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .is_ok()
+    open_pty_pair(24, 80).is_ok()
 }
 
 type LaunchFingerprint = BTreeMap<&'static str, u64>;
@@ -121,8 +114,29 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
             .as_deref()
             .map(normalize_path_for_fingerprint)
     };
-    let before_stop_ids: Vec<&str> = req.before_stop.iter().map(|h| h.task.id.as_str()).collect();
-    let after_stop_ids: Vec<&str> = req.after_stop.iter().map(|h| h.task.id.as_str()).collect();
+    let fingerprint_caller_env: BTreeMap<&str, &str> = req
+        .caller_env
+        .iter()
+        .filter(|(k, _)| k.as_str() != "NO_COLOR")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    fn digest_hooks(hooks: &[runtree_protocol::TeardownHookSpec]) -> u64 {
+        let items: Vec<_> = hooks
+            .iter()
+            .map(|h| {
+                (
+                    &h.task.id,
+                    &h.task.command,
+                    &h.task.file,
+                    &h.task.cwd,
+                    &h.task.shell,
+                    h.task.timeout_ms,
+                    &h.task.env,
+                )
+            })
+            .collect();
+        digest(items)
+    }
     // Keep only hashes on the live pane. Expose categories, never values.
     BTreeMap::from([
         ("cwd", digest(&req.cwd)),
@@ -131,15 +145,15 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
         ("route", digest(&req.route)),
         ("ports", digest(&req.allocated_ports)),
         ("env", digest(&req.env)),
-        ("callerEnv", digest(&req.caller_env)),
+        ("callerEnv", digest(&fingerprint_caller_env)),
         ("callerPath", digest(&effective_caller_path)),
         ("stop", digest((req.stop_signal, req.stop_timeout_ms))),
         ("restart", digest((req.restart, req.max_restarts))),
         ("health", digest(&req.health)),
         ("limits", digest(&req.limits)),
         ("stdio", digest(req.stdio)),
-        ("beforeStop", digest(&before_stop_ids)),
-        ("afterStop", digest(&after_stop_ids)),
+        ("beforeStop", digest_hooks(&req.before_stop)),
+        ("afterStop", digest_hooks(&req.after_stop)),
     ])
 }
 
@@ -208,8 +222,8 @@ fn is_pty_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
             Errno::EACCES as i32,
             Errno::ENOENT as i32,
             Errno::ENOSYS as i32,
-            Errno::EMFILE as i32,
-            Errno::ENFILE as i32,
+            Errno::ENOSPC as i32,
+            Errno::EROFS as i32,
             Errno::ENODEV as i32,
             Errno::ENXIO as i32,
         ],
@@ -225,8 +239,16 @@ fn has_non_empty_no_color(
         .is_some_and(|v| !v.is_empty())
 }
 
-fn is_health_clock_jump(wall_elapsed: Duration, interval: Duration) -> bool {
-    wall_elapsed > interval.saturating_mul(3).max(Duration::from_secs(60))
+/// Detects host sleep or VM pause/resume by comparing wall-clock elapsed time against
+/// monotonic elapsed time (which pauses across suspend/hibernation and matches wall time
+/// during normal long-running health probes).
+fn is_health_clock_jump(
+    wall_elapsed: Duration,
+    mono_elapsed: Duration,
+    interval: Duration,
+) -> bool {
+    wall_elapsed.saturating_sub(mono_elapsed)
+        > interval.saturating_mul(3).max(Duration::from_secs(60))
 }
 
 fn retry_openpty<T, E>(
@@ -890,14 +912,15 @@ impl PtyManager {
     pub(crate) fn apply_telemetry(
         &self,
         pane_id: &str,
+        sampled_pid: u32,
         mut telemetry: runtree_protocol::ProcessTelemetry,
     ) -> Option<MemoryLimitBreach> {
         let pane_arc = {
-            let map = self.panes.lock().expect("panes map lock");
+            let map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             map.get(pane_id).cloned()
         }?;
         let mut g = pane_arc.lock().ok()?;
-        if !g.info.running {
+        if !g.info.running || g.info.pid != Some(sampled_pid) {
             return None;
         }
         let Some(lim) = g.limits.clone() else {
@@ -938,12 +961,18 @@ impl PtyManager {
             )),
         );
 
+        let can_restart = lim.action == runtree_protocol::LimitAction::Restart
+            && g.info.restart_count < g.max_restarts
+            && !g.health_restart_requested.load(Ordering::SeqCst);
         let notice = match lim.action {
             runtree_protocol::LimitAction::Warn => format!(
                 "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); action=warn.\x1b[0m\r\n"
             ),
-            runtree_protocol::LimitAction::Restart => format!(
+            runtree_protocol::LimitAction::Restart if can_restart => format!(
                 "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); restarting service...\x1b[0m\r\n"
+            ),
+            runtree_protocol::LimitAction::Restart => format!(
+                "\r\n\x1b[33m[runtree] memory limit exceeded ({rss_human} > {lim_human}); maxRestarts reached, not restarting.\x1b[0m\r\n"
             ),
             runtree_protocol::LimitAction::Stop => format!(
                 "\r\n\x1b[31m[runtree] memory limit exceeded ({rss_human} > {lim_human}); stopping service.\x1b[0m\r\n"
@@ -959,13 +988,11 @@ impl PtyManager {
         match lim.action {
             runtree_protocol::LimitAction::Warn => None,
             runtree_protocol::LimitAction::Restart => {
-                if g.info.restart_count < g.max_restarts
-                    && !g.health_restart_requested.load(Ordering::SeqCst)
-                {
+                if can_restart {
                     g.health_restart_requested.store(true, Ordering::SeqCst);
-                    g.info.pid.map(|pid| MemoryLimitBreach {
+                    Some(MemoryLimitBreach {
                         action: runtree_protocol::LimitAction::Restart,
-                        pid,
+                        pid: sampled_pid,
                         stop_signal: g.stop_signal,
                         stop_timeout_ms: g.stop_timeout_ms,
                     })
@@ -975,9 +1002,12 @@ impl PtyManager {
             }
             runtree_protocol::LimitAction::Stop => {
                 g.stop_requested.store(true, Ordering::SeqCst);
-                g.info.pid.map(|pid| MemoryLimitBreach {
+                if let Some(h) = g.health_task.take() {
+                    h.abort();
+                }
+                Some(MemoryLimitBreach {
                     action: runtree_protocol::LimitAction::Stop,
-                    pid,
+                    pid: sampled_pid,
                     stop_signal: g.stop_signal,
                     stop_timeout_ms: g.stop_timeout_ms,
                 })
@@ -1197,7 +1227,7 @@ impl PtyManager {
             );
         }
 
-        let splits = if req.splits.is_empty() {
+        let mut splits = if req.splits.is_empty() {
             vec![
                 runtree_protocol::SplitLaunchSpec {
                     name: "runner".into(),
@@ -1217,6 +1247,9 @@ impl PtyManager {
         } else {
             req.splits.clone()
         };
+        // Ensure Runner splits launch before Shell splits so auto-fallback `Pipe` transport
+        // is determined before deciding whether to skip PTY-dependent interactive shells.
+        splits.sort_by_key(|s| s.kind != PaneKind::Runner);
 
         let mut spawned_panes: Vec<PaneInfo> = Vec::new();
         let mut runner_pane_id = String::new();
@@ -1300,8 +1333,13 @@ impl PtyManager {
                 }
             };
 
-            if let Some(pane) = self.panes.lock().unwrap().get(&pane_info.pane_id) {
-                let mut pane = pane.lock().unwrap();
+            if let Some(pane) = self
+                .panes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pane_info.pane_id)
+            {
+                let mut pane = pane.lock().unwrap_or_else(|e| e.into_inner());
                 pane.launch = Some(launch_fingerprint(&req));
                 if is_runner {
                     pane.before_stop = req.before_stop.clone();
@@ -1428,22 +1466,33 @@ impl PtyManager {
                     let mut phase_started = Instant::now();
                     let mut last_seen_restart_count: u32 = 0;
                     let mut last_tick_wall = std::time::SystemTime::now();
+                    let mut last_tick_mono = Instant::now();
 
                     loop {
                         tokio::time::sleep(interval).await;
 
                         let now_wall = std::time::SystemTime::now();
+                        let now_mono = Instant::now();
                         let wall_elapsed =
                             now_wall.duration_since(last_tick_wall).unwrap_or_default();
+                        let mono_elapsed = now_mono.saturating_duration_since(last_tick_mono);
                         last_tick_wall = now_wall;
-                        if is_health_clock_jump(wall_elapsed, interval) {
+                        last_tick_mono = now_mono;
+                        if is_health_clock_jump(wall_elapsed, mono_elapsed, interval) {
                             // Host sleep or VM pause/resume detected: reset consecutive failures
-                            // and grant one thaw interval before probing again.
-                            if let Ok(mut g) = mon_pane_arc.lock() {
+                            // and grant one thaw interval before probing again (unless stopped).
+                            let should_stop = if let Ok(mut g) = mon_pane_arc.lock() {
                                 g.info.consecutive_failures = 0;
+                                g.stop_requested.load(Ordering::SeqCst) || !g.info.running
+                            } else {
+                                true
+                            };
+                            if should_stop {
+                                break;
                             }
                             tokio::time::sleep(interval).await;
                             last_tick_wall = std::time::SystemTime::now();
+                            last_tick_mono = Instant::now();
                             continue;
                         }
 
@@ -1479,6 +1528,8 @@ impl PtyManager {
                             phase_started = Instant::now();
                         }
 
+                        let probe_start_wall = std::time::SystemTime::now();
+                        let probe_start_mono = Instant::now();
                         let probe_res = crate::probes::run_health_probe_once(
                             &health_chk,
                             &health_cwd,
@@ -1490,6 +1541,10 @@ impl PtyManager {
                             &routing_tld,
                         )
                         .await;
+                        let probe_end_wall = std::time::SystemTime::now();
+                        let probe_end_mono = Instant::now();
+                        last_tick_wall = probe_end_wall;
+                        last_tick_mono = probe_end_mono;
 
                         let stop_now = mon_pane_arc
                             .lock()
@@ -1538,6 +1593,21 @@ impl PtyManager {
                                 }
                             }
                             Err(err_msg) => {
+                                let probe_wall_elapsed = probe_end_wall
+                                    .duration_since(probe_start_wall)
+                                    .unwrap_or_default();
+                                let probe_mono_elapsed =
+                                    probe_end_mono.saturating_duration_since(probe_start_mono);
+                                if is_health_clock_jump(
+                                    probe_wall_elapsed,
+                                    probe_mono_elapsed,
+                                    interval,
+                                ) {
+                                    if let Ok(mut g) = mon_pane_arc.lock() {
+                                        g.info.consecutive_failures = 0;
+                                    }
+                                    continue;
+                                }
                                 if !seen_healthy && phase_started.elapsed() < startup_grace {
                                     continue;
                                 }
@@ -1705,6 +1775,11 @@ impl PtyManager {
             LaunchCommand::Direct(argv) => req.sensitive.redact_argv(argv).join(" "),
             LaunchCommand::Shell(s) => req.sensitive.redact(s),
         };
+        let stdio = if kind == PaneKind::Shell {
+            runtree_protocol::StdioMode::Pty
+        } else {
+            runtree_protocol::StdioMode::Auto
+        };
         self.spawn_pty_pane(
             &req.deployment_id,
             &req.repo_root,
@@ -1715,7 +1790,7 @@ impl PtyManager {
             req.scope,
             &req.name,
             kind,
-            runtree_protocol::StdioMode::Auto,
+            stdio,
             &req.cwd,
             &display_cmd,
             &launch,
@@ -2140,22 +2215,27 @@ impl PtyManager {
         let mut is_shared_key = req.deployment.worktree_path.is_none();
         let mut before_stop = Vec::new();
         let mut after_stop = Vec::new();
-        let mut runner_dep_id = String::new();
         let target_ids: Vec<String> = {
-            let map = self.panes.lock().expect("panes map lock");
+            let map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             map.values()
                 .filter_map(|p| {
-                    let g = p.lock().ok()?;
+                    let mut g = p.lock().ok()?;
                     if g.info.deployment_key() == req.deployment
                         && g.info.service_id == req.service_id
                     {
                         if g.info.scope != runtree_protocol::ServiceScope::Run {
                             is_shared_key = true;
                         }
+                        // Suppress auto-restart, health monitors, and memory watchdogs BEFORE
+                        // awaiting `beforeStop` hooks so an exit during `beforeStop` cannot
+                        // spawn a replacement process mid-teardown.
+                        g.stop_requested.store(true, Ordering::SeqCst);
+                        if let Some(h) = g.health_task.take() {
+                            h.abort();
+                        }
                         if g.info.kind == PaneKind::Runner {
-                            before_stop = g.before_stop.clone();
-                            after_stop = g.after_stop.clone();
-                            runner_dep_id = g.info.deployment_id.clone();
+                            before_stop = std::mem::take(&mut g.before_stop);
+                            after_stop = std::mem::take(&mut g.after_stop);
                         }
                         Some(g.info.pane_id.clone())
                     } else {
@@ -2170,7 +2250,6 @@ impl PtyManager {
             execute_teardown_hooks(
                 &self.observation,
                 &req.deployment,
-                &runner_dep_id,
                 &req.service_id,
                 "before-stop",
                 before_stop,
@@ -2208,7 +2287,6 @@ impl PtyManager {
             execute_teardown_hooks(
                 &self.observation,
                 &req.deployment,
-                &runner_dep_id,
                 &req.service_id,
                 "after-stop",
                 after_stop,
@@ -2221,7 +2299,7 @@ impl PtyManager {
             let has_remaining = self
                 .panes
                 .lock()
-                .expect("panes map lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .any(|p| {
                     p.lock()
@@ -2588,7 +2666,6 @@ impl PtyManager {
 async fn execute_teardown_hooks(
     observation: &Arc<ObservationStore>,
     deployment: &runtree_protocol::DeploymentKey,
-    _deployment_id: &str,
     service_id: &str,
     phase: &str,
     hooks: Vec<runtree_protocol::TeardownHookSpec>,
@@ -3338,6 +3415,10 @@ mod tests {
     fn pty_unavailable_clock_jump_no_color_and_pipe_crlf_helpers_work() {
         let eperm = std::io::Error::from_raw_os_error(nix::errno::Errno::EPERM as i32);
         assert!(is_pty_unavailable_err(&eperm));
+        let enospc = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOSPC as i32);
+        assert!(is_pty_unavailable_err(&enospc));
+        let erofs = std::io::Error::from_raw_os_error(nix::errno::Errno::EROFS as i32);
+        assert!(is_pty_unavailable_err(&erofs));
         let formatted = std::io::Error::other(format!(
             "failed to openpty: Os {{ code: {}, kind: NotFound }}",
             nix::errno::Errno::ENOENT as i32
@@ -3345,27 +3426,36 @@ mod tests {
         assert!(is_pty_unavailable_err(&formatted));
         let einval = std::io::Error::from_raw_os_error(nix::errno::Errno::EINVAL as i32);
         assert!(!is_pty_unavailable_err(&einval));
+        let emfile = std::io::Error::from_raw_os_error(nix::errno::Errno::EMFILE as i32);
+        assert!(!is_pty_unavailable_err(&emfile));
 
-        // Health monitor clock jump grace
+        // Health monitor wall-vs-monotonic clock jump grace:
+        // Slow probes advance wall and monotonic clocks together (not a sleep jump).
         assert!(!is_health_clock_jump(
+            Duration::from_secs(65),
+            Duration::from_secs(65),
             Duration::from_secs(5),
-            Duration::from_secs(5)
         ));
+        // Host sleep / VM pause advances wall clock while monotonic clock stays frozen.
         assert!(!is_health_clock_jump(
-            Duration::from_secs(59),
-            Duration::from_secs(5)
+            Duration::from_secs(64),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
         ));
         assert!(is_health_clock_jump(
-            Duration::from_secs(61),
-            Duration::from_secs(5)
+            Duration::from_secs(66),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
         ));
         assert!(!is_health_clock_jump(
-            Duration::from_secs(90),
-            Duration::from_secs(30)
+            Duration::from_secs(120),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
         ));
         assert!(is_health_clock_jump(
-            Duration::from_secs(91),
-            Duration::from_secs(30)
+            Duration::from_secs(121),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
         ));
 
         // NO_COLOR hygiene

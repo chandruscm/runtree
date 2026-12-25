@@ -8,12 +8,14 @@ use runtree_protocol::ProcessTelemetry;
 use crate::pty_manager::PtyManager;
 
 const DEFAULT_TELEMETRY_INTERVAL_MS: u64 = 2_000;
+const MAX_TELEMETRY_INTERVAL_MS: u64 = 3_600_000;
 
 fn telemetry_interval() -> Duration {
     let ms = std::env::var("RUNTREE_DAEMON_TELEMETRY_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n >= 100)
+        .map(|n| n.min(MAX_TELEMETRY_INTERVAL_MS))
         .unwrap_or(DEFAULT_TELEMETRY_INTERVAL_MS);
     Duration::from_millis(ms)
 }
@@ -52,9 +54,7 @@ pub fn spawn_telemetry_loop(
                     let pids: Vec<u32> = targets.iter().map(|(_, pid)| *pid).collect();
                     let sampler_ref = Arc::clone(&sampler);
                     let samples = match tokio::task::spawn_blocking(move || {
-                        let Ok(mut guard) = sampler_ref.lock() else {
-                            return std::collections::BTreeMap::new();
-                        };
+                        let mut guard = sampler_ref.lock().unwrap_or_else(|e| e.into_inner());
                         guard.sample_roots(&pids)
                     })
                     .await
@@ -74,13 +74,16 @@ pub fn spawn_telemetry_loop(
                             process_count: sample.process_count,
                             memory_limit_exceeded: false,
                         };
-                        if let Some(breach) = pty.apply_telemetry(&pane_id, telemetry) {
+                        if let Some(breach) = pty.apply_telemetry(&pane_id, pid, telemetry) {
                             breaches.push(breach);
                         }
                     }
 
                     for breach in breaches {
-                        pty.enforce_memory_limit(breach).await;
+                        let pty_c = Arc::clone(&pty);
+                        tokio::spawn(async move {
+                            pty_c.enforce_memory_limit(breach).await;
+                        });
                     }
                 }
             }
