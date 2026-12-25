@@ -5,13 +5,16 @@ use clap::Args;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use runtree_core::clipboard::copy_to_clipboard_with_options;
 use runtree_core::config::{
-    ConfigMode, ConfigPaths, ConfigReport, ConfigSources, LoadedConfig, load_config,
+    ConfigMode, ConfigPaths, ConfigReport, ConfigSources, LoadedConfig, MachineConfigReport,
+    load_config,
 };
 use runtree_core::prompt::build_setup_prompt;
 use runtree_core::scaffolder::{InitPlan, Template, starter_config};
 use runtree_core::skill::{FileDiffSummary, GuidePaths, GuidePlan, guide_choices, plan_agent_docs};
 use runtree_core::worktrees::{HydrateOptions, find_missing_env_template_pairs, hydrate_worktree};
-use runtree_protocol::{ExitCode, RepoContext, RuntreeConfig, RuntreeError, RuntreeResult};
+use runtree_protocol::{
+    ConfirmMode, ExitCode, RepoContext, RuntreeConfig, RuntreeError, RuntreeResult,
+};
 use runtree_tui::menu::symbol;
 use serde_json::json;
 
@@ -99,6 +102,71 @@ pub(super) fn print_paths(sources: &ConfigSources) {
     }
 }
 
+fn format_idle_timeout(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn print_machine_paths(machine: &MachineConfigReport) {
+    let status_for = |path: &Path| {
+        if machine.active_paths.iter().any(|p| p == path) {
+            "active"
+        } else if path.is_file() {
+            "inactive"
+        } else {
+            "not created"
+        }
+    };
+    outln!(
+        "Machine (system): {} ({})",
+        machine.system_path.display(),
+        status_for(&machine.system_path)
+    );
+    if let Some(ref user_path) = machine.user_path {
+        outln!(
+            "Machine (user): {} ({})",
+            user_path.display(),
+            status_for(user_path)
+        );
+    }
+
+    let confirm_mode_str = match machine.confirm_mode {
+        ConfirmMode::AllowYes => "allow-yes",
+        ConfirmMode::TtyOnly => "tty-only",
+        ConfirmMode::DenyAll => "deny-all",
+    };
+    let mut boundaries = Vec::new();
+    if let Some(ref src) = machine.confirm_mode_source {
+        boundaries.push(format!("policy.confirmMode={confirm_mode_str} ({src})"));
+    } else {
+        boundaries.push(format!("policy.confirmMode={confirm_mode_str}"));
+    }
+    if let Some(max_runs) = machine.max_active_runs {
+        boundaries.push(format!("limits.maxActiveRuns={max_runs}"));
+    }
+    if let Some(idle_secs) = machine.idle_timeout_secs {
+        boundaries.push(format!(
+            "limits.idleTimeout={}",
+            format_idle_timeout(idle_secs)
+        ));
+    }
+    if !machine.allow_external_reuse || !machine.active_paths.is_empty() {
+        boundaries.push(format!(
+            "runtime.allowExternalReuse={}",
+            machine.allow_external_reuse
+        ));
+    }
+    if let Some(ref base_dir) = machine.worktree_base_dir {
+        boundaries.push(format!("worktree.baseDir={base_dir}"));
+    }
+    outln!("Machine boundaries: {}", boundaries.join(", "));
+}
+
 pub(super) fn inspect_paths(
     wt: &Path,
     root: &Path,
@@ -116,6 +184,7 @@ pub(super) fn inspect_paths(
         print_json_ok(payload, &[]);
     } else if !quiet {
         print_paths(&report.sources);
+        print_machine_paths(&report.machine);
         for warning in &report.user_config_warnings {
             outln!("Warning: {warning}");
         }
@@ -851,11 +920,6 @@ fn plan_setup(ctx: &RepoContext, paths: &ConfigPaths, dest: &Destination) -> Run
         Some(format!(
             "runtree won't use {} with your current settings. Run `runtree inspect config --paths` to see which files it uses.",
             filename(&dest.target)
-        ))
-    } else if plan.as_ref().is_some_and(|p| p.removed_grant) {
-        Some(format!(
-            "Skipped open.trustedSchemes. Add any schemes you trust to your personal {}.",
-            filename(&paths.personal)
         ))
     } else {
         None

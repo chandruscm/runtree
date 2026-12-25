@@ -14,8 +14,11 @@ use runtree_protocol::{
     ExitCode, LogQueryRequest, RuntreeError, RuntreeResult, is_valid_env_key, parse_duration_ms,
 };
 
+use crate::lifecycle::{
+    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
+};
 use crate::output::{self, outln, print_json_ok, should_emit_json};
-use crate::selector_arg;
+use crate::{is_tty_interactive, selector_arg};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_exec_cmd(
@@ -191,24 +194,33 @@ pub(crate) async fn handle_exec_cmd(
         return Ok(ExitCode::Ok.as_i32());
     }
 
-    if resolved_exec.confirm && !yes {
+    if resolved_exec.confirm {
         let protected = runtree_core::composition::catalog(&loaded.config)
             .resolve(&env)
             .map(|p| p.protected)
             .unwrap_or_default();
-        return Err(RuntreeError::new(
-            "CONFIRMATION_REQUIRED",
-            format!(
-                "Environment \"{env}\" requires confirmation. Pass --yes to confirm executing an ad-hoc command against this target."
+        let subject = format!("Environment \"{env}\"");
+        let decision = enforce_confirmation_policy(
+            loaded.machine.confirm_mode,
+            loaded.machine.confirm_mode_source.as_deref(),
+            yes,
+            is_tty_interactive(g_json),
+            &subject,
+            &protected,
+            &format!(
+                "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
+                worktree_arg(&wt.path),
+                selector_arg(&env)
             ),
-            ExitCode::ConfirmationRequired,
-        )
-        .with_detail("protected", json!(protected))
-        .with_hint(format!(
-            "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
-            worktree_arg(&wt.path),
-            selector_arg(&env)
-        )));
+        )?;
+        if decision == ConfirmationDecision::PromptInteractive {
+            prompt_cli_confirmation(
+                &format!("Execute command in protected environment \"{env}\"?"),
+                "Confirm exec",
+                &protected,
+                &subject,
+            )?;
+        }
     }
 
     // Snapshot daemon cursor before spawning command when `--capture-logs` is requested.

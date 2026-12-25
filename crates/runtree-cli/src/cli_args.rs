@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use runtree_protocol::{ExitCode, RuntreeError};
+use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 
 use crate::init;
 use crate::logs;
@@ -41,6 +41,7 @@ Core Workflow:
   traffic [SERVICE]      Inspect or stream reverse-proxy HTTP traffic (--errors, --status, --request-id, -f)
   run [TASK]             Execute a one-shot task under `tasks:` (--set 'KEY=VAL')
   exec [-s SVC] -- CMD   Run an ad-hoc command in a service/worktree env [alias: x]
+  ci [SVC=ENV...] -- CMD Ephemeral hermetic CI run (start, verify, optional exec, teardown, JUnit/MD)
 
 Interactive & Inspection:
   (no command)           Open the interactive workspace
@@ -87,6 +88,7 @@ Examples:
   runtree logs api -f                   Follow live logs for `api`
   runtree stop --id 6d2fb7a84c15        Stop one run listed in status
   runtree open                          Pick and open a service URL or native app link
+  runtree ci -p local -- ./test.sh      Run services ephemerally, execute tests, and tear down
 ";
 
 #[derive(Parser, Debug)]
@@ -141,6 +143,122 @@ pub(crate) struct Selectors {
     pub(crate) select: Vec<String>,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiagnosticsOnArg {
+    Failure,
+    Always,
+}
+
+impl From<DiagnosticsOnArg> for crate::ci::DiagnosticsOn {
+    fn from(arg: DiagnosticsOnArg) -> Self {
+        match arg {
+            DiagnosticsOnArg::Failure => Self::Failure,
+            DiagnosticsOnArg::Always => Self::Always,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct EphemeralCiArgs {
+    /// Global timeout covering startup, verify checks, and command execution (e.g. `5m`, `90s`, `1h`, `500ms`)
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) timeout: Option<String>,
+    /// Bounded teardown budget for graceful stop before force cleanup (e.g. `6s`, `15s`)
+    #[arg(long = "shutdown-timeout", value_name = "DURATION")]
+    pub(crate) shutdown_timeout: Option<String>,
+    /// Run `-- <CMD...>` in this service's resolved directory and environment instead of worktree-wide env
+    #[arg(short = 's', long = "service", value_name = "SERVICE")]
+    pub(crate) service: Option<String>,
+    /// Write a redacted JUnit XML report to this path
+    #[arg(long, value_name = "PATH")]
+    pub(crate) junit: Option<PathBuf>,
+    /// Write a redacted GitHub Flavored Markdown summary to this path
+    #[arg(long = "summary-markdown", value_name = "PATH")]
+    pub(crate) summary_markdown: Option<PathBuf>,
+    /// Collect pre-teardown redacted logs, proxy traffic errors, and summary into this directory
+    #[arg(long = "diagnostics-dir", value_name = "PATH")]
+    pub(crate) diagnostics_dir: Option<PathBuf>,
+    /// When to write `--diagnostics-dir` artifacts: failure (default) or always
+    #[arg(long = "diagnostics-on", value_enum, value_name = "WHEN")]
+    pub(crate) diagnostics_on: Option<DiagnosticsOnArg>,
+    /// Disable interactive confirmation prompts and stdin passthrough
+    #[arg(long = "non-interactive")]
+    pub(crate) non_interactive: bool,
+}
+
+impl EphemeralCiArgs {
+    pub(crate) fn any_set(&self) -> bool {
+        self.timeout.is_some()
+            || self.shutdown_timeout.is_some()
+            || self.service.is_some()
+            || self.junit.is_some()
+            || self.summary_markdown.is_some()
+            || self.diagnostics_dir.is_some()
+            || self.diagnostics_on.is_some()
+            || self.non_interactive
+    }
+}
+
+/// Parses a positive duration string supporting `ms`, `s`, `m`, and `h` suffixes.
+pub(crate) fn parse_timeout_ms(raw: &str, flag_name: &str) -> RuntreeResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!("`{flag_name}` cannot be empty"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Pass a positive duration such as `{flag_name} 5m`, `{flag_name} 30s`, `{flag_name} 1h`, or `{flag_name} 500ms`."
+        )));
+    }
+    let (num_str, multiplier): (&str, u64) = if let Some(s) = trimmed.strip_suffix("ms") {
+        (s, 1)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1_000)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60 * 1_000)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 60 * 60 * 1_000)
+    } else {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!("Invalid `{flag_name}` duration \"{raw}\": expected suffix `ms`, `s`, `m`, or `h`"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Pass a positive duration such as `{flag_name} 5m`, `{flag_name} 30s`, `{flag_name} 1h`, or `{flag_name} 500ms`."
+        )));
+    };
+    let n = num_str.trim().parse::<u64>().map_err(|_| {
+        RuntreeError::new(
+            "INVALID_ARGS",
+            format!("Invalid `{flag_name}` duration \"{raw}\""),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Pass a positive duration such as `{flag_name} 5m`, `{flag_name} 30s`, `{flag_name} 1h`, or `{flag_name} 500ms`."
+        ))
+    })?;
+    if n == 0 {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!("`{flag_name}` must be greater than 0 (got \"{raw}\")"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Pass a positive duration such as `{flag_name} 5m` or `{flag_name} 30s`."
+        )));
+    }
+    n.checked_mul(multiplier).ok_or_else(|| {
+        RuntreeError::new(
+            "INVALID_ARGS",
+            format!("`{flag_name}` duration \"{raw}\" overflows maximum supported milliseconds"),
+            ExitCode::InvalidArgs,
+        )
+    })
+}
+
 impl Cli {
     // Clap's global arguments replace earlier occurrences across a subcommand
     // boundary. Collect selectors at each level so no choice is silently lost.
@@ -149,6 +267,31 @@ impl Cli {
             Selectors::augment_args(cmd).mut_subcommands(add)
         }
         Self::command().mut_subcommands(add)
+    }
+
+    pub(crate) fn from_matches_with_selectors(
+        matches: &clap::ArgMatches,
+    ) -> Result<Self, clap::Error> {
+        let mut cli = Self::from_arg_matches(matches)?;
+        let mut current = matches;
+        while let Some((_, sub)) = current.subcommand() {
+            let args = Selectors::from_arg_matches(sub)?;
+            cli.selectors.preset.extend(args.preset);
+            cli.selectors.id.extend(args.id);
+            cli.selectors.select.extend(args.select);
+            current = sub;
+        }
+        Ok(cli)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_parse_from_iter<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::with_selectors().try_get_matches_from(itr)?;
+        Self::from_matches_with_selectors(&matches)
     }
 
     pub(crate) fn parse_command() -> Self {
@@ -180,16 +323,7 @@ impl Cli {
                 err.exit();
             }
         };
-        let mut cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-        let mut current = &matches;
-        while let Some((_, sub)) = current.subcommand() {
-            let args = Selectors::from_arg_matches(sub).unwrap_or_else(|e| e.exit());
-            cli.selectors.preset.extend(args.preset);
-            cli.selectors.id.extend(args.id);
-            cli.selectors.select.extend(args.select);
-            current = sub;
-        }
-        cli
+        Self::from_matches_with_selectors(&matches).unwrap_or_else(|e| e.exit())
     }
 }
 
@@ -297,6 +431,50 @@ pub(crate) enum Commands {
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
         #[arg(long)]
         refresh_env: bool,
+        /// Run in a short-lived hermetic state directory and tear everything down on exit
+        #[arg(long)]
+        ephemeral: bool,
+        /// With `--ephemeral`, execute a command after `--` once services are ready and verified
+        #[arg(long)]
+        exec: bool,
+        #[command(flatten)]
+        ci: EphemeralCiArgs,
+        /// Optional command and arguments to run after `--` in `--ephemeral` mode
+        #[arg(last = true, value_name = "CMD")]
+        exec_cmd: Vec<String>,
+    },
+
+    /// Run services ephemerally in a hermetic CI lifecycle (start, verify, optional exec, teardown, JUnit/MD)
+    Ci {
+        /// Explicit service=environment pairs, including all providers (exclusive with -p)
+        #[arg(value_name = "SERVICE=ENV")]
+        selections: Vec<String>,
+        /// Emit concise single-line JSON
+        #[arg(long)]
+        compact: bool,
+        /// Skip post-start `verify:` smoke checks
+        #[arg(long)]
+        no_verify: bool,
+        /// Skip automatic file setup in this worktree (copy, clone, symlink)
+        #[arg(long)]
+        no_setup: bool,
+        /// Disable local reverse-proxy HTTPS termination (equivalent to RUNTREE_TLS=off)
+        #[arg(long = "no-tls")]
+        no_tls: bool,
+        /// Approve environments, shared settings and tasks that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Set outbound HTTP proxy environment variables
+        #[arg(long)]
+        proxy: bool,
+        /// Forward additional environment variable(s) from the invoking shell into services (repeatable)
+        #[arg(long = "env-passthrough", value_name = "VAR")]
+        env_passthrough: Vec<String>,
+        #[command(flatten)]
+        ci: EphemeralCiArgs,
+        /// Optional command and arguments to execute after `--` once services are ready and verified
+        #[arg(last = true, value_name = "CMD")]
+        command: Vec<String>,
     },
 
     /// Stop a running worktree deployment, specific service(s), or all deployments (--all)
@@ -727,7 +905,7 @@ pub(crate) enum Commands {
         /// Extract a single field from the definition (with only that field's referenced `$defs`)
         #[arg(long, value_name = "FIELD")]
         field: Option<String>,
-        /// Definition name (e.g. `EnvironmentConfig`), `personal` for personal YAML, or `list`
+        /// Definition name (e.g. `EnvironmentConfig`), `personal` for personal YAML, `machine` for machine-wide YAML, or `list`
         #[arg(value_name = "DEF")]
         def: Option<String>,
     },
@@ -900,4 +1078,167 @@ pub(crate) enum TlsCommands {
     Trust,
     /// Check whether runtree's local Root CA exists and is trusted
     Status,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_start_ephemeral_exec_with_preset_and_command_flags() {
+        let cli = Cli::try_parse_from_iter([
+            "runtree",
+            "start",
+            "-p",
+            "local",
+            "--ephemeral",
+            "--exec",
+            "--",
+            "./test.sh",
+            "-v",
+        ])
+        .expect("should parse start -p local --ephemeral --exec -- ./test.sh -v");
+        assert_eq!(cli.selectors.preset, vec!["local"]);
+        match cli.command {
+            Some(Commands::Start {
+                services,
+                ephemeral,
+                exec,
+                exec_cmd,
+                ..
+            }) => {
+                assert!(services.is_empty());
+                assert!(ephemeral);
+                assert!(exec);
+                assert_eq!(exec_cmd, vec!["./test.sh", "-v"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_start_ephemeral_exec_with_explicit_selections() {
+        let cli = Cli::try_parse_from_iter([
+            "runtree",
+            "start",
+            "api=local",
+            "db=local",
+            "--ephemeral",
+            "--exec",
+            "--",
+            "./test.sh",
+            "--flag",
+        ])
+        .expect("should parse start api=local db=local --ephemeral --exec -- ./test.sh --flag");
+        match cli.command {
+            Some(Commands::Start {
+                services,
+                ephemeral,
+                exec,
+                exec_cmd,
+                ..
+            }) => {
+                assert_eq!(services, vec!["api=local", "db=local"]);
+                assert!(ephemeral);
+                assert!(exec);
+                assert_eq!(exec_cmd, vec!["./test.sh", "--flag"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_start_ephemeral_verify_only() {
+        let cli = Cli::try_parse_from_iter(["runtree", "start", "api=local", "--ephemeral"])
+            .expect("should parse start api=local --ephemeral");
+        match cli.command {
+            Some(Commands::Start {
+                services,
+                ephemeral,
+                exec,
+                exec_cmd,
+                ..
+            }) => {
+                assert_eq!(services, vec!["api=local"]);
+                assert!(ephemeral);
+                assert!(!exec);
+                assert!(exec_cmd.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_ci_with_preset_and_command() {
+        let cli =
+            Cli::try_parse_from_iter(["runtree", "ci", "-p", "local", "--", "./test.sh", "--flag"])
+                .expect("should parse ci -p local -- ./test.sh --flag");
+        assert_eq!(cli.selectors.preset, vec!["local"]);
+        match cli.command {
+            Some(Commands::Ci {
+                selections,
+                command,
+                ..
+            }) => {
+                assert!(selections.is_empty());
+                assert_eq!(command, vec!["./test.sh", "--flag"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_ci_with_selections_and_report_flags() {
+        let cli = Cli::try_parse_from_iter([
+            "runtree",
+            "ci",
+            "api=local",
+            "--junit",
+            "out.xml",
+            "--summary-markdown",
+            "summary.md",
+            "--diagnostics-dir",
+            "diag",
+            "--diagnostics-on",
+            "always",
+            "--timeout",
+            "10m",
+            "--shutdown-timeout",
+            "15s",
+            "-s",
+            "api",
+        ])
+        .expect("should parse ci api=local with CI flags");
+        match cli.command {
+            Some(Commands::Ci {
+                selections,
+                ci,
+                command,
+                ..
+            }) => {
+                assert_eq!(selections, vec!["api=local"]);
+                assert_eq!(ci.junit, Some(PathBuf::from("out.xml")));
+                assert_eq!(ci.summary_markdown, Some(PathBuf::from("summary.md")));
+                assert_eq!(ci.diagnostics_dir, Some(PathBuf::from("diag")));
+                assert_eq!(ci.diagnostics_on, Some(DiagnosticsOnArg::Always));
+                assert_eq!(ci.timeout.as_deref(), Some("10m"));
+                assert_eq!(ci.shutdown_timeout.as_deref(), Some("15s"));
+                assert_eq!(ci.service.as_deref(), Some("api"));
+                assert!(command.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_timeout_ms_supports_ms_s_m_h_and_rejects_invalid() {
+        assert_eq!(parse_timeout_ms("250ms", "--timeout").unwrap(), 250);
+        assert_eq!(parse_timeout_ms("6s", "--shutdown-timeout").unwrap(), 6_000);
+        assert_eq!(parse_timeout_ms("5m", "--timeout").unwrap(), 300_000);
+        assert_eq!(parse_timeout_ms("1h", "--timeout").unwrap(), 3_600_000);
+        assert!(parse_timeout_ms("0s", "--timeout").is_err());
+        assert!(parse_timeout_ms("", "--timeout").is_err());
+        assert!(parse_timeout_ms("10d", "--timeout").is_err());
+        assert!(parse_timeout_ms("abc", "--timeout").is_err());
+    }
 }

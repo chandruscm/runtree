@@ -36,8 +36,8 @@ use runtree_protocol::{
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
-use crate::cli_args::VERSION;
 pub(crate) use crate::cli_args::{Cli, Commands};
+use crate::cli_args::{VERSION, parse_timeout_ms};
 use crate::daemon_cmd::handle_daemon_cmd;
 use crate::doctor::handle_doctor_cmd;
 use crate::exec::handle_exec_cmd;
@@ -193,7 +193,198 @@ pub(crate) fn selector_arg(value: &str) -> String {
     }
 }
 
+fn extract_ephemeral_selectors(
+    selectors: &cli_args::Selectors,
+    positional: Vec<String>,
+    command_label: &str,
+) -> RuntreeResult<(Option<String>, Vec<String>)> {
+    if !selectors.id.is_empty() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!(
+                "`{command_label}` starts a fresh ephemeral run and cannot be combined with `--id`."
+            ),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Specify a `--preset` or explicit `service=environment` pairs instead of `--id`.",
+        ));
+    }
+    if selectors.preset.len() > 1 {
+        return Err(RuntreeError::new(
+            "SELECTION_CONFLICT",
+            "Specify a single preset",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    let preset = selectors.preset.first().cloned();
+    let mut explicit = positional;
+    explicit.extend(selectors.select.iter().cloned());
+    if let Some(ref p) = preset {
+        if !runtree_protocol::is_valid_identifier(p) {
+            return Err(RuntreeError::new(
+                "INVALID_PRESET",
+                "Expected a preset name after --preset",
+                ExitCode::InvalidArgs,
+            ));
+        }
+        if !explicit.is_empty() {
+            return Err(RuntreeError::new(
+                "SELECTION_CONFLICT",
+                "A preset cannot be combined with individual selections",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(format!(
+                "Pass either `-p {p}` or explicit `service=environment` pairs."
+            )));
+        }
+    }
+    Ok((preset, explicit))
+}
+
 async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
+    if let Some(Commands::Ci {
+        selections,
+        compact,
+        no_verify,
+        no_setup,
+        no_tls,
+        yes,
+        proxy,
+        env_passthrough,
+        ci,
+        command,
+    }) = cli.command
+    {
+        let (preset, explicit_selections) =
+            extract_ephemeral_selectors(&cli.selectors, selections, "runtree ci")?;
+        let timeout_ms = match ci.timeout.as_deref() {
+            Some(raw) => parse_timeout_ms(raw, "--timeout")?,
+            None => ci::DEFAULT_CI_TIMEOUT_MS,
+        };
+        let shutdown_timeout_ms = match ci.shutdown_timeout.as_deref() {
+            Some(raw) => parse_timeout_ms(raw, "--shutdown-timeout")?,
+            None => ci::DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        };
+        let opts = ci::EphemeralCiOptions {
+            config_path: cli.config,
+            worktree: cli.worktree,
+            preset,
+            explicit_selections,
+            service: ci.service,
+            command,
+            timeout_ms,
+            shutdown_timeout_ms,
+            no_verify,
+            no_setup,
+            no_tls,
+            no_external_reuse: true,
+            yes,
+            non_interactive: true,
+            json_mode: cli.json,
+            compact,
+            quiet: cli.quiet,
+            junit_path: ci.junit,
+            summary_markdown_path: ci.summary_markdown,
+            diagnostics_dir: ci.diagnostics_dir,
+            diagnostics_on: ci.diagnostics_on.map(Into::into).unwrap_or_default(),
+            passthrough_env: env_passthrough,
+            proxy,
+            confirm_mode_override: None,
+        };
+        return ci::run_ephemeral_ci(opts).await;
+    }
+
+    if let Some(Commands::Start {
+        ephemeral: true,
+        services,
+        interactive,
+        save_preset,
+        dry_run,
+        configured,
+        allow_missing_env,
+        compact,
+        no_reuse,
+        yes,
+        no_wait: _,
+        no_tasks: _,
+        no_setup,
+        no_verify,
+        no_tls,
+        proxy,
+        foreground,
+        env_passthrough,
+        refresh_env: _,
+        exec,
+        ci,
+        exec_cmd,
+    }) = cli.command
+    {
+        if interactive
+            || dry_run
+            || configured
+            || allow_missing_env
+            || foreground
+            || save_preset.is_some()
+        {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`--ephemeral` cannot be combined with `--interactive`, `--dry-run`, `--configured`, `--allow-missing-env`, `--foreground`, or `--save-preset`.",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Run `runtree start -p <preset> --ephemeral --exec -- <cmd>` or `runtree ci -p <preset> -- <cmd>`.",
+            ));
+        }
+        if exec && exec_cmd.is_empty() {
+            return Err(RuntreeError::new(
+                "INVALID_ARGS",
+                "`--exec` requires a command after `--` (or omit `--exec` for verify-only ephemeral mode).",
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Pass a command after `--`, e.g. `runtree start -p local --ephemeral --exec -- ./test.sh`.",
+            ));
+        }
+        let (preset, explicit_selections) =
+            extract_ephemeral_selectors(&cli.selectors, services, "runtree start --ephemeral")?;
+        let timeout_ms = match ci.timeout.as_deref() {
+            Some(raw) => parse_timeout_ms(raw, "--timeout")?,
+            None => ci::DEFAULT_CI_TIMEOUT_MS,
+        };
+        let shutdown_timeout_ms = match ci.shutdown_timeout.as_deref() {
+            Some(raw) => parse_timeout_ms(raw, "--shutdown-timeout")?,
+            None => ci::DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        };
+        let opts = ci::EphemeralCiOptions {
+            config_path: cli.config,
+            worktree: cli.worktree,
+            preset,
+            explicit_selections,
+            service: ci.service,
+            command: exec_cmd,
+            timeout_ms,
+            shutdown_timeout_ms,
+            no_verify,
+            no_setup,
+            no_tls,
+            no_external_reuse: no_reuse,
+            yes,
+            non_interactive: ci.non_interactive,
+            json_mode: cli.json,
+            compact,
+            quiet: cli.quiet,
+            junit_path: ci.junit,
+            summary_markdown_path: ci.summary_markdown,
+            diagnostics_dir: ci.diagnostics_dir,
+            diagnostics_on: ci.diagnostics_on.map(Into::into).unwrap_or_default(),
+            passthrough_env: env_passthrough,
+            proxy,
+            confirm_mode_override: None,
+        };
+        return ci::run_ephemeral_ci(opts).await;
+    }
+
     let selector = target::resolve(&mut cli).await?;
     if let Some(Commands::Exec {
         service,
@@ -452,7 +643,9 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             ))
             .await
         }
-        Some(Commands::Exec { .. }) => unreachable!("handled in run_cli"),
+        Some(Commands::Exec { .. }) | Some(Commands::Ci { .. }) => {
+            unreachable!("handled in run_cli")
+        }
         Some(cmd @ Commands::Run { .. }) => {
             Box::pin(lifecycle::handle_run_cmd(
                 make_run(cli.selectors.select),

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use runtree_core::worktrees::create_worktree;
+use runtree_core::worktrees::create_worktree_with_machine_base_dir;
 use runtree_daemon::client::DaemonClient;
-use runtree_protocol::{PaneInfo, RuntreeConfig};
+use runtree_protocol::{ConfirmMode, PaneInfo, RuntreeConfig};
 
-use super::actions::{RunAction, diagnostic_text};
+use super::actions::{RunAction, deny_all_message, diagnostic_text};
 use super::{BgOutcome, TerminalGuard, WorkspaceApp, send_pane_input};
 use crate::input::{encode_key_event, is_exit_input_mode};
 use crate::ui::{ActiveModal, FocusArea, HitRegions, ToolbarAction};
@@ -541,16 +541,33 @@ impl WorkspaceApp {
                             {
                                 self.launch_start(config, config_path, worktree, plan);
                             }
-                        } else if let Some(worktree_path) =
-                            self.selected_worktree().map(|wg| wg.worktree.path.clone())
+                        } else if let Some((worktree_path, deny_msg)) =
+                            self.selected_worktree().and_then(|wg| {
+                                let loaded = self.configs.get(&wg.worktree.path)?;
+                                let deny_msg = (loaded.machine.confirm_mode
+                                    == ConfirmMode::DenyAll)
+                                    .then(|| {
+                                        deny_all_message(
+                                            &format!("starting `{}`", plan.key()),
+                                            loaded.machine.confirm_mode_source.as_deref(),
+                                        )
+                                    });
+                                Some((wg.worktree.path.clone(), deny_msg))
+                            })
                         {
-                            self.modal = ActiveModal::ConfirmEnv {
-                                confirmation: Default::default(),
-                                plan,
-                                restart: None,
-                                editor: Some(Box::new(editor)),
-                                worktree: worktree_path,
-                            };
+                            if let Some(msg) = deny_msg {
+                                editor.set_message(msg.clone());
+                                self.status_message = msg;
+                                self.modal = ActiveModal::Compose(editor);
+                            } else {
+                                self.modal = ActiveModal::ConfirmEnv {
+                                    confirmation: Default::default(),
+                                    plan,
+                                    restart: None,
+                                    editor: Some(Box::new(editor)),
+                                    worktree: worktree_path,
+                                };
+                            }
                         } else {
                             self.modal = ActiveModal::None;
                         }
@@ -579,11 +596,29 @@ impl WorkspaceApp {
                 Some(true) => {
                     self.modal = ActiveModal::None;
                     let env_name = plan.key();
+                    enum ConfirmEnvDecision {
+                        Proceed(runtree_protocol::WorktreeInfo, Box<RuntreeConfig>, PathBuf),
+                        Changed,
+                        Denied(String),
+                    }
                     let decision = self.selected_worktree().and_then(|wg| {
                         if wg.worktree.path != worktree {
                             return None;
                         }
                         let loaded = self.configs.get(&wg.worktree.path)?;
+                        if !plan.protected.is_empty()
+                            && loaded.machine.confirm_mode == ConfirmMode::DenyAll
+                        {
+                            let verb = if restart.is_some() {
+                                "restarting"
+                            } else {
+                                "starting"
+                            };
+                            return Some(ConfirmEnvDecision::Denied(deny_all_message(
+                                &format!("{verb} `{env_name}`"),
+                                loaded.machine.confirm_mode_source.as_deref(),
+                            )));
+                        }
                         let valid = runtree_core::composition::catalog(&loaded.config)
                             .resolve(&env_name)
                             .is_ok_and(|latest| {
@@ -591,24 +626,27 @@ impl WorkspaceApp {
                                     && latest.protected == plan.protected
                             });
                         if valid {
-                            Some(Ok((
+                            Some(ConfirmEnvDecision::Proceed(
                                 wg.worktree.clone(),
-                                loaded.config.clone(),
+                                Box::new(loaded.config.clone()),
                                 loaded.config_path.clone(),
-                            )))
+                            ))
                         } else {
-                            Some(Err(()))
+                            Some(ConfirmEnvDecision::Changed)
                         }
                     });
                     match decision {
-                        Some(Ok((wt, config, config_path))) => {
+                        Some(ConfirmEnvDecision::Proceed(wt, config, config_path)) => {
                             if let Some(svc) = restart {
-                                self.launch_restart(config, config_path, wt, env_name, svc);
+                                self.launch_restart(*config, config_path, wt, env_name, svc);
                             } else {
-                                self.launch_start(config, config_path, wt, plan);
+                                self.launch_start(*config, config_path, wt, plan);
                             }
                         }
-                        Some(Err(())) => {
+                        Some(ConfirmEnvDecision::Denied(msg)) => {
+                            self.status_message = msg;
+                        }
+                        Some(ConfirmEnvDecision::Changed) => {
                             self.status_message =
                                 "Selection changed. Review the environments again.".into();
                         }
@@ -649,6 +687,7 @@ impl WorkspaceApp {
                     self.modal = ActiveModal::None;
                     enum TaskPickOutcome {
                         ResolveErr(String),
+                        Denied(String),
                         Confirm {
                             task_id: String,
                             protected: Vec<String>,
@@ -670,10 +709,17 @@ impl WorkspaceApp {
                             Ok(_) => {
                                 let protected = cat.task_protected(&dep.env_name, task_id);
                                 if !protected.is_empty() {
-                                    Some(TaskPickOutcome::Confirm {
-                                        task_id: task_id.clone(),
-                                        protected,
-                                    })
+                                    if loaded.machine.confirm_mode == ConfirmMode::DenyAll {
+                                        Some(TaskPickOutcome::Denied(deny_all_message(
+                                            &format!("running task `{task_id}`"),
+                                            loaded.machine.confirm_mode_source.as_deref(),
+                                        )))
+                                    } else {
+                                        Some(TaskPickOutcome::Confirm {
+                                            task_id: task_id.clone(),
+                                            protected,
+                                        })
+                                    }
                                 } else {
                                     Some(TaskPickOutcome::Run {
                                         task_id: task_id.clone(),
@@ -686,7 +732,8 @@ impl WorkspaceApp {
                         }
                     });
                     match outcome {
-                        Some(TaskPickOutcome::ResolveErr(msg)) => self.status_message = msg,
+                        Some(TaskPickOutcome::ResolveErr(msg))
+                        | Some(TaskPickOutcome::Denied(msg)) => self.status_message = msg,
                         Some(TaskPickOutcome::Confirm { task_id, protected }) => {
                             self.modal = ActiveModal::ConfirmTask {
                                 confirmation: Default::default(),
@@ -729,34 +776,50 @@ impl WorkspaceApp {
             } => match confirmation.handle(key) {
                 Some(true) => {
                     self.modal = ActiveModal::None;
+                    enum ConfirmTaskDecision {
+                        Proceed(runtree_protocol::WorktreeInfo, String, Box<RuntreeConfig>),
+                        Changed,
+                        Denied(String),
+                    }
                     let decision = self.selected_worktree().and_then(|wg| {
                         let dep = wg.deployments.get(self.selected_dep_idx)?;
                         let loaded = self.configs.get(&wg.worktree.path)?;
+                        if !protected.is_empty()
+                            && loaded.machine.confirm_mode == ConfirmMode::DenyAll
+                        {
+                            return Some(ConfirmTaskDecision::Denied(deny_all_message(
+                                &format!("running task `{task_id}`"),
+                                loaded.machine.confirm_mode_source.as_deref(),
+                            )));
+                        }
                         if confirm_task_matches_protection(
                             &loaded.config,
                             &dep.env_name,
                             &task_id,
                             &protected,
                         ) {
-                            Some(Ok((
+                            Some(ConfirmTaskDecision::Proceed(
                                 wg.worktree.clone(),
                                 dep.env_name.clone(),
-                                loaded.config.clone(),
-                            )))
+                                Box::new(loaded.config.clone()),
+                            ))
                         } else {
-                            Some(Err(()))
+                            Some(ConfirmTaskDecision::Changed)
                         }
                     });
                     match decision {
-                        Some(Ok((worktree, env_name, config))) => {
+                        Some(ConfirmTaskDecision::Proceed(worktree, env_name, config)) => {
                             self.launch_action(
-                                config,
+                                *config,
                                 worktree,
                                 env_name,
                                 RunAction::Task(task_id),
                             );
                         }
-                        Some(Err(())) => {
+                        Some(ConfirmTaskDecision::Denied(msg)) => {
+                            self.status_message = msg;
+                        }
+                        Some(ConfirmTaskDecision::Changed) => {
                             self.status_message =
                                 "Selection changed. Review the environments again.".into();
                         }
@@ -842,9 +905,14 @@ impl WorkspaceApp {
                     let branch = input.trim().to_string();
                     self.modal = ActiveModal::None;
                     if !branch.is_empty() {
-                        let Some((cfg_c, cfg_path_c)) = self
-                            .loaded_config()
-                            .map(|l| (l.config.clone(), l.config_path.clone()))
+                        let Some((cfg_c, cfg_path_c, machine_base_dir)) =
+                            self.loaded_config().map(|l| {
+                                (
+                                    l.config.clone(),
+                                    l.config_path.clone(),
+                                    l.machine.worktree_base_dir.clone(),
+                                )
+                            })
                         else {
                             return;
                         };
@@ -853,13 +921,14 @@ impl WorkspaceApp {
                         self.busy_label = Some(format!("Creating worktree `{branch}`..."));
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
-                                create_worktree(
+                                create_worktree_with_machine_base_dir(
                                     &ctx_c,
                                     &cfg_c,
                                     Some(cfg_path_c.as_path()),
                                     &branch,
                                     None,
                                     None,
+                                    machine_base_dir.as_deref(),
                                 )
                             })
                             .await;

@@ -614,8 +614,11 @@ fn render_schema_output(
     as_json: bool,
 ) -> RuntreeResult<String> {
     let personal = def.is_some_and(|s| s.eq_ignore_ascii_case("personal"));
+    let machine = def.is_some_and(|s| s.eq_ignore_ascii_case("machine"));
     let val = if personal {
         runtree_protocol::build_personal_json_schema()
+    } else if machine {
+        runtree_protocol::build_machine_json_schema()
     } else {
         build_runtree_json_schema()
     };
@@ -628,7 +631,7 @@ fn render_schema_output(
     names.sort_unstable();
 
     let effective_def = match def {
-        _ if personal && !fields_only && !props_only && field.is_none() => None,
+        _ if (personal || machine) && !fields_only && !props_only && field.is_none() => None,
         Some(d) => Some(d),
         None if fields_only || props_only || field.is_some() => Some("RuntreeConfig"),
         None => None,
@@ -643,6 +646,7 @@ fn render_schema_output(
                 json!({
                     "root": "RuntreeConfig",
                     "personal": "runtree docs --schema personal",
+                    "machine": "runtree docs --schema machine",
                     "definitions": names,
                     "hint": "Run `runtree docs --schema <Name> --fields-only` for types and defaults, `--props --compact` for descriptions, or `--field <prop> --compact` for a single property."
                 })
@@ -651,12 +655,15 @@ fn render_schema_output(
                     .eq_ignore_ascii_case("root")
                     || lookup_name.eq_ignore_ascii_case("RuntreeConfig")
                     || personal
+                    || machine
                 {
                     let mut root_obj = val.as_object().cloned().unwrap_or_default();
                     root_obj.remove("$defs");
                     (
                         if personal {
                             "personal"
+                        } else if machine {
+                            "machine"
                         } else {
                             "RuntreeConfig"
                         }
@@ -806,5 +813,28 @@ fn write_document(text: &str) -> RuntreeResult<ExitCode> {
             ExitCode::GeneralError,
         )
         .with_hint("Check the output destination and available space.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_machine_schema_and_lists_it() {
+        let full = render_schema_output(Some("machine"), false, false, None, false, false).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(val["title"], "Machine runtree configuration");
+        assert!(val["properties"]["policy"].is_object());
+        assert!(val["properties"]["limits"].is_object());
+
+        let fields = render_schema_output(Some("machine"), true, false, None, true, true).unwrap();
+        let fields_val: serde_json::Value = serde_json::from_str(&fields).unwrap();
+        assert_eq!(fields_val["definition"], "machine");
+        assert!(fields_val["fields"]["policy"].is_object());
+
+        let list = render_schema_output(Some("list"), true, false, None, false, true).unwrap();
+        let list_val: serde_json::Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list_val["machine"], "runtree docs --schema machine");
     }
 }

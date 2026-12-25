@@ -42,7 +42,6 @@ pub struct InitPlan {
     pub path: PathBuf,
     pub mode: Option<ConfigMode>,
     pub content: String,
-    pub removed_grant: bool,
 }
 
 impl InitPlan {
@@ -59,7 +58,6 @@ impl InitPlan {
             Template::Starter(name) => render_starter_yaml(name),
             Template::Overlay => String::new(),
         };
-        let removed_grant = false;
         let content = if let Some(mode) = mode {
             let description = match mode {
                 ConfigMode::Fallback => {
@@ -127,7 +125,6 @@ impl InitPlan {
             path,
             mode,
             content,
-            removed_grant,
         })
     }
 

@@ -10,12 +10,23 @@ use runtree_daemon::orchestrator::{
     start_deployment, stop_all_deployments, stop_selection,
 };
 use runtree_protocol::{
-    CreateSplitRequest, ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, ServiceScope,
-    WorktreeInfo,
+    ConfirmMode, CreateSplitRequest, ExitCode, RuntreeConfig, RuntreeError, RuntreeResult,
+    ServiceScope, WorktreeInfo,
 };
 
 use super::{BgOutcome, WorkspaceApp};
 use crate::ui::{ActiveModal, ToolbarAction};
+
+pub(super) fn deny_all_message(subject: &str, source: Option<&str>) -> String {
+    match source {
+        Some(src) => format!(
+            "Blocked by machine policy (`policy.confirmMode: deny-all` in {src}): {subject} requires confirmation."
+        ),
+        None => format!(
+            "Blocked by machine policy (`policy.confirmMode: deny-all`): {subject} requires confirmation."
+        ),
+    }
+}
 
 pub(super) fn diagnostic_text(error: &RuntreeError) -> String {
     let mut text = error.to_string();
@@ -273,6 +284,7 @@ impl WorkspaceApp {
             ToolbarAction::Restart => {
                 enum RestartAction {
                     Changed,
+                    Denied(String),
                     Confirm {
                         plan: runtree_core::composition::Composition,
                         svc_id: Option<String>,
@@ -306,6 +318,11 @@ impl WorkspaceApp {
                             config: Box::new(loaded.config.clone()),
                             config_path: loaded.config_path.clone(),
                         })
+                    } else if loaded.machine.confirm_mode == ConfirmMode::DenyAll {
+                        Some(RestartAction::Denied(deny_all_message(
+                            &format!("restarting `{}`", dep.env_name),
+                            loaded.machine.confirm_mode_source.as_deref(),
+                        )))
                     } else {
                         Some(RestartAction::Confirm {
                             plan,
@@ -319,6 +336,9 @@ impl WorkspaceApp {
                         self.status_message =
                             "Dependencies changed. Stop this run and start the new selection."
                                 .into();
+                    }
+                    Some(RestartAction::Denied(msg)) => {
+                        self.status_message = msg;
                     }
                     Some(RestartAction::Confirm {
                         plan,

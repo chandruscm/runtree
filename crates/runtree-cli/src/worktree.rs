@@ -23,8 +23,11 @@ use runtree_protocol::{
 };
 
 use crate::cli_args::WtCommands;
+use crate::lifecycle::{
+    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
+};
 use crate::output::{self, outln, print_json_ok, should_emit_json};
-use crate::target;
+use crate::{is_tty_interactive, target};
 
 pub(crate) fn task_phases(
     env: &runtree_protocol::EnvironmentConfig,
@@ -191,21 +194,31 @@ pub(crate) async fn handle_wt_cmd(
                 _ => None,
             };
             if !dry_run
-                && !yes
                 && let Some(ref p) = plan
                 && !p.protected.is_empty()
             {
                 let choices = p.key().replace(',', " ");
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    "This setup requires confirmation. Pass --yes to continue.",
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(p.protected))
-                .with_hint(format!(
-                    "Review with `--dry-run`, or if authorized run `runtree wt setup {choices} {} --yes`.",
-                    worktree_arg(&target.path)
-                )));
+                let subject = format!("Worktree setup for \"{}\"", p.key());
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(json_flag),
+                    &subject,
+                    &p.protected,
+                    &format!(
+                        "Review with `--dry-run`, or if authorized run `runtree wt setup {choices} {} --yes`.",
+                        worktree_arg(&target.path)
+                    ),
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Set up protected selection \"{}\"?", p.key()),
+                        "Confirm setup",
+                        &p.protected,
+                        &subject,
+                    )?;
+                }
             }
             let step_filter = match only {
                 Some(ref raw) => Some(HydrateStepFilter::parse(raw).map_err(|msg| {

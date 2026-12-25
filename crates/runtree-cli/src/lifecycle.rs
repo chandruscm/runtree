@@ -26,9 +26,9 @@ use runtree_daemon::orchestrator::{
 };
 use runtree_daemon::probes::run_verify_checks;
 use runtree_protocol::{
-    ExitCode, RepoContext, ResolvedDeployment, RpcPushEvent, RuntreeConfig, RuntreeError,
-    RuntreeResult, ServiceOrigin, ServiceState, StdioMode, WaitSettledRequest, WorktreeInfo,
-    is_valid_env_key, parse_duration_ms,
+    ConfirmMode, ExitCode, RepoContext, ResolvedDeployment, RpcPushEvent, RuntreeConfig,
+    RuntreeError, RuntreeResult, ServiceOrigin, ServiceState, StdioMode, WaitSettledRequest,
+    WorktreeInfo, is_valid_env_key, parse_duration_ms,
 };
 
 use crate::output::{self, lifecycle_json, outln, print_json_ok, should_emit_json};
@@ -36,6 +36,133 @@ use crate::output::{self, lifecycle_json, outln, print_json_ok, should_emit_json
 use crate::cli_args::Commands;
 use crate::worktree::task_preview;
 use crate::{RunContext, eval_env_commands_cli, is_tty_interactive, prompts, selector_arg, target};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmationDecision {
+    Proceed,
+    PromptInteractive,
+}
+
+/// Evaluates machine-wide `policy.confirmMode` (`deny-all`, `tty-only`, `allow-yes`) for a
+/// protected operation across all CLI entry points.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_confirmation_policy(
+    confirm_mode: ConfirmMode,
+    source: Option<&str>,
+    yes: bool,
+    interactive_tty: bool,
+    subject: &str,
+    protected: &[String],
+    hint_cmd: &str,
+) -> RuntreeResult<ConfirmationDecision> {
+    match confirm_mode {
+        ConfirmMode::DenyAll => {
+            let mut err = RuntreeError::new(
+                "CONFIRMATION_DENIED",
+                format!(
+                    "{subject} requires confirmation, which is blocked by machine policy (`policy.confirmMode: deny-all`)."
+                ),
+                ExitCode::ConfirmationRequired,
+            )
+            .with_detail("confirmMode", json!(confirm_mode));
+            if !protected.is_empty() {
+                err = err.with_detail("protected", json!(protected));
+            }
+            if let Some(src) = source {
+                err = err.with_detail("policySource", json!(src));
+            }
+            let hint = match source {
+                Some(src) => format!(
+                    "Choose a selection that does not require confirmation, or update `policy.confirmMode` in `{src}` (`~/.runtree/config.yaml` / `/etc/runtree/config.yaml`)."
+                ),
+                None => "Choose a selection that does not require confirmation, or update `policy.confirmMode` in `~/.runtree/config.yaml` or `/etc/runtree/config.yaml`.".to_string(),
+            };
+            Err(err.with_hint(hint))
+        }
+        ConfirmMode::TtyOnly => {
+            if !interactive_tty {
+                let mut err = RuntreeError::new(
+                    "CONFIRMATION_REQUIRED",
+                    format!(
+                        "{subject} requires interactive terminal confirmation (`policy.confirmMode: tty-only`); `--yes` is not allowed in non-TTY sessions."
+                    ),
+                    ExitCode::ConfirmationRequired,
+                )
+                .with_detail("confirmMode", json!(confirm_mode));
+                if !protected.is_empty() {
+                    err = err.with_detail("protected", json!(protected));
+                }
+                if let Some(src) = source {
+                    err = err.with_detail("policySource", json!(src));
+                }
+                let hint = match source {
+                    Some(src) => format!(
+                        "Run interactively in a TTY to confirm, choose a non-protected selection, or update `policy.confirmMode` in `{src}`."
+                    ),
+                    None => "Run interactively in a TTY to confirm, or choose a non-protected selection.".to_string(),
+                };
+                return Err(err.with_hint(hint));
+            }
+            // Even when `--yes` is passed in a TTY, `tty-only` requires explicit interactive approval.
+            Ok(ConfirmationDecision::PromptInteractive)
+        }
+        ConfirmMode::AllowYes => {
+            if yes {
+                Ok(ConfirmationDecision::Proceed)
+            } else if interactive_tty {
+                Ok(ConfirmationDecision::PromptInteractive)
+            } else {
+                let mut err = RuntreeError::new(
+                    "CONFIRMATION_REQUIRED",
+                    format!("{subject} requires confirmation."),
+                    ExitCode::ConfirmationRequired,
+                )
+                .with_detail("confirmMode", json!(confirm_mode));
+                if !protected.is_empty() {
+                    err = err.with_detail("protected", json!(protected));
+                }
+                if let Some(src) = source {
+                    err = err.with_detail("policySource", json!(src));
+                }
+                Err(err.with_hint(hint_cmd))
+            }
+        }
+    }
+}
+
+/// Prompts interactively for confirmation (defaulting to No) when `enforce_confirmation_policy`
+/// returns [`ConfirmationDecision::PromptInteractive`].
+pub(crate) fn prompt_cli_confirmation(
+    question: &str,
+    summary: &str,
+    protected: &[String],
+    subject: &str,
+) -> RuntreeResult<()> {
+    let mut flow = prompts::Flow::default();
+    let context = if protected.is_empty() {
+        vec![]
+    } else {
+        runtree_tui::menu::confirmation_targets(protected)
+    };
+    let confirmed = flow
+        .confirm(question, summary, &context, false)
+        .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?
+        .unwrap_or(false);
+    flow.finish()
+        .map_err(|e| RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError))?;
+    if !confirmed {
+        let mut err = RuntreeError::new(
+            "CONFIRMATION_REQUIRED",
+            format!("{subject} was not confirmed."),
+            ExitCode::ConfirmationRequired,
+        );
+        if !protected.is_empty() {
+            err = err.with_detail("protected", json!(protected));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
 
 pub(crate) async fn handle_prepare_cmd(
     run: RunContext<'_>,
@@ -88,7 +215,7 @@ pub(crate) async fn handle_prepare_cmd(
                 }
             }
         }
-        if !dry_run && !yes {
+        if !dry_run {
             let protected_tasks: Vec<String> = ids
                 .iter()
                 .filter(|id| {
@@ -101,20 +228,36 @@ pub(crate) async fn handle_prepare_cmd(
                 .cloned()
                 .collect();
             if !protected_envs.is_empty() || !protected_tasks.is_empty() {
-                let mut err = RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    "One or more environments or preparation tasks require confirmation.",
-                    ExitCode::ConfirmationRequired,
-                );
-                if !protected_envs.is_empty() {
-                    err = err.with_detail("protected", json!(protected_envs));
+                let mut targets = protected_envs.clone();
+                targets.extend(protected_tasks.iter().map(|id| format!("task:{id}")));
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(g_json),
+                    "One or more environments or preparation tasks",
+                    &targets,
+                    &format!(
+                        "Review with `{prefix} prepare --all --dry-run`, or if authorized run `{prefix} prepare --all --yes`."
+                    ),
+                )
+                .map_err(|mut err| {
+                    if !protected_envs.is_empty() {
+                        err = err.with_detail("protected", json!(protected_envs));
+                    }
+                    if !protected_tasks.is_empty() {
+                        err = err.with_detail("protectedTasks", json!(protected_tasks));
+                    }
+                    err
+                })?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        "Prepare all environments including protected targets?",
+                        "Confirm preparation",
+                        &targets,
+                        "Preparation (--all)",
+                    )?;
                 }
-                if !protected_tasks.is_empty() {
-                    err = err.with_detail("protectedTasks", json!(protected_tasks));
-                }
-                return Err(err.with_hint(format!(
-                    "Review with `{prefix} prepare --all --dry-run`, or if authorized run `{prefix} prepare --all --yes`."
-                )));
             }
         }
         (None, ids)
@@ -122,17 +265,28 @@ pub(crate) async fn handle_prepare_cmd(
         let catalog = runtree_core::composition::catalog(&loaded.config);
         let request = target::composition_request(&catalog, g_env, services, select)?;
         let plan = catalog.compose(&request)?;
-        if !dry_run && !yes && !plan.protected.is_empty() {
+        if !dry_run && !plan.protected.is_empty() {
             let selection = plan.key().replace(',', " ");
-            return Err(RuntreeError::new(
-                "CONFIRMATION_REQUIRED",
-                format!("Selection \"{}\" requires confirmation.", plan.key()),
-                ExitCode::ConfirmationRequired,
-            )
-            .with_detail("protected", json!(plan.protected))
-            .with_hint(format!(
-                "Review with `{prefix} prepare {selection} --dry-run`, or if authorized run `{prefix} prepare {selection} --yes`."
-            )));
+            let subject = format!("Selection \"{}\"", plan.key());
+            let decision = enforce_confirmation_policy(
+                loaded.machine.confirm_mode,
+                loaded.machine.confirm_mode_source.as_deref(),
+                yes,
+                is_tty_interactive(g_json),
+                &subject,
+                &plan.protected,
+                &format!(
+                    "Review with `{prefix} prepare {selection} --dry-run`, or if authorized run `{prefix} prepare {selection} --yes`."
+                ),
+            )?;
+            if decision == ConfirmationDecision::PromptInteractive {
+                prompt_cli_confirmation(
+                    &format!("Prepare protected selection \"{}\"?", plan.key()),
+                    "Confirm preparation",
+                    &plan.protected,
+                    &subject,
+                )?;
+            }
         }
         let ids: Vec<String> = plan
             .preparation(&loaded.config)
@@ -441,7 +595,7 @@ pub(crate) async fn handle_start_cmd(
             allow_missing_env,
             compact,
             no_reuse,
-            mut yes,
+            yes,
             no_wait,
             no_tasks,
             no_setup,
@@ -451,7 +605,19 @@ pub(crate) async fn handle_start_cmd(
             foreground,
             env_passthrough,
             refresh_env,
+            ephemeral: _,
+            exec,
+            ci,
+            exec_cmd,
         } => {
+            if exec || ci.any_set() || !exec_cmd.is_empty() {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    "`--exec`, trailing `-- <CMD...>`, and CI reporting/timeout flags require `--ephemeral`.",
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint("Pass `--ephemeral` with `--exec` or use `runtree ci`."));
+            }
             if allow_missing_env && !dry_run {
                 return Err(RuntreeError::new(
                     "INVALID_ARGS",
@@ -488,6 +654,7 @@ pub(crate) async fn handle_start_cmd(
                 }
                 flags
             };
+            let mut confirmed_in_composer = false;
             let plan = if interactive {
                 let mut flags = launch_flags();
                 for (enabled, flag) in [
@@ -504,6 +671,8 @@ pub(crate) async fn handle_start_cmd(
                 if let Some(name) = &save_preset {
                     flags.push_str(&format!(" --save-preset {}", shell_arg(name)));
                 }
+                // Under `tty-only`, require explicit interactive confirmation even if `--yes` was passed.
+                let composer_yes = yes && loaded.machine.confirm_mode == ConfirmMode::AllowYes;
                 let Some(plan) = runtree_tui::composer::interactive(
                     &loaded.config,
                     repo_root,
@@ -514,7 +683,7 @@ pub(crate) async fn handle_start_cmd(
                         flags,
                         dry_run,
                     },
-                    yes,
+                    composer_yes,
                 )?
                 else {
                     if should_emit_json(g_json) {
@@ -526,9 +695,9 @@ pub(crate) async fn handle_start_cmd(
                     }
                     return Ok(ExitCode::Ok);
                 };
-                if !dry_run && !yes && !plan.protected.is_empty() {
-                    // The editor only returns protected live selections after confirmation.
-                    yes = true;
+                if !dry_run && !composer_yes && !plan.protected.is_empty() {
+                    // The editor only returns protected live selections after interactive confirmation.
+                    confirmed_in_composer = true;
                 }
                 plan
             } else {
@@ -539,16 +708,25 @@ pub(crate) async fn handle_start_cmd(
             let selection = env.replace(',', " ");
             // Confirm before setup can change files.
             let env_requires_confirm = !plan.protected.is_empty();
-            if !dry_run && env_requires_confirm && !yes {
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!("Selection \"{env}\" requires confirmation."),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(plan.protected))
-                .with_hint(format!(
-                    "If authorized, run `{prefix} start {selection} --yes`."
-                )));
+            if !dry_run && env_requires_confirm {
+                let subject = format!("Selection \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    confirmed_in_composer || is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    &format!("If authorized, run `{prefix} start {selection} --yes`."),
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive && !confirmed_in_composer {
+                    prompt_cli_confirmation(
+                        &format!("Start protected selection \"{env}\"?"),
+                        "Confirm selection",
+                        &plan.protected,
+                        &subject,
+                    )?;
+                }
             }
 
             if let Some(name) = save_preset {
@@ -1801,22 +1979,33 @@ pub(crate) async fn handle_restart_cmd(
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
             let env_confirm = !plan.protected.is_empty();
-            if env_confirm && !yes {
+            if env_confirm {
                 let selected = services
                     .iter()
                     .map(|id| format!(" {}", shell_arg(id)))
                     .collect::<String>();
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!("Selection \"{env}\" requires confirmation."),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(plan.protected))
-                .with_hint(format!(
-                    "If authorized, run `runtree restart{selected} {} {} --yes`.",
-                    worktree_arg(&wt.path),
-                    selector_arg(&env)
-                )));
+                let subject = format!("Selection \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    &format!(
+                        "If authorized, run `runtree restart{selected} {} {} --yes`.",
+                        worktree_arg(&wt.path),
+                        selector_arg(&env)
+                    ),
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Restart protected selection \"{env}\"?"),
+                        "Confirm restart",
+                        &plan.protected,
+                        &subject,
+                    )?;
+                }
             }
             let wt_setup_result = if services.is_empty() && loaded.config.worktree.auto_hydrate {
                 Some(hydrate_worktree(
@@ -2226,23 +2415,45 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
                     &task_id,
                     &env_overrides,
                 )?;
-                if picking && !dry_run && resolved_task.confirm && !yes {
+                if picking && !dry_run && resolved_task.confirm {
                     let protected = runtree_core::composition::catalog(&loaded.config)
                         .task_protected(&env, &task_id);
-                    let context = if protected.is_empty() {
-                        vec![]
-                    } else {
-                        runtree_tui::menu::confirmation_targets(&protected)
+                    let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
+                    let decision = match enforce_confirmation_policy(
+                        loaded.machine.confirm_mode,
+                        loaded.machine.confirm_mode_source.as_deref(),
+                        yes,
+                        true,
+                        &subject,
+                        &protected,
+                        &format!(
+                            "If authorized, run `{} run {task_id} {} --yes`.",
+                            commands.for_worktree(wt_path),
+                            selector_arg(&env)
+                        ),
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let _ = flow.finish();
+                            return Err(e);
+                        }
                     };
-                    match flow
-                        .confirm(&format!("Run task {task_id}?"), "Run task", &context, false)
-                        .map_err(prompt_error)?
-                    {
-                        Some(true) => {}
-                        None if flow.retry() => continue,
-                        _ => {
-                            flow.finish().map_err(prompt_error)?;
-                            return Ok(ExitCode::Ok);
+                    if decision == ConfirmationDecision::PromptInteractive {
+                        let context = if protected.is_empty() {
+                            vec![]
+                        } else {
+                            runtree_tui::menu::confirmation_targets(&protected)
+                        };
+                        match flow
+                            .confirm(&format!("Run task {task_id}?"), "Run task", &context, false)
+                            .map_err(prompt_error)?
+                        {
+                            Some(true) => {}
+                            None if flow.retry() => continue,
+                            _ => {
+                                flow.finish().map_err(prompt_error)?;
+                                return Ok(ExitCode::Ok);
+                            }
                         }
                     }
                 }
@@ -2282,21 +2493,30 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
                 return Ok(ExitCode::Ok);
             }
 
-            if resolved_task.confirm && !yes && !picking {
+            if resolved_task.confirm && !picking {
                 let protected = runtree_core::composition::catalog(&loaded.config)
                     .task_protected(&env, &task_id);
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!(
-                        "Task \"{task_id}\" in environment \"{env}\" requires confirmation. Pass --yes to run."
+                let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &protected,
+                    &format!(
+                        "If authorized, run `{prefix} run {task_id} {} --yes`.",
+                        selector_arg(&env)
                     ),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(protected))
-                .with_hint(format!(
-                    "If authorized, run `{prefix} run {task_id} {} --yes`.",
-                    selector_arg(&env)
-                )));
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Run task {task_id}?"),
+                        "Run task",
+                        &protected,
+                        &subject,
+                    )?;
+                }
             }
 
             let res = execute_task(&resolved_task).await?;
@@ -2857,4 +3077,112 @@ fn build_dry_run_validation(
         unverified,
         serde_json::Value::Object(obj),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforce_confirmation_policy_handles_all_modes_and_sources() {
+        let protected = vec!["db=prod".to_string()];
+
+        // deny-all rejects regardless of --yes and interactive TTY
+        let err = enforce_confirmation_policy(
+            ConfirmMode::DenyAll,
+            Some("/etc/runtree/config.yaml"),
+            true,
+            true,
+            "Selection \"db=prod\"",
+            &protected,
+            "runtree start db=prod --yes",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "CONFIRMATION_DENIED");
+        assert_eq!(err.exit_code, ExitCode::ConfirmationRequired.as_i32());
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details.get("confirmMode"), Some(&json!("deny-all")));
+        assert_eq!(
+            details.get("policySource"),
+            Some(&json!("/etc/runtree/config.yaml"))
+        );
+        assert_eq!(details.get("protected"), Some(&json!(protected)));
+
+        // tty-only rejects non-TTY even with --yes
+        let err = enforce_confirmation_policy(
+            ConfirmMode::TtyOnly,
+            Some("~/.runtree/config.yaml"),
+            true,
+            false,
+            "Selection \"db=prod\"",
+            &protected,
+            "runtree start db=prod --yes",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "CONFIRMATION_REQUIRED");
+        assert_eq!(err.exit_code, ExitCode::ConfirmationRequired.as_i32());
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("confirmMode")),
+            Some(&json!("tty-only"))
+        );
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("policySource")),
+            Some(&json!("~/.runtree/config.yaml"))
+        );
+
+        // tty-only in TTY always prompts interactively (even with --yes)
+        assert_eq!(
+            enforce_confirmation_policy(
+                ConfirmMode::TtyOnly,
+                None,
+                true,
+                true,
+                "Selection \"db=prod\"",
+                &protected,
+                "runtree start db=prod --yes",
+            )
+            .unwrap(),
+            ConfirmationDecision::PromptInteractive
+        );
+
+        // allow-yes proceeds with --yes in non-TTY, prompts in TTY without --yes, rejects non-TTY without --yes
+        assert_eq!(
+            enforce_confirmation_policy(
+                ConfirmMode::AllowYes,
+                None,
+                true,
+                false,
+                "Selection \"db=prod\"",
+                &protected,
+                "runtree start db=prod --yes",
+            )
+            .unwrap(),
+            ConfirmationDecision::Proceed
+        );
+        assert_eq!(
+            enforce_confirmation_policy(
+                ConfirmMode::AllowYes,
+                None,
+                false,
+                true,
+                "Selection \"db=prod\"",
+                &protected,
+                "runtree start db=prod --yes",
+            )
+            .unwrap(),
+            ConfirmationDecision::PromptInteractive
+        );
+        let err = enforce_confirmation_policy(
+            ConfirmMode::AllowYes,
+            None,
+            false,
+            false,
+            "Selection \"db=prod\"",
+            &protected,
+            "runtree start db=prod --yes",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "CONFIRMATION_REQUIRED");
+        assert_eq!(err.hint.as_deref(), Some("runtree start db=prod --yes"));
+    }
 }

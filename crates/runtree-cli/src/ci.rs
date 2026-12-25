@@ -5,9 +5,6 @@
 //! pre-teardown redacted diagnostics, signal-budgeted teardown, and CI reports
 //! (JUnit XML + GFM Markdown summary).
 
-// Wired into CLI flags and dispatch by Wave 2A.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -49,6 +46,9 @@ use runtree_protocol::{
     TrafficRecord,
 };
 
+use crate::lifecycle::{
+    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
+};
 use crate::output::{
     self, format_observation_event_plain_lines, print_json_status, should_emit_json,
     stderr_progress_sink,
@@ -74,6 +74,7 @@ pub(crate) enum DiagnosticsOn {
 #[derive(Debug, Clone)]
 pub(crate) struct EphemeralCiOptions {
     pub config_path: Option<PathBuf>,
+    pub worktree: Option<String>,
     pub preset: Option<String>,
     pub explicit_selections: Vec<String>,
     pub service: Option<String>,
@@ -82,6 +83,7 @@ pub(crate) struct EphemeralCiOptions {
     pub shutdown_timeout_ms: u64,
     pub no_verify: bool,
     pub no_setup: bool,
+    pub no_tls: bool,
     pub no_external_reuse: bool,
     pub yes: bool,
     pub non_interactive: bool,
@@ -101,6 +103,7 @@ impl Default for EphemeralCiOptions {
     fn default() -> Self {
         Self {
             config_path: None,
+            worktree: None,
             preset: None,
             explicit_selections: Vec::new(),
             service: None,
@@ -109,6 +112,7 @@ impl Default for EphemeralCiOptions {
             shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
             no_verify: false,
             no_setup: false,
+            no_tls: false,
             no_external_reuse: false,
             yes: false,
             non_interactive: false,
@@ -124,12 +128,6 @@ impl Default for EphemeralCiOptions {
             confirm_mode_override: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfirmDecision {
-    Proceed,
-    PromptUser,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -415,65 +413,22 @@ fn check_confirm_policy(
     env_key: &str,
     protected: &[String],
     confirm_mode: ConfirmMode,
+    source: Option<&str>,
     yes: bool,
     is_tty: bool,
-) -> RuntreeResult<ConfirmDecision> {
+) -> RuntreeResult<ConfirmationDecision> {
     if protected.is_empty() {
-        return Ok(ConfirmDecision::Proceed);
+        return Ok(ConfirmationDecision::Proceed);
     }
-    match confirm_mode {
-        ConfirmMode::DenyAll => Err(RuntreeError::new(
-            "CONFIRMATION_DENIED",
-            format!(
-                "Selection \"{env_key}\" requires confirmation, which is blocked by machine policy (`policy.confirmMode: deny-all`)."
-            ),
-            ExitCode::ConfirmationRequired,
-        )
-        .with_detail("protected", json!(protected))
-        .with_detail("confirmMode", json!(confirm_mode))
-        .with_hint(
-            "Select a non-protected environment or update `policy.confirmMode` in machine config.",
-        )),
-        ConfirmMode::TtyOnly => {
-            if !is_tty {
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!(
-                        "Selection \"{env_key}\" requires interactive TTY confirmation (`policy.confirmMode: tty-only`); `--yes` is rejected in non-interactive sessions."
-                    ),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(protected))
-                .with_detail("confirmMode", json!(confirm_mode))
-                .with_hint(
-                    "Run interactively in a TTY or choose a non-protected selection.",
-                ));
-            }
-            if yes {
-                Ok(ConfirmDecision::Proceed)
-            } else {
-                Ok(ConfirmDecision::PromptUser)
-            }
-        }
-        ConfirmMode::AllowYes => {
-            if yes {
-                Ok(ConfirmDecision::Proceed)
-            } else if is_tty {
-                Ok(ConfirmDecision::PromptUser)
-            } else {
-                Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!(
-                        "Selection \"{env_key}\" requires confirmation. Pass `--yes` to confirm in non-interactive mode."
-                    ),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(protected))
-                .with_detail("confirmMode", json!(confirm_mode))
-                .with_hint("If authorized, re-run with `--yes`."))
-            }
-        }
-    }
+    enforce_confirmation_policy(
+        confirm_mode,
+        source,
+        yes,
+        is_tty,
+        &format!("Selection \"{env_key}\""),
+        protected,
+        "If authorized, re-run with `--yes`.",
+    )
 }
 
 struct EphemeralDaemon {
@@ -670,7 +625,7 @@ async fn run_ephemeral_ci_inner(opts: EphemeralCiOptions) -> RuntreeResult<i32> 
     let cwd = std::env::current_dir()
         .map_err(|e| RuntreeError::new("CWD_ERROR", e.to_string(), ExitCode::GeneralError))?;
     let ctx = discover_repo_context(&cwd)?;
-    let wt = resolve_worktree(&ctx, None)?;
+    let wt = resolve_worktree(&ctx, opts.worktree.as_deref())?;
     let wt_path = PathBuf::from(&wt.path);
     let repo_root = PathBuf::from(&ctx.repo_root);
     let loaded = load_config(&wt_path, &repo_root, opts.config_path.as_deref())?;
@@ -696,38 +651,34 @@ async fn run_ephemeral_ci_inner(opts: EphemeralCiOptions) -> RuntreeResult<i32> 
         .with_hint(format!("Available services: {}", available.join(", "))));
     }
 
-    let confirm_mode = opts.confirm_mode_override.unwrap_or_default();
+    let confirm_mode = opts
+        .confirm_mode_override
+        .unwrap_or(loaded.machine.confirm_mode);
+    let confirm_source = if opts.confirm_mode_override.is_some() {
+        None
+    } else {
+        loaded.machine.confirm_mode_source.as_deref()
+    };
     let is_tty = !opts.non_interactive
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && !effective_json;
-    match check_confirm_policy(&env_key, &plan.protected, confirm_mode, opts.yes, is_tty)? {
-        ConfirmDecision::Proceed => {}
-        ConfirmDecision::PromptUser => {
-            let mut flow = crate::prompts::Flow::default();
-            let context = runtree_tui::menu::confirmation_targets(&plan.protected);
-            let confirmed = flow
-                .confirm(
-                    &format!("Start protected selection \"{env_key}\"?"),
-                    "Confirm selection",
-                    &context,
-                    false,
-                )
-                .map_err(|e| {
-                    RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
-                })?
-                .unwrap_or(false);
-            flow.finish().map_err(|e| {
-                RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
-            })?;
-            if !confirmed {
-                return Err(RuntreeError::new(
-                    "CONFIRMATION_REQUIRED",
-                    format!("Selection \"{env_key}\" was not confirmed."),
-                    ExitCode::ConfirmationRequired,
-                )
-                .with_detail("protected", json!(plan.protected)));
-            }
+    match check_confirm_policy(
+        &env_key,
+        &plan.protected,
+        confirm_mode,
+        confirm_source,
+        opts.yes,
+        is_tty,
+    )? {
+        ConfirmationDecision::Proceed => {}
+        ConfirmationDecision::PromptInteractive => {
+            prompt_cli_confirmation(
+                &format!("Start protected selection \"{env_key}\"?"),
+                "Confirm selection",
+                &plan.protected,
+                &format!("Selection \"{env_key}\""),
+            )?;
         }
     }
 
@@ -804,7 +755,7 @@ async fn run_ephemeral_ci_inner(opts: EphemeralCiOptions) -> RuntreeResult<i32> 
             run_verify: false,
             no_reuse: opts.no_external_reuse,
             proxy_override: if opts.proxy { Some(true) } else { None },
-            tls_override: None,
+            tls_override: opts.no_tls.then_some(false),
             preset: plan.preset.clone(),
             env_passthrough: opts.passthrough_env.clone(),
             progress: progress.clone(),
@@ -2168,36 +2119,86 @@ mod tests {
         let protected = vec!["db=prod".to_string()];
         // Unprotected always proceeds.
         assert_eq!(
-            check_confirm_policy("db=local", &[], ConfirmMode::DenyAll, false, false).unwrap(),
-            ConfirmDecision::Proceed
+            check_confirm_policy("db=local", &[], ConfirmMode::DenyAll, None, false, false)
+                .unwrap(),
+            ConfirmationDecision::Proceed
         );
         // DenyAll always rejects even with TTY + --yes.
-        let err = check_confirm_policy("db=prod", &protected, ConfirmMode::DenyAll, true, true)
-            .unwrap_err();
+        let err = check_confirm_policy(
+            "db=prod",
+            &protected,
+            ConfirmMode::DenyAll,
+            Some("/etc/runtree/config.yaml"),
+            true,
+            true,
+        )
+        .unwrap_err();
         assert_eq!(err.code, "CONFIRMATION_DENIED");
         assert_eq!(err.exit_code, ExitCode::ConfirmationRequired.as_i32());
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("policySource")),
+            Some(&json!("/etc/runtree/config.yaml"))
+        );
 
         // TtyOnly rejects non-TTY even with --yes.
-        let err = check_confirm_policy("db=prod", &protected, ConfirmMode::TtyOnly, true, false)
-            .unwrap_err();
+        let err = check_confirm_policy(
+            "db=prod",
+            &protected,
+            ConfirmMode::TtyOnly,
+            Some("~/.runtree/config.yaml"),
+            true,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err.code, "CONFIRMATION_REQUIRED");
         assert_eq!(
-            check_confirm_policy("db=prod", &protected, ConfirmMode::TtyOnly, false, true).unwrap(),
-            ConfirmDecision::PromptUser
+            check_confirm_policy(
+                "db=prod",
+                &protected,
+                ConfirmMode::TtyOnly,
+                None,
+                false,
+                true
+            )
+            .unwrap(),
+            ConfirmationDecision::PromptInteractive
         );
+        // Under TtyOnly, even `--yes` in a TTY requires explicit interactive confirmation.
         assert_eq!(
-            check_confirm_policy("db=prod", &protected, ConfirmMode::TtyOnly, true, true).unwrap(),
-            ConfirmDecision::Proceed
+            check_confirm_policy(
+                "db=prod",
+                &protected,
+                ConfirmMode::TtyOnly,
+                None,
+                true,
+                true
+            )
+            .unwrap(),
+            ConfirmationDecision::PromptInteractive
         );
 
         // AllowYes accepts --yes in non-TTY and rejects without --yes in non-TTY.
         assert_eq!(
-            check_confirm_policy("db=prod", &protected, ConfirmMode::AllowYes, true, false)
-                .unwrap(),
-            ConfirmDecision::Proceed
+            check_confirm_policy(
+                "db=prod",
+                &protected,
+                ConfirmMode::AllowYes,
+                None,
+                true,
+                false
+            )
+            .unwrap(),
+            ConfirmationDecision::Proceed
         );
-        let err = check_confirm_policy("db=prod", &protected, ConfirmMode::AllowYes, false, false)
-            .unwrap_err();
+        let err = check_confirm_policy(
+            "db=prod",
+            &protected,
+            ConfirmMode::AllowYes,
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err.code, "CONFIRMATION_REQUIRED");
     }
 }
