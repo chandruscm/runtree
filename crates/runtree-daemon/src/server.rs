@@ -1499,7 +1499,7 @@ async fn process_client_line(
                 version: ctx.version.clone(),
                 socket_path: ctx.socket_path.to_string_lossy().to_string(),
                 socket_fallback: ctx.socket_fallback,
-                default_route_run_id: None,
+                default_route_run_id: ctx.proxy.default_route_run_id(),
                 started_at: ctx.started_at.clone(),
                 pane_count: ctx.pty.pane_count(),
                 route_count: ctx.proxy.list_routes().len(),
@@ -1851,6 +1851,7 @@ async fn process_client_line(
             ctx.observation
                 .clear_rollback_archive(&key, removed_id.as_deref());
             if let Some(run_id) = removed_id {
+                ctx.proxy.clear_default_route_if_run(&run_id);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(dir) = runtree_core::paths::run_scratch_dir(&run_id) {
                         runtree_core::paths::remove_scratch_dir_if_exists(&dir);
@@ -1863,11 +1864,66 @@ async fn process_client_line(
         RpcMethod::CheckLaunch(req) => ctx.pty.check_launch(&req).map(|_| RpcResultData::Ok),
         RpcMethod::ListPanes => Ok(RpcResultData::Panes(ctx.pty.list_panes())),
         RpcMethod::ListRoutes => Ok(RpcResultData::Routes(ctx.proxy.list_routes())),
-        RpcMethod::SetDefaultRoute { .. } => Err(RuntreeError::new(
-            "UNSUPPORTED",
-            "SetDefaultRoute is not yet enabled",
-            ExitCode::GeneralError,
-        )),
+        RpcMethod::SetDefaultRoute { deployment_id } => match deployment_id {
+            None => {
+                ctx.proxy.set_default_route(None);
+                let _ = ctx.events_tx.send(RpcPushEvent::RoutesChanged);
+                Ok(RpcResultData::DefaultRoute {
+                    deployment_id: None,
+                })
+            }
+            Some(target_run_id) => 'default_route: {
+                let run_opt = ctx
+                    .runs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .find(|r| r.id == target_run_id)
+                    .cloned();
+                let Some(run) = run_opt else {
+                    break 'default_route Err(RuntreeError::new(
+                        "RUN_NOT_FOUND",
+                        format!("No active run with ID `{target_run_id}`"),
+                        ExitCode::NotFound,
+                    )
+                    .with_hint(
+                        "Inspect active run IDs with `runtree daemon runs` or `runtree status --active`.",
+                    ));
+                };
+                let scope = run_traffic_scope(ctx, &run);
+                let mut deployment_ids: Vec<String> = scope.deployment_ids.into_iter().collect();
+                for (dep_id, _) in &scope.service_pairs {
+                    if !deployment_ids.contains(dep_id) {
+                        deployment_ids.push(dep_id.clone());
+                    }
+                }
+                let has_route = ctx.proxy.list_routes().iter().any(|r| {
+                    r.deployment_id
+                        .as_deref()
+                        .is_some_and(|did| deployment_ids.iter().any(|id| id == did))
+                });
+                if !has_route {
+                    break 'default_route Err(RuntreeError::new(
+                        "NO_PROXY_ROUTE",
+                        format!("Run `{target_run_id}` has no active proxy routes"),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_hint(
+                        "Choose a run with at least one active proxy-routed service (check `runtree daemon runs`).",
+                    ));
+                }
+                let active_id =
+                    ctx.proxy
+                        .set_default_route(Some(crate::proxy::DefaultRouteOverride {
+                            run_id: target_run_id,
+                            deployment_ids,
+                        }));
+                let _ = ctx.events_tx.send(RpcPushEvent::RoutesChanged);
+                Ok(RpcResultData::DefaultRoute {
+                    deployment_id: active_id,
+                })
+            }
+        },
         RpcMethod::WaitSettled(_) => Err(RuntreeError::new(
             "UNSUPPORTED",
             "WaitSettled is not yet enabled",

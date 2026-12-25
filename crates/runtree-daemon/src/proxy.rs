@@ -724,11 +724,18 @@ pub fn matches_status_spec(status: u16, spec: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultRouteOverride {
+    pub run_id: String,
+    pub deployment_ids: Vec<String>,
+}
+
 /// Manages the built-in HTTP/1.1 + HTTP/2 + WebSocket + Local-HTTPS reverse proxy
 /// running inside `runtree-daemon`.
 pub struct ProxyManager {
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
     direct_ports: Arc<RwLock<HashMap<String, Vec<u16>>>>,
+    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
     reservations: Mutex<HashMap<u16, Reservation>>,
     traffic: Arc<TrafficStore>,
     listener: MutexState,
@@ -742,6 +749,7 @@ impl ProxyManager {
         Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
             direct_ports: Arc::new(RwLock::new(HashMap::new())),
+            default_route_override: Arc::new(RwLock::new(None)),
             reservations: Mutex::default(),
             traffic: Arc::new(TrafficStore::new(Arc::new(EventClock::new()), None)),
             listener: Arc::new(tokio::sync::Mutex::new(None)),
@@ -907,6 +915,58 @@ impl ProxyManager {
         self.reconcile_port_leases();
     }
 
+    pub fn set_default_route(&self, target: Option<DefaultRouteOverride>) -> Option<String> {
+        let mut guard = self
+            .default_route_override
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = target;
+        guard.as_ref().map(|ov| ov.run_id.clone())
+    }
+
+    pub fn default_route_run_id(&self) -> Option<String> {
+        self.default_route_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|ov| ov.run_id.clone())
+    }
+
+    pub fn clear_default_route_if_run(&self, run_id: &str) {
+        let mut guard = self
+            .default_route_override
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|ov| ov.run_id == run_id) {
+            *guard = None;
+        }
+    }
+
+    fn prune_stale_default_route(&self) {
+        let has_matching_route = {
+            let ov_guard = self
+                .default_route_override
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(ov) = ov_guard.as_ref() else {
+                return;
+            };
+            let routes_guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+            routes_guard.values().flat_map(|b| b.iter()).any(|r| {
+                r.deployment_id
+                    .as_deref()
+                    .is_some_and(|did| ov.deployment_ids.iter().any(|id| id == did))
+            })
+        };
+        if !has_matching_route {
+            let mut ov_guard = self
+                .default_route_override
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *ov_guard = None;
+        }
+    }
+
     pub fn remove_route_by_pane(&self, pane_id: &str) {
         {
             let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
@@ -920,6 +980,7 @@ impl ProxyManager {
             dp.remove(pane_id);
         }
         self.traffic.remove_pane_secrets(pane_id);
+        self.prune_stale_default_route();
         self.reconcile_port_leases();
     }
 
@@ -950,6 +1011,7 @@ impl ProxyManager {
         for pid in removed_panes {
             self.traffic.remove_pane_secrets(&pid);
         }
+        self.prune_stale_default_route();
         self.reconcile_port_leases();
     }
 
@@ -1032,6 +1094,7 @@ impl ProxyManager {
         };
 
         let routes = Arc::clone(&self.routes);
+        let default_route_override = Arc::clone(&self.default_route_override);
         let traffic = Arc::clone(&self.traffic);
         let tld_arc = Arc::new(tld.clone());
         let is_https = req.https;
@@ -1049,6 +1112,7 @@ impl ProxyManager {
         let mut accept_tasks = vec![spawn_proxy_accept_loop(
             tcp_listener,
             Arc::clone(&routes),
+            Arc::clone(&default_route_override),
             Arc::clone(&traffic),
             Arc::clone(&tld_arc),
             tls_acceptor.clone(),
@@ -1067,6 +1131,7 @@ impl ProxyManager {
                 accept_tasks.push(spawn_proxy_accept_loop(
                     v6_listener,
                     Arc::clone(&routes),
+                    Arc::clone(&default_route_override),
                     Arc::clone(&traffic),
                     Arc::clone(&tld_arc),
                     tls_acceptor.clone(),
@@ -1104,6 +1169,7 @@ impl ProxyManager {
     }
 
     pub async fn shutdown(&self) {
+        self.set_default_route(None);
         let mut guard = self.listener.lock().await;
         if let Some(mut active) = guard.take() {
             if let Some(tx) = active.shutdown_tx.take() {
@@ -1120,6 +1186,7 @@ impl ProxyManager {
 fn spawn_proxy_accept_loop(
     tcp_listener: TcpListener,
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
     traffic: Arc<TrafficStore>,
     tld_arc: Arc<String>,
     tls_acceptor: Option<TlsAcceptor>,
@@ -1151,6 +1218,7 @@ fn spawn_proxy_accept_loop(
                     };
                     let _ = stream.set_nodelay(true);
                     let routes_ref = Arc::clone(&routes);
+                    let default_route_ref = Arc::clone(&default_route_override);
                     let traffic_ref = Arc::clone(&traffic);
                     let tld_ref = Arc::clone(&tld_arc);
                     let acceptor = tls_acceptor.clone();
@@ -1181,6 +1249,7 @@ fn spawn_proxy_accept_loop(
                                 handle_proxy_request(
                                     req,
                                     Arc::clone(&routes_ref),
+                                    Arc::clone(&default_route_ref),
                                     Arc::clone(&traffic_ref),
                                     Arc::clone(&tld_ref),
                                     remote_addr,
@@ -1209,6 +1278,7 @@ fn spawn_proxy_accept_loop(
                                 handle_proxy_request(
                                     req,
                                     Arc::clone(&routes_ref),
+                                    Arc::clone(&default_route_ref),
                                     Arc::clone(&traffic_ref),
                                     Arc::clone(&tld_ref),
                                     remote_addr,
@@ -1437,6 +1507,7 @@ fn is_allowed_loopback_fallback_host(
 /// with `403 Forbidden` to prevent browser DNS-rebinding attacks against local dev servers.
 fn match_route(
     routes: &HashMap<String, Vec<RouteInfo>>,
+    default_route_override: Option<&DefaultRouteOverride>,
     host: &str,
     req_path: &str,
     tld: &str,
@@ -1457,6 +1528,39 @@ fn match_route(
 
     if bind_is_loopback && !is_allowed_loopback_fallback_host(routes, host, tld) {
         return RouteLookup::RejectedDnsRebinding;
+    }
+
+    // Explicit dynamic default-route override (`runtree daemon default-route --id <run-id>`).
+    if let Some(ov) = default_route_override {
+        let mut override_routes: Vec<&RouteInfo> = routes
+            .values()
+            .flat_map(|b| b.iter())
+            .filter(|r| {
+                r.deployment_id
+                    .as_deref()
+                    .is_some_and(|did| ov.deployment_ids.iter().any(|id| id == did))
+            })
+            .collect();
+        if !override_routes.is_empty() {
+            // If the run spans multiple hostnames (e.g. primary + subdomain), prefer its
+            // default-fallback bucket or shortest hostname bucket so path mounts stay consistent.
+            let target_host = override_routes
+                .iter()
+                .find(|r| r.is_default_fallback)
+                .or_else(|| {
+                    override_routes
+                        .iter()
+                        .min_by_key(|r| (r.path_prefix.is_some(), r.hostname.len(), &r.hostname))
+                })
+                .map(|r| r.hostname.to_ascii_lowercase());
+            if let Some(th) = target_host {
+                override_routes.retain(|r| r.hostname.eq_ignore_ascii_case(&th));
+            }
+            return match match_bucket(override_routes.into_iter(), req_path) {
+                Some(r) => RouteLookup::Matched(Box::new(r), true),
+                None => RouteLookup::NotFound,
+            };
+        }
     }
 
     // External/cloud/tunnel/IP fallback -> prefer routes marked `is_default_fallback`
@@ -1656,6 +1760,7 @@ pub(crate) fn decorate_proxy_response(
 async fn handle_proxy_request(
     mut req: Request<Incoming>,
     routes: Arc<RwLock<HashMap<String, Vec<RouteInfo>>>>,
+    default_route_override: Arc<RwLock<Option<DefaultRouteOverride>>>,
     traffic: Arc<TrafficStore>,
     tld: Arc<String>,
     remote_addr: SocketAddr,
@@ -1765,8 +1870,18 @@ async fn handle_proxy_request(
 
     let req_path = req.uri().path().to_string();
     let lookup = {
+        let ov_guard = default_route_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = routes.read().expect("routes lock");
-        match_route(&guard, &host, &req_path, &tld, bind_is_loopback)
+        match_route(
+            &guard,
+            ov_guard.as_ref(),
+            &host,
+            &req_path,
+            &tld,
+            bind_is_loopback,
+        )
     };
 
     let (route, via_fallback) = match lookup {
@@ -1907,7 +2022,8 @@ async fn handle_proxy_request(
         .and_then(|h| h.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| host.clone());
-    // Honor the protocol supplied by an outer reverse proxy.
+    // Honor the protocol supplied by an outer reverse proxy; when running behind an HTTPS
+    // external ingress with `RUNTREE_TLS=off`, preserve `https` from the route's public URL.
     let forwarded_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -1915,7 +2031,7 @@ async fn handle_proxy_request(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if is_https {
+            if is_https || route.url.starts_with("https://") {
                 "https".to_string()
             } else {
                 "http".to_string()

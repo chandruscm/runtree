@@ -1106,6 +1106,7 @@ pub(crate) async fn handle_start_cmd(
                     run_verify: !no_wait && !no_verify,
                     no_reuse,
                     proxy_override: if proxy { Some(true) } else { None },
+                    tls_override: None,
                     preset: plan.preset.clone(),
                     env_passthrough: env_passthrough.clone(),
                     progress: output::stderr_progress_sink(!should_emit_json(g_json) && !g_quiet),

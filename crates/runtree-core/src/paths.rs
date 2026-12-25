@@ -361,6 +361,12 @@ pub fn ca_key_path() -> RuntreeResult<PathBuf> {
     Ok(tls_dir_path()?.join("ca-key.pem"))
 }
 
+/// Returns the non-root merged CA bundle path (`<state-dir>/tls/ca-bundle.pem`) containing
+/// system root CAs plus `runtree`'s local development CA.
+pub fn ca_bundle_path() -> RuntreeResult<PathBuf> {
+    Ok(tls_dir_path()?.join("ca-bundle.pem"))
+}
+
 pub fn runs_scratch_root() -> RuntreeResult<PathBuf> {
     Ok(runtree_home_dir()?.join("runs"))
 }

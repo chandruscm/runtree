@@ -143,6 +143,8 @@ pub struct StartOptions {
     /// External reuse can be prohibited; daemon-managed starts remain idempotent.
     pub no_reuse: bool,
     pub proxy_override: Option<bool>,
+    /// Optional runtime TLS override (`--no-tls` -> `Some(false)`).
+    pub tls_override: Option<bool>,
     pub preset: Option<String>,
     /// Additional invoking-shell env variable names to forward (`--env-passthrough`).
     pub env_passthrough: Vec<String>,
@@ -1319,6 +1321,9 @@ impl<'a> LaunchBatch<'a> {
             .and_then(|p| p.pid);
         if wait_ready && let Some(ready) = &svc.ready {
             let allocated_port = started.allocated_port.or_else(|| svc.single_named_port());
+            let loopback_rewrites = runtree_core::resolver::loopback_rewrites_for_routes(
+                resolved.services.iter().filter_map(|s| s.route.as_ref()),
+            );
             wait_for_service_ready(&ReadyProbeContext {
                 service_id: &svc.id,
                 runner_pane_id: Some(&started.runner_pane_id),
@@ -1327,11 +1332,7 @@ impl<'a> LaunchBatch<'a> {
                 proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
                 proxy_https: resolved.routing_https,
                 route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
-                public_url: svc
-                    .route
-                    .as_ref()
-                    .and_then(|r| r.public_url.as_deref())
-                    .or(resolved.routing_public_url.as_deref()),
+                loopback_rewrites: &loopback_rewrites,
                 routing_tld: &resolved.routing_tld,
                 cwd: &svc.cwd,
                 env: &svc.env,
@@ -1422,6 +1423,7 @@ pub async fn start_deployment(
         &ctx.repo_root,
         &ResolveOptions {
             proxy_override: opts.proxy_override,
+            tls_override: opts.tls_override,
             allow_missing_required_env: true,
             ..Default::default()
         },
@@ -1503,6 +1505,7 @@ async fn start_prepared(
         }
     };
     inputs.proxy_override = opts.proxy_override;
+    inputs.tls_override = opts.tls_override;
     inputs.env_passthrough = opts.env_passthrough.clone();
     let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &panes, &routes);
     let existing_dep = runtime.evaluate(initial);
@@ -1592,6 +1595,9 @@ async fn start_prepared(
                     .await?;
             }
 
+            let deployment_rewrites = runtree_core::resolver::loopback_rewrites_for_routes(
+                resolved.services.iter().filter_map(|s| s.route.as_ref()),
+            );
             for svc in target_services {
                 let existing_svc = existing_dep.services.iter().find(|s| s.id == svc.id);
 
@@ -1605,10 +1611,10 @@ async fn start_prepared(
                             runner_pane_id: None,
                             runner_pid: None,
                             allocated_port: None,
-                            proxy_port: None,
-                            proxy_https: false,
+                            proxy_port: resolved.routing_enabled.then_some(resolved.routing_port),
+                            proxy_https: resolved.routing_https,
                             route_hostname: None,
-                            public_url: None,
+                            loopback_rewrites: &deployment_rewrites,
                             routing_tld: &resolved.routing_tld,
                             cwd: &svc.cwd,
                             env: &svc.env,
@@ -1680,11 +1686,7 @@ async fn start_prepared(
                                     .then_some(resolved.routing_port),
                                 proxy_https: resolved.routing_https,
                                 route_hostname: svc.route.as_ref().map(|r| r.hostname.as_str()),
-                                public_url: svc
-                                    .route
-                                    .as_ref()
-                                    .and_then(|r| r.public_url.as_deref())
-                                    .or(resolved.routing_public_url.as_deref()),
+                                loopback_rewrites: &deployment_rewrites,
                                 routing_tld: &resolved.routing_tld,
                                 cwd: &svc.cwd,
                                 env: &svc.env,
@@ -2453,6 +2455,7 @@ pub async fn restart_service_or_deployment_with_refresh(
             run_verify: wait_ready,
             no_reuse: false,
             proxy_override: None,
+            tls_override: None,
             preset: initial.preset.clone(),
             env_passthrough: vec![],
             progress: Default::default(),
