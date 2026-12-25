@@ -19,7 +19,7 @@ runtree_commit: "8e6f94a7af98f0dd87d2b8ff1b63d5bb480f9913"
 runtree_dirty: false
 binary_sha256: "23bd84262b3a534d96774a1ea82989e5a274e77b3879dfbd585e1263cd89291e"
 config_sha256: "fd2ae173046b137d46ffe7672c694c4a76670ef2f929f777f4a865c727afad1f"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"admin": "local", "ghost": "mysql", "mysql": "docker"}
 

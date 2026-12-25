@@ -19,7 +19,7 @@ runtree_commit: "8e6f94a7af98f0dd87d2b8ff1b63d5bb480f9913"
 runtree_dirty: false
 binary_sha256: "23bd84262b3a534d96774a1ea82989e5a274e77b3879dfbd585e1263cd89291e"
 config_sha256: "98359b3ea4c5d1e5365ba1e1ead2883eb9284c8bdb4088951b8b1bfa3ad697c3"
-replayable: false
+replayable: true
 preset: "editor"
 selections: {"app": "dev"}
 

@@ -19,7 +19,7 @@ runtree_commit: "8e6f94a7af98f0dd87d2b8ff1b63d5bb480f9913"
 runtree_dirty: false
 binary_sha256: "23bd84262b3a534d96774a1ea82989e5a274e77b3879dfbd585e1263cd89291e"
 config_sha256: "2ec899b993b2b492ce7f69a543add27e701e7836fde2e3bf5a4066467cb15afa"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"api": "local", "infra": "local", "web": "local", "worker": "local"}
 
